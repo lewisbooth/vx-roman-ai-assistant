@@ -120,14 +120,16 @@ function selectedProduct(source: ParentNode, pageUrl: string) {
 }
 
 function isAvailable(element: Element, live: boolean): boolean {
-  if (element.closest("[hidden],.hidden,[data-feature-option-slide-holder]"))
+  if (element.closest("[hidden],[data-feature-option-slide-holder]"))
     return false;
   if (live && typeof element.checkVisibility === "function")
     return element.checkVisibility({
       checkOpacity: true,
       checkVisibilityCSS: true,
     });
-  // An inert fetched page has no computed styles.
+  // Responsive utilities can override .hidden in the live PDP. Inert markup
+  // has no computed styles, so use its base visibility.
+  if (!live && element.closest(".hidden")) return false;
   for (
     let current: Element | null = element;
     current;

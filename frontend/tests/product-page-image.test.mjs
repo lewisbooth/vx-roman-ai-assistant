@@ -674,6 +674,24 @@ test("off-PDP preparation allows a single-variant fallback and prefers the galle
   assert.equal(ctx.calls.length, 2);
 });
 
+test("live preparation reads the responsive desktop gallery when CSS overrides its hidden class", async (t) => {
+  const desktop = asset("desktop_Colorized.jpg");
+  const ctx = setup(t, async () => productJson([{ id: 140 }, { id: 141 }]), variantPage(`
+    <style>.hidden { display: none; } .desktop { display: inline; }</style>
+    <div class="hidden" data-main-product-media-gallery>
+      <img src="${asset("mobile_Colorized.jpg")}">
+    </div>
+    <div class="hidden desktop">
+      <div data-main-product-media-gallery>
+        <img src="${desktop}">
+        <div hidden><img src="${asset("hidden_Colorized.jpg")}"></div>
+        <div data-feature-option-slide-holder><img src="${asset("feature_Colorized.jpg")}"></div>
+      </div>
+    </div>`), page);
+  const result = await ctx.loadVisualizationProductPreparation(page, new AbortController().signal);
+  assert.deepEqual(referenceFiles(result), ["desktop_Colorized.jpg"]);
+});
+
 test("a changed selected variant during preparation cannot return stale product photos", async (t) => {
   let finishFetch;
   const ctx = setup(t, () => new Promise((resolve) => { finishFetch = resolve; }), variantPage(), `${page}?variant=140`);
