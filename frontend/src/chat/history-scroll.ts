@@ -7,6 +7,25 @@ type HistoryAnchor = {
   scrollTop: number;
 };
 
+/** Move only the transcript. A long compositor frame cannot skip to the end. */
+export function animateTranscriptScroll(scroll: HTMLElement, destination: number, done: () => void) {
+  const start = scroll.scrollTop;
+  const distance = destination - start;
+  const duration = Math.min(480, Math.max(180, Math.abs(distance) * 0.7));
+  let previous = performance.now();
+  let elapsed = 0;
+  let frame = window.requestAnimationFrame(step);
+  function step(now: number) {
+    elapsed += Math.max(0, Math.min(32, now - previous));
+    previous = now;
+    const t = Math.min(1, elapsed / duration);
+    scroll.scrollTop = start + distance * t * t * (3 - 2 * t);
+    if (t < 1) frame = window.requestAnimationFrame(step);
+    else done();
+  }
+  return () => window.cancelAnimationFrame(frame);
+}
+
 export function captureHistoryAnchor(scroll: HTMLElement): HistoryAnchor {
   const top = scroll.getBoundingClientRect().top;
   const row = [

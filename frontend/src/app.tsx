@@ -29,7 +29,7 @@ import { CartAddedNotice } from "./chat/CartAddedNotice";
 import { useCart } from "./chat/useCart";
 import { useMessageQueue } from "./chat/useMessageQueue";
 import { MessageQueue } from "./chat/MessageQueue";
-import { captureHistoryAnchor, restoreHistoryAnchor } from "./chat/history-scroll";
+import { animateTranscriptScroll, captureHistoryAnchor, restoreHistoryAnchor } from "./chat/history-scroll";
 import { RomanViewContext } from "./chat/views";
 import { activeProduct } from "../../shared/active-product";
 import type { CatalogProduct } from "../../shared/catalog";
@@ -95,6 +95,24 @@ function Assistant({
   const cart = useCart(navigation, session);
   const cartCount = !cart.error ? cart.cart?.itemCount : undefined;
   const viewport = useRef<HTMLDivElement>(null);
+  const streamedReplyId = useRef<string>();
+  const controlScroll = useRef<{ messageId: string; destination: number; cancel: () => void }>();
+  const stopControlScroll = useCallback(() => {
+    controlScroll.current?.cancel();
+    controlScroll.current = undefined;
+  }, []);
+  useLayoutEffect(() => {
+    const onVisibility = () => { if (document.hidden) stopControlScroll(); };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      stopControlScroll();
+    };
+  }, [state.open, view, stopControlScroll]);
+  const draftId = state.replyDraft?.text ? state.replyDraft.assistantId : undefined;
+  useLayoutEffect(() => {
+    if (draftId) streamedReplyId.current = draftId;
+  }, [draftId]);
   const textReplyAnchor = useRef<{
     element: HTMLElement;
     messageId?: string;
@@ -514,19 +532,34 @@ function Assistant({
           ? panelBounds
           : control.getBoundingClientRect();
         if (target.height > 0) {
-          textReplyAnchor.current!.released = true;
+          const reply = textReplyAnchor.current!;
+          reply.released = true;
           const top = viewportBounds.top + 16;
           const bottom = viewportBounds.bottom - 16;
           const delta = target.height > availableHeight || target.top < top
             ? target.top - top
             : Math.max(0, target.bottom - bottom);
-          scroll.scrollTop = Math.max(0, Math.min(
+          const destination = Math.max(0, Math.min(
             scroll.scrollHeight - scroll.clientHeight,
             scroll.scrollTop + delta,
           ));
+          if (messageId && streamedReplyId.current === messageId &&
+              !window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) {
+            const current = controlScroll.current;
+            if (current?.messageId === messageId && Math.abs(current.destination - destination) <= 1) return;
+            stopControlScroll();
+            if (state.open !== false && !document.hidden && Math.abs(destination - scroll.scrollTop) > 1) {
+              const cancel = animateTranscriptScroll(scroll, destination, () => { controlScroll.current = undefined; });
+              controlScroll.current = { messageId, destination, cancel };
+            }
+          } else {
+            stopControlScroll();
+            scroll.scrollTop = destination;
+          }
           return;
         }
       }
+      stopControlScroll();
       const bounds = !textReplyAnchor.current?.released
         ? anchor?.getBoundingClientRect()
         : undefined;
@@ -548,12 +581,19 @@ function Assistant({
         textReplyAnchor.current.previewInset = anchor.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
       }
     }
-  }, [hasCustomerReply, view, voiceMode]);
+  }, [hasCustomerReply, state.open, stopControlScroll, view, voiceMode]);
 
   function markManualScroll(
     scroll: HTMLDivElement,
     releaseTextAnchor = false,
   ) {
+    if (view === "chat" && controlScroll.current) {
+      // Stop the transcript's automatic handoff before the user's wheel,
+      // touch, key or pointer interaction takes ownership of this position.
+      stopControlScroll();
+      following.current = false;
+      setReadingHistory(true);
+    }
     manualScroll.current = {
       top: scroll.scrollTop,
       width: scroll.clientWidth,
@@ -717,13 +757,18 @@ function Assistant({
                   manualScroll.current = undefined;
                 }}
                 onPointerDown={(event) => {
-                  if (view === "chat" && event.target === event.currentTarget)
+                  if (view === "chat" && (event.target === event.currentTarget ||
+                      !!controlScroll.current))
                     markManualScroll(event.currentTarget);
                 }}
                 onKeyDown={(event) => {
+                  const target = event.target;
+                  const duringHandoff = !!controlScroll.current &&
+                    target instanceof HTMLElement && !target.closest("input, textarea, select, [contenteditable]") &&
+                    !(event.key === " " && target.closest("button, [role=button]"));
                   if (
                     view === "chat" &&
-                    event.target === event.currentTarget &&
+                    !event.defaultPrevented && (target === event.currentTarget || duringHandoff) &&
                     [
                       "ArrowUp",
                       "ArrowDown",

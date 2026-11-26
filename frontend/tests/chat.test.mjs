@@ -1468,6 +1468,7 @@ test("a streamed opening keeps its viewport position when the complete reply and
   for (const reduced of [false, true]) {
     await t.test(reduced ? "reduced motion" : "animated reveal", async (t) => {
       const customer = message("customer", "user", "Help me choose");
+      let panelTop = 900;
       const ctx = await setup(t, {
         state: { conversation: engagedConversation([customer]) },
         beforeImport(window) {
@@ -1480,7 +1481,7 @@ test("a streamed opening keeps its viewport position when the complete reply and
             if (this.classList.contains("roman-chat-scroll"))
               return new window.DOMRect(0, 100, 390, 300);
             if (this.classList.contains("roman-reply-layout") || this.classList.contains("roman-question")) {
-              const top = this.classList.contains("roman-question") ? 900 : 250;
+              const top = this.classList.contains("roman-question") ? panelTop : 250;
               return new window.DOMRect(0, top - this.closest(".roman-chat-scroll").scrollTop, 354, 100);
             }
             return native.call(this);
@@ -1488,6 +1489,13 @@ test("a streamed opening keeps its viewport position when the complete reply and
         },
       });
       const flow = ctx.container.querySelector(".roman-chat-scroll");
+      const frames = new Map();
+      let scheduled = 0;
+      ctx.window.requestAnimationFrame = callback => {
+        frames.set(++scheduled, callback);
+        return scheduled;
+      };
+      ctx.window.cancelAnimationFrame = id => frames.delete(id);
       let height = 300;
       Object.defineProperties(flow, {
         scrollHeight: { get: () => height }, clientHeight: { get: () => 300 },
@@ -1500,8 +1508,9 @@ test("a streamed opening keeps its viewport position when the complete reply and
       const top = ctx.container.querySelector("[data-reply-draft]").getBoundingClientRect().top;
       assert.equal(top, 250);
       height = 1200;
+      const finalRows = [customer, message("reply", "assistant", "Choose a blind. ".repeat(3)), questionMessage()];
       ctx.update({
-        conversation: engagedConversation([customer, message("reply", "assistant", "Choose a blind. ".repeat(35)), questionMessage()]),
+        conversation: engagedConversation(finalRows),
         replyDraft: null,
       });
       await until(() => ctx.container.querySelector(".roman-question"), "No committed controls");
@@ -1510,6 +1519,39 @@ test("a streamed opening keeps its viewport position when the complete reply and
       assert.equal(!!ctx.container.querySelector(".roman-reply-reservation"), !reduced);
       await delay(60);
       assert.equal(reply.getBoundingClientRect().top, top);
+      if (reduced) {
+        assert.equal(frames.size, 0);
+        return;
+      }
+      await until(() => frames.size === 1, "Settled quick answers were not brought into view");
+      assert.equal(flow.scrollTop, 0, "The handoff must not jump to the target in the settlement frame");
+      const [id, step] = [...frames][0];
+      frames.delete(id);
+      step(ctx.window.performance.now() + 16);
+      const partiallyScrolled = flow.scrollTop;
+      assert.ok(partiallyScrolled > 0 && partiallyScrolled < 60);
+      ctx.update({ conversation: engagedConversation([...finalRows]) });
+      await delay(15);
+      assert.equal(scheduled, 2, "A snapshot restarted the animation");
+      panelTop = 260;
+      ctx.update({ conversation: engagedConversation([...finalRows]) });
+      await until(() => frames.size === 0, "The obsolete scroll survived a resize that made the panel visible");
+      assert.equal(flow.scrollTop, partiallyScrolled);
+      panelTop = 900;
+      ctx.update({ conversation: engagedConversation([...finalRows]) });
+      await until(() => frames.size === 1, "The offscreen controls did not become reachable again");
+      const button = ctx.container.querySelector(".roman-question button");
+      button.dispatchEvent(new ctx.window.KeyboardEvent("keydown", { key: "PageUp", bubbles: true }));
+      await until(() => ctx.container.querySelector(".roman-return-current"), "The history reader lost control");
+      assert.equal(frames.size, 0);
+      ctx.update({ conversation: engagedConversation([...finalRows]) });
+      await delay(15);
+      assert.equal(flow.scrollTop, partiallyScrolled);
+      assert.equal(frames.size, 0, "A later snapshot resumed an interrupted handoff");
+      ctx.container.querySelector(".roman-return-current").click();
+      await until(() => frames.size === 1, "Explicitly returning to the turn did not resume the handoff");
+      ctx.update({ open: false });
+      await until(() => frames.size === 0, "Hiding chat retained the scroll animation");
     });
   }
 });
