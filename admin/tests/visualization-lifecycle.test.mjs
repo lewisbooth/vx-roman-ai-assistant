@@ -58,7 +58,7 @@ const bundle = await build({
           { filter: /visualizations[\\/]provider\.server\.ts$/ },
           () => ({
             contents: `export const PRIMARY_IMAGE_MODEL = 'gpt-image-2.6-sunburst';
-          export const FALLBACK_IMAGE_MODEL = 'gpt-image-2.5-flare';
+          export const FALLBACK_IMAGE_MODEL = 'gpt-image-2.5-sunburst';
           export const generateVisualizationAttempt = (...args) => global.__romanImageTest.provider(...args);`,
             loader: "ts",
           }),
@@ -132,7 +132,7 @@ async function settled(jobId) {
   }
   throw new Error("Image task did not settle");
 }
-function receipt(input, outcome = "succeeded", fallbackEligible = false) {
+function receipt(input, outcome = "succeeded", temporaryFailure = false) {
   return {
     model: input.model,
     outcome,
@@ -157,7 +157,7 @@ function receipt(input, outcome = "succeeded", fallbackEligible = false) {
           },
     usageValid: true,
     usageEvidenceJson: "{}",
-    fallbackEligible,
+    temporaryFailure,
     retryAfterSeconds: null,
   };
 }
@@ -608,12 +608,14 @@ test("one paid receipt, one immutable result, no repeat generation and linked de
   assert.equal(await database.imageGenerationAttempt.count(), 1);
 });
 
-test("eligible Flare continuation keeps one job and two physical receipts, unknown attempts do not retry", async () => {
+test("eligible primary failure keeps one job and two physical receipts, ambiguous connection failures do not retry", async () => {
   const f = await fixture();
   global.__romanImageTest.provider = async (input, options) => {
-    if (input.model.endsWith("sunburst")) {
+    if (input.model === "gpt-image-2.6-sunburst") {
       calls.push(input);
-      const physical = receipt(input, "failed", true);
+      const physical = receipt(input, "unknown", true);
+      physical.httpStatus = 500;
+      physical.errorCode = "provider_http_500";
       await input.onReceipt(physical);
       return { receipt: physical, image: null, imageErrorCode: null };
     }
@@ -623,10 +625,19 @@ test("eligible Flare continuation keeps one job and two physical receipts, unkno
   assert.equal((await settled(job.id)).status, "completed");
   assert.deepEqual(
     calls.map((call) => call.model),
-    ["gpt-image-2.6-sunburst", "gpt-image-2.5-flare"],
+    ["gpt-image-2.6-sunburst", "gpt-image-2.5-sunburst"],
   );
   assert.equal(await database.visualizationJob.count(), 1);
   assert.equal(await database.imageGenerationAttempt.count(), 2);
+  const attempts = await database.imageGenerationAttempt.findMany({
+    where: { jobId: job.id },
+    orderBy: { ordinal: "asc" },
+  });
+  assert.equal(attempts[0].errorCode, "provider_http_500");
+  assert.equal(attempts[0].costEvidence, "unknown");
+  assert.equal(attempts[0].status, "unknown");
+  assert.equal(attempts[1].costEvidence, "reported");
+  assert.equal(calls[0].primaryResponseHeadersMs, 45_000);
   assert.equal(calls[0].room.sha256, calls[1].room.sha256);
   assert.notEqual(calls[0].requestId, calls[1].requestId);
   global.__romanImageTest.provider = async (input, options) => {
@@ -639,6 +650,70 @@ test("eligible Flare continuation keeps one job and two physical receipts, unkno
   const uncertain = await prepare(f);
   assert.equal((await settled(uncertain.id)).status, "unknown");
   assert.equal(calls.length, 3);
+});
+
+test("fallback needs enough time for another paid attempt at reservation", async () => {
+  const f = await fixture();
+  global.__romanImageTest.provider = async (input) => {
+    calls.push(input);
+    const physical = receipt(input, "unknown", true);
+    await input.onReceipt(physical);
+    await database.visualizationJob.updateMany({
+      where: { ownerId: f.owner.id },
+      data: { deadlineAt: new Date(Date.now() + 29_000) },
+    });
+    return { receipt: physical, image: null, imageErrorCode: null };
+  };
+  const job = await prepare(f);
+  assert.equal((await settled(job.id)).status, "failed");
+  assert.equal(calls.length, 1);
+  assert.equal(await database.imageGenerationAttempt.count(), 1);
+});
+
+test("two temporary provider failures end the preview with two unknown billing receipts", async () => {
+  const f = await fixture();
+  global.__romanImageTest.provider = async (input) => {
+    calls.push(input);
+    const physical = receipt(input, "unknown", true);
+    physical.httpStatus = 500;
+    physical.errorCode = "provider_http_500";
+    await input.onReceipt(physical);
+    return { receipt: physical, image: null, imageErrorCode: null };
+  };
+  const job = await prepare(f);
+  const final = await settled(job.id);
+  assert.equal(final.status, "failed");
+  assert.match(final.error, /Your window photo is saved/);
+  assert.equal(calls.length, 2);
+  assert.equal(await database.imageGenerationAttempt.count({
+    where: { jobId: job.id, status: "unknown", costEvidence: "unknown" },
+  }), 2);
+});
+
+test("the fallback timeout releases its job while preserving unknown billing", async (t) => {
+  const f = await fixture();
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, "timeout", (ms) => timeout(ms === 60_000 ? 5 : ms));
+  global.__romanImageTest.provider = async (input) => {
+    calls.push(input);
+    const primary = input.model === "gpt-image-2.6-sunburst";
+    const physical = receipt(input, "unknown", primary);
+    if (!primary) {
+      if (!input.signal.aborted) {
+        await new Promise((resolve) => input.signal.addEventListener("abort", resolve, { once: true }));
+      }
+      physical.errorCode = "provider_cancelled";
+      physical.httpStatus = null;
+    }
+    await input.onReceipt(physical);
+    return { receipt: physical, image: null, imageErrorCode: null };
+  };
+  const job = await prepare(f);
+  assert.equal((await settled(job.id)).status, "failed");
+  assert.equal(calls.length, 2);
+  assert.equal(await database.imageGenerationAttempt.count({
+    where: { jobId: job.id, status: "unknown", costEvidence: "unknown" },
+  }), 2);
 });
 
 test("missing configured pricing rejects dispatch before creating a provider attempt", async () => {
@@ -1151,7 +1226,7 @@ test("disabling the feature allows an already dispatched receipt and result to s
   );
 });
 
-test("disabling the shop after primary rejection prevents a new Flare dispatch", async () => {
+test("disabling the shop after primary rejection prevents a fallback dispatch", async () => {
   const f = await fixture();
   global.__romanImageTest.provider = async (input, options) => {
     calls.push(input);

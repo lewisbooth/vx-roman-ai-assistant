@@ -15,7 +15,7 @@ import {
 import type { ImageTokenUsage } from "./usage.server";
 
 export const PRIMARY_IMAGE_MODEL = "gpt-image-2.6-sunburst";
-export const FALLBACK_IMAGE_MODEL = "gpt-image-2.5-flare";
+export const FALLBACK_IMAGE_MODEL = "gpt-image-2.5-sunburst";
 export type ImageModel =
   typeof PRIMARY_IMAGE_MODEL | typeof FALLBACK_IMAGE_MODEL;
 export const MAXIMUM_PROVIDER_RESPONSE_BYTES = 16 * 1024 * 1024;
@@ -30,7 +30,7 @@ export interface ImageProviderReceipt {
   usage: ImageTokenUsage;
   usageValid: boolean;
   usageEvidenceJson: string | null;
-  fallbackEligible: boolean;
+  temporaryFailure: boolean;
   retryAfterSeconds: number | null;
 }
 
@@ -42,6 +42,7 @@ export interface ImageProviderInput {
   references: readonly PreparedProductReference[];
   productTitle: string;
   signal: AbortSignal;
+  primaryResponseHeadersMs?: number;
   onReceipt: (receipt: ImageProviderReceipt) => Promise<void>;
 }
 
@@ -83,16 +84,27 @@ export async function generateVisualizationAttempt(
     usage: unknownImageUsage(),
     usageValid: true,
     usageEvidenceJson: null,
-    fallbackEligible: false,
+    temporaryFailure: false,
     retryAfterSeconds: null,
   };
   let receipt = emptyReceipt;
   let encoded: string | null = null;
   let imageErrorCode: string | null = null;
+  const headerCutoff = new AbortController();
+  let headerTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     input.signal.throwIfAborted();
     // A physical attempt is one POST. There is no SDK resilience/retry layer;
-    // only the job owner may reserve one explicitly eligible Flare continuation.
+    // only the job owner may reserve the second attempt.
+    if (
+      input.model === PRIMARY_IMAGE_MODEL &&
+      input.primaryResponseHeadersMs !== undefined
+    ) {
+      headerTimer = setTimeout(
+        () => headerCutoff.abort(),
+        input.primaryResponseHeadersMs,
+      );
+    }
     const response = await (options.fetch ?? fetch)(IMAGE_ENDPOINT, {
       method: "POST",
       redirect: "error",
@@ -103,7 +115,7 @@ export async function generateVisualizationAttempt(
       },
       body: JSON.stringify({
         model: input.model,
-        quality: input.model === PRIMARY_IMAGE_MODEL ? "medium" : "auto",
+        quality: "medium",
         size: canvas.size,
         n: 1,
         complexity: input.model === PRIMARY_IMAGE_MODEL ? "low" : undefined,
@@ -118,8 +130,11 @@ export async function generateVisualizationAttempt(
         })),
         user: input.ownerId,
       }),
-      signal: input.signal,
+      signal: AbortSignal.any([input.signal, headerCutoff.signal]),
     });
+    // Once headers arrive, allow the body and billing receipt to finish within
+    // the original job deadline, even if the primary header budget expires.
+    clearTimeout(headerTimer);
     receipt = {
       ...receipt,
       httpStatus: response.status,
@@ -140,18 +155,15 @@ export async function generateVisualizationAttempt(
     receipt = { ...receipt, ...usage };
     const root = jsonObject(parsed);
     if (!response.ok) {
-      const fallbackEligible =
-        !duplicates &&
-        input.model === PRIMARY_IMAGE_MODEL &&
-        isEligibleImageFallback(response.status, parsed);
+      const temporaryFailure = !duplicates && isTemporaryImageFailure(response.status, parsed);
       receipt = {
         ...receipt,
-        outcome: fallbackEligible ? "failed" : receipt.outcome,
-        fallbackEligible,
-        errorCode: fallbackEligible
+        outcome: temporaryFailure && response.status !== 500 ? "failed" : receipt.outcome,
+        temporaryFailure,
+        errorCode: temporaryFailure && response.status !== 500
           ? "provider_model_unavailable"
           : `provider_http_${response.status}`,
-        retryAfterSeconds: fallbackEligible
+        retryAfterSeconds: temporaryFailure
           ? retryAfter(response.headers.get("retry-after"))
           : null,
       };
@@ -180,18 +192,21 @@ export async function generateVisualizationAttempt(
       else encoded = data.b64_json;
     }
   } catch (error) {
+    const primaryTimedOut =
+      !input.signal.aborted && headerCutoff.signal.aborted && receipt.httpStatus === null;
+    let code = "provider_connection_failed";
+    if (input.signal.aborted) code = "provider_cancelled";
+    else if (primaryTimedOut) code = "provider_primary_response_timeout";
+    else if (error instanceof ProviderReadError) code = error.code;
+    else if (error instanceof SyntaxError) code = "provider_invalid_response";
     receipt = {
       ...receipt,
-      errorCode: input.signal.aborted
-        ? "provider_cancelled"
-        : error instanceof ProviderReadError
-          ? error.code
-          : error instanceof SyntaxError
-            ? "provider_invalid_response"
-            : "provider_connection_failed",
-      fallbackEligible: false,
+      errorCode: code,
+      temporaryFailure: primaryTimedOut,
       retryAfterSeconds: null,
     };
+  } finally {
+    clearTimeout(headerTimer);
   }
 
   // Mandatory durability boundary: billing evidence commits before base64
@@ -236,14 +251,19 @@ function validInput(image: NormalizedImage) {
   );
 }
 
-export function isEligibleImageFallback(status: number, value: unknown) {
+function isTemporaryImageFailure(status: number, value: unknown) {
   const root = jsonObject(value);
   if (!root || Object.hasOwn(root, "data") || Object.hasOwn(root, "usage"))
     return false;
   const error = jsonObject(root.error);
   return (
     !!error &&
-    ((status === 404 && error.code === "model_not_found") ||
+    ((status === 500 &&
+      Object.keys(root).length === 1 &&
+      [error.message, error.code, error.type].some(
+        (field) => typeof field === "string" && field.trim().length > 0,
+      )) ||
+      (status === 404 && error.code === "model_not_found") ||
       (status === 503 &&
         error.code === "server_is_overloaded" &&
         error.type === "service_unavailable_error"))

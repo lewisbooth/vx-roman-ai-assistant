@@ -592,7 +592,7 @@ test("successful charged reply remains settled when image decoding or receipt pe
   assert.equal(calls, 1);
 });
 
-test("Flare continuation is permitted only for exact unambiguous primary model rejections", async () => {
+test("2.5 Sunburst continues only eligible primary errors and preserves ambiguous billing", async () => {
   const cases = [
     [404, { error: { code: "model_not_found" } }, true],
     [
@@ -608,7 +608,11 @@ test("Flare continuation is permitted only for exact unambiguous primary model r
     [503, { error: { code: "server_is_overloaded" } }, false],
     [404, { error: { code: "model_not_found" }, usage: null }, false],
     [404, { error: { code: "model_not_found" }, data: [] }, false],
-    [500, { error: { code: "model_not_found" } }, false],
+    [500, { error: { message: "Internal error" } }, true],
+    [500, { error: {} }, false],
+    [500, { error: { noise: true, message: " " } }, false],
+    [500, { error: { message: "Internal error" }, usage: null }, false],
+    [500, { error: { message: "Internal error" }, data: [] }, false],
     [429, { error: { code: "rate_limit_exceeded" } }, false],
     [403, { error: { code: "model_not_found" } }, false],
     [408, { error: { code: "model_not_found" } }, false],
@@ -629,9 +633,10 @@ test("Flare continuation is permitted only for exact unambiguous primary model r
       },
     );
     assert.equal(calls, 1);
-    assert.equal(result.receipt.fallbackEligible, expected);
+    assert.equal(result.receipt.temporaryFailure, expected);
     assert.equal(result.receipt.retryAfterSeconds, expected ? 2 : null);
-    if (expected) assert.equal(result.receipt.outcome, "failed");
+    if (expected) assert.equal(result.receipt.outcome, status === 500 ? "unknown" : "failed");
+    if (status === 500) assert.equal(result.receipt.errorCode, "provider_http_500");
   }
   const child = await generateVisualizationAttempt(
     input(async () => {}, { model: FALLBACK_IMAGE_MODEL }),
@@ -639,8 +644,8 @@ test("Flare continuation is permitted only for exact unambiguous primary model r
       apiKey: "test-only-key",
       fetch: async (_url, { body }) => {
         const payload = JSON.parse(body);
-        assert.equal(payload.model, "gpt-image-2.5-flare");
-        assert.equal(payload.quality, "auto");
+        assert.equal(payload.model, "gpt-image-2.5-sunburst");
+        assert.equal(payload.quality, "medium");
         assert.equal(Object.hasOwn(payload, "complexity"), false);
         assert.equal(payload.prompt, buildVisualizationPrompt("Roman Blind"));
         return Response.json(
@@ -651,7 +656,40 @@ test("Flare continuation is permitted only for exact unambiguous primary model r
     },
   );
   assert.equal(child.receipt.httpStatus, 404);
-  assert.equal(child.receipt.fallbackEligible, false);
+  assert.equal(child.receipt.temporaryFailure, true);
+});
+
+test("the primary header cutoff permits a continuation only before a response arrives", async () => {
+  const primary = () => input(async () => {}, { primaryResponseHeadersMs: 5 });
+  const overdue = await generateVisualizationAttempt(primary(), {
+    apiKey: "test-only-key",
+    fetch: (_url, { signal }) => new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    }),
+  });
+  assert.equal(overdue.receipt.errorCode, "provider_primary_response_timeout");
+  assert.equal(overdue.receipt.outcome, "unknown");
+  assert.equal(overdue.receipt.temporaryFailure, true);
+
+  let requestSignal;
+  const slowBody = await generateVisualizationAttempt(primary(), {
+    apiKey: "test-only-key",
+    fetch: async (_url, { signal }) => {
+      requestSignal = signal;
+      return new Response(new ReadableStream({
+        start(controller) {
+          setTimeout(() => {
+            controller.enqueue(new TextEncoder().encode(JSON.stringify({ data: [{}], usage: providerUsage })));
+            controller.close();
+          }, 20);
+        },
+      }));
+    },
+  });
+  assert.equal(requestSignal.aborted, false);
+  assert.equal(slowBody.receipt.outcome, "succeeded");
+  assert.equal(slowBody.receipt.temporaryFailure, false);
+  assert.equal(slowBody.receipt.usageValid, true);
 });
 
 test("uncertain transport, invalid JSON, duplicate usage and oversized replies never trigger retries", async () => {
@@ -697,7 +735,7 @@ test("uncertain transport, invalid JSON, duplicate usage and oversized replies n
     assert.equal(calls, 1);
     assert.equal(receipts, 1);
     assert.equal(result.receipt.errorCode, expected);
-    assert.equal(result.receipt.fallbackEligible, false);
+    assert.equal(result.receipt.temporaryFailure, false);
   }
 });
 
@@ -745,7 +783,7 @@ test("actual streamed body bounds and cancelled primary still record one unknown
   );
   assert.equal(calls, 0);
   assert.equal(stopped.receipt.errorCode, "provider_cancelled");
-  assert.equal(stopped.receipt.fallbackEligible, false);
+  assert.equal(stopped.receipt.temporaryFailure, false);
   assert.equal(receipts, 2);
 });
 

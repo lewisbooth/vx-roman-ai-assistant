@@ -8,6 +8,9 @@ export const MAX_GALLERY_BYTES = 500 * 1024 * 1024;
 export const MAX_STORE_BYTES = 20 * 1024 * 1024 * 1024;
 export const RESULT_RESERVATION_BYTES = 10 * 1024 * 1024;
 export const JOB_DEADLINE_MS = 210_000;
+export const PRIMARY_RESPONSE_HEADERS_MS = 45_000;
+export const FALLBACK_ATTEMPT_MS = 60_000;
+export const MINIMUM_FALLBACK_TIME_MS = 30_000;
 export function mediaRoot() {
   const root = process.env.ROMAN_MEDIA_ROOT;
   if (!root) throw new Error("ROMAN_MEDIA_ROOT is required for the private gallery.");

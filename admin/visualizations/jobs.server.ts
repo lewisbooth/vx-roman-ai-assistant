@@ -14,6 +14,9 @@ import { galleryTokenHash, type GalleryIdentity } from "./auth.server";
 import {
   ACTIVE_JOB_STATUSES,
   JOB_DEADLINE_MS,
+  PRIMARY_RESPONSE_HEADERS_MS,
+  FALLBACK_ATTEMPT_MS,
+  MINIMUM_FALLBACK_TIME_MS,
   VISUALIZATION_CONSENT_VERSIONS,
   RESULT_RESERVATION_BYTES,
   visualizationsEnabled,
@@ -603,7 +606,9 @@ async function executeJob(id: string, origin: string) {
           id,
           deletedAt: null,
           status: { in: ["preparing_assets", "generating"] },
-          deadlineAt: { gt: now },
+          deadlineAt: {
+            gt: new Date(Date.now() + (index === 0 ? 0 : MINIMUM_FALLBACK_TIME_MS)),
+          },
           window: { deletedAt: null },
         },
         data: {
@@ -625,7 +630,7 @@ async function executeJob(id: string, origin: string) {
       });
     });
     if (!attempt) {
-      await finishJob(id, "failed", "This visualization could not be started.");
+      await finishJob(id, "failed", "Your preview could not finish. Your window photo is saved.");
       return;
     }
     if (!visualizationsEnabled(job.owner.shop)) {
@@ -644,6 +649,9 @@ async function executeJob(id: string, origin: string) {
       );
       return;
     }
+    const attemptSignal = index === 0
+      ? signal
+      : AbortSignal.any([signal, AbortSignal.timeout(FALLBACK_ATTEMPT_MS)]);
     const result = await generateVisualizationAttempt(
       {
         model,
@@ -652,7 +660,8 @@ async function executeJob(id: string, origin: string) {
         room,
         references,
         productTitle,
-        signal,
+        signal: attemptSignal,
+        primaryResponseHeadersMs: index === 0 ? PRIMARY_RESPONSE_HEADERS_MS : undefined,
         onReceipt: async (receipt) => {
           const cost = estimateImageUsage(
             {
@@ -705,19 +714,23 @@ async function executeJob(id: string, origin: string) {
       await finishJob(id, "completed", null, key, result.image.bytes.length);
       return;
     }
-    if (index === 0 && result.receipt.fallbackEligible) {
+    if (index === 0 && result.receipt.temporaryFailure) {
       const delay = (result.receipt.retryAfterSeconds ?? 0) * 1000;
-      if (delay < job.deadlineAt.getTime() - Date.now() - 1000) {
+      if (delay < job.deadlineAt.getTime() - Date.now() - MINIMUM_FALLBACK_TIME_MS) {
         if (delay) await pause(delay, undefined, { signal });
         continue;
       }
     }
+    const fallbackTimedOut =
+      index === 1 && attemptSignal.aborted && result.receipt.errorCode === "provider_cancelled";
+    const ambiguous =
+      result.receipt.outcome === "unknown" && !result.receipt.temporaryFailure && !fallbackTimedOut;
     await finishJob(
       id,
-      result.receipt.outcome === "unknown" ? "unknown" : "failed",
+      ambiguous ? "unknown" : "failed",
       result.imageErrorCode
         ? "The returned image could not be saved. Please try a new preview."
-        : "Image generation is currently unavailable. Your window photo is saved.",
+        : "Your preview could not finish. Your window photo is saved.",
     );
     return;
   }
