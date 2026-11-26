@@ -69,6 +69,7 @@ import type {
 import { isConversationStorefront } from "../../../shared/storefronts";
 import type { ConversationClient, ConversationClientState } from "./types";
 import { createConversationHistory } from "./history";
+import { followReplyEvents } from "./reply-events";
 import { persistWelcomeState } from "../welcome-state";
 import {
   createVoiceConnection,
@@ -521,6 +522,15 @@ export function createConversationClient(
   let pollFailures = 0;
   let polling = false;
   let pollAfterCurrent = false;
+  let pageHidden = false;
+  let replyStream: {
+    assistantId: string;
+    attempt: number;
+    connections: number;
+    healthy: boolean;
+    controller?: AbortController;
+    retryTimer?: number;
+  } | undefined;
   let recoveryRefreshPending = false;
   let apiSequence = 0;
   let appliedSequence = 0;
@@ -608,8 +618,21 @@ export function createConversationClient(
     )
       return;
     state = { ...state, ...change };
+    if ("conversation" in change || "open" in change || "pending" in change ||
+        "availability" in change || "voice" in change || "restoring" in change) {
+      const previousStream = replyStream;
+      syncReplyStream();
+      if (previousStream && replyStream !== previousStream) {
+        if (state.replyDraft) state = { ...state, replyDraft: null };
+        schedulePoll();
+      }
+    }
     listeners.forEach((listener) => listener());
     refreshAfterRecovery();
+    if (replyStream && pollAfterCurrent && !polling && !state.pending && !state.restoring) {
+      pollAfterCurrent = false;
+      void poll();
+    }
   }
 
   function isSuspended() {
@@ -1049,6 +1072,7 @@ export function createConversationClient(
   }
 
   function reset() {
+    stopReplyStream();
     cancelVoiceRecovery();
     closeVoiceLocally();
     microphoneMuted = false;
@@ -1070,6 +1094,7 @@ export function createConversationClient(
     persist();
     update({
       conversation: null,
+      replyDraft: null,
       optimisticMessage: null,
       pending: false,
       restoring: false,
@@ -1165,6 +1190,9 @@ export function createConversationClient(
           void poll();
         }
       }
+      // A lost claim/result response needs another authoritative read even if
+      // the open stream has no new durable mutation to announce.
+      if (!submitted && replyStream?.healthy && toolAttempts.has(tool.id)) schedulePoll();
       if (activeToolSettlement === settlement) activeToolSettlement = undefined;
       settle();
     }
@@ -1296,8 +1324,74 @@ export function createConversationClient(
     );
   }
 
+  function stopReplyStream() {
+    const stream = replyStream;
+    replyStream = undefined;
+    stream?.controller?.abort();
+    window.clearTimeout(stream?.retryTimer);
+  }
+
+  function requestStreamRefresh() {
+    if (polling || state.pending || state.restoring) pollAfterCurrent = true;
+    else void poll();
+  }
+
+  function syncReplyStream() {
+    const voice = state.conversation?.voice?.status;
+    const assistantId = access && !disposed && !ending && !pageHidden && state.open &&
+      !isSuspended() && !state.restoring && !voiceId && voice !== "starting" && voice !== "active" &&
+      state.voice.status !== "starting" && state.voice.status !== "active" &&
+      typeof ReadableStream !== "undefined" && typeof TextDecoder !== "undefined"
+      ? state.conversation?.messages.find((row) => row.role === "assistant" && row.status === "pending")?.id
+      : undefined;
+    if (replyStream && replyStream.assistantId !== assistantId) stopReplyStream();
+    if (!assistantId || !access || state.pending) return;
+    const stream = replyStream ??= { assistantId, attempt: -1, connections: 0, healthy: false };
+    if (stream.controller || stream.retryTimer !== undefined || stream.connections >= 4) return;
+    stream.connections++;
+    const controller = new AbortController();
+    stream.controller = controller;
+    void followReplyEvents(access, controller, (event) => {
+      if (stream !== replyStream || controller.signal.aborted) return;
+      if (!stream.healthy) {
+        if (event.type !== "refresh") throw new Error("Missing initial reply refresh.");
+        stream.healthy = true;
+        window.clearTimeout(pollTimer);
+        // A retry could have retracted the preview while disconnected. The
+        // subscription replays only the currently valid draft after refresh.
+        if (stream.connections > 1 && state.replyDraft) update({ replyDraft: null });
+      }
+      if (event.type === "refresh") {
+        requestStreamRefresh();
+        return;
+      }
+      if (event.assistantId !== stream.assistantId || event.attempt < stream.attempt) return;
+      stream.attempt = event.attempt;
+      update({ replyDraft: event.draft && { ...event.draft, assistantId, attempt: event.attempt } });
+    }).catch(() => {
+      // Network/protocol errors are recoverable through the existing versioned GET.
+      if (stream === replyStream) update({ replyDraft: null });
+    }).finally(() => {
+      if (stream !== replyStream) return;
+      stream.controller = undefined;
+      stream.healthy = false;
+      if (stream.connections < 4) {
+        stream.retryTimer = window.setTimeout(() => {
+          stream.retryTimer = undefined;
+          if (stream === replyStream) syncReplyStream();
+        }, 1000 * 2 ** (stream.connections - 1));
+      }
+      schedulePoll();
+    });
+  }
+
   function schedulePoll(delay = hasPendingWork() ? 250 : 500) {
     window.clearTimeout(pollTimer);
+    const retryTool = !processingTool && state.conversation?.tools.some((tool) => {
+      const attempt = toolAttempts.get(tool.id);
+      return attempt && attempt.attempts < 5;
+    });
+    if (pageHidden || (replyStream?.healthy && !pollFailures && !retryTool)) return;
     if (
       !disposed &&
       state.availability !== "suspended" &&
@@ -1325,7 +1419,10 @@ export function createConversationClient(
     try {
       await api();
       pollFailures = 0;
-      update({ error: null });
+      update({
+        error: null,
+        ...(replyStream && !replyStream.healthy && state.replyDraft ? { replyDraft: null } : {}),
+      });
       schedulePoll();
     } catch (error) {
       if (requestedEpoch !== epoch || disposed) return;
@@ -2011,12 +2108,15 @@ export function createConversationClient(
   }
 
   function onPageHide() {
+    pageHidden = true;
+    stopReplyStream();
+    window.clearTimeout(pollTimer);
     cancelVoiceRecovery();
     const id = voiceId;
     closeVoiceLocally();
     if (id) bestEffortVoiceStop(id);
     voiceId = undefined;
-    update({ voice: idleVoice });
+    update({ voice: idleVoice, replyDraft: null });
   }
 
   async function settleToolBeforeEnd() {
@@ -2111,6 +2211,7 @@ export function createConversationClient(
   restoreVoiceChoice();
   restore();
   function onPageShow(event: PageTransitionEvent) {
+    pageHidden = false;
     if (event.persisted) {
       restoreVoiceChoice();
       restore();

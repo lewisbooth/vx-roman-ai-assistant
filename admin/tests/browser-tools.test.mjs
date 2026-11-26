@@ -118,7 +118,7 @@ function setup() {
   return { api: module.exports, mock, calls, deadlines };
 }
 
-function request(env, signal = new AbortController().signal) {
+function request(env, signal = new AbortController().signal, onUpdate) {
   return env.api.requestBrowserTool(
     "conversation-1",
     "assistant-1",
@@ -126,6 +126,7 @@ function request(env, signal = new AbortController().signal) {
     "search_products",
     { queries: [" no drill "] },
     signal,
+    onUpdate,
   );
 }
 
@@ -498,14 +499,21 @@ test("cart discount evidence survives validation and durable completion", async 
 
 test("browser result reaches its waiter only after durable IDs-only completion", async () => {
   const env = setup();
+  const creation = deferred();
+  env.mock.beforeCreate = () => creation.promise;
   const gate = deferred();
   env.mock.beforeComplete = () => gate.promise;
   let resolved = false;
-  const pending = request(env).then((value) => {
+  let wakes = 0;
+  const pending = request(env, undefined, () => { wakes++; }).then((value) => {
     resolved = true;
     return value;
   });
   await flush();
+  assert.equal(wakes, 0);
+  creation.resolve();
+  await flush();
+  assert.equal(wakes, 1);
   assert.deepEqual(plain(env.calls.create[0]), [
     "conversation-1",
     "assistant-1",
@@ -523,6 +531,7 @@ test("browser result reaches its waiter only after durable IDs-only completion",
   );
   await flush();
   assert.equal(resolved, false);
+  assert.equal(wakes, 1);
   assert.deepEqual(plain(env.calls.complete[0]), [
     "conversation-1",
     "invocation-1",
@@ -536,6 +545,7 @@ test("browser result reaches its waiter only after durable IDs-only completion",
   gate.resolve();
   await submission;
   assert.deepEqual(plain(await pending), result);
+  assert.equal(wakes, 2);
   assert.equal(env.deadlines[0].milliseconds, 45000);
   assert.deepEqual(env.calls.fail, []);
 });

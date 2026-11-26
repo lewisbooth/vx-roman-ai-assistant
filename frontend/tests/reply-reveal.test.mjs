@@ -18,7 +18,7 @@ const bundle = await build({
           window.answers.push({ invocationId: part.invocationId, answer });
         };
         const session = {
-          getCachedProducts: () => [],
+          getCachedProducts: ids => ids.flatMap(id => window.catalogCache[id] ? [window.catalogCache[id]] : []),
           loadProducts: async (ids) => {
             window.catalogLoads.push(ids);
             return { products: ids.map(id => ({ id, title: 'Blind ' + id,
@@ -51,6 +51,7 @@ function setup(t) {
     pretendToBeVisual: true,
   });
   dom.window.catalogLoads = [];
+  dom.window.catalogCache = {};
   dom.window.answers = [];
   const errors = [];
   const timers = new Map();
@@ -124,6 +125,68 @@ const products = (overrides = {}) => ({
   invocationId: "carousel",
   productIds: ["plain", "patterned"],
   ...overrides,
+});
+
+test("a streamed opening shows whole words before commit and hands off to reserved prose and controls", (t) => {
+  const ctx = setup(t);
+  const messages = [user(), message("reply", "assistant", [text("")], "pending")];
+  const draft = { assistantId: "reply", attempt: 1, productIds: ["plain"], question: "Which one?", answers: ["Plain"] };
+  ctx.render({ messages });
+  const slot = ctx.container.querySelector("[data-reply-draft]");
+  assert.ok(slot?.hasAttribute("inert"));
+  ctx.render({ messages, replyDraft: { ...draft, text: "Cho" } });
+  assert.equal(displayed(ctx), "");
+  ctx.render({ messages, replyDraft: { ...draft, text: "Choose **plain** for pri" } });
+  assert.equal(displayed(ctx), "Choose plain for");
+  assert.equal(ctx.container.querySelector("[data-reply-draft]"), slot);
+  assert.equal(ctx.container.querySelector("button"), null);
+  assert.equal(ctx.container.querySelector(".roman-products"), null);
+  const full = "Choose **plain** for privacy. A roller blind will fit this recess.";
+  ctx.render({ messages: [messages[0], message("reply", "assistant", [text(full), question()])], activeQuestionId: "q" });
+  assert.equal(ctx.container.querySelector("[data-reply-draft]"), null);
+  assert.equal(displayed(ctx), "Choose plain for", "Previously shown words stay visible on commit");
+  assert.match(ctx.container.querySelector(".roman-reply-reservation").textContent, /will fit this recess/);
+  assert.ok(choices(ctx));
+  ctx.tick(1500);
+  assert.equal(displayed(ctx), full.replaceAll("**", ""));
+});
+
+test("a replacement attempt, disconnection, or mismatching final reply drops the provisional opening", (t) => {
+  const ctx = setup(t);
+  const messages = [user(), message("reply", "assistant", [], "pending")];
+  const draft = { assistantId: "reply", attempt: 1, productIds: [], question: "", answers: [] };
+  ctx.render({ messages, replyDraft: { ...draft, text: "See [the private guide](https://example.com/fi" } });
+  assert.equal(displayed(ctx), "See");
+  ctx.render({ messages, replyDraft: { ...draft, attempt: 2, text: "" } });
+  assert.equal(displayed(ctx), "");
+  ctx.render({ messages, replyDraft: { ...draft, attempt: 2, text: "A different answer " } });
+  assert.equal(displayed(ctx), "A different answer");
+  ctx.render({ messages, replyDraft: null });
+  assert.equal(displayed(ctx), "");
+  ctx.render({ messages, replyDraft: { ...draft, text: "Do this immediately " } });
+  ctx.render({ messages: [messages[0], message("reply", "assistant", [text("Please verify the measurements.")])] });
+  assert.equal(displayed(ctx), "");
+  ctx.tick(1500);
+  assert.equal(displayed(ctx), "Please verify the measurements.");
+});
+
+test("a card header warms only the first two cached thumbnails without a catalogue call or actionable cards", (t) => {
+  const ctx = setup(t);
+  const messages = [user(), message("reply", "assistant", [], "pending")];
+  const ids = ["plain", "patterned", "stripe"];
+  for (const id of ids) ctx.window.catalogCache[id] = {
+    id, imageUrl: "https://shop.example/cdn/shop/files/" + id + ".jpg",
+  };
+  const draft = { assistantId: "reply", attempt: 1, productIds: ids, question: "", answers: [], text: "" };
+  ctx.render({ messages, replyDraft: draft });
+  const warmed = [...ctx.container.querySelectorAll("[hidden] img[src]")];
+  assert.equal(warmed.length, 2);
+  assert.equal(ctx.window.catalogLoads.length, 0);
+  assert.equal(ctx.container.querySelector("button"), null);
+  ctx.render({ messages, replyDraft: { ...draft, text: "Compare these " } });
+  assert.equal(ctx.container.querySelector("[hidden] img"), warmed[0]);
+  ctx.render({ messages, replyDraft: null });
+  assert.equal(ctx.container.querySelector("[hidden] img"), null);
 });
 
 test("carousels, receipts and usable quick answers appear while their text reveals", async (t) => {

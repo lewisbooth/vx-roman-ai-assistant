@@ -144,6 +144,7 @@ function setup() {
         signal: args[2],
         reading: args[8],
         library: args[10],
+        draft: args[18],
         result,
       });
       return result.promise;
@@ -157,6 +158,7 @@ function setup() {
     mock,
     AbortController,
     AbortSignal,
+    ReadableStream, TextEncoder, setTimeout, clearTimeout, setInterval, clearInterval,
     URL,
     console: { error: (...args) => logs.push(args), info: () => {} },
   });
@@ -177,6 +179,74 @@ function setup() {
   return { api, mock, rows, logs, start };
 }
 
+async function eventFrom(reader) {
+  const result = await reader.read();
+  if (result.done) return;
+  const frame = new TextDecoder().decode(result.value);
+  assert.match(frame, /^data: .*\n\n$/);
+  return JSON.parse(frame.slice(6));
+}
+
+test("text SSE replays current drafts, retracts discarded attempts and announces the committed snapshot", async () => {
+  const ctx = setup();
+  const { generation } = await ctx.start();
+  const signal = new AbortController().signal;
+  const header = { productIds: [], question: "Which room?", answers: ["Lounge", "Kitchen"], text: "" };
+  const first = ctx.api.openReplyEvents("chat", signal).getReader();
+  assert.equal((await eventFrom(first)).type, "refresh");
+  generation.draft(header);
+  assert.deepEqual((await eventFrom(first)).draft, header);
+  generation.draft({ ...header, text: "Some words" });
+  assert.equal((await eventFrom(first)).draft.text, "Some words");
+  // Reconnection catches up without replaying a token log or altering the durable row.
+  const other = ctx.api.openReplyEvents("chat", signal).getReader();
+  assert.equal((await eventFrom(other)).type, "refresh");
+  const replay = await eventFrom(other);
+  assert.equal(replay.attempt, 1);
+  assert.equal(replay.draft.text, "Some words");
+  const snapshot = await ctx.api.readConversation("chat");
+  assert.equal(snapshot.messages[0].id, replay.assistantId);
+  assert.equal(snapshot.streamRevision, 0);
+  assert.doesNotMatch(JSON.stringify(snapshot), /Some words/);
+
+  generation.draft(null);
+  assert.deepEqual(await eventFrom(first), { type: "draft", assistantId: replay.assistantId, attempt: 2, draft: null });
+  generation.draft({ ...header, text: "Revised" });
+  assert.equal((await eventFrom(first)).attempt, 2);
+  await other.cancel();
+  const saving = deferred();
+  ctx.mock.beforeFinish = () => saving.promise;
+  generation.result.resolve({ text: "Revised", model: "synthetic" });
+  await flush();
+  assert.equal((await ctx.api.readConversation("chat")).busy, true);
+  saving.resolve();
+  assert.equal((await eventFrom(first)).type, "refresh");
+  assert.equal((await ctx.api.readConversation("chat")).busy, false);
+  assert.equal(await eventFrom(first), undefined);
+  const late = ctx.api.openReplyEvents("chat", signal).getReader();
+  assert.equal((await eventFrom(late)).type, "refresh");
+  assert.equal(await eventFrom(late), undefined);
+});
+
+test("slow and disconnected readers stay bounded and never cancel the reply", async () => {
+  const ctx = setup();
+  const { generation } = await ctx.start();
+  const controllers = Array.from({ length: 4 }, () => new AbortController());
+  const clients = controllers.map((controller) => ctx.api.openReplyEvents("chat", controller.signal).getReader());
+  assert.throws(() => ctx.api.openReplyEvents("chat", new AbortController().signal), (error) => error.status === 429);
+  controllers[0].abort();
+  const replacement = ctx.api.openReplyEvents("chat", new AbortController().signal).getReader();
+  await replacement.cancel();
+  const header = { productIds: [], question: "Which room?", answers: [], text: "" };
+  for (let i = 1; i <= 100; i++) generation.draft({ ...header, text: "x".repeat(i) });
+  assert.equal((await eventFrom(clients[1])).type, "refresh");
+  assert.equal((await eventFrom(clients[1])).draft.text.length, 100);
+  assert.equal(generation.signal.aborted, false);
+  for (const reader of clients) await reader.cancel();
+  generation.result.resolve({ text: "Done", model: "synthetic" });
+  await flush();
+});
+
 for (const voice of [false, true]) {
   test(`${voice ? "voice" : "text"} guide activity advances poll versions, clears and never exposes voice briefing text`, async () => {
     const ctx = setup();
@@ -188,6 +258,12 @@ for (const voice of [false, true]) {
     const before = await ctx.api.readConversation("chat");
     assert.equal(before.streamRevision, 0);
     if (voice) generation.text("PRIVATE_UNSPOKEN_BRIEFING");
+    if (voice) {
+      assert.equal(generation.draft, undefined);
+      const reader = ctx.api.openReplyEvents("chat", new AbortController().signal).getReader();
+      assert.equal((await eventFrom(reader)).type, "refresh");
+      assert.equal(await eventFrom(reader), undefined);
+    }
     assert.equal(
       (await ctx.api.readConversation("chat", before)).unchanged,
       true,

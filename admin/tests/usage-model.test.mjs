@@ -220,6 +220,7 @@ function setup(scripts, initialAvailability = "healthy", { fallback } = {}) {
         options.visualizations,
         options.onDiagnostic,
         options.deadlineAtMonotonicMs,
+        options.onDraft,
       ),
   };
 }
@@ -227,6 +228,109 @@ const events = (...values) =>
   async function* () {
     yield* values;
   };
+
+const questionHeader = {
+  productIds: [], question: "Which room?", answers: ["Bedroom", "Kitchen"], navigationActions: [],
+};
+function streamingQuestion(callId, args, chunks = [JSON.stringify(args)]) {
+  const item = { type: "function_call", id: "item-" + callId, call_id: callId, name: "ask_question", arguments: "" };
+  return {
+    added: { type: "response.output_item.added", output_index: 1, item },
+    deltas: chunks.map((delta) => ({ type: "response.function_call_arguments.delta", item_id: item.id, output_index: 1, delta })),
+    completed: terminal("completed", undefined, [{ ...item, arguments: JSON.stringify(args) }]),
+  };
+}
+
+test("question streaming publishes a validated header and decoded prose before provider completion", async () => {
+  const message = 'These "linen" options work.\nRoom 🌞';
+  const args = { ...questionHeader, message, memoryUpdate: null };
+  const encoded = JSON.stringify(args).replace("🌞", "\\ud83c\\udf1e");
+  const question = streamingQuestion("early", args, [...encoded]);
+  const drafts = [];
+  const app = setup([async function* () {
+    yield question.added;
+    yield { ...question.deltas[0], item_id: "other", delta: "private arguments on another item" };
+    yield { type: "response.output_text.delta", delta: "private provider output" };
+    yield* question.deltas;
+    assert.equal(drafts[0].text, "");
+    assert.equal(drafts.at(-1).text, message);
+    assert.ok(drafts.some((draft) => draft.text === "These"));
+    assert.ok(drafts.every((draft) => !/[\uD800-\uDFFF]/u.test(draft.text)));
+    assert.deepEqual(Object.keys(drafts[0]).sort(), ["answers", "productIds", "question", "text"]);
+    yield question.completed;
+  }]);
+  const reply = await app.run(undefined, { onDraft: (draft) => drafts.push(plain(draft)) });
+  assert.equal(reply.text, message);
+  const definition = app.requests[0][0].tools.find(({ name }) => name === "ask_question");
+  assert.deepEqual(Object.keys(definition.parameters.properties), ["productIds", "question", "answers", "navigationActions", "message"]);
+});
+
+test("discarded question streams retract before a replacement and never publish the private suffix", async () => {
+  const discarded = { ...questionHeader, message: "First attempt.", memoryUpdate: { private: "never display this" } };
+  const initial = streamingQuestion("discarded", discarded);
+  const final = streamingQuestion("replacement", { ...questionHeader, message: "Confirmed." });
+  const drafts = [];
+  const app = setup([events(initial.added, ...initial.deltas, outputLimit()), events(final.added, ...final.deltas, final.completed)]);
+  assert.equal((await app.run(undefined, { onDraft: (draft) => drafts.push(plain(draft)) })).text, "Confirmed.");
+  assert.deepEqual(drafts.map((draft) => draft?.text ?? null), ["First attempt.", null, "Confirmed."]);
+  assert.doesNotMatch(JSON.stringify(drafts), /never display|private/);
+});
+
+test("completed-call validation retracts a rejected or superseded provisional question", async (t) => {
+  const initial = streamingQuestion("initial", { ...questionHeader, message: "Initial.", memoryUpdate: { private: "discard" } });
+  const replacement = streamingQuestion("replacement", { ...questionHeader, message: "Replacement." });
+  await t.test("terminal repair", async () => {
+    const app = setup([events(initial.added, ...initial.deltas, initial.completed), events(replacement.added, ...replacement.deltas, replacement.completed)]);
+    const drafts = [];
+    const reply = await app.run(undefined, { onDraft: (draft) => drafts.push(plain(draft)) });
+    assert.equal(reply.text, "Replacement.");
+    assert.deepEqual(drafts.map((draft) => draft?.text ?? null), ["Initial.", null, "Replacement."]);
+  });
+  await t.test("superseded call", async () => {
+    const app = setup([events(initial.added, ...initial.deltas, replacement.completed)]);
+    const drafts = [];
+    const reply = await app.run(undefined, { onDraft: (draft) => drafts.push(plain(draft)) });
+    assert.equal(reply.text, "Replacement.");
+    assert.deepEqual(drafts.map((draft) => draft?.text ?? null), ["Initial.", null]);
+  });
+});
+
+test("question streaming falls back to the completed reply for unsupported headers, provenance and voice", async (t) => {
+  for (const [name, args, mode] of [
+    ["unsupported order", { message: "Old layout.", ...questionHeader }],
+    ["unverified product", { ...questionHeader, productIds: ["gid://shopify/Product/123"], message: "Unavailable." }],
+    ["invalid navigation", { ...questionHeader, navigationActions: [{ label: "Other", view: "cart" }], message: "Unavailable." }],
+    ["nested private field", { private: { x: 1, message: "Secret" }, ...questionHeader, message: "Unavailable." }],
+    ["voice", { ...questionHeader, message: "Spoken." }, "voice"],
+  ]) await t.test(name, async () => {
+    const rejected = streamingQuestion("unsupported", args);
+    const valid = streamingQuestion("unsupported", { ...questionHeader, message: "Verified." });
+    const app = setup([events(rejected.added, ...rejected.deltas, valid.completed)]);
+    const drafts = [];
+    const reply = await app.run(undefined, { mode, onDraft: (draft) => drafts.push(draft) });
+    assert.equal(drafts.length, 0);
+    assert.equal(reply.text, mode === "voice" ? "Verified. Which room?" : "Verified.");
+  });
+});
+
+test("only successful read-only operations retain eligibility for provisional prose", async (t) => {
+  const id = "gid://shopify/Product/123";
+  const product = { id, title: "Linen", description: "Fixture", url: "https://shop.example/products/linen" };
+  for (const [operation, args, outcome, expected] of [
+    ["search_products", { queries: ["linen"] }, { products: [product], messages: [] }, true],
+    ["search_products", { queries: ["linen"] }, { error: "Busy", catalogError: "rate_limited" }, false],
+    ["get_store_support", {}, { status: "found", phone: "0800 000 0000" }, true],
+    ["get_store_support", {}, { status: "unavailable" }, false],
+  ]) await t.test(operation + " " + expected, async () => {
+    const before = terminal("completed", undefined, [{ type: "function_call", call_id: "prior", name: operation, arguments: JSON.stringify(args) }]);
+    const question = streamingQuestion("presentation", { ...questionHeader, productIds: outcome.products ? [id] : [], message: "Result." });
+    const app = setup([events(before), events(question.added, ...question.deltas, question.completed)]);
+    const drafts = [];
+    await app.run(undefined, { origin: "https://shop.example", execute: async () => outcome, onDraft: (draft) => drafts.push(plain(draft)) });
+    assert.equal(drafts.length > 0, expected);
+    if (outcome.products) assert.deepEqual(drafts[0].productIds, [id]);
+  });
+});
 const EXPECTED_PRIMARY_MODEL = "gpt-6.2-sol";
 const healthTerminal = (model = EXPECTED_PRIMARY_MODEL, argumentsJson = '{"ok":true}') => ({
   type: "response.completed",
@@ -427,7 +531,7 @@ test("saved-photo terminal has no question and uses server tools without a brows
   const schema = app.requests[0][0].tools.find(
     (tool) => tool.name === "present_photos",
   ).parameters;
-  assert.deepEqual(plain(schema.required), ["message", "photoPresentation", "clarification"]);
+  assert.deepEqual(plain(schema.required), ["photoPresentation", "clarification", "message"]);
   assert.equal(schema.properties.question, undefined);
   const questionSchema = app.requests[0][0].tools.find(
     (tool) => tool.name === "ask_question",

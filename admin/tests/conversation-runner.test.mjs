@@ -5875,7 +5875,7 @@ test("End aborts a pending browser lookup and cannot start another model round",
   const env = setup();
   env.streams.push(events(completed("", { output: [catalogCall("call-1")] })));
   env.mock.executeTool = async (...args) => {
-    const signal = args.at(-1);
+    const signal = args[5];
     return new Promise((resolve, reject) => {
       signal.addEventListener("abort", () => reject(signal.reason), {
         once: true,
@@ -5889,7 +5889,7 @@ test("End aborts a pending browser lookup and cannot start another model round",
   await flush();
   assert.equal(ended.status, "ended");
   assert.equal((await env.api.readConversation("one")).busy, false);
-  assert.equal(env.calls.browserTools[0].at(-1).aborted, true);
+  assert.equal(env.calls.browserTools[0][5].aborted, true);
   assert.equal(env.calls.requests.length, 1);
   await assert.rejects(env.api.startTurn("one", secondInput), { status: 409 });
 });
@@ -6298,7 +6298,7 @@ test("voice delegation uses the existing browser executor and local carousel pre
     "search_products",
     { queries: ["no drill"] },
   ]);
-  assert.equal(env.calls.browserTools[0].at(-1).aborted, false);
+  assert.equal(env.calls.browserTools[0][5].aborted, false);
   assert.deepEqual(
     plain(env.calls.finishes[0].result.presentation),
     plain(reply.presentation),
@@ -6321,7 +6321,7 @@ test("stopping voice aborts a waiting navigation and never retries the action", 
   );
   env.mock.executeTool = async (...args) =>
     new Promise((_resolve, reject) => {
-      const signal = args.at(-1);
+      const signal = args[5];
       signal.addEventListener("abort", () => reject(signal.reason), {
         once: true,
       });
@@ -6333,7 +6333,7 @@ test("stopping voice aborts a waiting navigation and never retries the action", 
     new AbortController().signal,
   );
   await flush();
-  const signal = env.calls.browserTools[0].at(-1);
+  const signal = env.calls.browserTools[0][5];
   await env.api.cancelVoiceDelegation("voice", VOICE_ID);
   assert.equal(signal.aborted, true);
   assert.equal(await pending, undefined);
@@ -6442,7 +6442,7 @@ test("a corrected voice request silently retires its search while the replacemen
   );
   env.mock.executeTool = async (...args) =>
     new Promise((_resolve, reject) => {
-      const signal = args.at(-1);
+      const signal = args[5];
       signal.addEventListener("abort", () => reject(signal.reason), {
         once: true,
       });

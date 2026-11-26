@@ -97,7 +97,10 @@ function Assistant({
   const viewport = useRef<HTMLDivElement>(null);
   const textReplyAnchor = useRef<{
     element: HTMLElement;
+    messageId?: string;
     released: boolean;
+    previewInset?: number;
+    finalRevealStarted?: boolean;
   } | null>(null);
   const scrollPositions = useRef({ chat: 0, cart: 0, gallery: 0 });
   const following = useRef(true);
@@ -435,18 +438,25 @@ function Assistant({
     const scroll = viewport.current;
     if (view === "chat" && hasCustomerReply && following.current && scroll) {
       manualScroll.current = undefined;
-      let anchor = textReplyAnchor.current?.element ?? null;
+      const previousAnchor = textReplyAnchor.current;
+      let anchor = previousAnchor?.element ?? null;
       if (
         voiceMode ||
         !anchor?.isConnected ||
         !anchor.closest(".roman-message-assistant[data-current-turn]")
       )
         anchor = null;
+      if (!voiceMode && !anchor && previousAnchor?.previewInset !== undefined) {
+        // A short or reduced-motion final reply can settle in its first render.
+        const row = [...scroll.querySelectorAll<HTMLElement>(".roman-message-assistant[data-current-turn]")]
+          .find(message => message.dataset.historyId === previousAnchor.messageId);
+        anchor = row?.querySelector<HTMLElement>(".roman-reply-layout") ?? null;
+      }
       if (!voiceMode && !anchor)
         anchor =
           scroll
             .querySelector(
-              ".roman-message-assistant[data-current-turn] .roman-reply-reservation",
+              ".roman-message-assistant[data-current-turn] :is([data-reply-draft], .roman-reply-reservation)",
             )
             ?.closest<HTMLElement>(".roman-reply-layout") ?? null;
       if (
@@ -466,10 +476,16 @@ function Assistant({
         anchor = null;
       // Keep the start readable during reveal. Once the current controls are
       // usable, hand off to them without taking focus or moving a history reader.
+      const messageId = anchor?.closest<HTMLElement>("[data-history-id]")?.dataset.historyId;
       textReplyAnchor.current = anchor
-        ? textReplyAnchor.current?.element === anchor
-          ? textReplyAnchor.current
-          : { element: anchor, released: false }
+        ? previousAnchor?.element === anchor
+          ? previousAnchor
+          : {
+              element: anchor,
+              messageId,
+              released: false,
+              previewInset: previousAnchor?.messageId === messageId ? previousAnchor?.previewInset : undefined,
+            }
         : null;
       const panel = scroll.querySelector<HTMLElement>(
         ".roman-message[data-current-turn][data-active-question] .roman-question",
@@ -477,8 +493,13 @@ function Assistant({
       const control = panel?.querySelector<HTMLElement>(
         "input:not(:disabled), button:not(:disabled)",
       );
+      if (textReplyAnchor.current && anchor?.querySelector(".roman-reply-reservation"))
+        textReplyAnchor.current.finalRevealStarted = true;
       if (
         anchor && control && panel?.getAttribute("aria-busy") !== "true" &&
+        // An immediately complete answer (including reduced motion) has no
+        // reading interval before the controls appear. Keep its opening in view.
+        (textReplyAnchor.current?.previewInset === undefined || textReplyAnchor.current.finalRevealStarted) &&
         !scroll.querySelector(
           ".roman-message-assistant[data-current-turn][aria-busy=true], " +
           ".roman-message-assistant[data-current-turn] .roman-reply-reservation",
@@ -517,10 +538,15 @@ function Assistant({
               scroll.scrollTop +
                 bounds.top -
                 scroll.getBoundingClientRect().top -
-                16,
+                (textReplyAnchor.current?.previewInset ?? 16),
             ),
           )
         : scroll.scrollHeight;
+      if (anchor?.hasAttribute("data-reply-draft") && textReplyAnchor.current) {
+        // Preserve the line's actual position at commit, including short chats
+        // where the viewport couldn't scroll it all the way to the top.
+        textReplyAnchor.current.previewInset = anchor.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+      }
     }
   }, [hasCustomerReply, view, voiceMode]);
 
@@ -774,6 +800,7 @@ function Assistant({
                   ) : hasCustomerReply || messageQueue.messages.length > 0 ? (
                     <Timeline
                       messages={messages ?? []}
+                      replyDraft={view === "chat" && !ending ? state.replyDraft : undefined}
                       session={session}
                       navigation={navigation}
                       onContentChange={followConversation}

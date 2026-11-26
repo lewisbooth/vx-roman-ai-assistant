@@ -92,6 +92,7 @@ function setup(
     savedVoice,
     holdReady = false,
     readyResponse = { ok: true },
+    replyEvents = false,
   } = {},
 ) {
   const dom = new JSDOM("<!doctype html>", { url, runScripts: "outside-only" });
@@ -101,6 +102,10 @@ function setup(
   // JSDOM's subset need not implement these transport primitives itself.
   window.AbortController = globalThis.AbortController;
   window.AbortSignal = globalThis.AbortSignal;
+  if (replyEvents) {
+    window.ReadableStream = globalThis.ReadableStream;
+    window.TextDecoder = globalThis.TextDecoder;
+  }
   if (saved)
     window.sessionStorage.setItem("roman:conversation", JSON.stringify(saved));
   if (gallery)
@@ -1146,9 +1151,10 @@ test("an older refresh cannot replace a newer accepted message snapshot", async 
   await delay(0);
   assert.equal(ctx.client.getSnapshot().conversation.busy, true);
   assert.equal(
-    ctx.client.getSnapshot().conversation.messages.at(-1).id,
+    ctx.client.getSnapshot().conversation.messages.at(-2).id,
     "new-user",
   );
+  assert.equal(ctx.client.getSnapshot().conversation.messages.at(-1).id, "new-assistant");
   assert.equal(ctx.timers.size, 1);
 });
 
@@ -1217,6 +1223,111 @@ async function resume(ctx, value = complete) {
     "Resume did not settle",
   );
 }
+
+async function openReplyEvents(t, executor) {
+  const ctx = setup(t, { saved: access, replyEvents: true, executor });
+  await resume(ctx, pending);
+  ctx.client.setOpen(true);
+  const call = ctx.calls.at(-1);
+  assert.equal(call.url, `${access.apiBaseUrl}/${conversationId}/events`);
+  assert.equal(call.init.headers.Authorization, `Bearer ${access.token}`);
+  assert.equal(call.init.headers.Accept, "text/event-stream");
+  assert.equal(call.init.credentials, "omit");
+  let stream;
+  call.resolve(new globalThis.Response(new globalThis.ReadableStream({
+    start(controller) { stream = controller; },
+  }), { headers: { "content-type": "text/event-stream; charset=utf-8" } }));
+  const encoder = new globalThis.TextEncoder();
+  function event(value) {
+    stream.enqueue(encoder.encode(`data: ${JSON.stringify(value)}\r\n\r\n`));
+  }
+  event({ type: "refresh" });
+  await until(() => ctx.calls.length === 4, "Stream handshake did not request an authoritative snapshot");
+  ctx.respond(3, { id: conversationId, revision: 1, streamRevision: 0, unchanged: true });
+  await delay(0);
+  assert.ok(![...ctx.timers.values()].some((timer) => timer.ms === 250), "Healthy stream continued polling");
+  return { ctx, call, stream, event, encoder };
+}
+
+test("reply events stream provisional text and retract retries before committing the authoritative snapshot", async (t) => {
+  const { ctx, stream, event, encoder } = await openReplyEvents(t);
+  const notification = (text, attempt) => ({
+    type: "draft", assistantId: pending.messages[1].id, attempt,
+    draft: { text, productIds: [], question: "Which finish?", answers: ["Matte", "Gloss"] },
+  });
+  const bytes = encoder.encode(`: keepalive\r\n\r\ndata: ${JSON.stringify(notification("Café", 1))}\r\n\r\n`);
+  for (const byte of bytes) stream.enqueue(Uint8Array.of(byte));
+  await until(() => ctx.client.getSnapshot().replyDraft?.text === "Café", "Split UTF-8 draft was lost");
+  assert.equal(ctx.client.getSnapshot().conversation.messages[1].parts.length, 0);
+  event({ ...notification("", 2), draft: null });
+  event(notification("Obsolete", 1));
+  event({ ...notification("Other turn", 3), assistantId: "previous" });
+  await until(() => ctx.client.getSnapshot().replyDraft === null, "Retracted draft survived");
+  event(notification("A corrected answer", 2));
+  await until(() => ctx.client.getSnapshot().replyDraft?.text === "A corrected answer", "Next attempt was discarded");
+  event({ type: "refresh" });
+  stream.close();
+  await until(() => ctx.calls.length === 5, "Final refresh did not read the committed turn");
+  assert.equal(ctx.client.getSnapshot().replyDraft.text, "A corrected answer");
+  ctx.respond(4, complete);
+  await until(() => ctx.client.getSnapshot().conversation.messages[1].status === "complete", "Final reply was lost");
+  assert.equal(ctx.client.getSnapshot().replyDraft, null);
+  assert.equal(ctx.client.getSnapshot().conversation.messages[1].parts[0].text, "Hello from Roman.");
+  assert.ok(![...ctx.timers.values()].some((timer) => timer.ms === 250 || timer.ms === 1000));
+});
+
+test("an oversized reply event falls back to snapshots and reconnects without resubmitting the turn", async (t) => {
+  const { ctx, call, stream, encoder } = await openReplyEvents(t);
+  stream.enqueue(encoder.encode("data: " + "x".repeat(40_000)));
+  await until(() => [...ctx.timers.values()].some((timer) => timer.ms === 1000), "Failed stream did not schedule recovery");
+  assert.equal(call.init.signal.aborted, true);
+  function runTimer(ms) {
+    const [id, timer] = [...ctx.timers].find(([, entry]) => entry.ms === ms);
+    ctx.timers.delete(id);
+    timer.callback();
+  }
+  runTimer(250);
+  const fallback = ctx.calls.length - 1;
+  assert.match(ctx.calls[fallback].url, /\?revision=1&streamRevision=0$/);
+  ctx.respond(fallback, { id: conversationId, revision: 1, streamRevision: 0, unchanged: true });
+  await delay(0);
+  runTimer(1000);
+  const retry = ctx.calls.at(-1);
+  assert.equal(retry.url, call.url);
+  assert.equal(ctx.client.getSnapshot().error, null);
+  ctx.client.setOpen(false);
+  assert.equal(retry.init.signal.aborted, true);
+  assert.equal(ctx.calls.filter((request) => request.url.endsWith("/messages")).length, 0);
+});
+
+test("a stream refresh uses the normal browser claim and retries a lost tool receipt only", async (t) => {
+  let executions = 0;
+  const { ctx, event } = await openReplyEvents(t, {
+    execute: async () => { executions++; return catalogResult; },
+  });
+  event({ type: "refresh" });
+  await until(() => ctx.calls.length === 5, "Tool update was not read");
+  ctx.respond(4, { ...needsTool, revision: 2 });
+  await until(() => ctx.calls.length === 6, "Tool update did not request a claim");
+  const claim = ctx.calls[5];
+  assert.match(claim.url, /\/claim$/);
+  assert.equal(executions, 0);
+  ctx.respond(5, { claimed: true });
+  await until(() => ctx.calls.length === 7, "Tool result was not sent");
+  const receipt = ctx.calls[6];
+  receipt.reject(new TypeError("Lost response"));
+  await until(() => [...ctx.timers.values()].some((timer) => timer.ms === 250), "Receipt recovery was starved by SSE");
+  const [id, timer] = [...ctx.timers].find(([, entry]) => entry.ms === 250);
+  ctx.timers.delete(id);
+  timer.callback();
+  ctx.respond(7, { id: conversationId, revision: 2, streamRevision: 0, unchanged: true });
+  await until(() => ctx.calls.length === 9, "Lost receipt did not retry");
+  assert.equal(ctx.calls[8].url, receipt.url);
+  assert.deepEqual(ctx.calls[8].body, receipt.body);
+  assert.equal(executions, 1);
+  ctx.respond(8, { ...complete, revision: 3 });
+  await until(() => !ctx.client.getSnapshot().conversation.busy, "Tool conversation did not settle");
+});
 
 test("guide tools use the claimed read path without shopper approval or catalog parsing", async (t) => {
   const result = {

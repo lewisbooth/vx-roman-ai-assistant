@@ -115,6 +115,7 @@ export async function requestBrowserTool(
   name: string,
   input: unknown,
   signal: AbortSignal,
+  onUpdate?: () => void,
 ): Promise<BrowserToolOutcome> {
   const call =
     name === "open_checkout"
@@ -178,6 +179,7 @@ export async function requestBrowserTool(
       waiter.resolve = resolve;
       actionDeadline.addEventListener("abort", onAbort, { once: true });
       if (actionDeadline.aborted) onAbort();
+      else onUpdate?.();
     });
   } catch (error) {
     if (waiter.invocationId) {
@@ -192,6 +194,7 @@ export async function requestBrowserTool(
   } finally {
     if (deadline && onAbort) deadline.removeEventListener("abort", onAbort);
     if (waiting.get(conversationId) === waiter) waiting.delete(conversationId);
+    if (waiter.invocationId) onUpdate?.();
   }
 }
 

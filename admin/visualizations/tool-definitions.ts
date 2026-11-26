@@ -12,7 +12,6 @@ export const presentPhotosToolDefinition = {
     type: "object",
     additionalProperties: false,
     properties: {
-      message: { type: "string", minLength: 1, maxLength: 1000 },
       photoPresentation: { anyOf: photoPresentationSchema.anyOf.slice(1) },
       clarification: {
         description: "A single question with quick answers only beside windows/purpose reference; null for upload, selection or a photo review needing no answer.",
@@ -29,8 +28,9 @@ export const presentPhotosToolDefinition = {
           },
         ],
       },
+      message: { type: "string", minLength: 1, maxLength: 1000 },
     },
-    required: ["message", "photoPresentation", "clarification"],
+    required: ["photoPresentation", "clarification", "message"],
   },
 } as const;
 

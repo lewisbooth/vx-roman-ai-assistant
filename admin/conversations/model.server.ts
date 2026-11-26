@@ -13,7 +13,9 @@ import type {
   ResponseError,
   ResponseInput,
 } from "openai/resources/responses/responses";
-import { catalogToolDefinitions } from "../../shared/catalog-tools";
+import { catalogToolDefinitions, isCatalogTool } from "../../shared/catalog-tools";
+import type { ReplyDraftContent } from "../../shared/reply-stream";
+import { QuestionDraftDecoder } from "./question-draft.server";
 import type { CatalogProduct } from "../../shared/catalog";
 import type { DisplayedProductReference } from "../../shared/product-choice";
 import { parseProductPath } from "../../shared/product-path";
@@ -348,6 +350,7 @@ export async function generateReply(
   visualizations?: VisualizationTurn,
   onDiagnostic?: (event: ModelTurnDiagnostic) => void,
   deadlineAtMonotonicMs?: number,
+  onDraft?: (draft: ReplyDraftContent | null) => void,
 ): Promise<ModelReply> {
   const trackTool = async <T>(name: string, action: () => Promise<T>) => {
     onToolActivity?.(name, true);
@@ -421,6 +424,18 @@ export async function generateReply(
   let outputTokenBudget = OUTPUT_TOKEN_BUDGET;
   let initialRequestFailure: ModelResponseError | undefined;
   const availableProducts = new Map<string, DisplayedProductReference>();
+  const verifiedProductIds = (productIds: string[]) => {
+    const ids = productIds.length ? parseProductSelection({ productIds }) : [];
+    if (ids.some((id) => !availableProducts.has(id)))
+      throw new Error("Select only product IDs verified by successful catalogue results in this turn.");
+    return ids;
+  };
+  let draftEligible = !!onDraft && mode === "text" && !resumeQuestion;
+  let draft: ReplyDraftContent | undefined;
+  const discardDraft = () => {
+    if (draft) onDraft?.(null);
+    draft = undefined;
+  };
   const guides = createGuideTurn({
     execute,
     signal,
@@ -543,6 +558,7 @@ export async function generateReply(
     let text = "";
     let completed: Response | undefined;
     let repairIncompleteAnswer = false;
+    let streamedQuestion: QuestionDraftDecoder | undefined;
     for (;;) {
       signal.throwIfAborted();
       if (round === 0 && initialRequestFailure && deadlineAtMonotonicMs !== undefined &&
@@ -571,6 +587,8 @@ export async function generateReply(
       let recovery: "none" | "initial_request_retry" | "output_budget_retry" | "terminal_repair" = "none";
       let terminalReceived = false;
       text = "";
+      streamedQuestion = draftEligible && !sourceRecovery && !actions.checkoutHandoff
+        ? new QuestionDraftDecoder(verifiedProductIds) : undefined;
       try {
         signal.throwIfAborted();
         if (round === 0 && initialRequestFailure && deadlineAtMonotonicMs !== undefined &&
@@ -654,6 +672,12 @@ export async function generateReply(
           { signal },
         );
         for await (const event of stream) {
+          const nextDraft = streamedQuestion?.read(event);
+          if (nextDraft === null) discardDraft();
+          else if (nextDraft) {
+            draft = nextDraft;
+            onDraft?.(nextDraft);
+          }
           if (
             event.type === "response.completed" ||
             event.type === "response.failed" ||
@@ -661,6 +685,7 @@ export async function generateReply(
           ) {
             guides.finishReading();
             terminalReceived = true;
+            if (event.type !== "response.completed") discardDraft();
             if (event.type === "response.incomplete") {
               incompleteReason = classifyIncompleteReason(event.response?.incomplete_details?.reason);
             }
@@ -715,6 +740,7 @@ export async function generateReply(
         if (!completed && !repairIncompleteAnswer)
           throw new ModelResponseError("stream_ended");
       } catch (error) {
+        discardDraft();
         if (
           error instanceof ModelResponseError &&
           error.diagnostics.incompleteReason === "max_messages" &&
@@ -752,8 +778,8 @@ export async function generateReply(
         if (!signal.aborted && isProviderAvailabilityFailure(error)) {
           if (model === PRIMARY_TEXT_MODEL) {
             await reportPrimaryUnavailable();
-            // The current provider round has not published text or dispatched
-            // its tool calls. Prior round outcomes are already in its input.
+            // Provisional text has been retracted and no calls from the failed
+            // round were dispatched. Prior outcomes are already in its input.
             if (FALLBACK_TEXT_MODEL && !fallbackAttempted && !isServiceSuspended()) {
               fallbackAttempted = true;
               model = FALLBACK_TEXT_MODEL;
@@ -816,6 +842,8 @@ export async function generateReply(
     const toolCalls = completed.output.filter(
       (item) => item.type === "function_call",
     );
+    if (toolCalls.length !== 1 || toolCalls[0].name !== "ask_question" || toolCalls[0].call_id !== streamedQuestion?.callId)
+      discardDraft();
     if (
       toolCalls.length > 1 &&
       toolCalls.some(
@@ -973,15 +1001,7 @@ export async function generateReply(
             call.name === "ask_measurement"
               ? parseMeasurementQuestionCall(publicAnswer)
               : parseQuestionCall(publicAnswer);
-          if (!call.call_id || call.call_id.length > 200)
-            throw new Error("Invalid question presentation call ID.");
-          const selectedIds = productIds.length
-            ? parseProductSelection({ productIds })
-            : [];
-          if (selectedIds.some((id) => !availableProducts.has(id)))
-            throw new Error(
-              "Select only product IDs verified by successful catalogue results in this turn.",
-            );
+          const selectedIds = verifiedProductIds(productIds);
           if (resumeQuestion && selectedIds.length)
             throw new Error(
               "A question resume cannot introduce product cards.",
@@ -1030,6 +1050,9 @@ export async function generateReply(
           signal.throwIfAborted();
           const cachedGuideSource = guides.cachedSource();
           const answer = mode === "voice" ? spoken : message;
+          if (draft && (!answer.startsWith(draft.text) || draft.question !== selection.question ||
+              JSON.stringify(draft.answers) !== JSON.stringify(selection.answers) ||
+              JSON.stringify(draft.productIds) !== JSON.stringify(selectedIds))) discardDraft();
           appendInput({
             type: "function_call_output",
             call_id: call.call_id,
@@ -1054,6 +1077,7 @@ export async function generateReply(
               : {}),
           };
         } catch (error) {
+          discardDraft();
           signal.throwIfAborted();
           if (answerRepair)
             throw new Error(
@@ -1082,6 +1106,10 @@ export async function generateReply(
           continue;
         }
       }
+      // A failed read, mutation, measurement or guide operation can produce a
+      // server-authored replacement. Wait for the durable reply in those turns.
+      const previouslyEligible = draftEligible;
+      draftEligible = false;
       if (answerRepair)
         throw new Error(
           "Only an answer request can repair the completed work's reply.",
@@ -1232,6 +1260,11 @@ export async function generateReply(
         };
       }
 
+      draftEligible = previouslyEligible && (
+        (isCatalogTool(call.name) && "products" in outcome && !outcome.queries?.some((query) => query.status === "failed")) ||
+        (call.name === "get_store_support" && "status" in outcome && outcome.status === "found") ||
+        (call.name === "get_product_configuration" && "status" in outcome && outcome.status === "available")
+      );
       const output = JSON.stringify(outcome);
       appendInput({
         type: "function_call_output",

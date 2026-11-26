@@ -9,6 +9,7 @@ import type { MeasurementToolResult } from "../../../shared/measurements";
 import type { LiveVoice, VoiceClientState } from "../../../shared/voice";
 import type { ProductGallerySnapshot } from "../tools/product-image";
 import type { VisualizationPreparation } from "../../../shared/visualizations";
+import type { ReplyDraft } from "../../../shared/reply-stream";
 
 export interface ConversationClientState {
   open: boolean;
@@ -17,6 +18,8 @@ export interface ConversationClientState {
   conversation: ConversationSnapshot | null;
   /** Unacknowledged local text only; never an authoritative or persisted session. */
   optimisticMessage?: ConversationMessage | null;
+  /** Ephemeral display preview. The transcript owns the final text and controls. */
+  replyDraft?: ReplyDraft | null;
   pending: boolean;
   restoring: boolean;
   loadingHistory: boolean;

@@ -18,6 +18,7 @@ import {
   UNAVAILABLE_MESSAGE,
 } from "./availability.server";
 import { requestBrowserTool } from "./browser-tools.server";
+import { finishedReplyEvents, ReplyEventChannel } from "./reply-events.server";
 import {
   generateReply,
   providerFailureDiagnostics,
@@ -58,6 +59,7 @@ interface ActiveTurn {
   requestId: string;
   assistantId: string | null;
   streamRevision: number;
+  events?: ReplyEventChannel;
   readingGuides?: ProductGuideKind[];
   ready: Promise<void>;
   controller: AbortController;
@@ -71,6 +73,10 @@ interface ActiveTurn {
 const active = new Map<string, ActiveTurn>();
 const ending = new Set<string>();
 const MAX_CONCURRENT_TURNS = 20;
+
+export function openReplyEvents(id: string, signal: AbortSignal) {
+  return active.get(id)?.events?.subscribe(signal) ?? finishedReplyEvents();
+}
 
 export function readConversation(id: string): Promise<ConversationReadSnapshot>;
 export function readConversation(
@@ -152,6 +158,7 @@ export async function startTurn(
       return started.snapshot;
     }
     turn.assistantId = started.assistantId;
+    turn.events = new ReplyEventChannel(started.assistantId);
     // Generation belongs to the server, not to the lifetime of the HTTP request.
     void completeTurn(
       id,
@@ -196,9 +203,14 @@ async function completeTurn(
     if (turn.readingGuides?.join(",") === next?.join(",")) return;
     turn.readingGuides = next ? [...next] : undefined;
     turn.streamRevision++;
+    turn.events?.refresh();
   };
   const clearGuideReading = () => setGuideReading();
-  signal.addEventListener("abort", clearGuideReading, { once: true });
+  const onAbort = () => {
+    clearGuideReading();
+    turn.events?.updateDraft(null);
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
   const cached = readGuideSession(id, origin, initialPage);
   const boundLibrary = readBoundLibrarySource(id, origin, initialPage);
   const libraryBindings = new Map<string, NonNullable<typeof initialPage>>();
@@ -222,20 +234,23 @@ async function completeTurn(
     }
     let reply = await generateReply(
       history,
-      // The complete response becomes visible only after finishTurn commits its
-      // text, cards and question together. Provider completion is not publication.
+      // Unvalidated provider text and private voice briefings stay server-side.
       () => {},
       signal,
       async (callId, name, input) => {
         await assertServiceAvailable();
-        if (name === "set_measurements" || name === "get_measurements")
-          return executeMeasurementTool(id, assistantId, callId, name, input);
+        if (name === "set_measurements" || name === "get_measurements") {
+          const result = await executeMeasurementTool(id, assistantId, callId, name, input);
+          if (name === "set_measurements") turn.events?.refresh();
+          return result;
+        }
         const before = name === "get_product_guides"
           ? await getGuideProductPage(id)
           : undefined;
         signal.throwIfAborted();
         const result = await requestBrowserTool(
           id, assistantId, callId, name, input, signal,
+          () => turn.events?.refresh(),
         );
         if (before && "productPath" in result &&
             result.productPath === before.productPath) {
@@ -317,6 +332,9 @@ async function completeTurn(
         : await createVisualizationTurn(id, assistantId, signal),
       (event) => metrics.diagnostic(event),
       deadlineAtMonotonicMs,
+      turn.events ? (draft) => {
+        if (active.get(id) === turn && !signal.aborted) turn.events?.updateDraft(draft);
+      } : undefined,
     );
     signal.throwIfAborted();
     await assertServiceAvailable();
@@ -331,6 +349,7 @@ async function completeTurn(
     } catch (error) {
       if (!(error instanceof StaleMeasurementGuideError) || !reply.questionPresentation?.measurement)
         throw error;
+      turn.events?.updateDraft(null);
       signal.throwIfAborted();
       console.warn("[Roman] Measurement question withheld.", {
         conversationId: id, assistantId, stage: "publication", reason: error.reason,
@@ -377,6 +396,7 @@ async function completeTurn(
       return reply;
     }
   } catch (error) {
+    turn.events?.updateDraft(null);
     if (turn.controller.signal.aborted) return;
     // Provider messages can include request data. Keep diagnostics categorical.
     console.error("[Roman] Text reply failed.", {
@@ -411,8 +431,10 @@ async function completeTurn(
     if (!libraryFinished && active.get(id) === turn)
       discardLibraryTurn(id, assistantId);
     clearGuideReading();
-    signal.removeEventListener("abort", clearGuideReading);
+    signal.removeEventListener("abort", onAbort);
     if (active.get(id) === turn) active.delete(id);
+    // A queued follow-up can start as soon as the browser receives this wake.
+    turn.events?.finish();
   }
 }
 
@@ -524,7 +546,9 @@ export async function endTurn(id: string): Promise<ConversationSnapshot> {
     const turn = active.get(id);
     turn?.controller.abort();
     await turn?.ready;
-    return await endConversation(id);
+    const snapshot = await endConversation(id);
+    turn?.events?.finish();
+    return snapshot;
   } finally {
     ending.delete(id);
   }

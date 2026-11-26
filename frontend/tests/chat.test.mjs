@@ -1464,6 +1464,56 @@ test("a fresh long text reply hands off to ready controls after reveal and keeps
   );
 });
 
+test("a streamed opening keeps its viewport position when the complete reply and quick answers arrive", async (t) => {
+  for (const reduced of [false, true]) {
+    await t.test(reduced ? "reduced motion" : "animated reveal", async (t) => {
+      const customer = message("customer", "user", "Help me choose");
+      const ctx = await setup(t, {
+        state: { conversation: engagedConversation([customer]) },
+        beforeImport(window) {
+          window.matchMedia = query => ({
+            matches: reduced && query.includes("prefers-reduced-motion"),
+            addEventListener() {}, removeEventListener() {},
+          });
+          const native = window.HTMLElement.prototype.getBoundingClientRect;
+          window.HTMLElement.prototype.getBoundingClientRect = function () {
+            if (this.classList.contains("roman-chat-scroll"))
+              return new window.DOMRect(0, 100, 390, 300);
+            if (this.classList.contains("roman-reply-layout") || this.classList.contains("roman-question")) {
+              const top = this.classList.contains("roman-question") ? 900 : 250;
+              return new window.DOMRect(0, top - this.closest(".roman-chat-scroll").scrollTop, 354, 100);
+            }
+            return native.call(this);
+          };
+        },
+      });
+      const flow = ctx.container.querySelector(".roman-chat-scroll");
+      let height = 300;
+      Object.defineProperties(flow, {
+        scrollHeight: { get: () => height }, clientHeight: { get: () => 300 },
+      });
+      ctx.update({
+        conversation: engagedConversation([customer, message("reply", "assistant", "", "pending")]),
+        replyDraft: { assistantId: "reply", attempt: 1, question: "", answers: [], productIds: [], text: "Choose a " },
+      });
+      await until(() => ctx.container.querySelector("[data-reply-draft]")?.textContent === "Choose a", "No opening");
+      const top = ctx.container.querySelector("[data-reply-draft]").getBoundingClientRect().top;
+      assert.equal(top, 250);
+      height = 1200;
+      ctx.update({
+        conversation: engagedConversation([customer, message("reply", "assistant", "Choose a blind. ".repeat(35)), questionMessage()]),
+        replyDraft: null,
+      });
+      await until(() => ctx.container.querySelector(".roman-question"), "No committed controls");
+      const reply = ctx.container.querySelector(".roman-reply-layout");
+      assert.equal(reply.getBoundingClientRect().top, top);
+      assert.equal(!!ctx.container.querySelector(".roman-reply-reservation"), !reduced);
+      await delay(60);
+      assert.equal(reply.getBoundingClientRect().top, top);
+    });
+  }
+});
+
 test("a settled oversized question reveals its first usable field without overriding history reading", async (t) => {
   for (const readingHistory of [false, true]) {
     await t.test(readingHistory ? "manual history during reveal" : "oversized measurement panel", async (t) => {

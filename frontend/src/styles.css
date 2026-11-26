@@ -447,7 +447,7 @@
   .roman-timeline {
     @apply flex list-none flex-col gap-[28px] px-[36px] pt-[32px] pb-[28px];
     width: 100%;
-    margin: auto;
+    margin: 0 auto;
     flex-shrink: 0;
   }
 
@@ -499,6 +499,13 @@
 
   .roman-reply-layout > .roman-rich-text {
     grid-area: 1 / 1;
+  }
+
+  .roman-reply-layout[data-reply-draft] {
+    /* The final line count is unknown until commit. Reserve a readable opening
+       on both narrow and wide screens; later words cannot move the transcript. */
+    height: 3lh;
+    overflow: hidden;
   }
 
   .roman-reply-reservation {

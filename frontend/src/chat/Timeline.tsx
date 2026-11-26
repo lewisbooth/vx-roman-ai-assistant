@@ -1,7 +1,9 @@
 import type { ConversationCurrentState, ConversationMessage } from "../../../shared/conversation";
+import type { ReplyDraft } from "../../../shared/reply-stream";
 import type { StorefrontNavigation } from "../navigation/shared";
 import type { ConversationClient } from "../session/types";
 import { ProductCards } from "./ProductCards";
+import { ProductImage } from "./ProductImage";
 import { RichText } from "./RichText";
 import { StorefrontLink } from "./StorefrontLink";
 import { Question } from "./Question";
@@ -11,11 +13,12 @@ import { voiceCaptionText } from "../../../shared/voice-transcript";
 import type { CatalogProduct } from "../../../shared/catalog";
 import { productChoiceText } from "../../../shared/product-choice";
 import { useReplyReveal } from "./useReplyReveal";
-import type { ReactNode } from "react";
+import { useMemo, type ReactNode } from "react";
 import type { MediaPart } from "../../../shared/visualizations";
 
 export function Timeline({
   messages,
+  replyDraft,
   session,
   navigation,
   onContentChange,
@@ -30,6 +33,7 @@ export function Timeline({
   renderMedia,
 }: {
   messages: readonly ConversationMessage[];
+  replyDraft?: ReplyDraft | null;
   session: ConversationClient;
   navigation: StorefrontNavigation;
   onContentChange: () => void;
@@ -46,7 +50,11 @@ export function Timeline({
   ) => Promise<void>;
   renderMedia?: (part: MediaPart, messageCreatedAt: string) => ReactNode;
 }) {
-  const reveal = useReplyReveal(messages, onContentChange);
+  const reveal = useReplyReveal(messages, onContentChange, voice ? null : replyDraft);
+  const [firstProduct, secondProduct] = replyDraft?.productIds ?? [];
+  const thumbnails = useMemo(() => firstProduct
+    ? session.getCachedProducts(secondProduct ? [firstProduct, secondProduct] : [firstProduct])
+    : [], [firstProduct, secondProduct, session]);
   // Keep the current question below every widget and later journey event.
   // Text questions stay visible as history. Voice questions own controls only: recorded
   // captions own spoken history, even when speech was interrupted or absent.
@@ -63,9 +71,11 @@ export function Timeline({
       )
       .filter((part) => part.type !== "media" || (part.kind !== "renamed" && part.kind !== "outcome"))
       .filter((part) => part.type !== "voice" || voiceCaptionText(part.text));
+    const draftSlot = !voice && message.role === "assistant" && message.status === "pending" &&
+      message.parts.every(part => part.type === "text" && !part.text);
     return [
-      ...(parts.length || message.status === "failed"
-        ? [{ kind: "message" as const, id: message.id, message, parts }]
+      ...(parts.length || message.status === "failed" || draftSlot
+        ? [{ kind: "message" as const, id: message.id, message, parts, draftSlot }]
         : []),
       ...questions.map((part) => ({
         kind: "question" as const,
@@ -133,6 +143,7 @@ export function Timeline({
           );
         }
         const { message, parts } = row;
+        const draftSlot = row.draftSlot && rowIndex >= lastCustomer;
         const revealing = parts.some((part) => {
           if (part.type !== "text") return false;
           const text = reveal.parts.get(part);
@@ -158,7 +169,21 @@ export function Timeline({
               </span>
             )}
             <div className="roman-message-parts">
-              {parts.map((part, index) => {
+              {draftSlot && replyDraft?.assistantId === message.id && thumbnails.length > 0 && (
+                <span hidden aria-hidden="true">
+                  {thumbnails.map(product => <ProductImage key={product.id} imageUrl={product.imageUrl} active />)}
+                </span>
+              )}
+              {draftSlot ? (
+                <RichText
+                  key={0}
+                  draft
+                  onDraftVisible={reveal.onDraftVisible}
+                  text=""
+                  navigation={navigation}
+                  prepared={reveal.opening?.assistantId === message.id ? reveal.opening.prepared : undefined}
+                />
+              ) : parts.map((part, index) => {
                 if (part.type === "text")
                   return message.role === "assistant" ? (
                     <RichText

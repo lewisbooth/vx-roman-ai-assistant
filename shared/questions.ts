@@ -92,12 +92,6 @@ export const askQuestionToolDefinition = {
   parameters: {
     type: "object",
     properties: {
-      message: {
-        type: "string",
-        maxLength: 2000,
-        description:
-          "Only the new result needed for the latest request, not a recap of settled choices. Empty when the question alone is sufficient. Leave its conditions and the next choice to question.",
-      },
       productIds: terminalProductsSchema,
       question: { type: "string", minLength: 1, maxLength: 300, description: "The sole next decision, including any condition or verified cost needed to answer it." },
       answers: {
@@ -108,8 +102,14 @@ export const askQuestionToolDefinition = {
         description: "Short, distinct answers to the question. For a yes/no check use Yes, No, and optionally Not sure; do not repeat the condition or threshold.",
       },
       navigationActions: navigationActionsSchema,
+      message: {
+        type: "string",
+        maxLength: 2000,
+        description:
+          "Only the new result needed for the latest request, not a recap of settled choices. Empty when the question alone is sufficient. Leave its conditions and the next choice to question.",
+      },
     },
-    required: ["message", "productIds", "question", "answers", "navigationActions"],
+    required: ["productIds", "question", "answers", "navigationActions", "message"],
     additionalProperties: false,
   },
 } as const;
@@ -123,12 +123,6 @@ export const askMeasurementToolDefinition = {
   parameters: {
     type: "object",
     properties: {
-      message: {
-        type: "string",
-        maxLength: 2000,
-        description:
-          "Only the new result needed for the latest request, not a recap of settled choices. Empty when the measurement question and instructions are sufficient; do not repeat them here.",
-      },
       productIds: terminalProductsSchema,
       question: { type: "string", minLength: 1, maxLength: 300 },
       instructions: { type: "string", maxLength: 600 },
@@ -136,9 +130,14 @@ export const askMeasurementToolDefinition = {
       label: { type: "string", minLength: 1, maxLength: 40 },
       unit: { type: ["string", "null"], enum: ["cm", "mm", "in", null] },
       navigationActions: navigationActionsSchema,
+      message: {
+        type: "string",
+        maxLength: 2000,
+        description:
+          "Only the new result needed for the latest request, not a recap of settled choices. Empty when the measurement question and instructions are sufficient; do not repeat them here.",
+      },
     },
     required: [
-      "message",
       "productIds",
       "question",
       "instructions",
@@ -146,6 +145,7 @@ export const askMeasurementToolDefinition = {
       "label",
       "unit",
       "navigationActions",
+      "message",
     ],
     additionalProperties: false,
   },
@@ -264,7 +264,7 @@ export function questionActions(selection: QuestionSelection): (
   ];
 }
 
-function questionMessage(
+export function questionMessage(
   input: unknown,
   question: string,
   field = "message",

@@ -41,11 +41,33 @@ function headersFor(request: Request) {
   return headers;
 }
 
-export async function handleJsonRequest(
+export function handleJsonRequest(
   request: Request,
   method: "GET" | "POST",
   operation: () => Promise<unknown>,
   status = 200,
+): Promise<Response> {
+  return handleRequest(request, method, async (headers) =>
+    Response.json(await operation(), { status, headers }));
+}
+
+export function handleEventStreamRequest(
+  request: Request,
+  operation: () => Promise<ReadableStream<Uint8Array>>,
+): Promise<Response> {
+  return handleRequest(request, "GET", async (headers) => {
+    const body = await operation();
+    headers.set("Content-Type", "text/event-stream; charset=utf-8");
+    headers.set("Cache-Control", "no-store, no-transform");
+    headers.set("X-Accel-Buffering", "no");
+    return new Response(body, { headers });
+  });
+}
+
+async function handleRequest(
+  request: Request,
+  method: "GET" | "POST",
+  respond: (headers: Headers) => Promise<Response>,
 ): Promise<Response> {
   const headers = headersFor(request);
   try {
@@ -67,7 +89,7 @@ export async function handleJsonRequest(
         { status: 405, headers },
       );
     }
-    return Response.json(await operation(), { status, headers });
+    return await respond(headers);
   } catch (error) {
     const known =
       error instanceof ConversationError && error.status in errorCodes;
@@ -76,6 +98,7 @@ export async function handleJsonRequest(
         route:
           [
             "messages",
+            "events",
             "journey",
             "end",
             "claim",

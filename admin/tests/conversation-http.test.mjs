@@ -10,6 +10,7 @@ const bundle = await build({
       export * as bootstrap from "./admin/routes/api.storefront.bootstrap.ts";
       export * as availability from "./admin/routes/api.storefront.availability.ts";
       export * as conversation from "./admin/routes/api.conversations.$id.ts";
+      export * as events from "./admin/routes/api.conversations.$id.events.ts";
       export * as history from "./admin/routes/api.conversations.$id.history.ts";
       export * as messages from "./admin/routes/api.conversations.$id.messages.ts";
       export * as journey from "./admin/routes/api.conversations.$id.journey.ts";
@@ -67,6 +68,7 @@ const bundle = await build({
                       )
                     : `export const endTurn=(...args)=>mock.end(...args);
               export const startTurn=(...args)=>mock.start(...args);
+              export const openReplyEvents=(...args)=>mock.events(...args);
               export const readConversation=(...args)=>mock.read(...args);`,
         }));
       },
@@ -269,6 +271,37 @@ const run = (route, request) =>
     context: {},
   });
 const json = (value) => JSON.stringify(value);
+
+test("event streams require the matching origin and bearer before subscribing", async () => {
+  const env = setup();
+  const path = `/api/conversations/${ID}/events`;
+  let subscriptions = 0;
+  env.mock.events = (id, signal) => {
+    assert.equal(id, ID);
+    assert.equal(signal.aborted, false);
+    subscriptions++;
+    return new ReadableStream({ start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: {"type":"refresh"}\n\n'));
+      controller.close();
+    } });
+  };
+  const preflight = await run(env.api.events, request(path, { method: "OPTIONS", authorization: false }));
+  assert.equal(preflight.status, 204);
+  assert.match(preflight.headers.get("Access-Control-Allow-Headers"), /Authorization/);
+  for (const options of [{ origin: "https://unrelated.example" }, { authorization: false }, { authorization: `Bearer ${"B".repeat(43)}` }]) {
+    const denied = await run(env.api.events, request(path, options));
+    assert.equal(denied.status, 401);
+    assert.match(denied.headers.get("Content-Type"), /application\/json/);
+  }
+  assert.equal(subscriptions, 0);
+  const response = await run(env.api.events, request(path));
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("Access-Control-Allow-Origin"), ORIGIN);
+  assert.equal(response.headers.get("Cache-Control"), "no-store, no-transform");
+  assert.match(response.headers.get("Content-Type"), /^text\/event-stream/);
+  assert.equal(await response.text(), 'data: {"type":"refresh"}\n\n');
+  assert.equal(subscriptions, 1);
+});
 
 test("history pages authenticate independently and validate their stable cursor", async () => {
   const env = setup();

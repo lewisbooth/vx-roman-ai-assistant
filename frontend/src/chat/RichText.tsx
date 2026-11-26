@@ -3,7 +3,9 @@ import {
   createElement,
   isValidElement,
   memo,
+  useLayoutEffect,
   useMemo,
+  useRef,
   type ReactElement,
   type ReactNode,
 } from "react";
@@ -372,15 +374,53 @@ function revealNodes(
   });
 }
 
+// Measure only a clipped opening. A fixed source length cannot predict how
+// many graphemes actually fit with this device's width, fonts and text zoom.
+function visibleDraftLength(slot: HTMLElement, length: number) {
+  if (!slot.clientHeight || slot.scrollHeight <= slot.clientHeight) return length;
+  const bottom = slot.getBoundingClientRect().bottom;
+  const walker = slot.ownerDocument.createTreeWalker(slot, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+  const range = slot.ownerDocument.createRange();
+  let count = 0;
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (node.nodeType !== Node.TEXT_NODE) {
+      if (node.nodeName === "BR" || node.nodeName === "HR") {
+        if ((node as Element).getBoundingClientRect().bottom > bottom) break;
+        count++;
+      }
+      continue;
+    }
+    range.selectNodeContents(node);
+    const ends = Array.from(graphemes.segment(node.textContent ?? ""), ({ index, segment }) => index + segment.length);
+    if (range.getBoundingClientRect().bottom <= bottom) {
+      count += ends.length;
+      continue;
+    }
+    let low = 0, high = ends.length;
+    while (low < high) {
+      const middle = Math.ceil((low + high) / 2);
+      range.setEnd(node, ends[middle - 1]);
+      if (range.getBoundingClientRect().bottom <= bottom) low = middle;
+      else high = middle - 1;
+    }
+    return count + low;
+  }
+  return count;
+}
+
 export const RichText = memo(function RichText({
   text,
   navigation,
+  draft = false,
+  onDraftVisible,
   pending = false,
   prepared,
   visibleCharacters,
 }: {
   text: string;
   navigation: StorefrontNavigation;
+  draft?: boolean;
+  onDraftVisible?: (count: number) => void;
   pending?: boolean;
   prepared?: PreparedRichText;
   visibleCharacters?: number;
@@ -394,6 +434,17 @@ export const RichText = memo(function RichText({
       ? content.length
       : Math.max(0, Math.floor(visibleCharacters));
   const reserving = count < content.length;
+  const layout = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const slot = layout.current;
+    if (!slot || !draft || !onDraftVisible) return;
+    const measure = () => onDraftVisible(visibleDraftLength(slot, content.length));
+    measure();
+    if (!window.ResizeObserver) return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(slot);
+    return () => observer.disconnect();
+  }, [content, draft, onDraftVisible]);
   // The full safe tree sizes the reply once per source update, not per tick.
   // Keep the visible tree mounted so links retain focus as the reveal finishes.
   const reserved = useMemo(
@@ -402,7 +453,12 @@ export const RichText = memo(function RichText({
   );
 
   return (
-    <div className="roman-reply-layout">
+    <div
+      ref={layout}
+      className="roman-reply-layout"
+      data-reply-draft={draft || undefined}
+      {...(draft ? { inert: "", "aria-hidden": true } : {})}
+    >
       <div className="roman-rich-text">
         {revealNodes(content.nodes, count, navigation)}
       </div>

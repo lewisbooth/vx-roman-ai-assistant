@@ -47,6 +47,7 @@ function activityLabel(state: ConversationClientState, ending: boolean, analyzin
     return null;
 
   const writing = pending?.some((message) =>
+    (state.replyDraft?.assistantId === message.id && state.replyDraft.text.trim()) ||
     message.parts.some((part) => part.type === "text" && part.text.trim()),
   );
   const reading = conversation?.busy ? conversation.readingGuides : undefined;

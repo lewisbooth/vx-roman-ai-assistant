@@ -54,7 +54,8 @@ export function createConversationHistory() {
           .map(({ entry }) => entry)
           .sort((left, right) => left.sequence - right.sequence),
       ).filter(
-        (message) => message.parts.length > 0 || message.status === "failed",
+        (message) => message.parts.length > 0 || message.status === "failed" ||
+          (message.role === "assistant" && message.status === "pending"),
       );
     },
   };
