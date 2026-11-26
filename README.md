@@ -38,7 +38,7 @@ Build and start the backend, then start the customer preview:
 npm run dev:frontend
 ```
 
-The customer preview is at http://127.0.0.1:5173 and the admin defaults to http://localhost:3000. If that port is occupied, set `ROMAN_ADMIN_PORT=3100` and the matching local `SHOPIFY_APP_URL` in `.env`. Docker applies migrations and keeps SQLite in the `roman-ai-data` volume. Use `docker compose logs -f admin` for logs and `docker compose down` to stop. For image retention, rollback and HTTPS setup, see the [local Docker workflow](admin/README.md#local-docker-backend).
+The customer preview is at http://127.0.0.1:5173 and Compose defaults to host port 3000. The installed development stores use host port 3100 and the public HTTPS origin documented in the [local Docker workflow](admin/README.md#local-docker-backend). Docker applies migrations and keeps SQLite in the `roman-ai-data` volume. Use `docker compose logs -f admin` for logs and `docker compose down` to stop.
 
 For stores eligible for Shopify CLI previews, `npm run dev` manages the tunnel and builds the extension once; run `npm run watch:frontend` alongside it for subsequent changes. For the existing `hd-dev-multi` and `hd-dev-single` installations, use the local preview and publish an app version to test on the stores. Each store has its own [navigation profile](frontend/README.md#theme-integrations).
 
@@ -73,7 +73,7 @@ This runs checks, rebuilds the frontend and releases Shopify configuration and e
 
 After adding the app-proxy scope, open Roman in each development store's Shopify admin and approve the updated permissions. Enable **Assistant icon** under **App embeds** in the target theme, save and refresh the storefront. An app release reaches every store where this app is installed; a theme preview does not isolate it. Use a separate development app registration before experimenting with an app installed on production stores. Preserve the extension UID and `roman-assistant` block handle.
 
-**Run the admin/backend separately** using the [Docker instructions](admin/README.md). It runs locally now; the same image can run on one Azure VM later. Shopify CLI does not host that server. Local Docker development uses an HTTPS tunnel, matching `SHOPIFY_APP_URL` in `.env`, and ignored `shopify.app.local.toml` selected with `shopify app config use local`. Publish that configuration explicitly with `npm run deploy -- --config local`; keep Docker and the tunnel running while using the embedded admin. The checked-in `shopify.app.toml` retains placeholder URLs until a stable host is available. Retain the database volume across deployments. Pushing to GitHub alone publishes neither app.
+**Run the admin/backend separately.** The named Cloudflare Tunnel exposes local Docker at `https://roman-ai-dev.fastlanekarting.co.uk`. Keep Docker and the Windows `cloudflared` service running for the installed stores. Publish their configuration explicitly with `npm run deploy -- --config local`. See the [backend setup](admin/README.md#local-docker-backend) and [Shopify configuration](admin/README.md#build-and-shopify-configuration) for the environment and callback URLs. Retain the database volume across deployments.
 
 ### Roll back the fullscreen experiment
 

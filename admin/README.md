@@ -187,7 +187,7 @@ Missing usage fields, unknown models/tiers and gaps in pricing history stay unpr
 
 ## Local Docker backend
 
-Install Docker Desktop with Linux containers and follow the [root setup](../README.md) to create `.env`. Supply the existing app's `SHOPIFY_API_KEY` and `SHOPIFY_API_SECRET`; `SCOPES` must match its configured scopes. Use `SHOPIFY_APP_URL=http://localhost:3000` for the local landing page. If port 3000 is occupied, add `ROMAN_ADMIN_PORT=3100` and use `SHOPIFY_APP_URL=http://localhost:3100`. Keep this file private; Docker excludes it from the image and Compose supplies it at runtime.
+Install Docker Desktop with Linux containers and follow the [root setup](../README.md) to create `.env`. Supply the existing app's `SHOPIFY_API_KEY` and `SHOPIFY_API_SECRET` and set `SCOPES` to its configured scopes. For the installed development stores, set `ROMAN_ADMIN_PORT=3100` and `SHOPIFY_APP_URL=https://roman-ai-dev.fastlanekarting.co.uk`. The local landing page alone can use `SHOPIFY_APP_URL=http://localhost:3000` on the default host port. Keep `.env` private. Compose supplies it at runtime.
 
 ```powershell
 ./dev/start.ps1
@@ -200,13 +200,9 @@ Run `./dev/start.ps1` after code changes. Use `./dev/start.ps1 -SkipBuild` to st
 
 The start script captures the serving container's image ID before replacement and checks the replacement image and loopback HTTP response before keeping the prior verified image as `roman-ai-admin:rollback`. A failed start preserves the rollback tag and restores `roman-ai-admin:latest` to the prior verified image when available. Check `docker compose logs admin` for the startup error, then use `./dev/start.ps1 -SkipBuild` to restart the restored image. Use `./dev/start.ps1 -Rollback` to start and verify the retained rollback image. The script retires only superseded image IDs with no remaining tag, registry digest or container reference.
 
-The installed embedded app needs a configured HTTPS URL; setting `.env` alone does not change the URL Shopify opens. Connect this Docker backend with [Cloudflare Quick Tunnels](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/trycloudflare/) and the chosen host port (3100 here):
+The `Roman AI Dev` Cloudflare Tunnel runs through the Windows `cloudflared` service. Its published application route maps `roman-ai-dev.fastlanekarting.co.uk` to `http://127.0.0.1:3100`. Shopify reaches the embedded admin, signed storefront bootstrap and webhooks at this stable public origin. After bootstrap the shopper's browser sends authenticated API requests there directly. [Cloudflare published application routes](https://developers.cloudflare.com/tunnel/concepts/routing/)
 
-```powershell
-cloudflared tunnel --url http://127.0.0.1:3100 --no-autoupdate
-```
-
-Install `cloudflared` on your machine, or use this checkout's downloaded `.agents/cloudflared.exe` in that command. Keep it running. Ctrl+C stops a foreground tunnel, and its random HTTPS URL changes after restarting. Set `SHOPIFY_APP_URL` in `.env` to the returned origin, update and release the local Shopify configuration below, and apply the environment change with `./dev/start.ps1 -SkipBuild`. Both Docker and the tunnel must run while using the installed app. Shopify webhooks use the same public endpoint.
+To check connectivity, use `Get-Service cloudflared` on the Windows host, then open the Roman landing page at `http://127.0.0.1:3100/` and `https://roman-ai-dev.fastlanekarting.co.uk/`. Keep both the Docker service and the tunnel connector running.
 
 ## Native hot reload
 
@@ -234,7 +230,7 @@ Run `./dev/start.test.ps1` for the mocked image retention checks. To verify the 
 
 For a later Azure VM deployment, use the same Dockerfile and Compose service with a private `.env`, a public HTTPS reverse proxy to the chosen localhost port, and a persistent database volume. Transfer the database deliberately when moving hosts; a volume on the local machine does not move with the image.
 
-Keep temporary tunnel URLs in the ignored `shopify.app.local.toml`, copied from `shopify.app.toml` on first setup. Preserve the app identity and other configuration. Set `application_url` to the same public HTTPS origin as `.env` and `auth.redirect_urls` to that origin followed by `/auth/callback`. Whenever the tunnel URL changes, update both files and release the local configuration:
+Keep the development store configuration in the ignored `shopify.app.local.toml`, copied from `shopify.app.toml` on first setup. Preserve the app identity and relative app proxy and webhook paths. Set `application_url` to the same public HTTPS origin as `SHOPIFY_APP_URL` and set `auth.redirect_urls` to that origin followed by `/auth/callback`. After a hostname change, apply the environment with `./dev/start.ps1 -SkipBuild` and release the local Shopify configuration.
 
 ```powershell
 shopify app config use local
