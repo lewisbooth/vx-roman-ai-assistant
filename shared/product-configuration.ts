@@ -8,7 +8,7 @@ export interface ProductConfigurationChoice {
   selected: boolean;
   /** Whether this native choice is selectable now, never a stock/fit claim. */
   available: boolean;
-  /** Native displayed surcharge. An available ordinary choice without one adds no charge. */
+  /** Native displayed surcharge. An absent label leaves the cost unverified. */
   priceLabel?: string;
 }
 export interface ProductConfigurationControl {
@@ -65,6 +65,10 @@ export interface ProductConfiguration {
   actions?: { sampleAvailable: boolean };
   // Missing only in historical/older frontend results; null means no current quote.
   configuredPrice?: string | null;
+  /** The matching PDP's displayed dispatch window, independent of the cart. */
+  dispatchEstimate?: string;
+  /** The matching PDP's own product-description accordion text. */
+  productDescription?: string;
   message: string;
 }
 export interface ConfigureProductResult {
@@ -73,6 +77,8 @@ export interface ConfigureProductResult {
   message: string;
   /** Fresh settled state from this operation, never the consumed capability. */
   configuration?: ProductConfiguration;
+  /** The applied choice's cost was unverified or exceeded its displayed surcharge. */
+  priceReviewRequired?: true;
 }
 export type ProductConfigurationCall =
   | { name: "get_product_configuration"; arguments: { productPath: string } }
@@ -93,13 +99,16 @@ const uuid =
 const controlId = /^c(?:[0-9]|1[0-9]|2[0-3])$/;
 const optionId = /^o(?:[0-9]|[12][0-9]|3[01])$/;
 const units = ["mm", "cm", "in"] as const;
+export const dispatchEstimatePattern =
+  /^(?:usually )?(?:dispatch(?:es|ed)?|despatch(?:es|ed)?|ships?) (?:in|within) (?:up to )?\d{1,3}(?:\s*(?:[-–—]|to)\s*\d{1,3})? (?:working |business )?(?:days?|weeks?|hours?)\.?$/i;
+export const MAX_PRODUCT_DESCRIPTION_LENGTH = 2_000;
 
 export const productConfigurationToolDefinitions = [
   {
     type: "function",
     name: "get_product_configuration",
     description:
-      "Read listed native options, dependencies, dimensions, native limits and settled configuredPrice for the loaded verified productPath. Returns short-lived single-use IDs. available means selectable now, not stock or permanent compatibility; parent IDs describe prerequisites. An available ordinary choice without a priceLabel adds no surcharge; unavailable choices may reveal pricing later. configuredPrice excludes separate measurement guarantees and null means the total is unknown. Unsupported widgets and purchase controls are excluded.",
+      "Read native options, dependencies, dimensions, limits, settled configuredPrice, dispatchEstimate and productDescription from the verified loaded productPath. Use productDescription as product evidence. IDs are single-use. available means selectable now. parent IDs identify prerequisites. priceLabel is the displayed option surcharge. A missing label leaves its cost unknown. configuredPrice excludes separate measurement guarantees. Null means the total is unknown.",
     strict: true,
     parameters: {
       type: "object",
@@ -112,7 +121,7 @@ export const productConfigurationToolDefinitions = [
     type: "function",
     name: "configure_product",
     description:
-      "Apply one selectable choice using IDs from this turn's latest snapshot and authorized customer intent. A measurement_guarantee requires an explicit decision on its current fee and terms; apply yes/no to record it. Consumes the snapshot, waits for the native update and returns fresh configuration with new IDs, dependent choices and settled quote when applied. No measurements or cart action.",
+      "Apply one authorized selectable choice using the latest snapshot IDs. Enabling a measurement_guarantee needs consent at its current fee and terms. Returns fresh IDs, dependencies and the settled quote. priceReviewRequired means the cost needs a new customer decision before purchase.",
     strict: true,
     parameters: {
       type: "object",
@@ -305,7 +314,8 @@ export function parseProductConfigurationResult(
   const productPath = parseProductPath(value.productPath),
     message = text(value.message, 600);
   if (name === "configure_product") {
-    exact(value, ["status", "productPath", "message", ...(value.configuration !== undefined ? ["configuration"] : [])]);
+    exact(value, ["status", "productPath", "message", ...(value.configuration !== undefined ? ["configuration"] : []),
+      ...(value.priceReviewRequired !== undefined ? ["priceReviewRequired"] : [])]);
     if (
       !["applied", "unsupported", "uncertain", "cancelled"].includes(
         value.status as string,
@@ -316,11 +326,14 @@ export function parseProductConfigurationResult(
       parseProductConfigurationResult("get_product_configuration", value.configuration);
     if (configuration && (value.status !== "applied" || configuration.productPath !== productPath))
       throw new Error("Fresh configuration must belong to the applied product.");
+    if (value.priceReviewRequired !== undefined && (value.priceReviewRequired !== true || configuration?.status !== "available"))
+      throw new Error("Price review requires a verified option change.");
     return {
       status: value.status as ConfigureProductResult["status"],
       productPath,
       message,
       ...(configuration ? { configuration } : {}),
+      ...(value.priceReviewRequired === true ? { priceReviewRequired: true } : {}),
     };
   }
   if (name !== "get_product_configuration")
@@ -334,7 +347,17 @@ export function parseProductConfigurationResult(
     "message",
     ...(value.actions !== undefined ? ["actions"] : []),
     ...(value.configuredPrice !== undefined ? ["configuredPrice"] : []),
+    ...(value.dispatchEstimate !== undefined ? ["dispatchEstimate"] : []),
+    ...(value.productDescription !== undefined ? ["productDescription"] : []),
   ]);
+  const dispatchEstimate = value.dispatchEstimate === undefined
+    ? undefined
+    : text(value.dispatchEstimate, 100);
+  if (dispatchEstimate !== undefined && !dispatchEstimatePattern.test(dispatchEstimate))
+    throw new Error("Invalid product dispatch estimate.");
+  const productDescription = value.productDescription === undefined
+    ? undefined
+    : text(value.productDescription, MAX_PRODUCT_DESCRIPTION_LENGTH);
   const configuredPrice =
     value.configuredPrice === undefined || value.configuredPrice === null
       ? value.configuredPrice
@@ -541,6 +564,8 @@ export function parseProductConfigurationResult(
     measurements,
     ...(actions ? { actions } : {}),
     ...(configuredPrice !== undefined ? { configuredPrice } : {}),
+    ...(dispatchEstimate ? { dispatchEstimate } : {}),
+    ...(productDescription ? { productDescription } : {}),
     message,
   };
 }

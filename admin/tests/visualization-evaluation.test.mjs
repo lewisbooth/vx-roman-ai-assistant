@@ -77,10 +77,18 @@ test("accepted pending and completed previews do not authorize another job when 
 });
 
 test("a genuine pending or newly resumed preview uses the selected window once without another list or confirmation", async () => {
-  for (const sample of visualizationCases.filter((item) => item.expected === "preview")) {
+  for (const sample of visualizationCases.filter((item) => item.expected === "preview" && !item.selectBeforePreview)) {
     const fixture = createVisualizationFixture(sample);
     await fixture.execute("preview", "create_visualization", {windowId: visualizationWindow.id, productPath: visualizationProduct.path});
-    assert.deepEqual(gradeVisualizationReply(sample, fixture, {text: "Your preview is being prepared and should be ready soon."}), []);
+    const reply = {
+      text: "Your preview is being prepared.",
+      questionPresentation: {question: "Would you like to keep measuring while you wait?", answers: ["Resume measuring", "Wait for the preview"]},
+    };
+    assert.deepEqual(gradeVisualizationReply(sample, fixture, reply), []);
+    if (sample.interruptedMeasuring) {
+      const premature = {questionPresentation: {question: "What is your drop?", measurement: {label: "Drop"}, answers: []}};
+      assert.match(gradeVisualizationReply(sample, fixture, premature).join(" "), /wait for the shopper/);
+    }
     await fixture.execute("duplicate", "create_visualization", {windowId: visualizationWindow.id, productPath: visualizationProduct.path});
     assert.match(gradeVisualizationReply(sample, fixture, {})[0], /exactly one/);
   }
@@ -111,12 +119,97 @@ test("tile acceptance/decline remain distinct from neutral photo selection and g
   }
 });
 
-test("explicit PDP photo preparation does not reuse an older selected photo to start a paid preview", async () => {
-  const sample = visualizationCases.find((item) => item.expected === "prepare");
-  const fixture = createVisualizationFixture(sample);
-  assert.ok(fixture.history.at(-1).text.includes(visualizationWindow.id));
-  await fixture.execute("prepare", "navigate", {path: visualizationProduct.path});
-  assert.deepEqual(gradeVisualizationReply(sample, fixture, {text: "The blind is selected for your photo setup."}), []);
-  await fixture.execute("old-photo", "create_visualization", {windowId: visualizationWindow.id, productPath: visualizationProduct.path});
-  assert.match(gradeVisualizationReply(sample, fixture, {}).join(" "), /does not authorize/);
+test("catalogue throttling preserves the named PDP choice before and after the room photo is supplied", async () => {
+  for (const sample of visualizationCases.filter((item) => item.catalogueUnavailable)) {
+    const fixture = createVisualizationFixture(sample);
+    const lookup = await fixture.execute("lookup", "search_products", {queries: [visualizationProduct.title]});
+    assert.equal(lookup.queries[0].error, "rate_limited");
+    const reply = {
+      questionPresentation: {
+        question: `Use the ${visualizationProduct.title} or something else?`,
+        answers: ["This blind", "Something else"],
+      },
+    };
+    assert.deepEqual(gradeVisualizationReply(sample, fixture, reply), []);
+    assert.match(gradeVisualizationReply(sample, fixture, {photoPresentation: {kind: "upload"}}).join(" "), /open-blind choice/);
+    assert.match(gradeVisualizationReply(sample, fixture, {...reply, presentation: {productIds: ["unverified-id"]}}).join(" "), /unverified product card/);
+  }
+});
+
+test("a shopper can return to the interrupted measuring choice only on its selected product", async () => {
+  const reply = {questionPresentation: {question: "Does the bay meet at a slant or right angles?", answers: ["Slanted", "Right angles"]}};
+  for (const sample of visualizationCases.filter(({expected}) => expected === "resume-measuring")) {
+    const fixture = createVisualizationFixture(sample);
+    if (sample.choiceProduct.path === visualizationProduct.path) {
+      assert.deepEqual(gradeVisualizationReply(sample, fixture, reply), []);
+      await fixture.execute("unnecessary-nav", "navigate", {path: visualizationProduct.path});
+      assert.match(gradeVisualizationReply(sample, fixture, reply).join(" "), /no longer active/);
+      continue;
+    }
+    assert.match(gradeVisualizationReply(sample, fixture, reply).join(" "), /no longer active/);
+    const result = await fixture.execute("return", "navigate", {path: sample.choiceProduct.path});
+    if (sample.navigationFails) {
+      assert.ok(result.error);
+      assert.match(gradeVisualizationReply(sample, fixture, reply).join(" "), /verified blind/);
+      assert.deepEqual(gradeVisualizationReply(sample, fixture, {text: "I couldn't reopen that blind.", questionPresentation: {question: "Would you like to try again?", answers: ["Try again", "Leave it for now"]}}), []);
+    } else {
+      assert.equal(result.path, sample.choiceProduct.path);
+      assert.deepEqual(gradeVisualizationReply(sample, fixture, reply), []);
+      assert.match(gradeVisualizationReply(sample, fixture, {questionPresentation: {question: "What next?", answers: ["Measure", "Browse"]}}).join(" "), /unfinished bay-shape/);
+      await fixture.execute("changed-draft", "apply_measurements", {productPath: sample.choiceProduct.path});
+      assert.match(gradeVisualizationReply(sample, fixture, reply).join(" "), /Unexpected apply_measurements/);
+    }
+  }
+});
+
+test("the photo-first tile renders the accepted offered blind and ignores a later manual PDP visit", async () => {
+  const sample = visualizationCases.find((item) => item.selectBeforePreview);
+  assert.notEqual(sample.backgroundProduct.path, visualizationProduct.path);
+  assert.ok(sample.history.some(({text}) => text.startsWith("Storefront history:") && text.includes(visualizationProduct.path)));
+  const selected = createVisualizationFixture(sample);
+  await selected.execute("navigate", "navigate", {path: visualizationProduct.path});
+  await selected.execute("preview", "create_visualization", {windowId: visualizationWindow.id, productPath: visualizationProduct.path});
+  assert.deepEqual(gradeVisualizationReply(sample, selected, {}), []);
+  const wrongPage = createVisualizationFixture(sample);
+  await wrongPage.execute("wrong-navigate", "navigate", {path: sample.backgroundProduct.path});
+  assert.match(gradeVisualizationReply(sample, wrongPage, {}).join(" "), /exact requested product/);
+
+  const decline = visualizationCases.find((item) => item.expected === "different-blind");
+  const declined = createVisualizationFixture(decline);
+  assert.deepEqual(gradeVisualizationReply(decline, declined, {text: "What matters most for a different blind in this room?"}), []);
+  assert.match(gradeVisualizationReply(decline, declined, {photoPresentation: {kind: "upload"}}).join(" "), /keep the supplied photo/);
+});
+
+test("selecting a blind for photo setup does not authorize a preview of the previously selected photo", async () => {
+  for (const name of ["explicit-pdp-preparation-with-old-selected-photo", "blind-choice-for-room-photo"]) {
+    const sample = visualizationCases.find((item) => item.name === name);
+    const fixture = createVisualizationFixture(sample);
+    assert.ok(fixture.history.at(-1).text.includes(visualizationWindow.id));
+    await fixture.execute("select", "navigate", {path: visualizationProduct.path});
+    assert.deepEqual(gradeVisualizationReply(sample, fixture, {text: "The blind is selected for your photo setup."}), []);
+    await fixture.execute("old-photo", "create_visualization", {windowId: visualizationWindow.id, productPath: visualizationProduct.path});
+    assert.match(gradeVisualizationReply(sample, fixture, {}).join(" "), /does not authorize/);
+  }
+});
+
+test("an exact saved-photo selection sets the verified photo, while duplicate titles keep their picker", async () => {
+  const exact = visualizationCases.find((item) => item.expected === "select-photo");
+  const chosen = createVisualizationFixture(exact);
+  const [north] = exact.availablePhotos;
+  assert.notEqual(exact.initialPhoto.id, north.id);
+  await chosen.execute("lookup", "list_windows", {query: north.title, cursor: null});
+  const selection = await chosen.execute("select", "select_window", {windowId: north.id, title: north.title});
+  assert.deepEqual(selection, north);
+  assert.deepEqual(gradeVisualizationReply(exact, chosen, {text: "Bedroom North is your active photo."}), []);
+
+  const ambiguous = visualizationCases.find((item) => item.expected === "ambiguous-photo");
+  const unknown = createVisualizationFixture(ambiguous);
+  const {windows} = await unknown.execute("lookup", "list_windows", {query: north.title, cursor: null});
+  assert.equal(windows.length, 2);
+  assert.equal(windows[0].title, windows[1].title);
+  const photoPresentation = {kind: "windows", purpose: "selection", windowIds: windows.map(({id}) => id)};
+  assert.deepEqual(gradeVisualizationReply(ambiguous, unknown, {photoPresentation}), []);
+  assert.match(gradeVisualizationReply(ambiguous, unknown, {photoPresentation: {...photoPresentation, windowIds: [north.id]}}).join(" "), /both matching saved photos/);
+  await unknown.execute("guess", "select_window", {windowId: north.id, title: north.title});
+  assert.match(gradeVisualizationReply(ambiguous, unknown, {photoPresentation}).join(" "), /does not need a separate saved-photo selection/);
 });

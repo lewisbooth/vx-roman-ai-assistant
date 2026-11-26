@@ -18,7 +18,8 @@ const bundle = await build({
       export { ROMAN_VOICE_BRIEFING_PROMPT } from "./admin/prompts/voice.server.ts";
       export { ROMAN_CART_GUIDANCE } from "./admin/prompts/knowledge-base/cart.ts";
       export { readGuideSession, saveGuideSession } from "./admin/guides/session.server.ts";
-      export { ConversationError } from "./admin/conversations/errors.server.ts";
+      export { ConversationError, StaleMeasurementGuideError } from "./admin/conversations/errors.server.ts";
+      export { latestProductPage } from "./admin/guides/product-page.server.ts";
     `,
     resolveDir: process.cwd(),
   },
@@ -90,6 +91,7 @@ const bundle = await build({
              export const failPending=(...args)=>mock.recover(...args);
              export const finishTurn=(...args)=>mock.finish(...args);
              export const getSnapshot=(...args)=>mock.snapshot(...args);
+             export const getGuideProductPage=(...args)=>mock.guidePage(...args);
              export const getReadRevision=(...args)=>mock.readRevision(...args);
              export const endConversation=(...args)=>mock.end(...args);`,
         }));
@@ -259,6 +261,7 @@ function setup() {
           }
         : { status: "unavailable", reason: "no_guides" },
     beforeBegin: undefined,
+    guidePage: (id) => ensure(id).status === "active" ? api.latestProductPage(snapshot(id).messages) : undefined,
     afterFinish: undefined,
     createResponse: async (input, options) => {
       calls.requests.push({ input: plain(input), options });
@@ -307,6 +310,7 @@ function setup() {
       row.revision = (row.revision ?? 0) + 1;
       return {
         snapshot: snapshot(id),
+        guidePage: await mock.guidePage(id),
         assistantId,
         origin: mock.origin,
         history: row.messages
@@ -529,26 +533,27 @@ test("a complete recommendation stays invisible until its persistence commits", 
 
 test("the global concurrency bound counts initializing owners and releases finished slots", async () => {
   const env = setup();
-  const generations = Array.from({ length: 5 }, () => pendingReply());
+  const capacity = 20;
+  const generations = Array.from({ length: capacity + 1 }, () => pendingReply());
   generations.forEach((generation) => env.streams.push(generation.stream));
   const gate = deferred();
   env.mock.beforeBegin = () => gate.promise;
-  const starts = Array.from({ length: 4 }, (_, index) =>
+  const starts = Array.from({ length: capacity }, (_, index) =>
     env.api.startTurn(`chat-${index}`, firstInput),
   );
-  await assert.rejects(env.api.startTurn("chat-4", firstInput), {
+  await assert.rejects(env.api.startTurn("next-chat", firstInput), {
     status: 429,
   });
   assert.equal(env.calls.requests.length, 0);
   gate.resolve();
   await Promise.all(starts);
   await flush();
-  assert.equal(env.calls.requests.length, 4);
+  assert.equal(env.calls.requests.length, capacity);
   generations[0].complete();
   await flush();
-  await env.api.startTurn("chat-4", firstInput);
+  await env.api.startTurn("next-chat", firstInput);
   await flush();
-  assert.equal(env.calls.requests.length, 5);
+  assert.equal(env.calls.requests.length, capacity + 1);
   generations.slice(1).forEach((generation) => generation.complete());
   await flush();
 });
@@ -1151,7 +1156,7 @@ test("a truncated answer after catalogue search publishes only the completed ret
   assert.equal(snapshot.messages[1].parts[0].text, "Here is a matching shade.");
   assert.equal(env.calls.finishes.length, 1);
   assert.deepEqual(plain(env.calls.finishes[0].result.presentation.productRefs), [
-    { id: product.id, title: product.title },
+    { id: product.id, title: product.title, productPath: "/products/shade" },
   ]);
   assert.equal(env.calls.browserTools.length, 1);
   assert.deepEqual(env.calls.requests.map(({ input }) => input.max_output_tokens), [8192, 8192, 16384]);
@@ -1185,6 +1190,40 @@ function incompleteAnswer(reason = "max_messages") {
 }
 
 for (const mode of ["text", "voice"]) {
+  test(`initial max_messages retries the same decision without executing or publishing partial output: ${mode}`, async () => {
+    const env = setup(), executions = [], visible = [];
+    const incomplete = incompleteAnswer();
+    incomplete.response.output.push(
+      { type: "compaction", encrypted_content: "PRIVATE_INCOMPLETE_CHECKPOINT" },
+      { type: "reasoning", encrypted_content: "PRIVATE_INCOMPLETE_REASONING" },
+      questionCall({ message: "PRIVATE_INCOMPLETE_ANSWER", question: "Next?", answers: ["Yes"] }),
+    );
+    env.streams.push(
+      events({ type: "response.output_text.delta", delta: "PRIVATE_INCOMPLETE_TEXT" }, incomplete),
+      events(completed("", {
+        output: [catalogCall("show-cart", "show_view", { view: "cart" })],
+      })),
+      events(completed("Your cart is open.")),
+    );
+    const reply = await env.api.generateReply(
+      [{ role: "user", text: "View cart" }],
+      (value) => visible.push(value),
+      new AbortController().signal,
+      async (_id, name) => {
+        executions.push(name);
+        return { status: "shown", view: "cart" };
+      },
+      mode,
+    );
+    assert.deepEqual(executions, ["show_view"]);
+    assert.equal(env.calls.requests.length, 3);
+    assert.deepEqual(plain(env.calls.requests[1].input), plain(env.calls.requests[0].input));
+    assert.ok(allowedToolNames(env.calls.requests[1].input).includes("show_view"));
+    assert.deepEqual(visible, [reply.text]);
+    assertNextActions(reply);
+    assert.doesNotMatch(JSON.stringify({ requests: env.calls.requests, visible, reply }), /PRIVATE_INCOMPLETE|unconfirmed-mutation/);
+  });
+
   test(`max_messages after a confirmed Cart view gets one terminal-only repair: ${mode}`, async () => {
     const env = setup(),
       executions = [],
@@ -1340,6 +1379,7 @@ test("max_messages cannot skip an initial tool decision or restart checkout with
             ),
           );
         env.streams.push(events(incompleteAnswer()));
+        if (!checkout) env.streams.push(events(incompleteAnswer()));
         await assert.rejects(
           env.api.generateReply(
             [],
@@ -1358,7 +1398,9 @@ test("max_messages cannot skip an initial tool decision or restart checkout with
             return true;
           },
         );
-        assert.equal(env.calls.requests.length, checkout ? 2 : 1);
+        assert.equal(env.calls.requests.length, 2);
+        if (!checkout)
+          assert.deepEqual(plain(env.calls.requests[1].input), plain(env.calls.requests[0].input));
         assert.deepEqual(executions, checkout ? ["open_checkout"] : []);
         assert.deepEqual(env.logs, []);
       },
@@ -2089,6 +2131,58 @@ const configWrite = (n, path = "/products/shade") =>
     optionId: "o0",
   });
 
+test("a stale post-measurement fitting ID can be corrected once before any browser write", async () => {
+  const productPath = "/products/shade";
+  for (const staleAgain of [false, true]) {
+    const env = setup();
+    const priced = n => ({ ...configuration(n), configuredPrice: "£149.60" });
+    const apply = catalogCall("apply", "apply_measurements", { productPath });
+    const steps = [configRead(1), apply, configWrite(1), configRead(3), configWrite(staleAgain ? 2 : 3), configRead(4)];
+    env.streams.push(...steps.map(call => events(completed("", { output: [call] }))), events(completed("Fitting checked.")));
+    const writes = [];
+    await env.api.generateReply([], () => {}, new AbortController().signal, async (id, name) => {
+      if (name === "get_product_configuration") return priced(Number(id.split("-")[1]));
+      writes.push(name);
+      return { status: "applied", productPath, message: "Applied.", configuration: priced(name === "apply_measurements" ? 2 : 4) };
+    });
+    const recovery = env.calls.requests[3].input;
+    assert.match(recovery.input.at(-1).output, /No option change was submitted/);
+    assert.ok(!allowedToolNames(recovery).includes("configure_product"), "repair must reread the current choices");
+    assert.ok(!allowedToolNames(env.calls.requests[4].input).includes("add_to_cart"), "rereading alone cannot complete the purchase");
+    assert.deepEqual(writes, staleAgain ? ["apply_measurements"] : ["apply_measurements", "configure_product"]);
+    if (staleAgain)
+      assert.ok(!allowedToolNames(env.calls.requests[6].input).includes("configure_product"), "a second stale ID closes the write lane even after rereading");
+  }
+});
+
+test("an option price requiring customer review blocks a same-turn add even after a fresh priced read", async () => {
+  const env = setup();
+  const productPath = "/products/shade";
+  const add = catalogCall("buy", "add_to_cart", { productPath, quantity: 1 });
+  const decision = questionCall({
+    message: "The motor raised the blind price by £75.95.",
+    question: "Keep the motor at £256.29 or restore chain operation?",
+    answers: ["Keep the motor", "Restore chain operation"],
+  });
+  const steps = [configRead(1), configWrite(1), configRead(2), add, decision];
+  env.streams.push(...steps.map(call => events(completed("", { output: [call] }))));
+  const executed = [];
+  const priced = n => ({ ...configuration(n), configuredPrice: n === 1 ? "£180.34" : "£256.29" });
+  await env.api.generateReply([], () => {}, new AbortController().signal, async (id, name) => {
+    executed.push(name);
+    if (name === "get_product_configuration") return priced(id === "read-1" ? 1 : 2);
+    if (name === "configure_product") return {
+      status: "applied", productPath, configuration: priced(2),
+      priceReviewRequired: true, message: "The increase exceeded the displayed surcharge.",
+    };
+    throw new Error("Unexpected cart dispatch");
+  });
+  assert.deepEqual(executed, ["get_product_configuration", "configure_product", "get_product_configuration"]);
+  for (const index of [2, 3]) {
+    assert.ok(!allowedToolNames(env.calls.requests[index].input).includes("add_to_cart"));
+  }
+});
+
 test("text and voice can apply Exact then newly exposed Bracket to Bracket, enter unchanged measurements and offer next steps", async () => {
   for (const mode of ["text", "voice"]) {
     const env = setup();
@@ -2672,6 +2766,32 @@ test("catalog call budget leaves only presentation after four lookups and reject
           JSON.stringify(env.calls.requests[0].input.tools),
       ),
     );
+  }
+});
+
+test("catalog retry delays reach the next model round for batch and exact lookups", async () => {
+  const product = "gid://shopify/Product/123";
+  const lookupFailure = { error: "Catalogue unavailable", catalogError: "rate_limited", retryAfterSeconds: 17 };
+  for (const [name, args, outcome] of [
+    ["search_products", { queries: ["roller", "roman"] }, {
+      products: [], messages: [], queries: [
+        { query: "roller", status: "succeeded", productIds: [] },
+        { query: "roman", status: "failed", productIds: [], error: "rate_limited", retryAfterSeconds: 12 },
+      ],
+    }],
+    ["get_product", { id: product }, lookupFailure],
+    ["lookup_catalog", { ids: [product] }, lookupFailure],
+  ]) {
+    const env = setup();
+    env.streams.push(
+      events(completed("", { output: [catalogCall("catalogue", name, args)] })),
+      events(completed("Try again shortly.")),
+    );
+    await env.api.generateReply([], () => {}, new AbortController().signal, async () => outcome);
+    const toolResult = env.calls.requests[1].input.input.find(
+      (item) => item.type === "function_call_output" && item.call_id === "catalogue",
+    );
+    assert.deepEqual(JSON.parse(toolResult.output), outcome, name);
   }
 });
 
@@ -3290,6 +3410,36 @@ test("a fresh destination guide read survives an ordinary question and avoids re
   assert.deepEqual(env.logs, []);
 });
 
+test("a stale measuring source at publication withholds its widget and directions without replaying work", async () => {
+  const env = setup();
+  const id = "11111111-1111-4111-8111-111111111111";
+  env.mock.executeTool = async (_id, _assistant, _call, name) =>
+    name === "navigate" ? { status: "navigated", path: guidePath, title: "Shade" } : guideResult();
+  env.mock.beforeFinish = (_id, _assistant, result) => {
+    if (result.questionPresentation?.measurement)
+      throw new env.api.StaleMeasurementGuideError("product_visit_changed", "Private guide source detail");
+  };
+  env.streams.push(
+    events(completed("", { output: [catalogCall("destination", "navigate", { path: guidePath })] })),
+    events(completed("", { output: [guideLookup("fit-guide", ["measuring"])] })),
+    events(completed("", { output: [measurementCall()] })),
+  );
+  await env.api.startTurn(id, firstInput);
+  await flush();
+  assert.equal(env.calls.requests.length, 3);
+  assert.deepEqual(env.calls.browserTools.map((call) => call[3]), ["navigate", "get_product_guides"]);
+  const [attempt, recovered] = env.calls.finishes;
+  assert.equal(attempt.assistantId, recovered.assistantId);
+  assert.equal(recovered.result.status, "complete");
+  assert.match(recovered.result.text, /verify the measuring guide/);
+  assert.equal(recovered.result.questionPresentation, undefined);
+  assert.equal(recovered.result.memoryUpdate, undefined);
+  assert.equal(env.calls.metrics.at(-1)[1].outcome, "complete");
+  assert.equal(env.logs.length, 1);
+  assert.equal(env.logs[0][1].reason, "product_visit_changed");
+  assert.doesNotMatch(JSON.stringify(env.logs), /Private guide source detail/);
+});
+
 test("fresh guide reuse rejects changing episodes, mismatched products and failed discovery", async (t) => {
   for (const change of ["during-discovery", "during-file-read", "wrong-product", "lookup-failed"])
     await t.test(change, async () => {
@@ -3890,8 +4040,8 @@ test("ending or leaving and returning during guide completion cannot populate a 
       env.mock.executeTool = async () => guideResult();
       const gate = deferred();
       if (change === "end")
-        env.mock.snapshot = async (id) => {
-          const value = env.snapshot(id);
+        env.mock.guidePage = async (id) => {
+          const value = env.api.latestProductPage(env.snapshot(id).messages);
           if (env.calls.finishes.length) await gate.promise;
           return value;
         };
@@ -3960,7 +4110,9 @@ test("terminal numeric replies preserve selected cards, visible text and complet
   assert.deepEqual(plain(reply.presentation), {
     callId: "measurement-1",
     productIds: [productGid(123)],
-    productRefs: productRefs([123]),
+    productRefs: [{
+      id: productGid(123), title: "Shade 123", productPath: "/products/shade-123",
+    }],
   });
   assert.equal(
     reply.questionPresentation.measurement.instructions,
@@ -6007,6 +6159,7 @@ function voiceHistory(env, history) {
     });
     return {
       snapshot: env.snapshot(id),
+      guidePage: await env.mock.guidePage(id),
       assistantId,
       history: plain(history),
       origin: env.mock.origin,
@@ -6077,10 +6230,14 @@ test("voice partial briefings never overlay transcript snapshots", async () => {
 test("voice and text share one global concurrency budget", async () => {
   const env = setup();
   voiceHistory(env, [{ role: "user", text: "Find blackout blinds." }]);
-  const generations = Array.from({ length: 4 }, () => pendingReply());
+  const capacity = 20;
+  const generations = Array.from({ length: capacity }, () => pendingReply());
   generations.forEach((generation) => env.streams.push(generation.stream));
-  await env.api.startTurn("text", firstInput);
-  const delegates = Array.from({ length: 3 }, (_, index) =>
+  const voiceTurns = 3;
+  await Promise.all(Array.from({ length: capacity - voiceTurns }, (_, index) =>
+    env.api.startTurn(`text-${index}`, firstInput),
+  ));
+  const delegates = Array.from({ length: voiceTurns }, (_, index) =>
     env.api.runVoiceDelegation(
       `voice-${index}`,
       VOICE_ID,
@@ -6101,7 +6258,7 @@ test("voice and text share one global concurrency budget", async () => {
   await assert.rejects(env.api.startTurn("extra-text", firstInput), {
     status: 429,
   });
-  assert.equal(env.calls.requests.length, 4);
+  assert.equal(env.calls.requests.length, capacity);
   generations.forEach((generation) => generation.complete());
   await Promise.all(delegates);
   await flush();
@@ -6128,7 +6285,10 @@ test("voice delegation uses the existing browser executor and local carousel pre
   assert.deepEqual(plain(reply.presentation), {
     callId: "voice-show",
     productIds: [productGid(456), productGid(123)],
-    productRefs: productRefs([456, 123]),
+    productRefs: [
+      { id: productGid(456), title: "Shade 456", productPath: "/products/shade-456" },
+      { id: productGid(123), title: "Shade 123", productPath: "/products/shade-123" },
+    ],
   });
   assert.equal(env.calls.browserTools.length, 1);
   assert.deepEqual(plain(env.calls.browserTools[0].slice(0, 5)), [
@@ -6787,6 +6947,48 @@ for(const mode of ['text','voice']) for(const status of ['opened','blocked']) te
  assert.deepEqual(plain(calls),[['checkout','open_checkout',{}]]);assert.equal(reply.text,text);assert.equal(reply.questionPresentation,undefined);assert.deepEqual(visible,[text]);assert.equal(env.calls.requests.length,2);assert.equal(env.calls.requests[1].input.tool_choice,'none');
 });
 
+for (const [status, message, question] of [
+  ["empty", "Your cart is empty.", "Would you like help finding a blind?"],
+  ["unavailable", "I couldn’t check your cart.", "Would you like to check Cart?"],
+]) {
+  for (const mode of ["text", "voice"]) {
+    test(`checkout lets shopping continue without another checkout attempt after ${status} in ${mode}`, async () => {
+      const env = setup();
+      env.streams.push(
+        events(completed("", { output: [catalogCall("checkout", "open_checkout", {})] })),
+        events(completed("", { output: [questionCall({
+          ...questionSelection,
+          message,
+          question,
+          answers: ["Yes", "Not now"],
+        }, "cart-help")] })),
+      );
+      const calls = [];
+      const reply = await env.api.generateReply(
+        [],
+        () => {},
+        new AbortController().signal,
+        async (...args) => {
+          calls.push(args.slice(0, 3));
+          return { status };
+        },
+        mode,
+      );
+      assert.deepEqual(plain(calls), [["checkout", "open_checkout", {}]]);
+      assert.equal(reply.questionPresentation.callId, "cart-help");
+      assert.equal(reply.questionPresentation.question, question);
+      const next = env.calls.requests[1].input;
+      const toolOutput = next.input.find(({ call_id, type }) =>
+        call_id === "checkout" && type === "function_call_output",
+      );
+      assert.equal(JSON.parse(toolOutput.output).status, status);
+      const allowed = allowedToolNames(next);
+      assert.ok(allowed.includes("ask_question"));
+      assert.ok(!allowed.includes("open_checkout"));
+    });
+  }
+}
+
 test('checkout handoff rejects unsolicited follow-on tools after the browser outcome',async()=>{
  const env=setup();let executions=0;
  env.streams.push(events(completed('',{output:[catalogCall('checkout','open_checkout',{})]})),events(completed('',{output:[catalogCall('repeat','open_checkout',{})]})));
@@ -6796,10 +6998,11 @@ test('checkout handoff rejects unsolicited follow-on tools after the browser out
 
 function memoryReply(env, options = {}) {
   return env.api.generateReply(
-    options.history ?? [], options.onText ?? (() => {}), new AbortController().signal,
+    options.history ?? [], options.onText ?? (() => {}), options.signal ?? new AbortController().signal,
     options.execute, options.mode ?? "text", undefined, guideOrigin,
     undefined, undefined, undefined, undefined, undefined, "medium",
-    options.memory ?? { memo: {}, throughSequence: 10, checkpoints: [] }, options.recall,
+    options.memory ?? { memo: {}, throughSequence: 10, checkpoints: [] }, options.recall, options.visualizations,
+    options.onDiagnostic,
   );
 }
 
@@ -6857,6 +7060,47 @@ test("an invalid private patch gets one terminal-only repair without publishing 
   const rejection = env.calls.requests[1].input.input.find((item) => item.type === "function_call_output" && item.call_id === "invalid-memory");
   assert.match(rejection.output, /Private notes|private memory/i);
   assert.doesNotMatch(JSON.stringify([reply, visible]), /PRIVATE_INVALID_NOTE/);
+});
+
+test("a near-full memo cannot prevent a valid shopper reply from completing", async () => {
+  const env = setup();
+  const memo = Object.fromEntries(
+    ["a", "b", "c", "d"].map((key) => [key, key.repeat(1492)]),
+  );
+  assert.equal(Buffer.byteLength(JSON.stringify(memo)), 5997);
+  const begin = env.mock.begin;
+  env.mock.begin = async (...args) => ({
+    ...(await begin(...args)),
+    memory: { memo, memoThroughSequence: 210, throughSequence: 212, checkpoints: [] },
+  });
+  const message = "An opaque moisture-resistant blind can improve bathroom privacy.";
+  const answer = {
+    ...questionSelection,
+    message,
+    memoryUpdate: {
+      set: [{ key: "bathroom", text: "PRIVATE_CONDENSATION_NOTE" }],
+      forget: [],
+    },
+  };
+  env.streams.push(
+    events(completed("", { output: [questionCall(answer, "first")] })),
+    events(completed("", { output: [questionCall(answer, "repair")] })),
+  );
+
+  await env.api.startTurn("memo-overflow", firstInput);
+  await flush();
+  const snapshot = await env.api.readConversation("memo-overflow");
+  const reply = snapshot.messages.at(-1);
+  assert.equal(reply.status, "complete", reply.error);
+  assert.deepEqual(plain(reply.parts), [{ type: "text", text: message }]);
+  const finished = env.calls.finishes.at(-1).result;
+  assert.equal(finished.questionPresentation.callId, "first");
+  assert.equal(finished.memoryUpdate, undefined);
+  assert.equal(finished.memoCheckpoint, undefined);
+  assert.equal(finished.contextCheckpoint, undefined);
+  assert.equal(env.calls.requests.length, 1);
+  assert.equal(env.calls.browserTools.length, 0);
+  assert.doesNotMatch(JSON.stringify([snapshot, finished]), /PRIVATE_CONDENSATION_NOTE/);
 });
 
 test("automatic compaction persists the entire latest continuation and closes the terminal call", async () => {
@@ -7044,6 +7288,157 @@ test("an unsolicited third historical read is rejected before retrieval", async 
   assert.equal(reads, 2);
   assert.equal(env.calls.requests.length, 3);
   assert.equal(env.calls.browserTools.length, 0);
+});
+
+test("history recall diagnostics record bounded page evidence without private query or result content", async () => {
+  const env = setup(), phases = [];
+  const pages = [
+    {
+      entries: [
+        { source: "message:2", sequence: 2, text: "PRIVATE_CUSTOMER_TEXT" },
+        { source: "tool:PRIVATE_TOOL_ID", sequence: 4, text: "PRIVATE_TOOL_RESULT" },
+      ],
+      nextBeforeSequence: 2,
+    },
+    { entries: [], nextBeforeSequence: null },
+  ];
+  for (const [index, beforeSequence] of [239, 2].entries())
+    env.streams.push(events(completed("", { output: [catalogCall(`recall-${index}`, "recall_history", {
+      query: "PRIVATE_QUERY", beforeSequence,
+    })] })));
+  env.streams.push(events(completed("", { output: [questionCall({ ...questionSelection, memoryUpdate: null })] })));
+  await memoryReply(env, {
+    recall: async (input, _signal, includeOpening) => {
+      assert.equal(includeOpening, input.beforeSequence === 239);
+      return pages.shift();
+    },
+    onDiagnostic: (phase) => phases.push(plain(phase)),
+  });
+  assert.deepEqual(phases.filter(({ type }) => type === "recall_history"), [
+    { type: "recall_history", call: 1, beforeSequence: 239, returnedEntries: 2, sourceSequences: [2, 4], nextBeforeSequence: 2, outcome: "complete" },
+    { type: "recall_history", call: 2, beforeSequence: 2, returnedEntries: 0, sourceSequences: [], nextBeforeSequence: null, outcome: "complete" },
+  ]);
+  assert.doesNotMatch(JSON.stringify(phases), /PRIVATE_|message:|tool:/);
+});
+
+test("failed and cancelled history recalls report only their categorical outcome", async (t) => {
+  for (const outcome of ["failed", "cancelled"]) await t.test(outcome, async () => {
+    const env = setup(), phases = [], controller = new AbortController();
+    env.streams.push(events(completed("", { output: [catalogCall("recall", "recall_history", {
+      query: "PRIVATE_QUERY", beforeSequence: 42,
+    })] })));
+    await assert.rejects(memoryReply(env, {
+      signal: controller.signal,
+      recall: async () => {
+        if (outcome === "cancelled") controller.abort();
+        throw new Error("PRIVATE_RECALL_ERROR");
+      },
+      onDiagnostic: (phase) => phases.push(plain(phase)),
+    }));
+    assert.deepEqual(phases.filter(({ type }) => type === "recall_history"), [
+      { type: "recall_history", call: 1, beforeSequence: 42, returnedEntries: 0, sourceSequences: [], nextBeforeSequence: null, outcome },
+    ]);
+    assert.doesNotMatch(JSON.stringify(phases), /PRIVATE_/);
+  });
+});
+
+test("the reply round ceiling lets Roman finish once without more storefront work", async (t) => {
+  for (const [roundLimit, outcome] of [
+    [8, "answer"],
+    [16, "answer"],
+    [8, "extra action"],
+    [8, "cancelled"],
+    [8, "checkout"],
+  ]) await t.test(`${roundLimit} rounds: ${outcome}`, async () => {
+    const env = setup();
+    const controller = new AbortController();
+    const executions = [];
+    const visible = [];
+    const answer = "The kitchen curtain is still pending.";
+    const signOff = "Checkout is opening in a new tab.";
+    const historyReads = [null, 10].map((beforeSequence, index) =>
+      catalogCall(`history-${index}`, "recall_history", { query: "kitchen curtain", beforeSequence }),
+    );
+    const photoReads = Array.from({ length: roundLimit === 8 ? 4 : 2 }, (_, index) =>
+      catalogCall(`photos-${index}`, "list_windows", { query: "kitchen", cursor: null }),
+    );
+    const steps = roundLimit === 8
+      ? [
+          ...historyReads, ...photoReads, catalogCall("cart-1", "get_cart", {}),
+          outcome === "checkout"
+            ? catalogCall("checkout", "open_checkout", {})
+            : catalogCall("cart-2", "get_cart", {}),
+        ]
+      : [
+          ...Array.from({ length: 12 }, (_, index) => configRead(index + 1)),
+          ...historyReads, ...photoReads,
+        ];
+    const finish = outcome === "checkout"
+      ? { type: "message", content: [{ type: "output_text", text: signOff }] }
+      : outcome === "extra action"
+        ? catalogCall("unrequested-clear", "clear_cart", {})
+        : questionCall({ ...questionSelection, message: answer, memoryUpdate: null }, "budget-finish");
+    env.streams.push(
+      ...steps.map((call) => events(completed("", { output: [call] }))),
+      events(completed("", { output: [finish] })),
+    );
+    const reply = memoryReply(env, {
+      history: [{
+        role: "user",
+        text: outcome === "checkout"
+          ? "Open checkout after checking the kitchen curtain and my cart."
+          : "What was still pending for the kitchen curtain?",
+      }],
+      onText: (value) => visible.push(value),
+      signal: controller.signal,
+      recall: async () => {
+        executions.push("recall_history");
+        return { referenceOnly: true, entries: [{ source: "message:8", sequence: 8, text: answer }] };
+      },
+      visualizations: {
+        allows: () => true,
+        execute: async (_id, name) => {
+          executions.push(name);
+          return { windows: [], nextCursor: null };
+        },
+      },
+      execute: async (id, name) => {
+        executions.push(name);
+        if (name === "get_product_configuration") return configuration(Number(id.split("-")[1]));
+        if (name === "open_checkout") return { status: "opened" };
+        if (name !== "get_cart") assert.fail(`Unexpected storefront work: ${name}`);
+        if (outcome === "cancelled" && id === "cart-2") controller.abort();
+        return { status: "ready", itemCount: outcome === "checkout" ? 1 : 0 };
+      },
+    });
+    if (outcome === "cancelled") {
+      await assert.rejects(reply, { name: "AbortError" });
+      assert.deepEqual(visible, []);
+      assert.equal(env.calls.requests.length, roundLimit);
+    } else {
+      if (outcome === "extra action") {
+        await assert.rejects(reply, /Only an answer request/);
+        assert.deepEqual(visible, []);
+      } else {
+        const finished = await reply;
+        assert.equal(finished.text, outcome === "checkout" ? signOff : answer);
+        assert.equal(finished.questionPresentation?.callId, outcome === "checkout" ? undefined : "budget-finish");
+        assert.deepEqual(visible, [finished.text]);
+      }
+      assert.equal(env.calls.requests.length, roundLimit + 1);
+      const finalRequest = env.calls.requests[roundLimit].input;
+      assert.deepEqual(
+        allowedToolNames(finalRequest),
+        outcome === "checkout" ? [] : ["ask_question", "ask_measurement", "present_photos"],
+      );
+      if (outcome === "checkout") assert.equal(finalRequest.tool_choice, "none");
+      assert.match(
+        finalRequest.input.find(({ type, call_id }) => type === "function_call_output" && call_id === "history-0").output,
+        /The kitchen curtain is still pending/,
+      );
+    }
+    assert.deepEqual(executions, steps.map(({ name }) => name));
+  });
 });
 
 test("original guide PDFs defer compaction even when durable text is eligible", async () => {

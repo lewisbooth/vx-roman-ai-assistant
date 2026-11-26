@@ -61,6 +61,9 @@ export interface QuestionPart extends QuestionSelection {
   voiceReply?: { voiceId: string; afterSequence: number };
 }
 
+export const CATALOGUE_RETRY_ANSWER = "Try again";
+export const CATALOGUE_RETRY_NOTICE = "Product search is currently busy. Please try again";
+
 const productIdPattern = /^gid:\/\/shopify\/Product\/\d+$/;
 const terminalProductsSchema = {
   type: "array",

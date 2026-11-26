@@ -1,5 +1,11 @@
 const gid = /^gid:\/\/shopify\/(?:Product|ProductVariant)\/\d+$/;
-const idSchema = { type: "string", pattern: gid.source };
+const idSchema = { type: "string", pattern: gid.source, maxLength: 100 };
+
+function catalogId(value: unknown): string | undefined {
+  if (typeof value !== "string") return;
+  const id = value.trim();
+  if (id.length <= idSchema.maxLength && gid.test(id)) return id;
+}
 
 export const catalogToolDefinitions = [
   {
@@ -57,6 +63,10 @@ export type CatalogCall =
   | { name: "get_product"; arguments: { id: string } }
   | { name: "lookup_catalog"; arguments: { ids: string[] } };
 
+export function isCatalogTool(name: string): name is CatalogCall["name"] {
+  return catalogToolDefinitions.some((tool) => tool.name === name);
+}
+
 export function parseCatalogCall(
   name: "search_products",
   input: unknown,
@@ -90,22 +100,20 @@ export function parseCatalogCall(name: string, input: unknown): CatalogCall {
     if (new Set(queries).size === queries.length)
       return { name, arguments: { queries } };
   }
-  if (
-    name === "get_product" &&
-    keys.length === 1 &&
-    typeof args.id === "string" &&
-    gid.test(args.id)
-  )
-    return { name, arguments: { id: args.id } };
+  if (name === "get_product" && keys.length === 1) {
+    const id = catalogId(args.id);
+    if (id) return { name, arguments: { id } };
+  }
   if (
     name === "lookup_catalog" &&
     keys.length === 1 &&
     Array.isArray(args.ids) &&
     args.ids.length > 0 &&
-    args.ids.length <= 10 &&
-    args.ids.every((id) => typeof id === "string" && gid.test(id))
+    args.ids.length <= 10
   ) {
-    return { name, arguments: { ids: [...new Set(args.ids)] } };
+    const ids = Array.from(args.ids, catalogId);
+    if (ids.every((id) => id !== undefined))
+      return { name, arguments: { ids: [...new Set(ids)] } };
   }
   throw new Error("This catalog tool or its arguments are not supported.");
 }

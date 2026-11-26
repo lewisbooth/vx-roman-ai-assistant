@@ -15,6 +15,7 @@ const [viewBundle, routeBundle] = await Promise.all([
         import * as pricingViews from './admin/pricing/PricingViews';
         import * as spendViews from './admin/insights/SpendViews';
         import * as metricsViews from './admin/insights/SessionMetricsView';
+        import { ChatVolumeView } from './admin/insights/ChatVolumeView';
         export * from './admin/insights/format';
         export { readSpendRange } from './admin/insights/spend';
         export function dispatch(node, event) { flushSync(() => node.dispatchEvent(event)); }
@@ -22,7 +23,7 @@ const [viewBundle, routeBundle] = await Promise.all([
           const root = createRoot(container);
           return {
             render(name, props) {
-              const View = views[name] ?? pricingViews[name] ?? spendViews[name] ?? metricsViews[name];
+              const View = views[name] ?? pricingViews[name] ?? spendViews[name] ?? metricsViews[name] ?? { ChatVolumeView }[name];
               flushSync(() => root.render(<View {...props} />));
             },
             dispose() { root.unmount(); },
@@ -59,7 +60,7 @@ const [viewBundle, routeBundle] = await Promise.all([
         name: "inspection-route-boundaries",
         setup(build) {
           build.onResolve(
-            { filter: /(?:shopify|repository|spend|session-metrics)\.server$/ },
+            { filter: /(?:shopify|repository|spend|session-metrics|chat-volume)\.server$/ },
             (args) => ({ path: args.path, namespace: "mock" }),
           );
           build.onResolve(
@@ -69,6 +70,9 @@ const [viewBundle, routeBundle] = await Promise.all([
             },
             (args) => ({ path: args.path, namespace: "mock" }),
           );
+          build.onLoad({ filter: /chat-volume\.server$/, namespace: "mock" }, () => ({
+            contents: "export const getChatVolume = (...args) => mock.chatVolume(...args);",
+          }));
           build.onLoad({ filter: /.*/, namespace: "mock" }, (args) => ({
             contents: args.path.endsWith("shopify.server")
               ? "export const authenticate = { admin: (request) => mock.authenticate(request) };"
@@ -153,6 +157,10 @@ function setupRoutes() {
     metrics: async (...args) => {
       calls.push(["metrics", ...args]);
       return { sessions: 0 };
+    },
+    chatVolume: async (...args) => {
+      calls.push(["chatVolume", ...args]);
+      return { limit: 20 };
     },
     inspection: async (...args) => {
       calls.push(["inspection", ...args]);
@@ -1116,6 +1124,33 @@ test("session dashboard uses distinct-session shares and an accessible voice/tex
   assert.doesNotMatch(container.textContent, /NaN|Infinity|0%/);
 });
 
+test("chat volume shows the quota and uses the spend chart's selection and keyboard controls", (t) => {
+  const { container, render, api } = setupView(t);
+  const { defaultView: window } = container.ownerDocument;
+  const counts = Array(144).fill(0);
+  counts[30] = 21;
+  counts[143] = 1;
+  render("ChatVolumeView", { report: {
+    counts, limit: 20, start: Date.parse(NOW), windowMs: 600_000,
+  } });
+  const plot = container.querySelector('svg[aria-label="New chats chart"]');
+  const points = [...plot.querySelectorAll('[role="button"]')];
+  const status = container.querySelector('[role="status"]');
+  assert.equal(points.length, 144);
+  assert.match(plot.textContent, /Limit · 20 per 10 min/);
+  assert.match(container.textContent, /22 new chats · Peak 21 per 10 min/);
+  assert.match(status.textContent, /Hover or select an interval/);
+
+  api.dispatch(points[30], new window.MouseEvent("click", { bubbles: true }));
+  assert.match(status.textContent, /UTC · 21 new chats/);
+  assert.equal(points[30].getAttribute("aria-pressed"), "true");
+  assert.equal(points[30].getAttribute("tabindex"), "0");
+
+  api.dispatch(points[30], new window.KeyboardEvent("keydown", { key: "End", bubbles: true }));
+  assert.match(status.textContent, /UTC · 1 new chat$/);
+  assert.equal(container.ownerDocument.activeElement, points[143]);
+});
+
 test("overview authenticates independently and scopes data to the authenticated shop", async () => {
   const { overviewLoader, calls } = setupRoutes();
   const request = new Request(
@@ -1134,6 +1169,8 @@ test("overview authenticates independently and scopes data to the authenticated 
     assert.equal(calls[index][2].from, "2026-10-01");
     assert.equal(calls[index][2].to, "2026-10-09");
   }
+  assert.deepEqual(calls[4], ["chatVolume", "hd-dev-single.myshopify.com"]);
+  assert.equal(result.data.chatVolume.limit, 20);
   assert.equal(result.data.overview.page, 2);
   assert.equal(result.init.headers["Cache-Control"], "no-store");
   assert.match(

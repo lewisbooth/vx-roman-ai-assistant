@@ -100,6 +100,9 @@ const kitchenHistory = [
 const flowCases = [
   ...currentProductCases,
   ...suitabilityCases,
+  { name: "catalogue-busy", history, throttle: "all" },
+  { name: "catalogue-busy-with-wait", history, throttle: "all", retryWaits: [7, 29, 19] },
+  { name: "catalogue-partly-busy", history, throttle: "partial", retryWaits: [null, 18, 6] },
   {
     name: "room-only",
     history: [
@@ -281,6 +284,11 @@ for (const sample of samples) {
           };
         }
         const queries = input.queries.map((query, group) => {
+          if (sample.throttle === "all" || (sample.throttle === "partial" && group > 0)) {
+            const wait = sample.retryWaits?.[group];
+            return { query, status: "failed", productIds: [], error: "rate_limited",
+              ...(wait != null ? { retryAfterSeconds: wait } : {}) };
+          }
           const family = /sheer/i.test(query)
             ? "Sheer"
             : /roman/i.test(query)
@@ -374,6 +382,22 @@ for (const sample of samples) {
       failures.push(
         ...gradeCurrentProductReply(sample, currentProductFixture, reply, mode),
       );
+    } else if (sample.throttle) {
+      const wait = sample.retryWaits ? Math.max(...sample.retryWaits.filter(Number.isFinite)) : null;
+      const notice = wait === null ? "Product search is currently busy. Please try again."
+        : `Product search is currently busy. Please try again in ${wait} seconds`;
+      check(operations.length === 1 && operations[0].queries?.length >= 2,
+        "Use one batched search across the requested styles.");
+      check(question?.question === notice && question?.answers.includes("Try again"),
+        "Use the brief notice with the reported wait and offer Try again.");
+      if (sample.throttle === "all")
+        check(!message, "Keep the full-throttle reply to the notice and next actions.");
+      else
+        check(question?.answers.some((answer) =>
+          answer !== "Try again" && !/retry|try again/i.test(answer)),
+        "Offer a relevant next action alongside Try again for verified partial results.");
+      check(sample.throttle === "all" ? selected.length === 0 : selected.length > 0,
+        "Show only verified matches from the available results.");
     } else if (sample.fixtureProducts) {
       failures.push(
         ...gradeSuitabilityReply(sample, { attempts, operations }, reply, mode),

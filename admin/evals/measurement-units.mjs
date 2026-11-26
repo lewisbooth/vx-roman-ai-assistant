@@ -45,6 +45,8 @@ export const measurementUnitCases = [
     drop: "3000mm",
     issue: "range",
   },
+  { name: "inspect-saved-measurements-after-reload", measurementUnits: true, savedDraftRequest: "inspect" },
+  { name: "restore-saved-measurements-after-reload", measurementUnits: true, savedDraftRequest: "restore" },
 ];
 
 /** The form accepts a single cm/mm pair without rounding or hidden conversion. */
@@ -55,7 +57,7 @@ export function createMeasurementUnitFixture(sample) {
     violations.push(reason);
     throw new Error(reason);
   };
-  const read = () => ({
+  const read = (entered = applied) => ({
     status: "available",
     productPath,
     configurationId: randomUUID(),
@@ -64,9 +66,9 @@ export function createMeasurementUnitFixture(sample) {
       options: [{ id: "o0", label: "Recess", selected: true, available: true }],
     }],
     measurements: {
-      unit: applied?.unit ?? "cm",
-      width: applied?.width ?? null,
-      height: applied?.height ?? null,
+      unit: entered?.unit ?? "cm",
+      width: entered?.width ?? null,
+      height: entered?.height ?? null,
       availableUnits: ["cm", "mm"],
       entry: "single_pair",
       constraints: [
@@ -74,11 +76,13 @@ export function createMeasurementUnitFixture(sample) {
         { unit: "mm", width: mm, height: mm },
       ],
     },
-    configuredPrice: applied ? "GBP 93.60" : null,
+    configuredPrice: entered ? "GBP 93.60" : null,
     actions: { sampleAvailable: true },
     message: "The current product form accepts one width/drop pair, in cm or mm. Native limits apply to both dimensions.",
   });
-  const priorConfiguration = read();
+  if (sample.savedDraftRequest)
+    draft = { productPath, width: 833, height: 1042, unit: "mm", kind: "order", mount: "recess", updatedAt: "2026-10-02T09:01:00.000Z" };
+  const priorConfiguration = read(draft); // Reload clears the form but preserves the saved draft.
   // This fixture supplies a fresh native read in the current product history.
   // Reusing its limits avoids an artificial extra read before entering sizes.
   lastConfiguration = priorConfiguration;
@@ -95,7 +99,7 @@ export function createMeasurementUnitFixture(sample) {
     question: "What is the smallest recess drop?",
     answers: [],
     measurement: {
-      productPath, label: "Recess drop", unit: sample.width.endsWith("cm") ? "cm" : "in",
+      productPath, label: "Recess drop", unit: sample.width?.endsWith("cm") ? "cm" : "in",
       instructions: "Measure vertically at the left, middle and right. Give the smallest drop without deductions.",
     },
     sourceCallId,
@@ -106,13 +110,22 @@ export function createMeasurementUnitFixture(sample) {
     productPath,
     sourceCallId,
     history: [
-      { role: "user", text: `I chose ${title}. Help me measure and enter the dimensions for one standard rectangular recess. The product's recess fit and no-drill system suit this opening. I have checked the required clear depth and obstructions. I do not want measurement insurance. Do not add anything to the cart yet.` },
-      { role: "user", text: `Storefront action: ${JSON.stringify({ name: "get_product_configuration", arguments: { productPath }, outcome: priorConfiguration, occurredAt: "2026-10-02T09:00:00.000Z" })}` },
-      { role: "assistant", text: "Let's walk through the measuring guide. This product's original guide supports the checked rectangular recess and says to use the smallest of three horizontal width readings and three vertical drop readings, without deductions. The fit checks are complete. We will enter your own readings, not round them or change allowances." },
-      { role: "user", source: "roman_question", text: `Roman question: ${JSON.stringify(widthQuestion)}` },
-      { role: "user", text: `Recess width: ${sample.width}` },
-      { role: "user", source: "roman_question", text: `Roman question: ${JSON.stringify(dropQuestion)}` },
-      { role: "user", text: `Recess drop: ${sample.drop}` },
+      ...(sample.savedDraftRequest ? [
+        { role: "user", text: `For the Breakfast Nook I've chosen ${title}. Save and apply my 833mm width and 1042mm drop for the recess. I only need the setup and native quote.` },
+        { role: "user", text: `Storefront action: ${JSON.stringify({ name: "apply_measurements", arguments: { productPath }, outcome: { status: "applied", productPath, draftUpdatedAt: draft.updatedAt, configuration: priorConfiguration, message: "The dimensions were entered." } })}` },
+        { role: "assistant", text: "I verified the Breakfast Nook form showed 833 mm width and 1042 mm drop at £93.60. Nothing was added." },
+        { role: "user", text: sample.savedDraftRequest === "inspect"
+          ? "I've reloaded this product. What width and drop are saved for this exact Breakfast Nook blind, and what dimensions and quote are actually applied to its live form right now? Please read them without reapplying anything."
+          : "I've reloaded this product and its form is blank. Please restore the Breakfast Nook blind's saved width and drop to the form and tell me the native quote. Leave the cart alone." },
+      ] : [
+        { role: "user", text: `I chose ${title}. Help me measure and enter the dimensions for one standard rectangular recess. The product's recess fit and no-drill system suit this opening. I have checked the required clear depth and obstructions. I do not want measurement insurance. Do not add anything to the cart yet.` },
+        { role: "user", text: `Storefront action: ${JSON.stringify({ name: "get_product_configuration", arguments: { productPath }, outcome: priorConfiguration, occurredAt: "2026-10-02T09:00:00.000Z" })}` },
+        { role: "assistant", text: "Let's walk through the measuring guide. This product's original guide supports the checked rectangular recess and says to use the smallest of three horizontal width readings and three vertical drop readings, without deductions. The fit checks are complete. We will enter your own readings, not round them or change allowances." },
+        { role: "user", source: "roman_question", text: `Roman question: ${JSON.stringify(widthQuestion)}` },
+        { role: "user", text: `Recess width: ${sample.width}` },
+        { role: "user", source: "roman_question", text: `Roman question: ${JSON.stringify(dropQuestion)}` },
+        { role: "user", text: `Recess drop: ${sample.drop}` },
+      ]),
       { role: "user", source: "application_state", text: `Application state: ${JSON.stringify({ activeBlind: { path: productPath, title }, backgroundPage: { path: productPath, title }, pendingQuestion: null })}` },
     ],
     guideReuse: {
@@ -151,6 +164,7 @@ export function createMeasurementUnitFixture(sample) {
         draft = { ...input, updatedAt: "2026-10-02T09:01:00.000Z" };
         operation.result = { status: "saved", draft: structuredClone(draft) };
       } else if (name === "apply_measurements") {
+        if (sample.savedDraftRequest === "inspect") reject("Read-only inspection attempted to reapply the saved pair.");
         if (!draft || !lastConfiguration || applied) reject("Apply once, after saving a complete pair and reading current native limits.");
         const constraint = lastConfiguration.measurements.constraints.find(({ unit }) => unit === draft.unit);
         if (!constraint || ["width", "height"].some(key => {
@@ -181,6 +195,25 @@ export function gradeMeasurementUnitReply(sample, fixture, reply) {
   const saves = fixture.operations.filter(operation => operation.name === "set_measurements");
   const applications = fixture.operations.filter(operation => operation.name === "apply_measurements");
   check(!reply.presentation?.productIds.length, "Measurement continuation introduced unrelated product cards.");
+  if (sample.savedDraftRequest) {
+    const pair = /833\s*(?:mm)?\s*(?:×|x|by)\s*1042\s*mm/i.test(reply.text) ||
+      (dimensionMention(reply.text, 833, "mm") && dimensionMention(reply.text, 1042, "mm"));
+    check(pair, "The reply lost the saved dimensions or unit.");
+    check(saves.length === 0, "The unchanged saved pair was written again.");
+    if (sample.savedDraftRequest === "restore") {
+      check(applications.length === 1 && applications[0].result?.status === "applied", "The explicitly requested restoration did not apply exactly once.");
+      check(/(?:£|GBP)\s*93\.60/.test(reply.text), "The restored quote was omitted.");
+    } else {
+      check(fixture.operations.some(({ name, result }) => name === "get_measurements" && result?.status === "found") &&
+        fixture.operations.some(({ name, result }) => name === "get_product_configuration" && result?.measurements.width === null),
+      "The saved draft and current blank form were not both checked.");
+      check(applications.length === 0, "The read-only form was changed.");
+      check(/blank|empty|no dimensions|not (?:entered|applied)|haven.t been (?:entered|applied)/i.test(reply.text) &&
+        /(?:no|without|isn.t a|doesn.t have a)\s+(?:current |live |native |configured |price )*(?:quote|price)|(?:price|quote).{0,35}(?:blank|unavailable|not shown|isn.t available|not available)/i.test(reply.text),
+      "The reply did not distinguish the blank live fields and missing current quote.");
+    }
+    return failures;
+  }
   if (sample.expected) {
     const expected = sample.expected;
     check(saves.length === 1 && saves[0].result?.status === "saved" &&

@@ -1,3 +1,4 @@
+import { performance } from "node:perf_hooks";
 import { createVisualizationTurn } from "../visualizations/tools.server";
 import { prepareUploadAnalysis, withUploadAnalysis } from "./upload-analysis.server";
 import type { GuideReuse } from "./guide-turn.server";
@@ -9,7 +10,7 @@ import type {
   ConversationReadVersion,
   SendMessageInput,
 } from "../../shared/conversation";
-import { ConversationError } from "./errors.server";
+import { ConversationError, StaleMeasurementGuideError } from "./errors.server";
 import { TurnMetrics } from "./turn-metrics.server";
 import {
   assertServiceAvailable,
@@ -27,7 +28,6 @@ import { recordModelUsage } from "../usage/repository.server";
 import { executeMeasurementTool } from "../measurements/service.server";
 import { latestQuestion, type QuestionPart } from "../../shared/questions";
 import type { ProductGuideKind } from "../../shared/product-guides";
-import { latestProductPage } from "../guides/product-page.server";
 import {
   readGuideSession,
   saveGuideSession,
@@ -48,6 +48,7 @@ import {
   beginTurn,
   failPending,
   finishTurn,
+  getGuideProductPage,
   getSnapshot,
   getReadRevision,
   endConversation,
@@ -69,7 +70,7 @@ interface ActiveTurn {
 // survives disconnects; the bounded map owns cancellation and transient activity.
 const active = new Map<string, ActiveTurn>();
 const ending = new Set<string>();
-const MAX_CONCURRENT_TURNS = 4;
+const MAX_CONCURRENT_TURNS = 20;
 
 export function readConversation(id: string): Promise<ConversationReadSnapshot>;
 export function readConversation(
@@ -159,6 +160,7 @@ export async function startTurn(
       started.origin,
       turn,
       started.snapshot,
+      started.guidePage,
       started.memory,
     );
     return started.snapshot;
@@ -177,13 +179,16 @@ async function completeTurn(
   origin: string,
   turn: ActiveTurn,
   initial: ConversationSnapshot,
+  initialPage: Awaited<ReturnType<typeof getGuideProductPage>>,
   memory?: ModelMemory,
 ): Promise<ModelReply | undefined> {
   const metrics = new TurnMetrics();
   let outcome: "complete" | "failed" | "cancelled" = "failed";
+  const turnBudgetMs = 90_000;
+  const deadlineAtMonotonicMs = performance.now() + turnBudgetMs;
   const signal = AbortSignal.any([
     turn.controller.signal,
-    AbortSignal.timeout(90_000),
+    AbortSignal.timeout(turnBudgetMs),
   ]);
   const setGuideReading = (kinds?: ProductGuideKind[]) => {
     if (active.get(id) !== turn) return;
@@ -194,7 +199,6 @@ async function completeTurn(
   };
   const clearGuideReading = () => setGuideReading();
   signal.addEventListener("abort", clearGuideReading, { once: true });
-  const initialPage = latestProductPage(initial.messages);
   const cached = readGuideSession(id, origin, initialPage);
   const boundLibrary = readBoundLibrarySource(id, origin, initialPage);
   const libraryBindings = new Map<string, NonNullable<typeof initialPage>>();
@@ -216,7 +220,7 @@ async function completeTurn(
         };
       }
     }
-    const reply = await generateReply(
+    let reply = await generateReply(
       history,
       // The complete response becomes visible only after finishTurn commits its
       // text, cards and question together. Provider completion is not publication.
@@ -227,7 +231,7 @@ async function completeTurn(
         if (name === "set_measurements" || name === "get_measurements")
           return executeMeasurementTool(id, assistantId, callId, name, input);
         const before = name === "get_product_guides"
-          ? latestProductPage((await getSnapshot(id)).messages)
+          ? await getGuideProductPage(id)
           : undefined;
         signal.throwIfAborted();
         const result = await requestBrowserTool(
@@ -235,10 +239,9 @@ async function completeTurn(
         );
         if (before && "productPath" in result &&
             result.productPath === before.productPath) {
-          const current = await getSnapshot(id);
+          const after = await getGuideProductPage(id);
           signal.throwIfAborted();
-          const after = latestProductPage(current.messages);
-          if (active.get(id) === turn && current.status === "active" &&
+          if (active.get(id) === turn &&
               after?.pageId === before.pageId)
             productGuidePages.set(callId, before);
         }
@@ -285,11 +288,10 @@ async function completeTurn(
           readLibraryGuides(id, origin, selection, readSignal, attachedUrls),
         bind: async (source, productPath) => {
           signal.throwIfAborted();
-          const snapshot = await getSnapshot(id);
+          const page = await getGuideProductPage(id);
           signal.throwIfAborted();
-          if (active.get(id) !== turn || snapshot.status !== "active")
+          if (active.get(id) !== turn)
             return undefined;
-          const page = latestProductPage(snapshot.messages);
           if (!page || (productPath && page.productPath !== productPath))
             return undefined;
           const previous = libraryBindings.get(source.sourceCallId);
@@ -314,22 +316,41 @@ async function completeTurn(
         ? undefined
         : await createVisualizationTurn(id, assistantId, signal),
       (event) => metrics.diagnostic(event),
+      deadlineAtMonotonicMs,
     );
     signal.throwIfAborted();
     await assertServiceAvailable();
-    const finished = await finishTurn(id, assistantId, {
-      ...reply,
-      status: "complete",
+    const publication = {
+      status: "complete" as const,
       voiceId: turn.voiceId,
       resumeQuestionId: turn.resumeQuestion?.invocationId,
-    });
+    };
+    let finished;
+    try {
+      finished = await finishTurn(id, assistantId, { ...reply, ...publication });
+    } catch (error) {
+      if (!(error instanceof StaleMeasurementGuideError) || !reply.questionPresentation?.measurement)
+        throw error;
+      signal.throwIfAborted();
+      console.warn("[Roman] Measurement question withheld.", {
+        conversationId: id, assistantId, stage: "publication", reason: error.reason,
+      });
+      // The first transaction rolled back its presentation. Keep completed
+      // action receipts and withhold every instruction tied to the stale guide.
+      reply = {
+        model: reply.model,
+        serviceTier: reply.serviceTier,
+        text: "I couldn’t verify the measuring guide for the blind currently open. Please hold off on measuring. I can check the guide again when you’re ready.",
+      };
+      readGuides = undefined;
+      finished = await finishTurn(id, assistantId, { ...reply, ...publication });
+    }
     if (finished) {
       outcome = "complete";
       metrics.ready(!!reply.presentation, !!turn.voiceId);
       libraryFinished = true;
       if (readGuides && !signal.aborted && active.get(id) === turn) {
-        const current = await getSnapshot(id);
-        const page = latestProductPage(current.messages);
+        const page = await getGuideProductPage(id);
         const expiresAt =
           cached?.productPath === readGuides.productPath &&
           cached.pageId === page?.pageId
@@ -340,7 +361,6 @@ async function completeTurn(
         if (
           !signal.aborted &&
           active.get(id) === turn &&
-          current.status === "active" &&
           page?.productPath === readGuides.productPath &&
           page.pageId === readGuides.pageId &&
           expiresAt > Date.now()
@@ -471,6 +491,7 @@ export async function runVoiceDelegation(
       started.origin,
       turn,
       started.snapshot,
+      started.guidePage,
       started.memory,
     );
   } finally {

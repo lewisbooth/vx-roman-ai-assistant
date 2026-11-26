@@ -5,7 +5,6 @@ import {
 } from "../../../shared/checkout";
 import { storefrontPageTitle } from "./page-title";
 import {
-  normalizeCatalogResult,
   parseCatalogResult,
   assertCatalogQueryProvenance,
   type CatalogMessage,
@@ -353,10 +352,7 @@ export function createStorefrontExecutor(
     requireCurrentStore();
     signal?.throwIfAborted();
     try {
-      const result =
-        call.name === "search_products"
-          ? parseCatalogResult(raw, storefrontOrigin)
-          : normalizeCatalogResult(raw, storefrontOrigin);
+      const result = parseCatalogResult(raw, storefrontOrigin);
       if (call.name === "search_products")
         assertCatalogQueryProvenance(
           result,

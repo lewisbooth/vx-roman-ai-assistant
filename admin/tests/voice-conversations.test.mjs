@@ -1350,6 +1350,62 @@ test("raw customer captions retain a saved voice question and its durable quick 
   assert.equal((await conversation.getSnapshot(id)).current.pendingQuestion, null);
 });
 
+async function offerInsuranceInVoice() {
+  const session = await startVoice();
+  await voice.activateVoiceSession(id, session.id, clientId, "paid-voice-offer");
+  const initial = await caption(session, "What does the cover cost?", 100);
+  const offer = await conversation.beginTurn(id, textInput(""), session.id, undefined, {
+    throughSequence: initial.sequence, offsetMs: initial.endMs,
+  });
+  const question = "Would you like SureSize measurement insurance for £120 per blind?";
+  await conversation.finishTurn(id, offer.assistantId, {
+    status: "complete", text: question, voiceId: session.id,
+    questionPresentation: { callId: "insurance-offer", question, answers: ["Yes", "No"] },
+  });
+  return { session, question };
+}
+
+test("an interrupted paid offer preserves which words preceded the spoken answer", async () => {
+  const { session, question } = await offerInsuranceInVoice();
+  await caption(session, "Would you like SureSize measurement insurance", 900, "assistant");
+  // The customer interrupts before the amount. Their ASR can arrive after
+  // the remaining output caption even though it occupies an earlier audio slot.
+  await caption(session, " for £120 per blind?", 1300, "assistant");
+  const answer = await caption(session, "Yes", 1100);
+  const turn = await conversation.beginTurn(id, textInput(""), session.id, undefined, {
+    throughSequence: answer.sequence, offsetMs: answer.endMs,
+  });
+  const speech = turn.history.filter((row) =>
+    row.role === "assistant" || row.text === audioTranscriptText("Yes"));
+  assert.deepEqual(speech.map((row) => row.text.trim()), [
+    "Would you like SureSize measurement insurance", audioTranscriptText("Yes"), "for £120 per blind?",
+  ]);
+  assert.ok(turn.history.some((row) => row.source === "roman_question" && row.text.includes(question)));
+  assert.ok(turn.history.every((row) => !row.text.startsWith("Caption timing:")));
+});
+
+test("a price caption overlapping a spoken yes supplies turn-local timing evidence to both advisors", async () => {
+  const { session, question } = await offerInsuranceInVoice();
+  await caption(session, "Would you like SureSize measurement insurance", 850, "assistant");
+  await voice.appendVoiceTranscript(id, session.id, {
+    providerEventId: randomUUID(), role: "assistant", text: " for £120 per blind?",
+    startMs: 1000, endMs: 1300,
+  });
+  const speech = await caption(session, "Yes", 1100);
+  const turn = await conversation.beginTurn(id, textInput(""), session.id, undefined, {
+    throughSequence: speech.sequence, offsetMs: speech.endMs,
+  });
+  for (const history of [turn.history, await turn.memory.historyForModel("gpt-6-luna")]) {
+    const answerIndex = history.findIndex((row) => row.text === audioTranscriptText("Yes"));
+    assert.ok(answerIndex > 0);
+    assert.match(history[answerIndex - 1].text, /Caption timing:.*"for £120 per blind\?"/);
+    assert.ok(history.some((row) => row.role === "assistant" && row.text === question));
+  }
+  assert.ok(turn.snapshot.messages.every((row) => !JSON.stringify(row).includes("Caption timing:")));
+  await conversation.finishTurn(id, turn.assistantId, { status: "complete", text: "", voiceId: session.id });
+  assert.ok((await conversation.getModelHistory(id)).every((row) => !row.text.startsWith("Caption timing:")));
+});
+
 test("accepted speech retires the old question in its existing hidden context owner and is idempotent", async () => {
   const { session, input } = await questionDuringVoice();
   const speech = await caption(session, "Actually, show kitchen blinds", 200);

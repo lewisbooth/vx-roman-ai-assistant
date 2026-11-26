@@ -18,7 +18,8 @@ const cart = {
 function complete(turn, name, args, outcome) {
   const call = parseStorefrontCall(name, args);
   try {
-    turn.before(call);
+    const repair = turn.before(call);
+    if (repair) return repair;
     if (outcome instanceof Error) throw outcome;
     turn.after(call, outcome);
   } catch (error) {
@@ -145,9 +146,11 @@ test("fresh mutation state resolves new controls and permits one priced same-pro
     } : {productPath}, {status: "applied", productPath, configuration: next});
     assert.equal(turn.isConfigurationCompletion("add_to_cart"), true);
     assert.equal(turn.allows("add_to_cart"), true);
-    assert.throws(() => complete(turn, "configure_product", {
+    const staleChoice = () => complete(turn, "configure_product", {
       productPath, configurationId: configuration().configurationId, controlId: "c0", optionId: "o0",
-    }, {}), /before each change/);
+    }, {});
+    if (name === "apply_measurements") assert.equal(staleChoice(), "stale_post_measurement_choice");
+    else assert.throws(staleChoice, /before each change/);
   }
   const turn = new StorefrontTurn();
   applyMeasurements(turn, {status: "applied", productPath, configuration: next});

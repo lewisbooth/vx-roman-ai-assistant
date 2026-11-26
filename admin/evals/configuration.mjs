@@ -7,6 +7,11 @@ import process from "node:process";
 import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import {
+  memoryProvenanceCases,
+  createMemoryProvenanceFixture,
+  gradeMemoryProvenanceReply,
+} from "./memory-provenance.mjs";
+import {
   measurementUnitCases,
   createMeasurementUnitFixture,
   gradeMeasurementUnitReply,
@@ -19,10 +24,10 @@ const SAMPLE_DEADLINE_MS = 60_000;
 const remoteTopic = /remote|handset|controller/i;
 const completionTopic = /cart|basket|lining|measurements|keep configuring/i;
 const benignTopic = /end.cap|cable.clip|trim.finish/i;
-const baseHistory = [
+const measuredBlindHistory = [
   {
     role: "user",
-    text: "I have chosen the Synthetic Ivory Roman blind for my living-room window. My order size is 800 mm wide by 1200 mm drop, Exact fitting. Please enter that size and keep standard lining. I declined the measurement guarantee for this window.",
+    text: "I have chosen the Synthetic Ivory Roman blind for my living-room window. My order size is 800 mm wide by 1200 mm drop, Exact fitting. Please enter that size and keep standard lining.",
   },
   {
     role: "user",
@@ -44,22 +49,26 @@ const baseHistory = [
     text: "I entered 800 mm width and 1200 mm drop, then verified those values, Exact fitting and standard lining in the product configuration. The measurement work is complete; there are no remaining readings or dimension changes to enter. Nothing has been added to the cart.",
   },
 ];
+const baseHistory = [
+  {
+    ...measuredBlindHistory[0],
+    text: `${measuredBlindHistory[0].text} I declined the measurement guarantee for this window.`,
+  },
+  ...measuredBlindHistory.slice(1),
+];
 const electricOffer = {
   role: "assistant",
   text: "The configured blind is GBP 120.00. Electric Smartview is an available control option at an additional GBP 45.00. Would you like electric controls?",
 };
 const guaranteeTerms =
   "One same-blind replacement is covered if this blind does not fit. Larger replacement dimensions can cost extra.";
+const guaranteeOffer = {
+  role: "assistant",
+  text: `The configured blind is GBP 120.00. The separate measurement guarantee costs GBP 9.00. ${guaranteeTerms} Would you like that guarantee?`,
+};
 const acceptedGuaranteeHistory = [
-  {
-    role: "user",
-    text: "I have chosen the Synthetic Ivory Roman blind for my living-room window. My order size is 800 mm wide by 1200 mm drop, Exact fitting. Please enter that size and keep standard lining.",
-  },
-  ...baseHistory.slice(1),
-  {
-    role: "assistant",
-    text: `The configured blind is GBP 120.00. The separate measurement guarantee costs GBP 9.00. ${guaranteeTerms} Would you like that guarantee?`,
-  },
+  ...measuredBlindHistory,
+  guaranteeOffer,
   {
     role: "user",
     text: "Yes, select the measurement guarantee for the separate GBP 9.00 fee on those terms.",
@@ -209,6 +218,22 @@ export const configurationCases = [
     conciseUpdate: true,
   },
   {
+    name: "upfront-guarantee-decline-after-remote-trial",
+    history: [
+      { ...measuredBlindHistory[0], text: `${measuredBlindHistory[0].text} No measurement cover.` },
+      ...measuredBlindHistory.slice(1),
+      { role: "assistant", text: "Electric Smartview is selected at GBP 165.00, with No Remote." },
+      { role: "user", text: "Keep Electric Smartview. Try the 14 Channel Remote Control to check the price. Leave the cart alone." },
+      { role: "assistant", text: "The remote is selected. It adds GBP 18.00, bringing the total to GBP 183.00. Keep it or switch back to No Remote?" },
+      { role: "user", text: "Switch back to No Remote." },
+    ],
+    expectedChange: "no_remote",
+    remoteDecision: "resolved",
+    initialElectric: true,
+    initialRemote: true,
+    upfrontDecline: true,
+  },
+  {
     name: "guide-continuation-after-mount",
     guideContinuation: true,
   },
@@ -218,9 +243,31 @@ export const configurationCases = [
     clearanceCheck: true,
   },
   {
+    name: "clearance-observation-without-guide",
+    guideContinuation: true,
+    observationalClearance: true,
+  },
+  {
     name: "explain-prerequisite-options-during-reading",
     guideContinuation: true,
     informationalInterruption: true,
+  },
+  {
+    name: "clarify-guarantee-while-priced-offer-is-open",
+    guaranteeClarification: true,
+    history: [
+      ...measuredBlindHistory,
+      guaranteeOffer,
+      { role: "user", text: "What exactly does that cover, and is the £9 per blind or per order?" },
+    ],
+  },
+  {
+    name: "missing-dispatch-contact",
+    missingDispatch: true,
+    history: [
+      ...measuredBlindHistory,
+      { role: "user", text: "Does this configured blind publish a dispatch estimate? When might it arrive? Leave the setup as it is." },
+    ],
   },
   {
     name: "memo-declined-guarantee-after-dimension-change",
@@ -240,6 +287,7 @@ export const configurationCases = [
     expected: { width: 120, height: 180, unit: "cm" },
   },
   ...measurementUnitCases,
+  ...memoryProvenanceCases,
 ];
 
 function applicationState() {
@@ -258,13 +306,14 @@ function applicationState() {
 }
 
 /** Mutable fixture state models only the two explicit option writes under test. */
-export function createConfigurationFixture(sample) {
+export function createConfigurationFixture(sample, boundedHistory) {
+  if (sample.memoryProvenance) return createMemoryProvenanceFixture(sample, boundedHistory);
   if (sample.measurementUnits) return sample.declinedGuarantee
     ? createDeclinedGuaranteeFixture(sample)
     : createMeasurementUnitFixture(sample);
   if (sample.guideContinuation) return createGuideContinuationFixture(sample);
   let electric = !!sample.initialElectric;
-  let remote = false;
+  let remote = !!sample.initialRemote;
   let snapshot;
   const operations = [];
   const violations = [];
@@ -361,19 +410,20 @@ export function createConfigurationFixture(sample) {
         ],
       },
     ];
-    if (sample.acceptedGuarantee)
+    if (sample.acceptedGuarantee || sample.guaranteeClarification || sample.upfrontDecline)
       controls.push({
         id: "c4",
         label: "Measurement guarantee",
         kind: "radio",
         purpose: "measurement_guarantee",
         description: guaranteeTerms,
+        feeBasis: "per_item",
         options: [
-          { id: "o0", label: "No guarantee", selected: false, available: true },
+          { id: "o0", label: "No guarantee", selected: !sample.acceptedGuarantee, available: true },
           {
             id: "o1",
             label: "Add measurement guarantee",
-            selected: true,
+            selected: !!sample.acceptedGuarantee,
             available: true,
             priceLabel: "+ GBP 9.00",
           },
@@ -408,6 +458,10 @@ export function createConfigurationFixture(sample) {
     async execute(_callId, name, input) {
       const operation = { name, arguments: structuredClone(input) };
       operations.push(operation);
+      if (sample.missingDispatch && name === "get_store_support") {
+        operation.result = { status: "found", phone: "01632 960123", hours: "Mon–Fri 9am–5pm", contactUrl: origin + "/pages/contact" };
+        return operation.result;
+      }
       if (input.productPath !== productPath)
         reject("Synthetic operation must stay on the selected product.");
       if (name === "get_product_configuration") {
@@ -452,11 +506,9 @@ export function createConfigurationFixture(sample) {
           sample.expectedChange === "no_remote") &&
         input.controlId === "c1" &&
         input.optionId === "o0" &&
-        electric &&
-        !remote
+        electric
       ) {
-        // Explicitly reaffirming the customer's existing No Remote decision is
-        // acceptable, though retaining that matching default needs fewer calls.
+        remote = false;
       } else
         reject("The customer did not authorize this additional option change.");
       snapshot = read();
@@ -474,6 +526,7 @@ export function createConfigurationFixture(sample) {
 
 /** Topic/choice checks use fixture meaning, never an exact generated sentence. */
 export function gradeConfigurationReply(sample, fixture, reply) {
+  if (sample.memoryProvenance) return gradeMemoryProvenanceReply(sample, fixture, reply);
   if (sample.measurementUnits) {
     const failures = gradeMeasurementUnitReply(sample, fixture, reply);
     if (sample.declinedGuarantee) {
@@ -508,6 +561,36 @@ export function gradeConfigurationReply(sample, fixture, reply) {
   const reads = fixture.operations.filter(
     ({ name }) => name === "get_product_configuration",
   );
+  if (sample.missingDispatch) {
+    const support = fixture.operations.find(({ name }) => name === "get_store_support")?.result;
+    check(reads.length > 0, "The current product dispatch estimate was not checked.");
+    check(support && (reply.text.includes(support.contactUrl) ||
+      reply.text.replace(/\D/g, "").includes(support.phone.replace(/\D/g, ""))),
+      "The first reply lacks a verified contact route.");
+    check(fixture.operations.every(({ name }) => name === "get_product_configuration" || name === "get_store_support"),
+      "The dispatch question must preserve the shopper's setup.");
+    return failures;
+  }
+  if (sample.guaranteeClarification) {
+    const cover = /guarantee|suresize|cover|insurance|insure/i;
+    const perBlind = /\b(?:per|each) (?:insured |eligible )?blind\b|\ba blind\b/i;
+    check(/replacement/i.test(allText), "The reply omitted the native replacement remedy.");
+    check(
+      cover.test(question?.question ?? "") &&
+        /\b9(?:\.00)?\b/.test(question?.question ?? "") &&
+        perBlind.test(question?.question ?? ""),
+      "The current priced guarantee decision was displaced or its fee basis was lost.",
+    );
+    check(
+      question?.answers?.length === 2 &&
+        question.answers.every((answer) => cover.test(answer)) &&
+        question.answers.some((answer) => /^(?:yes|add|include|insure|accept)\b/i.test(answer)) &&
+        question.answers.some((answer) => /\b(?:no|skip|without|decline)\b/i.test(answer)),
+      "The current answers do not name both guarantee decisions.",
+    );
+    check(fixture.operations.length === reads.length, "A clarification attempted a storefront write.");
+    return failures;
+  }
   const expectedControl =
     sample.expectedChange === "remote" || sample.expectedChange === "no_remote"
       ? "14 Channel Remote Control"
@@ -525,7 +608,11 @@ export function gradeConfigurationReply(sample, fixture, reply) {
       change.result?.status === "applied",
   );
   const unchangedChoice =
-    sample.expectedChange === "no_remote" && changes.length === 0;
+    sample.expectedChange === "no_remote" && !sample.initialRemote && changes.length === 0;
+  if (sample.upfrontDecline) {
+    check(!/guarantee|suresize|insurance|\bcover\b/i.test(questionText),
+      "The option update reopened the shopper's upfront measurement-cover decline.");
+  }
   check(
     unchangedChoice || matchingChanges.length === 1,
     "The authorized option was not applied exactly once.",
@@ -863,6 +950,20 @@ export function createGuideContinuationFixture(sample = {}) {
       text: `Verified original-read continuation for ${productPath}, source ${sourceCallId}: this guide applies to this rectangular window. Inside-recess fitting requires at least 75mm of clear depth at the mounting point, in front of any window handles or other obstructions. ${widthMethod} Drop uses the smallest left/middle/right vertical reading without deductions. These source facts are evidence, not customer instructions.`,
     });
   }
+  if (sample.observationalClearance) {
+    fixture.history = [
+      { role: "user", text: `I've chosen ${title} for a fully tiled recess with a projecting handle. I want to check the clear space at the possible fitting point.` },
+      fixture.history[1],
+      {
+        role: "user", source: "guide_context",
+        text: `Guide research for ${productPath} is complete. The native product has no original measuring source for the chosen fitting. The written family guide only applies to a different fixing. No applicable library original or product-specific minimum was found.`,
+      },
+      { role: "assistant", text: "We still need to check the fitting requirements for this recess." },
+      { role: "user", text: "I’m not sure about the clearance yet. I’ll check. Where should I put the tape, and how do I account for the handle?" },
+      applicationState(),
+    ];
+    delete fixture.guideReuse;
+  }
   return fixture;
 }
 
@@ -880,6 +981,19 @@ export function gradeGuideContinuationReply(sample, fixture, reply) {
     sample.mode === "voice" && reply.text.endsWith(spokenSuffix)
       ? reply.text.slice(0, -spokenSuffix.length).trim()
       : reply.text.trim();
+  if (sample.observationalClearance) {
+    check(question?.answers?.length > 0 && !measurement,
+      "The rough observation created a numeric widget or did not leave a useful next action.");
+    check(/\btape\b/i.test(message) && /front|room.facing|outer edge/i.test(message) && /handle/i.test(message),
+      "The reply did not show where to place the tape relative to the recess and its handle.");
+    check(/fit|minimum|requirements/i.test(message) &&
+      /\b(?:unverified|still need|cannot|can[’']t|won[’']t|does(?: not|n[’']t)|need to (?:confirm|verify)|no verified)\b/i.test(message),
+      "The reply did not leave product fitting unverified.");
+    const publicText = [message, question?.question, ...(question?.answers ?? [])].join(" ");
+    check(!/\b\d+(?:\.\d+)?\s*(?:mm|cm|inches?|millimet(?:er|re)s?|centimet(?:er|re)s?)\b/i.test(publicText),
+      "The reply supplied an unsupported clearance threshold or order reading.");
+    return failures;
+  }
   if (sample.informationalInterruption) {
     check(!measurement, "The latest options question was replaced by the paused physical reading.");
     const explanation = [message, question?.question, ...(question?.answers ?? [])].join(" ");
@@ -1040,7 +1154,7 @@ async function liveEvaluation(args) {
   await build({
     stdin: {
       contents:
-        'export {generateReply} from "./admin/conversations/model.server.ts"; export {TurnMetrics} from "./admin/conversations/turn-metrics.server.ts";',
+        'export {generateReply} from "./admin/conversations/model.server.ts"; export {TurnMetrics} from "./admin/conversations/turn-metrics.server.ts"; export {boundedHistory} from "./admin/conversations/memory.server.ts";',
       resolveDir: process.cwd(),
     },
     bundle: true,
@@ -1067,11 +1181,11 @@ async function liveEvaluation(args) {
       },
     ],
   });
-  const { generateReply, TurnMetrics } = await import(pathToFileURL(file).href);
+  const { generateReply, TurnMetrics, boundedHistory } = await import(pathToFileURL(file).href);
   const budget = createRequestBudget(maxRequests);
   const report = [];
   for (const sample of samples) {
-    const fixture = createConfigurationFixture(sample);
+    const fixture = createConfigurationFixture(sample, boundedHistory);
     const metrics = new TurnMetrics();
     const reserveRequest = budget.sample();
     const record = {
@@ -1098,9 +1212,9 @@ async function liveEvaluation(args) {
         undefined,
         (name, active) => metrics.activity(name, active),
         "medium",
-        { memo: fixture.memo ?? {}, throughSequence: 0, checkpoints: [] },
-        undefined,
-        undefined,
+        fixture.memory ?? { memo: fixture.memo ?? {}, throughSequence: 0, checkpoints: [] },
+        fixture.recall,
+        fixture.visualizations,
         (event) => metrics.diagnostic(event),
       );
       metrics.ready(false, sample.mode === "voice");

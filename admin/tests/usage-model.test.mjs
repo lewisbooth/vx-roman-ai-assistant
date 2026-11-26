@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
 import { createRequire } from "node:module";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import process from "node:process";
 import { test } from "node:test";
 import { setImmediate } from "node:timers";
@@ -126,6 +128,11 @@ const outputLimit = (usage = tokens(30, 8192, 10, 8000), output = []) => {
   event.response.incomplete_details = { reason: "max_output_tokens" };
   return event;
 };
+const messageLimit = () => {
+  const event = terminal("incomplete", tokens(30, 1302, 10, 1000));
+  event.response.incomplete_details = { reason: "max_messages" };
+  return event;
+};
 function setup(scripts, initialAvailability = "healthy", { fallback } = {}) {
   const records = [];
   const requests = [];
@@ -155,6 +162,7 @@ function setup(scripts, initialAvailability = "healthy", { fallback } = {}) {
     exports: module.exports,
     require,
     mock,
+    Buffer,
     AbortSignal: { timeout: (ms) => {
       const deadline = new AbortController();
       probeDeadlines.push({ ms, controller: deadline });
@@ -210,6 +218,8 @@ function setup(scripts, initialAvailability = "healthy", { fallback } = {}) {
         undefined,
         undefined,
         options.visualizations,
+        options.onDiagnostic,
+        options.deadlineAtMonotonicMs,
       ),
   };
 }
@@ -217,7 +227,8 @@ const events = (...values) =>
   async function* () {
     yield* values;
   };
-const healthTerminal = (model = "gpt-6.1-terra", argumentsJson = '{"ok":true}') => ({
+const EXPECTED_PRIMARY_MODEL = "gpt-6.2-sol";
+const healthTerminal = (model = EXPECTED_PRIMARY_MODEL, argumentsJson = '{"ok":true}') => ({
   type: "response.completed",
   response: {
     status: "completed",
@@ -232,7 +243,7 @@ const servedTerminal = (model) => {
   return event;
 };
 
-test("configured Terra access rejection transparently uses Luna Fast for text and voice", async (t) => {
+test("configured Sol access rejection transparently uses Luna Fast for text and voice", async (t) => {
   for (const mode of ["text", "voice"])
     await t.test(mode, async () => {
       const rejection = new StubAPIError(403, "model_not_found");
@@ -244,10 +255,10 @@ test("configured Terra access rejection transparently uses Luna Fast for text an
       const unsubscribe = app.onSuspended(() => suspensions++);
       const reply = await app.run(undefined, { mode });
       unsubscribe();
-      assert.equal(app.primaryModel, "gpt-6.1-terra");
+      assert.equal(app.primaryModel, EXPECTED_PRIMARY_MODEL);
       assert.equal(app.fallbackModel, "gpt-6-luna");
       assert.deepEqual(app.requests.map(([request]) => request.model), [
-        "gpt-6.1-terra", "gpt-6-luna",
+        EXPECTED_PRIMARY_MODEL, "gpt-6-luna",
       ]);
       assert.ok(app.requests.every(([request]) => request.service_tier === "fast" &&
         request.reasoning.effort === "medium" && request.store === false));
@@ -264,14 +275,14 @@ test("configured Terra access rejection transparently uses Luna Fast for text an
     });
 });
 
-test("configured Terra to Luna failover retains completed tools without replay in either channel", async (t) => {
+test("configured Sol to Luna failover retains completed tools without replay in either channel", async (t) => {
   for (const mode of ["text", "voice"])
     await t.test(mode, async () => {
       const first = toolRound();
-      first.response.model = "gpt-6.1-terra";
+      first.response.model = EXPECTED_PRIMARY_MODEL;
       first.response.service_tier = "fast";
       first.response.output.unshift({
-        type: "reasoning", id: "terra-reasoning", encrypted_content: "terra-only-state",
+        type: "reasoning", id: "primary-reasoning", encrypted_content: "primary-only-state",
       });
       const app = setup([
         events(first),
@@ -294,15 +305,15 @@ test("configured Terra to Luna failover retains completed tools without replay i
       assert.equal(reply.model, "gpt-6-luna");
       assert.equal(reply.questionPresentation.question, "Which room are you shopping for?");
       assert.deepEqual(app.requests.map(([request]) => request.model), [
-        "gpt-6.1-terra", "gpt-6.1-terra", "gpt-6-luna",
+        EXPECTED_PRIMARY_MODEL, EXPECTED_PRIMARY_MODEL, "gpt-6-luna",
       ]);
-      const terraRetryInput = app.requests[1][0].input;
+      const primaryRetryInput = app.requests[1][0].input;
       const lunaInput = app.requests[2][0].input;
       const results = (input) => plain(input.filter((item) => item.type === "function_call_output"));
       assert.equal(results(lunaInput).length, 1);
-      assert.deepEqual(results(lunaInput), results(terraRetryInput));
+      assert.deepEqual(results(lunaInput), results(primaryRetryInput));
       assert.equal(lunaInput.filter((item) => item.type === "function_call" && item.call_id === "tool_call_1").length, 1);
-      assert.equal(terraRetryInput.some((item) => item.type === "reasoning"), true);
+      assert.equal(primaryRetryInput.some((item) => item.type === "reasoning"), true);
       assert.equal(lunaInput.some((item) => item.type === "reasoning" || item.type === "compaction"), false);
       assert.ok(app.requests.every(([request]) => request.service_tier === "fast"));
       assert.deepEqual(app.incidents, ["fallback"]);
@@ -310,7 +321,7 @@ test("configured Terra to Luna failover retains completed tools without replay i
     });
 });
 
-test("configured Luna remains usable while background probes recover Terra for later turns", async (t) => {
+test("configured Luna remains usable while background probes recover Sol for later turns", async (t) => {
   for (const mode of ["text", "voice"])
     await t.test(mode, async () => {
       const rejected = async () => { throw new StubAPIError(403, "model_not_found"); };
@@ -319,7 +330,7 @@ test("configured Luna remains usable while background probes recover Terra for l
         rejected,
         events(servedTerminal("gpt-6-luna")),
         events(healthTerminal()),
-        events(servedTerminal("gpt-6.1-terra")),
+        events(servedTerminal(EXPECTED_PRIMARY_MODEL)),
       ]);
       let suspensions = 0;
       const unsubscribe = app.onSuspended(() => suspensions++);
@@ -329,12 +340,12 @@ test("configured Luna remains usable while background probes recover Terra for l
       assert.equal((await app.run(undefined, { mode })).model, "gpt-6-luna");
       assert.equal(await app.tick(), 2_000);
       assert.equal(await app.status(), "available");
-      assert.equal((await app.run(undefined, { mode })).model, "gpt-6.1-terra");
+      assert.equal((await app.run(undefined, { mode })).model, EXPECTED_PRIMARY_MODEL);
       unsubscribe();
       assert.equal(suspensions, 0);
       assert.deepEqual(app.incidents, ["fallback", "healthy"]);
       assert.deepEqual(app.requests.map(([request]) => request.model), [
-        "gpt-6.1-terra", "gpt-6-luna", "gpt-6.1-terra", "gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-terra",
+        EXPECTED_PRIMARY_MODEL, "gpt-6-luna", EXPECTED_PRIMARY_MODEL, "gpt-6-luna", EXPECTED_PRIMARY_MODEL, EXPECTED_PRIMARY_MODEL,
       ]);
       assert.ok(app.requests.every(([request]) => request.service_tier === "fast"));
       assert.equal(app.records.filter((entry) => entry.status === "pending").length, 4);
@@ -346,7 +357,7 @@ test("text and voice advisor rounds request Fast and retain the actual served ti
     await t.test(mode, async () => {
       const first = toolRound();
       const last = terminal();
-      first.response.model = last.response.model = "gpt-6.1-terra";
+      first.response.model = last.response.model = EXPECTED_PRIMARY_MODEL;
       first.response.service_tier = "fast";
       // A returned tier is authoritative even when it differs from the request.
       last.response.service_tier = "default";
@@ -491,7 +502,8 @@ test("a stale photo presentation repairs only the terminal answer without repeat
       (tool) => ["ask_question", "ask_measurement", "present_photos"].includes(tool.name),
     ),
   );
-  assert.match(JSON.stringify(app.requests[2][0].input), /Use present_photos with message, photoPresentation and clarification:null/);
+  assert.ok(repair.some((tool) => tool.name === "present_photos"),
+    "an unfinished customer photo request can still use the photo terminal");
 });
 
 for (const mode of ["text", "voice"]) {
@@ -604,7 +616,7 @@ test("photo clarification rejects pickers, duplicate wording and malformed answe
 test("an explicitly configured single advisor rejects outages without a lower-model attempt", async () => {
   const rejection = new StubAPIError(404, "model_not_found");
   const app = setup([async () => { throw rejection; }], "healthy", { fallback: null });
-  assert.equal(app.primaryModel, "gpt-6.1-terra");
+  assert.equal(app.primaryModel, EXPECTED_PRIMARY_MODEL);
   assert.equal(app.fallbackModel, null);
   await assert.rejects(app.run(), (error) => error === rejection);
   assert.deepEqual(app.requests.map(([request]) => request.model), [app.primaryModel]);
@@ -648,7 +660,7 @@ test("single-advisor recovery keeps capped backoff and probes only the configure
 });
 
 test("recovery exercises the advisor's strict streamed function envelope without executing it", async () => {
-  const app = setup([events(healthTerminal("gpt-6.1-terra", ' { "ok" : true } '))], "outage", { fallback: null });
+  const app = setup([events(healthTerminal(EXPECTED_PRIMARY_MODEL, ' { "ok" : true } '))], "outage", { fallback: null });
   assert.equal(await app.status(), "suspended");
   await app.tick();
   assert.equal(await app.status(), "available");
@@ -698,7 +710,7 @@ test("plain, incomplete or incorrect health responses cannot reopen suspended in
     events(multipleCalls),
     events(wrongStatus),
     ...['{"ok":false}', '{"ok":true,"other":true}', '{"ok":false,"ok":true}', 'not JSON'].map(
-      (args) => events(healthTerminal("gpt-6.1-terra", args)),
+      (args) => events(healthTerminal(EXPECTED_PRIMARY_MODEL, args)),
     ),
   ];
   for (const script of scripts) {
@@ -970,6 +982,81 @@ test("every tool round records a durable attempt and its own provider-reported u
   );
 });
 
+test("initial message-limit recovery records both attempts and preserves the original request", async () => {
+  const app = setup([events(messageLimit()), events(terminal())]);
+  const phases = [];
+  await app.run(undefined, {
+    deadlineAtMonotonicMs: performance.now() + 60_000,
+    onDiagnostic: (phase) => phases.push(plain(phase)),
+    execute: async () => assert.fail("An incomplete response must not execute tools"),
+  });
+  assert.equal(app.requests.length, 2);
+  assert.deepEqual(plain(app.requests[1][0]), plain(app.requests[0][0]));
+  assert.deepEqual(app.records.map(({ status }) => status), ["pending", "incomplete", "pending", "completed"]);
+  assert.equal(app.records[0].id, app.records[1].id);
+  assert.equal(app.records[2].id, app.records[3].id);
+  assert.notEqual(app.records[0].id, app.records[2].id);
+  assert.equal(app.records[1].outputTokens, 1302);
+  assert.equal(app.records[1].reasoningTokens, 1000);
+  const { remainingDeadlineMs, ...incomplete } = phases.find(({ type }) => type === "provider_incomplete");
+  assert.ok(remainingDeadlineMs > 0 && remainingDeadlineMs <= 60_000);
+  assert.deepEqual(incomplete, {
+    type: "provider_incomplete", ordinal: 1, usageId: app.records[1].id,
+    reason: "max_messages", maxOutputTokens: 8192, recovery: "initial_request_retry",
+    aborted: false, priorToolResults: 0,
+  });
+  assert.deepEqual(app.incidents, []);
+  assert.equal(await app.status(), "available");
+});
+
+test("a repeated initial message limit fails without replenishing the retry budget on fallback", async (t) => {
+  for (const fallback of [false, true]) await t.test(fallback ? "availability fallback" : "same model", async () => {
+    const app = setup([
+      events(messageLimit()),
+      ...(fallback ? [async () => { throw new StubAPIError(503, "server_error"); }] : []),
+      events(messageLimit()),
+      events(terminal()),
+    ]);
+    const phases = [];
+    await assert.rejects(app.run(undefined, {
+      onDiagnostic: (phase) => phases.push(plain(phase)),
+      onText: () => assert.fail("Incomplete output must not be published"),
+      execute: async () => assert.fail("Incomplete output must not execute tools"),
+    }), (error) => {
+      assert.deepEqual(plain(app.diagnostics(error)), {
+        providerStatus: "incomplete", incompleteReason: "max_messages",
+      });
+      return true;
+    });
+    assert.equal(app.requests.length, fallback ? 3 : 2);
+    assert.deepEqual(phases.filter(({ type }) => type === "provider_incomplete").map(({ recovery }) => recovery), ["initial_request_retry", "none"]);
+    assert.deepEqual(app.incidents, fallback ? ["fallback"] : []);
+  });
+});
+
+test("initial message-limit recovery respects cancellation and an expired turn deadline", async (t) => {
+  for (const outcome of ["cancelled", "expired"]) await t.test(outcome, async () => {
+    const app = setup([events(messageLimit()), events(terminal())]);
+    const phases = [];
+    await assert.rejects(app.run(async (usage) => {
+      app.records.push(plain(usage));
+      if (usage.status === "incomplete" && outcome === "cancelled") app.controller.abort();
+    }, {
+      deadlineAtMonotonicMs: outcome === "expired" ? performance.now() - 1 : performance.now() + 60_000,
+      onDiagnostic: (phase) => phases.push(plain(phase)),
+      onText: () => assert.fail("Unfinished output must not be published"),
+      execute: async () => assert.fail("Unfinished output must not execute tools"),
+    }), outcome === "cancelled" ? { name: "AbortError" } : /did not complete/);
+    assert.equal(app.requests.length, 1);
+    assert.deepEqual(app.records.map(({ status }) => status), ["pending", "incomplete"]);
+    const incomplete = phases.find(({ type }) => type === "provider_incomplete");
+    assert.equal(incomplete.recovery, "none");
+    assert.equal(incomplete.aborted, outcome === "cancelled");
+    if (outcome === "expired") assert.equal(incomplete.remainingDeadlineMs, 0);
+    assert.deepEqual(app.incidents, []);
+  });
+});
+
 test("output exhaustion before a tool decision retries once without retaining or executing partial output", async () => {
   const incomplete = outputLimit(undefined, [
     {
@@ -1047,8 +1134,10 @@ test("output exhaustion after a successful search retains catalogue evidence and
     events(outputLimit()),
     events(final),
   ]);
-  const executions = [];
+  const executions = [], phases = [];
   const reply = await app.run(undefined, {
+    deadlineAtMonotonicMs: performance.now() + 60_000,
+    onDiagnostic: (phase) => phases.push(plain(phase)),
     execute: async (callId, name) => {
       executions.push([callId, name]);
       return { products: [product], messages: [] };
@@ -1075,6 +1164,23 @@ test("output exhaustion after a successful search retains catalogue evidence and
   assert.deepEqual(reported.map((entry) => [entry.totalTokens, entry.reasoningTokens]), [
     [25, 2], [8222, 8000], [52, 3],
   ]);
+  const incompletePhases = phases.filter((phase) => phase.type === "provider_incomplete");
+  assert.equal(incompletePhases.length, 1);
+  const [{ remainingDeadlineMs, ...incomplete }] = incompletePhases;
+  assert.ok(Number.isInteger(remainingDeadlineMs) && remainingDeadlineMs > 0 && remainingDeadlineMs <= 60_000);
+  assert.deepEqual(incomplete, {
+    type: "provider_incomplete",
+    ordinal: 2,
+    usageId: reported[1].id,
+    reason: "max_output_tokens",
+    maxOutputTokens: 8192,
+    recovery: "output_budget_retry",
+    aborted: false,
+    priorToolResults: 1,
+  });
+  assert.deepEqual(phases.map(({ type, ordinal }) => [type, ordinal]), [
+    ["request", 1], ["request", 2], ["provider_incomplete", 2], ["request", 3],
+  ]);
   assert.deepEqual(app.incidents, []);
   assert.equal(await app.status(), "available");
 });
@@ -1085,7 +1191,9 @@ test("a second exhausted output budget fails without fallback or another retry",
     events(outputLimit(tokens(30, 16384, 10, 16000))),
     events(terminal()),
   ]);
+  const phases = [];
   await assert.rejects(app.run(undefined, {
+    onDiagnostic: (phase) => phases.push(plain(phase)),
     onText: () => assert.fail("Incomplete output must not be published"),
     execute: async () => assert.fail("Incomplete output must not execute tools"),
   }), (error) => {
@@ -1098,6 +1206,12 @@ test("a second exhausted output budget fails without fallback or another retry",
   assert.deepEqual(app.requests.map(([request]) => request.max_output_tokens), [8192, 16384]);
   assert.deepEqual(app.records.map((entry) => entry.status), ["pending", "incomplete", "pending", "incomplete"]);
   assert.deepEqual(app.records.filter((entry) => entry.status === "incomplete").map((entry) => entry.outputTokens), [8192, 16384]);
+  assert.deepEqual(phases.filter((phase) => phase.type === "provider_incomplete").map(({
+    maxOutputTokens, recovery, remainingDeadlineMs,
+  }) => [maxOutputTokens, recovery, remainingDeadlineMs]), [
+    [8192, "output_budget_retry", null],
+    [16384, "none", null],
+  ]);
   assert.deepEqual(app.incidents, []);
   assert.equal(await app.status(), "available");
 });
@@ -1128,10 +1242,13 @@ test("a completed tool round cannot replenish the turn's exhausted output retry 
 
 test("cancellation after exhausted-output usage is saved prevents a retry and keeps its counts", async () => {
   const app = setup([events(outputLimit()), events(terminal())]);
+  const phases = [];
   await assert.rejects(app.run(async (usage) => {
     app.records.push(plain(usage));
     if (usage.status === "incomplete") app.controller.abort();
   }, {
+    deadlineAtMonotonicMs: performance.now(),
+    onDiagnostic: (phase) => phases.push(plain(phase)),
     onText: () => assert.fail("Cancelled output must not be published"),
     execute: async () => assert.fail("Cancelled output must not execute tools"),
   }), { name: "AbortError" });
@@ -1139,7 +1256,60 @@ test("cancellation after exhausted-output usage is saved prevents a retry and ke
   assert.deepEqual(app.records.map((entry) => entry.status), ["pending", "incomplete"]);
   assert.equal(app.records[1].totalTokens, 8222);
   assert.equal(app.records[1].reasoningTokens, 8000);
+  assert.deepEqual(phases.at(-1), {
+    type: "provider_incomplete",
+    ordinal: 1,
+    usageId: app.records[1].id,
+    reason: "max_output_tokens",
+    maxOutputTokens: 8192,
+    recovery: "none",
+    remainingDeadlineMs: 0,
+    aborted: true,
+    priorToolResults: 0,
+  });
   assert.deepEqual(app.incidents, []);
+});
+
+test("incomplete telemetry records terminal repair and redacts an unknown provider reason", async (t) => {
+  for (const reason of ["max_messages", "PRIVATE_PROVIDER_REASON"]) {
+    await t.test(reason, async () => {
+      const incomplete = terminal("incomplete");
+      incomplete.response.incomplete_details = { reason };
+      const app = setup([events(toolRound()), events(incomplete), events(terminal())]);
+      const phases = [], visible = [], executions = [];
+      const reply = app.run(undefined, {
+        onDiagnostic: (phase) => phases.push(plain(phase)),
+        onText: (value) => visible.push(value),
+        execute: async (callId, name) => {
+          executions.push([callId, name]);
+          return { products: [], messages: [] };
+        },
+      });
+      if (reason === "max_messages") {
+        const result = await reply;
+        assert.deepEqual(visible, [result.text]);
+        assert.equal(app.requests.length, 3);
+      } else {
+        await assert.rejects(reply, /did not complete/);
+        assert.deepEqual(visible, []);
+        assert.equal(app.requests.length, 2);
+      }
+      assert.deepEqual(executions, [["tool_call_1", "search_products"]]);
+      assert.deepEqual(app.incidents, []);
+      assert.deepEqual(phases.find((phase) => phase.type === "provider_incomplete"), {
+        type: "provider_incomplete",
+        ordinal: 2,
+        usageId: app.records[3].id,
+        reason: reason === "max_messages" ? reason : "unknown",
+        maxOutputTokens: 8192,
+        recovery: reason === "max_messages" ? "terminal_repair" : "none",
+        remainingDeadlineMs: null,
+        aborted: false,
+        priorToolResults: 1,
+      });
+      assert.doesNotMatch(JSON.stringify(phases), /PRIVATE_PROVIDER_REASON/);
+    });
+  }
 });
 
 test("each new turn starts with its normal output limit and one available retry", async () => {

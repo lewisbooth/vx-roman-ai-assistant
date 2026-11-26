@@ -1123,6 +1123,24 @@ test("catalog endpoints validate invocation and claim before forwarding an exclu
   assert.equal(failure.status, 200);
   assert.equal(env.calls.result[1][3], undefined);
   assert.equal(env.calls.result[1][4], "Catalog unavailable");
+  const rateLimited = await run(
+    env.api.result,
+    request(`${path}/result`, {
+      method: "POST",
+      body: json({ ...CLAIM, error: "HTTP 429.", catalogError: "rate_limited" }),
+    }),
+  );
+  assert.equal(rateLimited.status, 200);
+  assert.deepEqual(env.calls.result[2].slice(3), [undefined, "HTTP 429.", "rate_limited", undefined]);
+  const withDelay = await run(
+    env.api.result,
+    request(`${path}/result`, {
+      method: "POST",
+      body: json({ ...CLAIM, error: "HTTP 429.", catalogError: "rate_limited", retryAfterSeconds: 0 }),
+    }),
+  );
+  assert.equal(withDelay.status, 200);
+  assert.deepEqual(env.calls.result[3].slice(3), [undefined, "HTTP 429.", "rate_limited", 0]);
   for (const [route, value] of [
     ["claim", { ...CLAIM, result }],
     ["claim", { ...CLAIM, clientId: "bad" }],
@@ -1132,6 +1150,13 @@ test("catalog endpoints validate invocation and claim before forwarding an exclu
     ["result", { ...CLAIM, error: "" }],
     ["result", { ...CLAIM, error: "a".repeat(501) }],
     ["result", { ...CLAIM, result, shop: SHOP }],
+    ["result", { ...CLAIM, error: "Lookup failed", catalogError: "unknown" }],
+    ["result", { ...CLAIM, result, catalogError: "rate_limited" }],
+    ["result", { ...CLAIM, result, retryAfterSeconds: 5 }],
+    ["result", { ...CLAIM, error: "Busy.", retryAfterSeconds: 5 }],
+    ["result", { ...CLAIM, error: "Busy.", catalogError: "unauthorized", retryAfterSeconds: 5 }],
+    ["result", { ...CLAIM, error: "Busy.", catalogError: "rate_limited", retryAfterSeconds: -1 }],
+    ["result", { ...CLAIM, error: "Busy.", catalogError: "rate_limited", retryAfterSeconds: 1.2 }],
   ]) {
     assert.equal(
       (
@@ -1150,7 +1175,7 @@ test("catalog endpoints validate invocation and claim before forwarding an exclu
   });
   assert.equal(invalidId.status, 400);
   assert.equal(env.calls.claim.length, 1);
-  assert.equal(env.calls.result.length, 2);
+  assert.equal(env.calls.result.length, 4);
 });
 
 test("rejected tool results retain safe errors and do not read or expose the submitted result", async () => {

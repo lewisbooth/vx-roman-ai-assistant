@@ -66,6 +66,8 @@ Add tests for meaningful behavior, failure paths, and ownership boundaries when 
 
 Review the final diff for stale references, accidental scope expansion, generated files, and unrelated changes. Update the owning README when commands, configuration, ownership, or deployment behavior changes.
 
+Commit each verified change to Roman before moving on to the next task. Stage only the files and hunks that belong to the change.
+
 ## Generated files and scratch work
 
 Do not hand-edit or commit `build/`, `.react-router/`, or the extension's generated `*.bundle.js`. Rebuild the frontend before publishing; the supported `npm run deploy` command does this automatically. Shopify deploys configuration and extension assets; deploy the admin server to its Node.js host separately.

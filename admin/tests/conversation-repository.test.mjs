@@ -15,7 +15,6 @@ const require = createRequire(import.meta.url);
 const bundle = await build({
   stdin: {
     contents: `export * from "./admin/conversations/repository.server.ts";
-      export {recallConversationHistory} from "./admin/conversations/memory-history.server.ts";
       export {saveLibraryDiscovery, bindLibrarySource, clearLibrarySession, readLibraryGuides} from "./admin/guides/library.server.ts";
       export {latestProductPage} from "./admin/guides/product-page.server.ts";
       export {PRIMARY_TEXT_MODEL} from "./admin/conversations/availability.server.ts";`,
@@ -1624,14 +1623,16 @@ test("older evidence recall is conversation-scoped, bounded and cancellable", as
     const turn=await repository.beginTurn(id,{requestId:randomUUID(),text});
     await repository.finishTurn(id,turn.assistantId,{status:"complete",text:"Noted"});
   }
-  const result=await repository.recallConversationHistory(first.conversationId,{query:"Kitchen curtain",beforeSequence:null},new AbortController().signal);
+  const request=await repository.beginTurn(first.conversationId,{requestId:randomUUID(),text:"What do you recall about my Kitchen curtain?"});
+  const result=await request.memory.recall({query:"Kitchen curtain",beforeSequence:null},new AbortController().signal);
   assert.equal(result.referenceOnly,true);
   assert.match(JSON.stringify(result.entries),/must be blue/);
+  assert.doesNotMatch(JSON.stringify(result.entries),/What do you recall/);
   assert.ok(!JSON.stringify(result).includes("another customer"));
   assert.equal(result.nextBeforeSequence,0);
-  const older=await repository.recallConversationHistory(first.conversationId,{query:"",beforeSequence:0},new AbortController().signal);
+  const older=await request.memory.recall({query:"",beforeSequence:0},new AbortController().signal);
   assert.deepEqual(older.entries,[]);
-  await assert.rejects(repository.recallConversationHistory(first.conversationId,{query:"",beforeSequence:null},AbortSignal.abort()));
+  await assert.rejects(request.memory.recall({query:"",beforeSequence:null},AbortSignal.abort()));
 });
 
 test("scope revocation and uninstall deny credentials while retaining the conversation", async () => {
@@ -1820,7 +1821,7 @@ test("failed replies release the conversation and long chats retain idempotency 
   await assert.rejects(reloaded.beginTurn(id, {requestId: randomUUID(), text: "Overlapping turn"}), {status: 409});
 });
 
-test("the daily shop creation bound is durable and does not leak between shops", async () => {
+test("conversation creation permits a shop with 100 recent chats", async () => {
   const first = await repository.createConversation(shop, origin);
   const row = await database.conversation.findUniqueOrThrow({
     where: { id: first.conversationId },
@@ -1832,14 +1833,9 @@ test("the daily shop creation bound is durable and does not leak between shops",
       credentialHash: randomUUID(),
     })),
   });
-  await assert.rejects(loadRepository().createConversation(shop, origin), {
-    status: 429,
-  });
-  const otherShop = "hd-dev-single.myshopify.com";
-  assert.ok(
-    (await repository.createConversation(otherShop, `https://${otherShop}`))
-      .conversationId,
-  );
+  const next = await repository.createConversation(shop, origin);
+  assert.notEqual(next.conversationId, first.conversationId);
+  assert.equal(await database.conversation.count({ where: { shop } }), 101);
 });
 
 function pageView(overrides = {}) {
@@ -2512,7 +2508,7 @@ test("ten selected products persist and restore as one ordered carousel", async 
   assert.equal(restored.messages[1].status, "complete");
 });
 
-test("a displayed carousel keeps its ID-title mapping before a spoken partial-title choice, and legacy cards still load", async () => {
+test("a displayed carousel keeps exact paths for later choices, and legacy cards still load", async () => {
   const { conversationId: id } = await repository.createConversation(
     shop,
     origin,
@@ -2523,8 +2519,16 @@ test("a displayed carousel keeps its ID-title mapping before a spoken partial-ti
   });
   const productIds = ["gid://shopify/Product/123", "gid://shopify/Product/456"];
   const refs = [
-    { id: productIds[0], title: "Serene Green Roller Blind" },
-    { id: productIds[1], title: "Midnight Blue Roller Blind" },
+    {
+      id: productIds[0],
+      title: "Serene Green Roller Blind",
+      productPath: "/products/serene-green",
+    },
+    {
+      id: productIds[1],
+      title: "Midnight Blue Roller Blind",
+      productPath: "/products/midnight-blue",
+    },
   ];
   await completedCatalog(id, turn.assistantId, productIds);
   await repository.finishTurn(id, turn.assistantId, terminalResponse({
@@ -2538,6 +2542,16 @@ test("a displayed carousel keeps its ID-title mapping before a spoken partial-ti
     (part) => part.type === "products",
   );
   assert.deepEqual(carousel.productRefs, refs);
+  await assert.rejects(restored.beginTurn(id, {
+    requestId: randomUUID(),
+    text: "I'd like the Serene Green Roller Blind.",
+    productChoice: {
+      carouselId: carousel.invocationId,
+      productId: productIds[0],
+      title: refs[0].title,
+      productPath: refs[1].productPath,
+    },
+  }), { status: 409 });
   const voiceId = randomUUID();
   await database.voiceSession.create({
     data: {
@@ -3789,6 +3803,50 @@ test("library measurement receipts reject unread PDFs, expiry, foreign sources a
   }
 });
 
+test("library guide binding survives chat pagination, reload and same-product navigation but expires on departure", async () => {
+  const { id, turn, question, bound, inventory } = await libraryTurn();
+  await repository.finishTurn(id, turn.assistantId, { status: "complete", text: "First fit check", questionPresentation: question });
+  const { nextSequence } = await database.conversation.findUniqueOrThrow({ where: { id } });
+  // Thirty-three duplicate page observations also put the original visit
+  // across the guide reader's batch boundary.
+  const duplicate = JSON.stringify([{ type: "page_view", version: 1, title: "Reload", path: guidePath, occurredAt: new Date().toISOString() }]);
+  const filler = Array.from({ length: 260 }, (_, index) => ({
+    id: randomUUID(), conversationId: id, requestId: randomUUID(), sequence: nextSequence + index,
+    role: index >= 227 ? "context" : index % 2 ? "assistant" : "user", status: "complete",
+    partsJson: index >= 227 ? duplicate : '[{"type":"text","text":"Another window."}]',
+  }));
+  await database.$transaction([
+    database.conversationMessage.createMany({ data: filler }),
+    database.conversation.update({ where: { id }, data: { nextSequence: { increment: filler.length } } }),
+  ]);
+  await repository.appendJourney(id, pageView({ path: guidePath }));
+  const next = await repository.beginTurn(id, { requestId: randomUUID(), text: "Start the separate fit check." });
+  assert.notEqual(repository.latestProductPage(next.snapshot.messages).pageId, bound.pageId);
+  assert.equal(next.guidePage.pageId, bound.pageId);
+  const navigation = await repository.createToolInvocation(id, next.assistantId, {
+    providerCallId: randomUUID(), name: "navigate", arguments: { path: guidePath },
+  });
+  const claim = executor();
+  await repository.claimToolInvocation(id, navigation.id, claim);
+  await repository.completeToolInvocation(id, navigation.id, claim, {
+    productIds: [], outcome: { status: "navigated", path: guidePath, title: "The same blind" },
+  });
+  const page = await repository.getGuideProductPage(id);
+  assert.deepEqual(page, next.guidePage);
+  const librarySource = repository.bindLibrarySource(id, origin, inventory.source, page);
+  assert.equal(await repository.finishTurn(id, next.assistantId, {
+    status: "complete", text: "", questionPresentation: { ...question, callId: randomUUID(), librarySource },
+  }), true);
+
+  const last = await repository.beginTurn(id, { requestId: randomUUID(), text: "Continue the fit checks." });
+  await repository.appendJourney(id, pageView({ path: "/collections/all" }));
+  await repository.appendJourney(id, pageView({ path: guidePath }));
+  assert.notEqual((await repository.getGuideProductPage(id)).pageId, bound.pageId);
+  await assert.rejects(repository.finishTurn(id, last.assistantId, {
+    status: "complete", text: "", questionPresentation: { ...question, callId: randomUUID(), librarySource },
+  }), { name: "StaleMeasurementGuideError", reason: "product_visit_changed" });
+});
+
 test("footer support is a durable claimed read and cannot impersonate another library", async () => {
   const value = await libraryTurn();
   const tool = await repository.createToolInvocation(
@@ -4108,7 +4166,7 @@ test("search receipts retain partial outcomes and reject missing, mismatched or 
   const productIds = ["gid://shopify/Product/1"];
   const queries = [
     { query: "roller", status: "succeeded", productIds },
-    { query: "roman", status: "failed", productIds: [], error: "timeout" },
+    { query: "roman", status: "failed", productIds: [], error: "rate_limited", retryAfterSeconds: 4 },
   ];
   for (const catalogQueries of [
     undefined,
@@ -4117,6 +4175,7 @@ test("search receipts retain partial outcomes and reject missing, mismatched or 
     [{ ...queries[0], productIds: [] }, queries[1]],
     [queries[0], { ...queries[1], productIds }],
     [queries[0], { ...queries[1], error: "private server text" }],
+    [queries[0], { ...queries[1], error: "timeout" }],
   ]) {
     await assert.rejects(repository.completeToolInvocation(id, tool.id, claim, { productIds, catalogQueries }), { status: 400 });
     assert.equal((await database.toolInvocation.findUniqueOrThrow({ where: { id: tool.id } })).status, "running");
@@ -4127,6 +4186,61 @@ test("search receipts retain partial outcomes and reject missing, mismatched or 
   const saved = await database.toolInvocation.findUniqueOrThrow({ where: { id: tool.id } });
   assert.deepEqual(JSON.parse(saved.resultJson), { queries });
   assert.deepEqual(JSON.parse(saved.productIdsJson), productIds);
+  await repository.finishTurn(id, turn.assistantId, {
+    status: "complete", text: "",
+    questionPresentation: {
+      callId: randomUUID(),
+      question: "Product search is currently busy. Please try again in 4 seconds",
+      answers: ["Try again", "See rollers"],
+    },
+  });
+  const snapshot = await repository.getSnapshot(id);
+  assert.deepEqual(snapshot.current.catalogueRetry, {
+    at: saved.completedAt.getTime() + 4000,
+    automatic: true,
+  });
+  assert.ok(!("catalogueRetry" in snapshot.current.pendingQuestion));
+});
+
+test("a failed exact catalog lookup persists its rate limit without publishing products", async () => {
+  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const turn = await repository.beginTurn(id, { requestId: randomUUID(), text: "Try again" });
+  const tool = await repository.createToolInvocation(id, turn.assistantId, {
+    providerCallId: randomUUID(), name: "get_product", arguments: { id: "gid://shopify/Product/1" },
+  });
+  const claim = executor();
+  await repository.claimToolInvocation(id, tool.id, claim);
+  const result = {
+    productIds: [],
+    error: "Shopify catalog request failed (HTTP 429).",
+    catalogError: "rate_limited",
+    retryAfterSeconds: 8,
+  };
+  await assert.rejects(repository.completeToolInvocation(id, tool.id, claim, {
+    ...result, error: undefined,
+  }), { status: 400 });
+  await repository.completeToolInvocation(id, tool.id, claim, result);
+  await repository.completeToolInvocation(id, tool.id, claim, result);
+  const saved = await database.toolInvocation.findUniqueOrThrow({ where: { id: tool.id } });
+  assert.equal(saved.status, "failed");
+  assert.equal(saved.error, result.error);
+  assert.deepEqual(JSON.parse(saved.productIdsJson), []);
+  assert.deepEqual(JSON.parse(saved.resultJson), { catalogError: "rate_limited", retryAfterSeconds: 8 });
+  await assert.rejects(repository.completeToolInvocation(id, tool.id, claim, {
+    ...result, retryAfterSeconds: 7,
+  }), { status: 409 });
+  await repository.finishTurn(id, turn.assistantId, {
+    status: "complete", text: "",
+    questionPresentation: {
+      callId: randomUUID(),
+      question: "Product search is currently busy. Please try again in 8 seconds",
+      answers: ["Try again"],
+    },
+  });
+  assert.deepEqual((await repository.getSnapshot(id)).current.catalogueRetry, {
+    at: saved.completedAt.getTime() + 8000,
+    automatic: false,
+  });
 });
 
 test("history supplies application facts once while preserving corrections, earlier questions and page transitions", async () => {

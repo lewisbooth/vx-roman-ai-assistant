@@ -3,6 +3,7 @@ import { MAX_PRODUCT_CARDS } from "../../shared/conversation";
 import type { QuestionSelection } from "../../shared/questions";
 import type { BoundLibrarySource } from "../guides/library.server";
 import type { PhotoPresentation } from "../../shared/visualizations";
+import type { DisplayedProductReference } from "../../shared/product-choice";
 
 export type WindowPresentation = PhotoPresentation & { callId: string };
 
@@ -26,7 +27,7 @@ export interface CachedGuideSource {
 export interface ProductPresentation {
   callId: string;
   productIds: string[];
-  productRefs: { id: string; title: string }[];
+  productRefs: DisplayedProductReference[];
 }
 
 const productId = /^gid:\/\/shopify\/Product\/\d+$/;

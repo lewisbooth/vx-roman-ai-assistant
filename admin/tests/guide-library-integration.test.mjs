@@ -89,6 +89,7 @@ const runnerBundle = await build({
                     ? `export const recordModelUsage=()=>{};`
                     : `export const beginTurn=(...args)=>mock.begin(...args);
          export const getSnapshot=(...args)=>mock.snapshot(...args);
+         export const getGuideProductPage=(...args)=>mock.guidePage(...args);
          export const finishTurn=(...args)=>mock.finish(...args);
          export const failPending=()=>{};
          export const getReadRevision=()=>0;
@@ -1194,11 +1195,13 @@ function runnerSetup() {
     ],
   });
   const mock = {
+    guidePage: () => status === "active" ? { productPath, pageId } : undefined,
     begin: async () => ({
       assistantId,
       origin,
       history: [],
       snapshot: snapshot(),
+      guidePage: { productPath, pageId },
     }),
     snapshot: async () => snapshot(),
     finish: async (...args) => {
@@ -1280,12 +1283,13 @@ test("runner discards discovery authority when the producing reply fails or its 
   }
 });
 
-test("runner End during the binding snapshot read cannot restore cleared authority", async () => {
+test("runner End during the product visit read cannot restore cleared authority", async () => {
   const state = runnerSetup();
   let release;
-  state.mock.snapshot = () =>
+  const guidePage = state.mock.guidePage;
+  state.mock.guidePage = () =>
     new Promise((resolve) => {
-      release = () => resolve(state.snapshot());
+      release = () => resolve(guidePage());
     });
   const pending = state.run(async (...args) => {
     const reuse = args[10];

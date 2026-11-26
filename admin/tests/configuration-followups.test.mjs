@@ -58,16 +58,16 @@ test("upsell policy separates research leads, paid choice consent and guarantee 
     upsell,
     /measurement_guarantee requires explicit consent even if preselected/,
   );
-  assert.match(upsell, /already accepted or declined/);
-  assert.match(upsell, /current terms\/fee/);
-  assert.match(upsell, /new window, product, guarantee fee or material terms/);
+  assert.match(upsell, /upfront .*no measurement cover.*before any offer or price disclosure/);
+  assert.match(upsell, /new product or window has its own decision/);
+  assert.match(upsell, /priced offer.*guarantee fee or material terms change/);
   assert.ok(upsell.includes("configuredPrice"));
   assert.ok(upsell.includes("feeBasis"));
   assert.match(upsell, /Guarantee acceptance alone is not purchase consent/);
 });
 
 test("continuity distinguishes customer pauses and retained declines from positive consent", () => {
-  assert.match(memory, /latest request controls the reply/);
+  assert.match(memory, /Follow their latest intent, corrections and cancellations/);
   assert.match(memory, /declined option.*customer constraint/);
   assert.match(memory, /positive paid-option consent/);
   assert.match(response, /explicit stop or pause/i);

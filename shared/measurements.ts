@@ -55,7 +55,7 @@ export const measurementToolDefinitions = [
     type: "function",
     name: "set_measurements",
     description:
-      "Save width and height (drop), common display unit and mount for a verified productPath. kind window is customer notes; kind order requires a clear customer-supplied pair and unit intended for this product's form, without a separate confirmation turn. unknown mount is supported. Arguments must already express both distances in unit; their exact equivalents from mixed-unit readings are valid. Supplied values are stored unchanged; this tool performs no conversion, rounding, allowances, form entry or fit validation.",
+      "Save a new or changed draft for a verified productPath. kind window is customer notes; kind order requires a clear customer-supplied pair and unit intended for this product's form, without a separate confirmation turn. unknown mount is supported. Arguments must already express width and height (drop) in the common unit; their exact equivalents from mixed-unit readings are valid. Supplied values are stored unchanged; this tool performs no conversion, rounding, allowances, form entry or fit validation.",
     strict: true,
     parameters: {
       type: "object",
@@ -90,7 +90,7 @@ export const applyMeasurementsToolDefinition = {
   type: "function",
   name: "apply_measurements",
   description:
-    "Apply the chosen current product's saved order-kind draft with customer-supplied dimensions and unit intended for its form. Fills mm/cm/in unchanged and waits for native pricing. Returns verified applied dimensions and fresh configuration/options/quote; native limits can reject the pair. No separate measurement confirmation, conversion, rounding, fit validation or cart addition.",
+    "Enter the chosen product's saved order-kind draft when the customer is entering, correcting or restoring its dimensions. Fills mm/cm/in unchanged and waits for native pricing. Returns verified applied dimensions and fresh configuration/options/quote; native limits can reject the pair. No separate measurement confirmation, conversion, rounding, fit validation or cart addition.",
   strict: true,
   parameters: {
     type: "object",

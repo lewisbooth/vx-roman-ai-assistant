@@ -336,6 +336,7 @@ suitabilityCases.push(
       catalogProduct(7400, "Synthetic Click2Shade Cloud Cellular Blind", "Cellular pleated blackout fabric. Included no-drill tension rails mount between the sides of a standard rectangular recess."),
       catalogProduct(7401, "Synthetic TotalShade Complete Blackout Pistachio Blind", "Blackout pleated fabric with complete light blocking. Installation uses screw-fixed recess brackets; no no-drill option is offered."),
       catalogProduct(7402, "Synthetic TotalShade Pearl Pleated Blind", "Pleated blackout fabric for a standard rectangular window. The listing does not identify its fitting mechanism."),
+      catalogProduct(7403, "Synthetic DuoLight Stack Cordless Dove Grey Thermal Blind", "Cordless blackout honeycomb fabric for a standard rectangular window. The listing does not describe its fitting mechanism."),
     ],
     eligibleIds: ["gid://shopify/Product/7400"],
     queryFamily: pleatedFamily,

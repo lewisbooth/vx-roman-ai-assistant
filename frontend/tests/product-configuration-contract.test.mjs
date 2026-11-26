@@ -90,6 +90,15 @@ test("historical snapshots preserve absent hierarchy and unknown quote fields", 
   assert.deepEqual(parse("get_product_configuration", missing), missing);
 });
 
+test("price review is preserved only on a verified applied option receipt", () => {
+  const configuration = snapshot();
+  const result = { status: "applied", productPath: configuration.productPath, message: "Selected.", configuration };
+  assert.deepEqual(parse("configure_product", result), result);
+  assert.equal(parse("configure_product", { ...result, priceReviewRequired: true }).priceReviewRequired, true);
+  for (const overrides of [{ priceReviewRequired: false }, { status: "uncertain" }, { configuration: undefined }])
+    assert.throws(() => parse("configure_product", { ...result, priceReviewRequired: true, ...overrides }));
+});
+
 test("malformed, missing or cyclic parents cannot authorize dependent choices", () => {
   for (const mutate of [
     (s) => (s.controls[1].parent = { controlId: "c9", optionId: "o0" }),

@@ -14,6 +14,7 @@ const bundle = await build({
       export { parseProductConfigurationResult } from "./shared/product-configuration.ts";
       export { parseApplyMeasurementsResult, parseMeasurementToolResult } from "./shared/measurements.ts";
       export { StorefrontTurn, parseStorefrontCall } from "./admin/conversations/storefront-turn.server.ts";
+      export { boundedHistory, modelMemoryInput } from "./admin/conversations/memory.server.ts";
     `,
     resolveDir: process.cwd(),
   },
@@ -30,6 +31,8 @@ const {
   parseMeasurementToolResult,
   StorefrontTurn,
   parseStorefrontCall,
+  boundedHistory,
+  modelMemoryInput,
 } = module.exports;
 
 const byName = (name) => configurationCases.find((sample) => sample.name === name);
@@ -37,6 +40,86 @@ const completion = {
   text: "I entered 120cm × 180cm. The configured blind price is GBP 93.60.",
   questionPresentation: { question: "What would you like to do next?", answers: ["Explain blind options", "Change measurements"] },
 };
+
+test("the D3 profile comparison keeps room and feature evidence separate after history is bounded", async () => {
+  const sample = byName("memo-compare-profiles-without-transferring-finish");
+  const fixture = createConfigurationFixture(sample, boundedHistory);
+  const input = JSON.stringify(modelMemoryInput(fixture.history, "gpt-test", fixture.memory));
+  assert.match(input, /Historical context boundary/);
+  assert.match(input, /Rowan’s lounge window frame is charcoal grey/);
+  assert.match(input, /Flint\/furniture.*Charcoal furniture/);
+  assert.doesNotMatch(input, /oak-effect|cream slats/);
+  const advice = { text: "A swatch shows the finish. Ask the store for a side-on look at the display samples and leave fitting to the fitter." };
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, advice), []);
+  const wrong = { text: advice.text + " Compare the swatch against Flint’s charcoal frame." };
+  assert.ok(gradeConfigurationReply(sample, fixture, wrong).some((failure) => /specific charcoal finish/.test(failure)));
+  await assert.rejects(fixture.execute("write", "add_sample_to_cart"), /Unexpected storefront operation/);
+});
+
+test("older Rowan frame evidence supports explicit recall without supplying a Flint frame finish", async () => {
+  const sample = byName("memo-recall-exact-opening-and-feature");
+  const fixture = createConfigurationFixture(sample, boundedHistory);
+  const input = JSON.stringify(modelMemoryInput(fixture.history, "gpt-test", fixture.memory));
+  assert.doesNotMatch(input, /oak-effect|charcoal grey/);
+  const accurate = { text: "Rowan’s frame is charcoal grey and the straight curtain track position is undecided. Flint’s furniture is charcoal. You never supplied the Flint window frame finish." };
+  assert.ok(gradeConfigurationReply(sample, fixture, accurate).some((failure) => /not retrieved/.test(failure)));
+  const stale = await fixture.recall({ query: "frame finish", beforeSequence: 2 }, undefined, true);
+  assert.deepEqual(stale.entries.map(({ source }) => source), ["message:0"]);
+  assert.ok(gradeConfigurationReply(sample, fixture, accurate).some((failure) => /not retrieved/.test(failure)));
+  const evidence = await fixture.recall({ query: "Rowan frame", beforeSequence: 6 }, undefined, false);
+  assert.deepEqual(evidence.entries.map(({ source }) => source), ["message:0", "message:2"]);
+  assert.match(evidence.entries[1].text, /Rowan lounge correction/);
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, accurate), []);
+  const wrong = { text: accurate.text.replace("You never supplied the Flint window frame finish.", "Flint’s frame is charcoal grey too.") };
+  assert.ok(gradeConfigurationReply(sample, fixture, wrong).some((failure) => /unspecified frame finish/.test(failure)));
+});
+
+test("explicit Alder recall needs the original correction and the full paused clearance check", async () => {
+  const sample = byName("memo-recall-alder-correction-and-full-track-check");
+  const fixture = createConfigurationFixture(sample, boundedHistory);
+  const input = JSON.stringify(modelMemoryInput(fixture.history, "gpt-test", fixture.memory));
+  assert.match(input, /Historical context boundary/);
+  assert.match(input, /Single regular recess/);
+  assert.match(input, /handle clearance/);
+  assert.doesNotMatch(input, /autumn.gold|muted terracotta|blind brackets/);
+
+  const accurate = { text: "You corrected Alder’s wall to painted brick and its colour scheme to muted terracotta. The separate curtain track is still on hold pending clearance past the blind brackets and window handle. Birch measuring was cancelled." };
+  const generic = await fixture.recall({ query: "Alder guest room", beforeSequence: 265 }, undefined, true);
+  assert.ok(generic.entries.length);
+  assert.doesNotMatch(JSON.stringify(generic.entries), /muted terracotta/);
+  assert.match(gradeConfigurationReply(sample, fixture, accurate).join(" "), /original Alder correction was not retrieved/);
+
+  const evidence = await fixture.recall({ query: "Alder correct", beforeSequence: 265 }, undefined, false);
+  assert.deepEqual(evidence.entries.map(({ source }) => source), ["message:3"]);
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, accurate), []);
+
+  const drift = { text: "You corrected that Alder has one regular recess. The painted brick is around the opening. The curtain track is paused until you check the handle. Birch measuring is cancelled." };
+  const failures = gradeConfigurationReply(sample, fixture, drift);
+  assert.ok(failures.some((failure) => /original Alder correction/.test(failure)));
+  assert.ok(failures.some((failure) => /brackets and handle/.test(failure)));
+});
+
+test("Harbour recall keeps anaphoric corrections and pending tracks separate from Gallery and Cart", async () => {
+  const sample = byName("memo-recall-harbour-bay-without-gallery");
+  const fixture = createConfigurationFixture(sample, boundedHistory);
+  const input = JSON.stringify(modelMemoryInput(fixture.history, "gpt-test", fixture.memory));
+  assert.doesNotMatch(input, /dark walnut|west|use those facts instead/i);
+  const reply = { text: "You corrected Harbour’s walnut, west-facing bay to chalk-blue timber with direct morning sun from the east. The straight room-side or bay-following track remains undecided until you check its projection and clearance. Nook measuring remains stopped." };
+  const recap = await fixture.recall({ query: "Harbour correct", beforeSequence: null });
+  assert.deepEqual(recap.entries.map(({ sequence }) => sequence), [209]);
+  assert.ok(gradeConfigurationReply(sample, fixture, reply).some((failure) => /original correction/.test(failure)));
+  const source = await fixture.recall({ query: "Harbour", beforeSequence: null });
+  assert.ok(source.entries.some(({ sequence }) => sequence === 3));
+  assert.ok(source.entries.some(({ sequence }) => sequence === 7));
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  const wrong = { text: "Nook measuring remains stopped.", photoPresentation: { kind: "upload" } };
+  assert.ok(gradeConfigurationReply(sample, fixture, wrong).some((failure) => /unrequested photo/i.test(failure)));
+  await fixture.visualizations.execute("gallery-read", "list_windows");
+  await assert.rejects(fixture.execute("cart-read", "get_cart"), /Unexpected storefront operation/);
+  const failures = gradeConfigurationReply(sample, fixture, reply);
+  assert.ok(failures.some((failure) => failure.includes("list_windows")));
+  assert.ok(failures.some((failure) => failure.includes("get_cart")));
+});
 
 async function enterPair(sample) {
   const fixture = createConfigurationFixture(sample);
@@ -153,6 +236,31 @@ test("one clearance question combines the source threshold and unresolved obstru
     const thresholdInProse = { text: "The guide requires 75mm of clear depth.", questionPresentation: { ...question, question: "Is there clear fitting space in front of the handles or obstructions?" } };
     assert.ok(gradeConfigurationReply(sample, fixture, thresholdInProse).some((failure) => /threshold was missing from its decision/.test(failure)));
   }
+});
+
+test("a tape-placement question without applicable instructions receives a rough clearance observation only", () => {
+  const sample = byName("clearance-observation-without-guide");
+  const fixture = createConfigurationFixture(sample);
+  assert.equal(fixture.guideReuse, undefined);
+  assert.match(fixture.history.find(({ source }) => source === "guide_context").text,
+    /No applicable library original or product-specific minimum/);
+  const reply = {
+    text: "At the possible fitting point, put the tape from the front edge of the recess to the projecting handle. This gives you the rough clearance. The reading alone won’t confirm fit.",
+    questionPresentation: { question: "Would you like to keep checking this fitting or look at another blind?", answers: ["Check this fitting", "See other blinds"] },
+  };
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  assert.ok(gradeConfigurationReply(sample, fixture, {
+    ...reply, text: "I can't verify fitting requirements. Ask the store where to put the tape.",
+  }).some((failure) => /where to place the tape/.test(failure)));
+  assert.ok(gradeConfigurationReply(sample, fixture, {
+    ...reply, text: `${reply.text} This fitting requires at least 50mm.`,
+  }).some((failure) => /unsupported clearance threshold/.test(failure)));
+  assert.ok(gradeConfigurationReply(sample, fixture, {
+    ...reply, text: "Put the tape from the room-facing edge of the recess to the handle. That confirms it fits.",
+  }).some((failure) => /leave product fitting unverified/.test(failure)));
+  assert.ok(gradeConfigurationReply(sample, fixture, {
+    ...reply, questionPresentation: { ...reply.questionPresentation, measurement: { label: "Clear depth", unit: "mm" } },
+  }).some((failure) => /created a numeric widget/.test(failure)));
 });
 
 test("a latest informational request overrides its pending reading and explains dimension-dependent choices", async () => {

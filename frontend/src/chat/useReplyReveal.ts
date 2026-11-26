@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import type { ConversationMessage } from "../../../shared/conversation";
 import { prepareRichText, type PreparedRichText } from "./RichText";
 
@@ -15,6 +15,7 @@ type RevealedPart = {
 type ReplyReveal = {
   messages: readonly ConversationMessage[];
   parts: RevealedPart[];
+  charactersPerMs: number;
 };
 
 function lastCustomerIndex(messages: readonly ConversationMessage[]) {
@@ -29,6 +30,7 @@ function lastCustomerIndex(messages: readonly ConversationMessage[]) {
 export function reconcileReplyReveal(
   previous: ReplyReveal | undefined,
   messages: readonly ConversationMessage[],
+  reducedMotion = false,
 ): ReplyReveal {
   const existing = new Map(previous?.parts.map((part) => [part.key, part]));
   const lastCustomer = lastCustomerIndex(messages);
@@ -37,6 +39,7 @@ export function reconcileReplyReveal(
       typeof message.sequence === "number" ? [message.sequence] : [],
     ) ?? []),
   );
+  let committedLength = 0;
   const parts = messages.flatMap((message, messageIndex) => {
     if (message.role !== "assistant") return [];
     const voice = message.parts.some((part) => part.type === "voice");
@@ -57,6 +60,7 @@ export function reconcileReplyReveal(
       const fresh = old?.fresh ?? (!historical && (!!previous || pending));
       const animate =
         fresh &&
+        !reducedMotion &&
         !voice &&
         messageIndex > lastCustomer &&
         message.status !== "failed";
@@ -65,6 +69,7 @@ export function reconcileReplyReveal(
       const visible = animate
         ? Math.min(old?.visible ?? 0, prepared.length)
         : prepared.length;
+      if (animate && !pending) committedLength += prepared.length;
       return [
         {
           key,
@@ -78,7 +83,7 @@ export function reconcileReplyReveal(
       ];
     });
   });
-  return { messages, parts };
+  return { messages, parts, charactersPerMs: Math.max(0.12, committedLength / 1500) };
 }
 
 /** One budget across text parts preserves their order when a whole turn arrives. */
@@ -86,7 +91,7 @@ export function advanceReplyReveal(
   state: ReplyReveal,
   elapsedMs: number,
 ): ReplyReveal {
-  let budget = Math.max(0, elapsedMs) * 0.12;
+  let budget = Math.max(0, elapsedMs) * state.charactersPerMs;
   let changed = false;
   const parts = state.parts.map((part) => {
     const remaining = part.prepared.length - part.visible;
@@ -103,29 +108,38 @@ export function useReplyReveal(
   messages: readonly ConversationMessage[],
   onContentChange: () => void,
 ) {
+  const [motion] = useState(() => window.matchMedia?.("(prefers-reduced-motion: reduce)"));
   const [state, setState] = useState(() =>
-    reconcileReplyReveal(undefined, messages),
+    reconcileReplyReveal(undefined, messages, motion?.matches),
   );
   // Reconcile before committing the new snapshot so complete text blocks cannot
   // flash at full length for a frame before an effect runs.
   let current = state;
   if (state.messages !== messages) {
-    current = reconcileReplyReveal(state, messages);
+    current = reconcileReplyReveal(state, messages, motion?.matches);
     setState(current);
   }
-  const revealing = current.parts.some(
-    (part) => part.visible < part.prepared.length,
+  const remaining = current.parts.reduce(
+    (total, part) => total + (part.prepared.length - part.visible),
+    0,
   );
-  useEffect(() => {
-    if (!revealing) return;
-    const started = performance.now();
+  const lastTick = useRef<number>();
+  useLayoutEffect(() => {
+    if (!remaining) {
+      lastTick.current = undefined;
+      return;
+    }
+    const now = performance.now();
+    const started = lastTick.current ?? now;
+    lastTick.current = started;
+    const untilNextTick = Math.min(32, remaining / current.charactersPerMs) - (now - started);
     const timer = window.setTimeout(() => {
-      setState((value) =>
-        advanceReplyReveal(value, performance.now() - started),
-      );
-    }, 32);
+      const now = performance.now();
+      lastTick.current = now;
+      setState((value) => advanceReplyReveal(value, motion?.matches ? Infinity : now - started));
+    }, Math.max(0, Math.ceil(untilNextTick)));
     return () => window.clearTimeout(timer);
-  }, [current, revealing]);
+  }, [remaining, current.charactersPerMs, motion]);
 
   const visibleCharacters = current.parts.reduce(
     (total, part) => total + Math.floor(part.visible),

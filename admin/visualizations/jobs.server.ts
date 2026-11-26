@@ -33,7 +33,7 @@ import {
   requestHash,
 } from "./repository.server";
 import { readAsset, removeAsset, writeAsset } from "./storage.server";
-import { fetchProductReferences } from "./product-images.server";
+import { fetchProductReferences, ProductImageError } from "./product-images.server";
 import {
   FALLBACK_IMAGE_MODEL,
   generateVisualizationAttempt,
@@ -413,17 +413,30 @@ export async function completePreparation(
 function launchJob(id: string, origin: string) {
   if (tasks.has(id)) return;
   const task = executeJob(id, origin)
-    .catch(async () => {
+    .catch(async (error: unknown) => {
       const latest = await prisma.imageGenerationAttempt.findFirst({
         where: { jobId: id },
         orderBy: { ordinal: "desc" },
+      });
+      const productImageError = error instanceof ProductImageError;
+      // Native errors can include URLs, private asset paths or database inputs.
+      const nativeCode = error instanceof Error && "code" in error ? String(error.code) : "";
+      const safeNativeCode = /^(P\d{4}|ENOENT|EACCES|ENOSPC|EIO)$/.test(nativeCode)
+        ? nativeCode
+        : "unexpected_error";
+      console.warn("[Roman] Visualization job failed.", {
+        jobId: id,
+        providerAttempted: Boolean(latest),
+        code: productImageError ? error.code : safeNativeCode,
       });
       await finishJob(
         id,
         latest && ["dispatched", "unknown"].includes(latest.status)
           ? "unknown"
           : "failed",
-        "The visualization could not finish. Please check its status.",
+        productImageError
+          ? "The product images could not be prepared. Please try again."
+          : "The visualization could not finish. Please check its status.",
       );
     })
     .finally(async () => {

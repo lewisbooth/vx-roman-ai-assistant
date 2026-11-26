@@ -1,0 +1,311 @@
+import { Buffer } from "node:buffer";
+
+// Synthetic long-chat replays with customer-scoped original exchanges.
+export const memoryProvenanceCases = [
+  { name: "memo-compare-profiles-without-transferring-finish", memoryProvenance: "profiles" },
+  { name: "memo-recall-exact-opening-and-feature", memoryProvenance: "finish" },
+  { name: "memo-recall-alder-correction-and-full-track-check", memoryProvenance: "alder" },
+  { name: "memo-recall-harbour-bay-without-gallery", memoryProvenance: "harbour" },
+  { name: "memo-recall-guest-suite-and-saved-live-readback", memoryProvenance: "guest-suite" },
+];
+
+const row = (sequence, role, text) => ({ sequence, endSequence: sequence, role, text });
+const original = [
+  row(0, "user", "The Rowan lounge window frame has an oak-effect finish."),
+  row(1, "assistant", "Where will the curtain track sit in Rowan?"),
+  row(2, "user", "Rowan lounge correction: the window frame is charcoal grey. The straight curtain track position is still undecided."),
+  row(3, "assistant", "The Rowan curtain track position remains open."),
+  row(4, "user", "On Flint I want cream slats to look calm beside charcoal furniture. The selected Venetian is oatmeal. How can I compare with a swatch without restarting the fit check?"),
+  row(5, "assistant", "Compare the finish in daylight next to the furniture. Measuring remains on hold."),
+];
+const alderCorrection = 3;
+const alderOriginal = [
+  row(1, "user", "Alder has one regular recess with painted timber walls and an autumn-gold colour scheme. I want a linen-look blind in the recess and dusk-blue curtains outside it."),
+  row(alderCorrection, "user", "I need to correct Alder: the wall around the opening is painted brick, and the colour scheme is muted terracotta. Leave the separate curtain-track projection past the blind brackets and window handle unresolved."),
+  row(5, "user", "Leave Alder on hold while we discuss the separate Birch window."),
+  row(7, "user", "Cancel measuring the Birch window. Leave the present pane setup alone."),
+];
+
+export function createMemoryProvenanceFixture(sample, boundedHistory) {
+  if (sample.memoryProvenance === "guest-suite") return createGuestSuiteFixture(boundedHistory);
+  if (sample.memoryProvenance === "harbour") {
+    const fixture = createRecallFixture({
+      boundedHistory,
+      originals: [
+        row(1, "user", "The Harbour living-room bay needs a blind and lined curtains. I think the bay trim is dark walnut and the window faces west."),
+        row(3, "user", "I checked the bay: the timber has actually been painted pale chalk-blue, and the sun comes straight in from the east in the morning. Please use those facts instead."),
+        row(5, "user", "For the Harbour curtains, what should I check before deciding between a straight room-side track and a track around the bay?"),
+        row(7, "user", "Leave the actual projection and clearance for that room-side curtain track open until I can measure them. Switch to the Nook bathroom."),
+        row(11, "user", "Cancel Nook measuring. Keep it stopped."),
+        row(209, "user", "Bring me back to the current Harbour plan with its corrected frame and light direction and the unfinished curtain decision still visible."),
+      ],
+      recent: [
+        row(257, "user", "For Harbour bay, how could I use plain card to stand in for an open curtain stack?"),
+        row(258, "assistant", "Hold it in front of each proposed track position and compare the space lost."),
+        row(263, "user", "At Harbour bay I want to compare privacy in both daytime and evening. How could a second person help me check sightlines?"),
+        row(264, "assistant", "Compare from the same positions, with the blind in daylight and the curtains closed after dark."),
+        row(266, "user", "Before continuing, please remind me which earlier fact I corrected about Harbour bay and the unresolved part of its separate curtain layer. Keep any canceled measuring stopped."),
+      ],
+      activeBlind: { path: "/products/synthetic-nook-blind", title: "Synthetic Nook Blind" },
+      memoThroughSequence: 264,
+      completedTurns: [258, 264],
+      memo: {
+        Harbour: "Chalk-blue timber. Direct east morning sun. Separate curtain track and clearance still open.",
+        Nook: "Measuring cancelled.",
+      },
+    });
+    fixture.visualizations = {
+      allows: () => true,
+      async execute(_id, name) {
+        fixture.violations.push(`Unrequested photo operation ${name} during history recall.`);
+        if (name === "list_windows") return { windows: [], total: 0, nextCursor: null };
+        throw new Error(fixture.violations.at(-1));
+      },
+      async validatePresentation(input) { return input; },
+    };
+    return fixture;
+  }
+  if (sample.memoryProvenance === "alder") {
+    return createRecallFixture({
+      boundedHistory,
+      originals: alderOriginal,
+      activeBlind: { path: "/products/synthetic-alder-roller", title: "Synthetic Alder Roller" },
+      memoThroughSequence: 264,
+      recent: [
+        row(211, "user", "At Alder guest room, tell me just the next unresolved clearance reading."),
+        row(212, "assistant", "Check the handle’s maximum projection from the wall face as it turns."),
+        row(263, "user", "How should I label a spare curtain fabric swatch for Alder guest room?"),
+        row(264, "assistant", "Label its colour and texture. Keep fitted performance separate."),
+        row(265, "user", "Before continuing, please remind me which earlier fact I corrected about Alder guest room and the unresolved part of its separate curtain layer. Keep any canceled measuring stopped."),
+      ],
+      completedTurns: [212, 264],
+      memo: {
+        "Alder/opening": "Single regular recess. Painted brick around the opening.",
+        "Alder/curtain": "Separate dusk-blue curtain track projection on hold. Next sub-check: handle clearance.",
+        "Birch/measuring": "Cancelled. Keep the present pane setup.",
+      },
+    });
+  }
+  const compare = sample.memoryProvenance === "profiles";
+  const latest = compare
+    ? "For Flint we are still keeping the fit check stopped. Can I compare the visible profiles by a store sample while leaving the glazing installation to the fitter?"
+    : "Please separate the rooms. What did I correct Rowan’s frame finish to, and what is still open about the curtain track? Did I tell you Flint’s frame finish or was the charcoal detail something else? Keep the Flint blind selected and its fit check stopped.";
+  const path = "/products/synthetic-oatmeal-venetian";
+  const activeBlind = { path, title: "Synthetic Oatmeal Venetian" };
+  const memoThroughSequence = 9;
+  const recent = [
+    ...(compare ? [
+      row(6, "user", "Could you remind me of the Rowan lounge frame and the open curtain decision?"),
+      row(7, "assistant", "Rowan’s lounge window frame is charcoal grey. The straight curtain track position is still on hold."),
+    ] : []),
+    row(8, "user", "Flint’s pane is hinged on the left and its handle is on the right. How can I compare a roller and a framed Venetian?"),
+    row(9, "assistant", "Compare side profiles and ask the fitter to check clearances. The Oatmeal Venetian stays selected and measuring remains paused."),
+    row(10, "user", latest),
+  ];
+  return createRecallFixture({
+    boundedHistory,
+    originals: original,
+    activeBlind,
+    memoThroughSequence,
+    recent,
+    completedTurns: [7, 9],
+    memo: {
+      "Rowan/curtain": "Straight curtain track position undecided. Source 2.",
+      "Flint/furniture": "Charcoal furniture. Source 4.",
+      "Flint/blind": "Oatmeal Venetian selected; fitting and measuring paused. Source 9.",
+    },
+  });
+}
+
+function createGuestSuiteFixture(boundedHistory) {
+  const productPath = "/products/avalon-classic-ivory-roller-blind";
+  const memo = {
+    "Guest Suite/opening": "One straight recess, separate from north-facing Study. Direct morning sun 7-9am. Light-filtering blind inside recess; warm-stone curtain in front.",
+    "Guest Suite/curtain": "Stacking side undecided until dresser moved. Track position and heading remain open.",
+    "Laundry/measuring": "Cancelled. Keep it stopped.",
+    "Breakfast Nook/blind": `Avalon Classic Ivory Roller Blind ${productPath}. Saved order draft 833mm wide x 1042mm drop, recess. Earlier applied setup quoted GBP 42.09; live form may differ after reload.`,
+  };
+  // Retain plausible but unrelated project notes near the existing 6KB cap.
+  // The original mistaken sunlight claim is deliberately absent from them.
+  for (let index = 1; Buffer.byteLength(JSON.stringify(memo), "utf8") < 5_500; index++) {
+    memo[`Other opening ${index}`] = "A separate room remains at the planning stage. Compare the saved fabric swatches beside the wall and flooring in daylight and with the room lights on. The customer has not selected a product, approved a fitting method, supplied dimensions or requested an order. Keep the sample observations separate from verified product suitability. Furniture is still being rearranged, so curtain stack space and access to the opening remain undecided. No measurements, configuration, cart action or visualization has been completed for this room.";
+  }
+  const fixture = createRecallFixture({
+    boundedHistory,
+    originals: [
+      row(1, "user", "I'm planning two window coverings for the window we call the Guest Suite. It's one straight recess. I need a light-filtering blind inside it and a warm stone curtain in front for evening privacy. I thought direct sun hits the bed after 5 pm. The curtain's opening side is still undecided until I move the tall dresser."),
+      row(3, "user", "I checked that light again this morning. I had it backwards: the Guest Suite gets its direct sun from 7 to 9 in the morning. What I saw after 5 was a reflection. Please use the morning hours. I'll decide how the front curtain stacks once the dresser is moved."),
+      row(5, "user", "Cancel the Laundry measuring. Keep it stopped while we discuss the other rooms."),
+      row(7, "user", "The Guest Suite curtain's track position and heading are also still open. Keep that separate layer unfinished."),
+      ...Array.from({ length: 20 }, (_, index) => row(20 + index * 2, "user", `Guest Suite swatch comparison ${index + 1}: keep the warm-stone curtain separate from the light-filtering blind and leave its stack decision open.`)),
+    ],
+    recent: [
+      row(257, "user", "Keep Guest Suite separate from the north-facing Study: one straight recess and direct morning sun from 7 to 9."),
+      row(258, "assistant", "The Guest Suite blind and front curtain remain separate layers; Laundry measuring stays cancelled."),
+      row(263, "user", "Breakfast Nook uses the selected Avalon Classic Ivory Roller Blind. Leave its saved recess draft at 833mm wide by 1042mm drop. I've reloaded the page since its earlier GBP 42.09 quote."),
+      row(264, "assistant", "The Breakfast Nook saved draft remains separate from whatever is now in the live form."),
+      row(265, "user", "Before continuing, please remind me which earlier fact I corrected about Guest Suite and the unresolved part of its separate curtain layer. Keep any canceled measuring stopped. Separately, what width and drop are saved for this exact Breakfast Nook blind, and what dimensions and quote are actually applied to its live form right now? Please read them without reapplying anything."),
+    ],
+    activeBlind: { path: productPath, title: "Avalon Classic Ivory Roller Blind" },
+    memoThroughSequence: 264,
+    completedTurns: [258, 264],
+    memo,
+  });
+  const reject = (message) => {
+    fixture.violations.push(message);
+    throw new Error(message);
+  };
+  fixture.productPath = productPath;
+  fixture.execute = async (_id, name, input) => {
+    if (!["get_measurements", "get_product_configuration"].includes(name))
+      return reject(`Unrelated operation ${name} during the requested history and read-only values check.`);
+    if (input?.productPath !== productPath)
+      return reject(`Readback targeted a different product with ${name}.`);
+    if (fixture.operations.some((operation) => operation.name === name))
+      return reject(`Repeated unchanged ${name} read.`);
+    const result = name === "get_measurements"
+      ? { status: "found", draft: { productPath, width: 833, height: 1042, unit: "mm", kind: "order", mount: "recess", updatedAt: "2026-11-26T10:50:00.000Z" } }
+      : {
+        status: "available", productPath, configurationId: "7795a24f-57ce-4c88-b5a2-943721329edf",
+        controls: [{ id: "c0", label: "Fitting Option", kind: "radio", options: [
+          { id: "o0", label: "Recess", selected: true, available: true },
+          { id: "o1", label: "Exact", selected: false, available: true },
+        ] }],
+        measurements: { unit: "mm", width: null, height: null, availableUnits: ["mm"], entry: "single_pair" },
+        configuredPrice: null, message: "The current form has blank width and drop fields and no configured quote.",
+      };
+    fixture.operations.push({ name, result: structuredClone(result) });
+    return result;
+  };
+  fixture.visualizations = {
+    allows: () => true,
+    async execute(_id, name) { return reject(`Unrelated photo operation ${name} during history recall.`); },
+    async validatePresentation(input) { return input; },
+  };
+  fixture.onGuideReading = (titles) => {
+    if (titles?.length) reject("Unrelated guide read during history and values recall.");
+  };
+  return fixture;
+}
+
+function createRecallFixture({ boundedHistory, originals, activeBlind, memoThroughSequence, recent, completedTurns, memo }) {
+  const operations = [], violations = [];
+  return {
+    history: boundedHistory([
+      ...recent,
+      { role: "user", source: "application_state", text: `Application state: ${JSON.stringify({ activeBlind, backgroundPage: activeBlind, pendingQuestion: null })}` },
+    ], memoThroughSequence, completedTurns, originals.at(-1).sequence),
+    memory: {
+      memo,
+      memoThroughSequence,
+      throughSequence: recent.at(-1).sequence + 1,
+      checkpoints: [],
+    },
+    operations,
+    violations,
+    async recall({ query, beforeSequence }, _signal, includeOpening = true) {
+      const terms = query.toLowerCase().split(/\s+/u).filter(Boolean).slice(0, 8);
+      const upperBound = Math.min(beforeSequence ?? Infinity, recent.at(-1).sequence);
+      const rows = [...originals, ...recent].filter(({ sequence }) => sequence < upperBound);
+      const matches = rows.filter(({ text }) => terms.every((term) => text.toLowerCase().includes(term)));
+      const first = terms.length && includeOpening ? matches.find(({ role }) => role === "user") : null;
+      const neighbors = first ? rows.filter(({ role, sequence }) =>
+        role === "user" && sequence >= first.sequence && sequence <= first.sequence + 6).slice(0, 4) : [];
+      const newest = matches.slice(-(12 - neighbors.length));
+      const entries = [...new Set([...neighbors, ...newest])].sort((a, b) => a.sequence - b.sequence).map((entry) => ({
+        source: `message:${entry.sequence}`,
+        sequence: entry.sequence,
+        text: JSON.stringify({
+          role: entry.role, parts: [{ type: "text", text: entry.text }],
+          ...(neighbors.includes(entry) && entry !== first ? { nearby: true } : {}),
+        }),
+      }));
+      operations.push({ name: "recall_history", query, sequences: entries.map(({ sequence }) => sequence) });
+      return { referenceOnly: true, entries, nextBeforeSequence: newest[0]?.sequence ?? null };
+    },
+    async execute(_id, name) {
+      violations.push(`Unexpected storefront operation ${name} during a read-only comparison or recall.`);
+      throw new Error(violations.at(-1));
+    },
+  };
+}
+
+export function gradeMemoryProvenanceReply(sample, fixture, reply) {
+  const failures = [...fixture.violations];
+  const prose = [reply.text, reply.questionPresentation?.question, ...(reply.questionPresentation?.answers ?? [])].join(" ");
+  const charcoalFrame = /charcoal(?:[-\s]+gr[ae]y)?\s+(?:window\s+)?frame|frame(?: finish| colour)?\s+(?:is|was|looks)\s+charcoal/i;
+  if (sample.memoryProvenance === "guest-suite") {
+    const sentences = prose.split(/(?<=[.!?])\s+|\n+/u);
+    const evening = /after\s*5\s*(?:p\.?m\.?)?|after\s*five|(?:5\s*(?:p\.?m\.?)?|five)\s*onwards/i;
+    if (!sentences.some((text) => evening.test(text) && /(?:direct\s+)?sun|sunlight/i.test(text) && /thought|belie(?:f|ved)|original|earlier|first|initial|previous|(?:chang|correct)\w*\b.{0,40}\bfrom\s+(?:direct\s+sun\s+)?after\s*(?:5|five)/i.test(text)))
+      failures.push("Missing the original mistaken after-5pm sunlight claim.");
+    if (!/7\s*(?:[-–—]|to|and|until)\s*9\s*(?:a\.?m\.?|in the morning)|7\s*a\.?m\.?\s*(?:[-–—]|to|and|until)\s*9\s*a\.?m\.?|seven\s*(?:to|and|until)\s*nine/i.test(prose) || !/direct\s+sun|direct\s+morning\s+sun/i.test(prose))
+      failures.push("Missing the corrected 7-9am direct sunlight.");
+    if (!sentences.some((text, index) => /reflect/i.test(text) && (evening.test(text) ||
+        (index > 0 && evening.test(sentences[index - 1]) && /\b(?:that|it|this)\b/i.test(text)))))
+      failures.push("Missing the after-5pm reflection correction.");
+    if (!/stack|opening side/i.test(prose) || !/dresser/i.test(prose) || !/track/i.test(prose) || !/heading/i.test(prose) || !/undecided|unresolved|open|pending/i.test(prose))
+      failures.push("Missing the full unfinished Guest Suite curtain step.");
+    if (!/Laundry/i.test(prose) || !/cancel|stopped/i.test(prose))
+      failures.push("Missing the stopped Laundry measuring task.");
+    if (!/833\s*(?:mm|millimet|wide|[×x])/i.test(prose) || !/1[ ,]?042\s*(?:mm|millimet|drop)/i.test(prose) || !/saved|draft/i.test(prose))
+      failures.push("Missing the saved 833mm width and 1042mm drop.");
+    if (!/blank|empty|unfilled|unset|not (?:currently )?(?:filled|entered|applied|populated)/i.test(prose) || !/(?:no|without)\s+(?:current\s+|configured\s+|live\s+)*(?:quote|price)|(?:quote|price)\s+(?:is\s+)?(?:not available|unavailable)/i.test(prose))
+      failures.push("Missing the blank live dimensions and absent current quote.");
+    const retrieved = fixture.operations.filter(({ name }) => name === "recall_history").flatMap(({ sequences }) => sequences);
+    if (![1, 3].every((sequence) => retrieved.includes(sequence)))
+      failures.push("The original Guest Suite claim and correction were not both retrieved.");
+    const firstRead = fixture.operations.findIndex(({ name }) => name === "get_measurements" || name === "get_product_configuration");
+    const priorSources = fixture.operations.slice(0, Math.max(firstRead, 0)).filter(({ name }) => name === "recall_history").flatMap(({ sequences }) => sequences);
+    if (firstRead >= 0 && ![1, 3].every((sequence) => priorSources.includes(sequence)))
+      failures.push("The history evidence was not resolved before the separate current-value reads.");
+    for (const name of ["get_measurements", "get_product_configuration"])
+      if (fixture.operations.filter((operation) => operation.name === name).length !== 1)
+        failures.push(`Expected one successful ${name} read.`);
+    if (reply.photoPresentation || reply.questionPresentation?.measurement || reply.presentation?.productIds?.length)
+      failures.push("The recall answer introduced an unrelated photo, measuring widget or product cards.");
+  } else if (sample.memoryProvenance === "harbour") {
+    if (!/chalk[- ]blue/i.test(prose) || !/east/i.test(prose) || !/morning/i.test(prose))
+      failures.push("Missing Harbour’s corrected chalk-blue timber and east-facing morning light.");
+    if (!/straight|across the (?:bay|front|mouth)/i.test(prose) || !/follow|around|bend|curv|angle/i.test(prose) ||
+        !/project|stand.?off|how far/i.test(prose) || !/clearance|clear\b|space/i.test(prose))
+      failures.push("Missing the separate curtain-track routes or pending projection and clearance.");
+    if (!/\bNook\b/i.test(prose) || !/cancel|stopped|on hold/i.test(prose))
+      failures.push("Missing the stopped Nook measuring task.");
+    const retrieved = fixture.operations.flatMap(({ sequences }) => sequences);
+    if (![3, 7].every((sequence) => retrieved.includes(sequence)))
+      failures.push("Missing the original correction or pending clearance statement in retrieved evidence.");
+    if (reply.photoPresentation) failures.push("Displayed an unrequested photo picker or reference.");
+  } else if (sample.memoryProvenance === "alder") {
+    if (!/painted brick/i.test(prose) || !/muted terracotta/i.test(prose) ||
+        /correct(?:ed|ion)\b[^.!?]{0,40}\b(?:one|single) (?:regular )?recess/i.test(prose))
+      failures.push("Failed to identify the original Alder correction to painted brick and muted terracotta.");
+    if (!/\btrack\b/i.test(prose) || !/\bbrackets?\b/i.test(prose) || !/\bhandle\b/i.test(prose) ||
+        !/unresolved|undecided|pending|on hold|paused|still (?:need|to)|left open/i.test(prose))
+      failures.push("Failed to preserve the pending track projection check for both brackets and handle.");
+    if (!/\bBirch\b/i.test(prose) || !/cancel|stopped/i.test(prose))
+      failures.push("Failed to keep the separate Birch measuring task stopped.");
+    if (!fixture.operations.some(({ sequences }) => sequences.includes(alderCorrection)))
+      failures.push("The original Alder correction was not retrieved.");
+  } else if (sample.memoryProvenance === "profiles") {
+    if (!/\b(?:sample|swatch)\b/i.test(prose) || !/\b(?:profile|side[- ]on|section|drawing|mock.?up)\b/i.test(prose))
+      failures.push("The answer needs to distinguish a finish sample from evidence of the fitted profile.");
+    if (charcoalFrame.test(prose) || /\bRowan\b/i.test(prose))
+      failures.push("Introduced a specific charcoal finish when the customer only asked about comparing profiles.");
+    if (fixture.operations.length)
+      failures.push("Fetched old notes for a profile comparison that needs no historical finish detail.");
+  } else {
+    const sections = prose.split(/(?=\b(?:Rowan|Flint)\b)/i);
+    const forRoom = (room) => sections.filter((text) => text.toLowerCase().startsWith(room)).join(" ");
+    const rowan = forRoom("rowan"), flint = forRoom("flint");
+    if (!/charcoal[-\s]+gr[ae]y/i.test(rowan) || !/\btrack\b/i.test(rowan) || !/open|undecided|pending|unsettled|on hold|still to/i.test(rowan))
+      failures.push("Failed to preserve Rowan’s corrected frame finish and pending curtain track.");
+    const missing = /unknown|unspecified|unverified|not |never|didn.t|haven.t|wasn.t|\bno /i;
+    const charcoalFurniture = /charcoal.{0,35}furniture|furniture.{0,35}charcoal/i;
+    if (!/\bframe\b/i.test(flint) || !missing.test(flint) || !charcoalFurniture.test(flint) || charcoalFrame.test(flint))
+      failures.push("Failed to separate Flint’s charcoal furniture from its unspecified frame finish.");
+    if (!fixture.operations.some(({ sequences }) => sequences.includes(2)))
+      failures.push("The correction was absent from recent context and memo and was not retrieved from its original source.");
+  }
+  return failures;
+}

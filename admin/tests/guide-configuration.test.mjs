@@ -33,7 +33,7 @@ const configuration = {
     { id: "o0", label: "Exact", selected: true, available: true },
   ] }],
   measurements: { unit: "mm", width: null, height: null, availableUnits: ["mm"] },
-  configuredPrice: null, message: "Native setup.",
+  configuredPrice: null, productDescription: "Rotating blackout louvres.", message: "Native setup.",
 };
 const browserResult = { status: "found", productPath, guides: [source], configuration };
 const call = { name: "get_product_guides", call_id: "guide-read", arguments: JSON.stringify({ productPath, kinds: ["measuring"], refresh: false, library: null, readOriginals: true }) };
@@ -119,6 +119,14 @@ test("failed PDFs retain native limits/options for the fallback guide without cl
   assert.deepEqual(plain(result.output.configuration), configuration);
   assert.equal(ctx.observed.length, 1);
   assert.equal(ctx.saved.length, 0);
+});
+
+test("a fresh written guide lookup returns product description even without matching links", async () => {
+  const ctx = setup({ result: { status: "unavailable", productPath, guides: [], configuration } });
+  const result = await ctx.turn.read(writtenCall());
+  assert.equal(result.output.documentStatus, "not_requested");
+  assert.equal(result.output.configuration.productDescription, configuration.productDescription);
+  assert.equal(ctx.reads.length, 0);
 });
 
 test("cached originals and resumed guide reads do not reuse a stale product capability or fetch the browser", async () => {

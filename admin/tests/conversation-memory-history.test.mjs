@@ -37,7 +37,7 @@ async function message(conversationId, sequence, text, role = "assistant") {
 async function receipt(conversationId, assistantId, overrides = {}) {
   return database.toolInvocation.create({data: {id: randomUUID(), providerCallId: randomUUID(), conversationId, assistantId, name: "apply_measurements", status: "complete", argumentsJson: JSON.stringify({productPath: "/products/shared-blind"}), resultJson: JSON.stringify({status: "applied", measurements: {width: 550, height: 1150, unit: "mm"}, configuredPrice: "£110.74"}), completedAt: new Date(), ...overrides}});
 }
-const lookup = (id, beforeSequence = null) => recall(id, {query: "Willow pane", beforeSequence}, new AbortController().signal);
+const lookup = (id, beforeSequence = null) => recall(id, {query: "Willow pane", beforeSequence}, new AbortController().signal, 20, true);
 const toolEntries = (result) => result.entries.filter((entry) => entry.source.startsWith("tool:"));
 
 test("a customer window label recalls confirmed receipts from its exact matched assistant turn without adjacent or foreign expansion", async () => {
@@ -79,7 +79,50 @@ test("matched-turn proof takes priority within the existing eight-receipt and UT
   assert.ok(toolEntries(first).length <= 8);
   assert.ok(first.entries.reduce((bytes, entry) => bytes + Buffer.byteLength(entry.text, "utf8"), 0) <= 24000);
   assert.deepEqual(first.entries.map((entry) => entry.sequence), first.entries.map((entry) => entry.sequence).sort((a, b) => a - b));
-  await assert.rejects(recall(own.id, {query: "Willow pane", beforeSequence: null}, AbortSignal.abort()));
+  await assert.rejects(recall(own.id, {query: "Willow pane", beforeSequence: null}, AbortSignal.abort(), 20, true));
+});
+
+test("name lookup surfaces the original correction and a separate curtain decision despite repeated later mentions", async () => {
+  const own = await conversation();
+  await message(own.id, 1, "The Harbour living-room bay has dark walnut trim and faces west.", "user");
+  await message(own.id, 3, "I checked the bay: the timber has actually been painted pale chalk-blue, and the sun comes straight in from the east in the morning.", "user");
+  await message(own.id, 5, "For the Harbour curtains, I am deciding between straight and curved tracks.", "user");
+  await message(own.id, 7, "Leave the actual projection and clearance for that room-side curtain track open until I can measure them.", "user");
+  const adjacent = await message(own.id, 8, "We can return to that later.");
+  const adjacentReceipt = await receipt(own.id, adjacent.id);
+  for (let sequence = 10; sequence <= 42; sequence += 2)
+    await message(own.id, sequence, `Harbour bay swatch comparison ${sequence}`, "user");
+  await message(own.id, 43, "Which earlier fact did I correct about Harbour bay?", "user");
+  await message(own.id, 45, "Harbour bay future customer turn", "user");
+  const historical = (query, beforeSequence = null, includeOpening = true) =>
+    recall(own.id, {query, beforeSequence}, new AbortController().signal, 43, includeOpening);
+  assert.deepEqual((await historical("Harbour bay correct")).entries, []);
+  const page = await historical("Harbour bay");
+  assert.deepEqual(page.entries.map((entry) => entry.sequence), [1, 3, 5, 7, 28, 30, 32, 34, 36, 38, 40, 42]);
+  assert.deepEqual(page.entries.filter((entry) => JSON.parse(entry.text).nearby).map((entry) => entry.sequence), [3, 5, 7]);
+  assert.equal(page.nextBeforeSequence, 28);
+  assert.doesNotMatch(JSON.stringify(page.entries), new RegExp(adjacentReceipt.id));
+  const before = await historical("Harbour bay", page.nextBeforeSequence, false);
+  assert.ok(before.entries.some((entry) => entry.sequence === 26), "early context must leave the middle page reachable");
+  assert.ok((await historical("Harbour bay", 500)).entries.every((entry) => entry.sequence < 43));
+});
+
+test("name lookup preserves the before and after of a correction phrased without the word correct", async () => {
+  const own = await conversation();
+  await message(own.id, 1, "Guest Suite: I thought direct sun hits the bed after 5 pm.", "user");
+  await message(own.id, 3, "I had it backwards: the Guest Suite gets its direct sun from 7 to 9 in the morning. What I saw after 5 was a reflection.", "user");
+  for (let sequence = 192; sequence <= 240; sequence += 2)
+    await message(own.id, sequence, `Another Guest Suite question about swatches ${sequence}`, "user");
+  await message(own.id, 264, "Remind me which earlier fact I corrected about Guest Suite.", "user");
+  const signal = new AbortController().signal;
+  const page = await recall(own.id, {query: "Guest Suite", beforeSequence: 239}, signal, 264, true);
+  assert.deepEqual(page.entries.slice(0, 2).map((entry) => entry.sequence), [1, 3]);
+  assert.ok(page.entries.every((entry) => entry.sequence < 239));
+  assert.equal(page.entries.length, 12);
+  const older = await recall(own.id, {query: "Guest Suite", beforeSequence: page.nextBeforeSequence}, signal, 264, false);
+  assert.equal(older.entries.length, 12);
+  assert.ok(older.entries.every((entry) => entry.sequence > 3 && entry.sequence < page.nextBeforeSequence));
+  assert.equal(older.entries.at(-1).sequence, page.nextBeforeSequence - 2);
 });
 
 test("a matched voice advisor context turn recalls its original receipts without expanding customer or neighbouring turns", async () => {

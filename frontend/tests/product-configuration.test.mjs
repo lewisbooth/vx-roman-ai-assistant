@@ -203,15 +203,38 @@ function guaranteeControls(ctx) {
   return { component, hidden, pricing, inputs, toggles, clicks };
 }
 
+function addGuaranteePolicy(component) {
+  const heading = component.querySelector('[slot="heading"]');
+  heading.insertAdjacentHTML(
+    "beforeend",
+    `<modal-dialog type="modal" id="cart_level_insurance_tooltip_123456" url="">
+      <div slot="header">Guarantee a Perfect Fit</div>
+      <div class="body-md">Add Fit Guarantee to your order and we’ll send you a free replacement if it doesn’t fit.</div>
+    </modal-dialog>
+    <dialog-toggle modal-id="cart_level_insurance_tooltip_123456">
+      <button aria-haspopup="dialog" aria-controls="cart_level_insurance_tooltip_123456"></button>
+      <button>Learn more</button>
+    </dialog-toggle>`,
+  );
+  return heading.querySelector("modal-dialog");
+}
+
 test("measurement guarantee exposes exact terms and separate charge, then records explicit native yes and no without a purchase", async (t) => {
   const ctx = setup(t),
-    guarantee = guaranteeControls(ctx),
-    read = ctx.read(),
+    guarantee = guaranteeControls(ctx);
+  guarantee.component.querySelector(
+    ".body-sm:not(.whitespace-nowrap)",
+  ).textContent = "Protect against mismeasurements on all eligible blinds.";
+  addGuaranteePolicy(guarantee.component);
+  const read = ctx.read(),
     control = read.controls.find(
       (item) => item.purpose === "measurement_guarantee",
     );
   assert.equal(control.label, "Guarantee a Perfect Fit");
-  assert.match(control.description, /unless your new measurements are larger/);
+  assert.equal(
+    control.description,
+    "Protect against mismeasurements on all eligible blinds. Add Fit Guarantee to your order and we’ll send you a free replacement if it doesn’t fit.",
+  );
   assert.deepEqual(
     Array.from(control.options, (option) => [
       option.label,
@@ -353,15 +376,15 @@ test("unverified guarantee markup is omitted without hiding ordinary product cho
   }
 });
 
-test("guarantee terms changing invalidates its capability before a click", async (t) => {
+test("linked guarantee policy changing invalidates its capability before a click", async (t) => {
   const ctx = setup(t),
-    g = guaranteeControls(ctx),
+    g = guaranteeControls(ctx);
+  const policy = addGuaranteePolicy(g.component),
     read = ctx.read(),
     control = read.controls.find(
       (item) => item.purpose === "measurement_guarantee",
     );
-  g.component.querySelector(".body-sm:not(.whitespace-nowrap)").textContent =
-    "Different cover terms.";
+  policy.querySelector(".body-md").textContent = "Different cover terms.";
   const result = await ctx.configure({
     productPath,
     configurationId: read.configurationId,
@@ -369,6 +392,35 @@ test("guarantee terms changing invalidates its capability before a click", async
     optionId: "o1",
   });
   assert.equal(result.status, "unsupported");
+  assert.deepEqual(g.clicks, []);
+});
+
+test("unavailable, unrelated or overlong guarantee policy text is omitted", (t) => {
+  const ctx = setup(t),
+    g = guaranteeControls(ctx),
+    policy = addGuaranteePolicy(g.component);
+  const opener = g.component.querySelector("dialog-toggle");
+  const readDescription = () =>
+    ctx.read().controls.find((control) => control.purpose === "measurement_guarantee")
+      .description;
+  const inline = g.component.querySelector(
+    ".body-sm:not(.whitespace-nowrap)",
+  ).textContent;
+
+  policy.setAttribute("url", "/pages/fit-guarantee");
+  assert.equal(readDescription(), inline);
+  policy.setAttribute("url", "");
+
+  opener.setAttribute("modal-id", "some-other-modal");
+  assert.equal(readDescription(), inline);
+  opener.setAttribute("modal-id", policy.id);
+
+  ctx.form.append(policy);
+  assert.equal(readDescription(), inline);
+  opener.before(policy);
+
+  policy.querySelector(".body-md").textContent = "x".repeat(1200);
+  assert.equal(readDescription(), inline);
   assert.deepEqual(g.clicks, []);
 });
 
@@ -900,6 +952,48 @@ function namedSelection(read, controlLabel, optionLabel) {
   };
 }
 
+test("motor and newly enabled remote report their actual settled increases before purchase", async (t) => {
+  const ctx = setup(t);
+  const { group, electric, remote } = nestedControls(ctx);
+  ctx.window.customElements.define("dynamic-pricing-measurements", class extends ctx.window.HTMLElement {
+    constructor() {
+      super();
+      this.attachShadow({ mode: "open" }).innerHTML = "<slot></slot>";
+    }
+  });
+  ctx.form.insertAdjacentHTML("beforeend", `<dynamic-pricing-measurements>
+    <select data-measurement-select><option>mm</option></select>
+    <div data-input-measurement-group="mm" data-active-input-measurement>
+      <input type="number" data-width-input value="2000"><input type="number" data-drop-input value="1800">
+    </div></dynamic-pricing-measurements><p data-dynamic-price>£180.34</p>`);
+  group.insertAdjacentHTML("beforeend", '<span data-second-label="82##204">+£37.98</span>');
+  const price = ctx.form.querySelector("[data-dynamic-price]");
+  const owner = ctx.form.parentElement;
+  electric.addEventListener("change", () => owner.classList.add("variant-loading"));
+  const before = ctx.read();
+  assert.equal(before.configuredPrice, "£180.34");
+  const pending = ctx.tools.configureProduct(namedSelection(before, "Control Options", "Electric SmartView"), ctx.signal);
+  ctx.fire(250);
+  await Promise.resolve();
+  assert.equal(ctx.read().status, "unavailable");
+  price.textContent = "£256.29";
+  owner.classList.remove("variant-loading");
+  const motor = await pending;
+  assert.equal(motor.priceReviewRequired, true);
+  assert.match(motor.message, /£180\.34.*£256\.29.*\+£37\.98.*£75\.95/u);
+  const control = motor.configuration.controls.find((c) => c.label === "14 Channel Remote Control");
+  assert.equal(control.options[1].available, true);
+  assert.equal(control.options[1].priceLabel, undefined);
+  remote.addEventListener("change", () => {
+    price.textContent = "£282.94";
+    group.insertAdjacentHTML("beforeend", '<span data-second-label="6917##11434">+£26.65</span>');
+  });
+  const accessory = await ctx.configure(namedSelection(motor.configuration, control.label, control.options[1].label));
+  assert.equal(accessory.priceReviewRequired, true);
+  assert.match(accessory.message, /£256\.29.*£282\.94.*unlabelled.*£26\.65/u);
+  assert.equal(accessory.configuration.controls.find((c) => c.label === control.label).options[1].priceLabel, "+£26.65");
+});
+
 test("native multi-level dependencies retain hidden defaults but authorize only selected active parent branches", async (t) => {
   const ctx = setup(t),
     nested = nestedControls(ctx);
@@ -1046,5 +1140,86 @@ test("a parent change after discovery invalidates the child capability before mu
   nested.electric.checked = false;
   assert.equal((await ctx.configure(call)).status, "unsupported");
   assert.equal(nested.remote.checked, false);
+  assert.deepEqual(ctx.events, []);
+});
+
+test("only the matching primary PDP supplies a visible dispatch window", (t) => {
+  const ctx = setup(t);
+  const main = ctx.window.document.querySelector("main");
+  const product = ctx.window.document.createElement("main-product");
+  product.setAttribute("update-url", "true");
+  product.setAttribute("product-url", productPath);
+  main.append(product);
+  product.append(ctx.form.parentElement);
+  product.insertAdjacentHTML("beforeend", `
+    <div after-media="true">
+      <div><span>Dispatched in 7-10 working days</span></div>
+      <div hidden><span>Dispatched in 2 days</span></div>
+      <div><span>Delivered in 1 day</span></div>
+    </div>
+    <main-product data-product-card><div after-media="true">
+      <div><span>Dispatched in 3 days</span></div>
+    </div></main-product>`);
+  const notice = product.querySelector('[after-media] > div > span');
+  assert.equal(ctx.read().dispatchEstimate, "Dispatched in 7-10 working days");
+  assert.equal(ctx.tools.getProductConfiguration("/products/other", ctx.signal).dispatchEstimate, undefined);
+  const result = ctx.read();
+  assert.throws(() => ctx.parseProductConfigurationResult("get_product_configuration", {
+    ...result, dispatchEstimate: "Arrives tomorrow",
+  }), /Invalid product dispatch estimate/);
+
+  // The public notice can still answer a dispatch question when pricing is unavailable.
+  ctx.form.remove();
+  assert.equal(ctx.read().status, "unavailable");
+  assert.equal(ctx.read().dispatchEstimate, "Dispatched in 7-10 working days");
+  notice.parentElement.nextElementSibling.hidden = false;
+  assert.equal(ctx.read().dispatchEstimate, undefined);
+  notice.parentElement.nextElementSibling.hidden = true;
+  product.setAttribute("product-url", "/products/other");
+  assert.equal(ctx.read().dispatchEstimate, undefined);
+  product.setAttribute("product-url", productPath);
+  notice.remove();
+  assert.equal(ctx.read().dispatchEstimate, undefined);
+  assert.deepEqual(ctx.events, []);
+});
+
+test("configuration reads only the current primary PDP's description accordion", (t) => {
+  const ctx = setup(t);
+  const main = ctx.window.document.querySelector("main");
+  const product = ctx.window.document.createElement("main-product");
+  product.setAttribute("update-url", "true");
+  product.setAttribute("product-url", productPath);
+  main.append(product);
+  product.append(ctx.form.parentElement);
+  const accordion = (content) =>
+    `<div id="accordion-content-description" role="region" aria-labelledby="accordion-title-description" style="visibility: hidden">${content}</div>`;
+  product.insertAdjacentHTML("beforeend", accordion(
+    '<p>Ideal for large windows.</p><p>Easy to operate <strong>rotating blackout louvres</strong>.</p><span hidden>Hidden copy</span><script>script text</script>',
+  ));
+  const secondary = accordion("<p>Another blind is light filtering.</p>");
+  product.insertAdjacentHTML("beforeend", `<main-product data-product-card>${secondary}</main-product>`);
+  main.insertAdjacentHTML("beforeend", secondary);
+
+  const description = "Ideal for large windows. Easy to operate rotating blackout louvres.";
+  const configuration = ctx.read();
+  assert.equal(configuration.productDescription, description);
+  assert.equal(
+    ctx.tools.getProductConfiguration("/products/other", ctx.signal).productDescription,
+    undefined,
+  );
+  assert.throws(() => ctx.parseProductConfigurationResult("get_product_configuration", {
+    ...configuration,
+    productDescription: "a".repeat(ctx.MAX_PRODUCT_DESCRIPTION_LENGTH + 1),
+  }), /configuration text/i);
+
+  const primaryDescription = product.querySelector(":scope > [role=region]");
+  primaryDescription.textContent = "a".repeat(ctx.MAX_PRODUCT_DESCRIPTION_LENGTH + 1);
+  assert.equal(ctx.read().productDescription, undefined);
+  primaryDescription.textContent = description;
+  product.setAttribute("product-url", "/products/other");
+  assert.equal(ctx.read().productDescription, undefined);
+  product.setAttribute("product-url", productPath);
+  product.insertAdjacentHTML("beforeend", secondary);
+  assert.equal(ctx.read().productDescription, undefined);
   assert.deepEqual(ctx.events, []);
 });

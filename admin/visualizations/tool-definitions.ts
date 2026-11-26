@@ -40,7 +40,7 @@ export const visualizationToolDefinitions = [
     name: "list_windows",
     strict: true,
     description:
-      "List this customer's saved uploads by optional title query and page cursor. Returns image IDs, names, pixel dimensions and cached analysis (when available), plus total and next cursor. Images can be room photos, mood boards or other references; not all contain real windows. Pixel dimensions are not window measurements. Analysis contains uncertain visual observations and per-opening width/height aspect ratios; use its confidence, visibility and the customer's context. No image bytes or file URLs.",
+      "For a photo task, find this customer's saved uploads by optional title query and page cursor. Returns image IDs, names, pixel dimensions and cached analysis (when available), plus total and next cursor. Images can be room photos, mood boards or other references; not all contain real windows. Pixel dimensions are not window measurements. Analysis contains uncertain visual observations and per-opening width/height aspect ratios; use its confidence, visibility and the customer's context. No image bytes or file URLs.",
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -49,6 +49,22 @@ export const visualizationToolDefinitions = [
         cursor: nullableText,
       },
       required: ["query", "cursor"],
+    },
+  },
+  {
+    type: "function",
+    name: "select_window",
+    strict: true,
+    description:
+      "Make the saved photo active when the shopper explicitly chooses it by a unique title. Use its verified ID and exact title. Use the photo picker for ambiguous choices. An authorized preview selects its own photo.",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        windowId: { type: "string" },
+        title: { type: "string", minLength: 1, maxLength: 100 },
+      },
+      required: ["windowId", "title"],
     },
   },
   {
@@ -77,7 +93,7 @@ export const visualizationToolDefinitions = [
     name: "create_visualization",
     strict: true,
     description:
-      "Start one asynchronous preview for a current explicit request or an unpaused unresolved request whose missing inputs are now supplied, with active selected product and a known consented room photo. An accepted job (including explicit upload-interface visualization submission) consumes that request; pending completion or a later product/photo selection does not request another. Neutral upload/list/select/rename and picker purpose do not authorize generation; newer pause/cancellation wins. A later explicit preview is a new request. Requires verified photo ID and active product path. Room cleanup is included automatically and placement is inferred from the room photo and product references. Returns accepted job ID/status, not a completed image.",
+      "Start one explicitly requested asynchronous preview with a verified, consented room photo ID and the active product path. Returns an accepted job ID and status.",
     parameters: {
       type: "object",
       additionalProperties: false,

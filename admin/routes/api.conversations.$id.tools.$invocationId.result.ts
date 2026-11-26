@@ -20,6 +20,8 @@ function handle({ request, params }: LoaderFunctionArgs) {
       input.claim,
       input.result,
       input.error,
+      input.catalogError,
+      input.retryAfterSeconds,
     );
     return readConversation(conversation.id);
   });

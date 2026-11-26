@@ -12,6 +12,14 @@ export interface ProductChoiceReference extends ProductChoice {
   voiceId?: string;
 }
 
+/** Catalogue identity recorded when a product was offered to this shopper. */
+export interface DisplayedProductReference {
+  id: string;
+  title: string;
+  /** Older carousels retain their title and ID without the canonical path. */
+  productPath?: string;
+}
+
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function parseProductChoice(value: unknown): ProductChoice {

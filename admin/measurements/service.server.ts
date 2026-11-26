@@ -95,6 +95,12 @@ async function writeDraft(
     input.productPath,
   );
   if (
+    previous &&
+    previous.width === input.width && previous.height === input.height &&
+    previous.unit === input.unit && previous.kind === input.kind &&
+    previous.mount === input.mount
+  ) return previous;
+  if (
     !previous &&
     (await transaction.measurementDraft.count({ where: { conversationId } })) >=
       maxProductDrafts

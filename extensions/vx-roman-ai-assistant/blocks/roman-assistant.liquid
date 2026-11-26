@@ -4,7 +4,8 @@
   data-script-url="{{ 'roman-assistant.bundle.js' | asset_url }}"
   data-logo-url="{{ 'roman-logo.svg' | asset_url }}"
   data-wordmark-url="{{ 'roman-wordmark.svg' | asset_url }}"
-  data-agent-profile-url="{{ 'roman-agent-profile.json' | asset_url }}"
+  data-shopify-country="{{ localization.country.iso_code | escape }}"
+  data-shopify-language="{{ request.locale.iso_code | escape }}"
 ></roman-ai-assistant>
 
 {% schema %}

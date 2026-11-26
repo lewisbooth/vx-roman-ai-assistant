@@ -2,6 +2,7 @@ import {
   parseProductChoice,
   productChoiceText,
 } from "../../shared/product-choice";
+import { isCatalogQueryError, isCatalogRetryAfterSeconds, type CatalogQueryError } from "../../shared/catalog";
 import {
   MAX_MESSAGE_LENGTH,
   type SendMessageInput,
@@ -284,10 +285,19 @@ export function toolResultInput(value: Record<string, unknown>): {
   claim: ToolClaim;
   result?: unknown;
   error?: string;
+  catalogError?: CatalogQueryError;
+  retryAfterSeconds?: number;
 } {
   const claim = parseClaim(value);
   const keys = Object.keys(value);
-  if (keys.length !== 3 || keys.includes("result") === keys.includes("error"))
+  const hasCatalogError = keys.includes("catalogError");
+  const hasRetryAfter = keys.includes("retryAfterSeconds");
+  if (
+    keys.length !== 3 + Number(hasCatalogError) + Number(hasRetryAfter) ||
+    keys.includes("result") === keys.includes("error") ||
+    (hasCatalogError && !keys.includes("error")) ||
+    (hasRetryAfter && value.catalogError !== "rate_limited")
+  )
     throw new ConversationError(
       400,
       "Send a catalog result or an error with the executor claim.",
@@ -302,7 +312,16 @@ export function toolResultInput(value: Record<string, unknown>): {
         400,
         "Send a catalog error of up to 500 characters.",
       );
-    return { claim, error: value.error.trim() };
+    const error = value.error.trim();
+    if (!hasCatalogError) return { claim, error };
+    if (!isCatalogQueryError(value.catalogError))
+      throw new ConversationError(400, "Send a valid catalog error category.");
+    if (hasRetryAfter) {
+      if (!isCatalogRetryAfterSeconds(value.retryAfterSeconds))
+        throw new ConversationError(400, "Send a valid catalog retry delay.");
+      return { claim, error, catalogError: value.catalogError, retryAfterSeconds: value.retryAfterSeconds };
+    }
+    return { claim, error, catalogError: value.catalogError };
   }
   return { claim, result: value.result };
 }

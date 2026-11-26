@@ -58,11 +58,18 @@ function setup(
     quantityKeys = ["123:a", "123:b"],
     removeKeys = ["123:a", "123:b"],
     notification = false,
+    notificationRemoveKeys = [],
+    pdpSample,
   } = {},
 ) {
   const quantityControl = (key, quantity) => quantityTag === "quantity-select"
     ? `<quantity-select key="${key}"><select>${[1, 2, 4, 6].map(value => `<option value="${value}"${quantity === value ? " selected" : ""}>${value}</option>`).join("")}</select></quantity-select>`
     : `<quantity-input key="${key}"><input type="number" min="1" max="10" step="1" value="${quantity}"></quantity-input>`;
+  const sampleWidget = pdpSample ? `<dynamic-pricing-sample-option data-dynamic-pricing-sample-option data-sample-id="${pdpSample.variant}">
+    <cart-remove-toggle key="${pdpSample.key}" slot="remove-sample-btn" data-cart-remove-toggle>
+      <button type="button"${pdpSample.disabled ? " disabled" : ""}>Remove sample</button>
+    </cart-remove-toggle>
+  </dynamic-pricing-sample-option>` : "";
   const dom = new JSDOM(
     `<!doctype html><body><app-provider><main id="main"><cart-sections section-id="cart">
       <form id="cart" data-cart-form>
@@ -71,8 +78,14 @@ function setup(
         ${removeKeys.includes("123:b") ? '<cart-remove-toggle key="123:b"><button type="button">Remove second</button></cart-remove-toggle>' : ""}
         ${quantityKeys.includes("123:b") ? quantityControl("123:b", 2) : ""}
       </form>
-    </cart-sections></main>
-    ${notification ? '<cart-sections section-id="cart-drawer-dialog" data-cart-notification-mode></cart-sections>' : ""}
+    </cart-sections>${pdpSample ? `<main-product update-url="true" product-url="/products/configured-blind">
+      ${pdpSample.recommendation
+        ? `<main-product section-id="product-card" data-product-card>${sampleWidget}</main-product>`
+        : sampleWidget}
+    </main-product>` : ""}</main>
+    ${notification ? `<cart-sections section-id="cart-drawer-dialog" data-cart-notification-mode>
+      ${notificationRemoveKeys.map((key) => `<cart-remove-toggle key="${key}"><button type="button">Remove</button></cart-remove-toggle>`).join("")}
+    </cart-sections>` : ""}
     </app-provider></body>`,
     {
       url: "https://hd-dev-single.myshopify.com/cart",
@@ -116,12 +129,29 @@ function setup(
       },
     );
     window.customElements.define(
+      "main-product",
+      class extends window.HTMLElement {},
+    );
+    window.customElements.define(
+      "dynamic-pricing-sample-option",
+      class extends window.HTMLElement {
+        connectedCallback() {
+          this.attachShadow({ mode: "open" }).innerHTML = '<slot name="remove-sample-btn"></slot>';
+        }
+      },
+    );
+    window.customElements.define(
       "cart-remove-toggle",
       class extends window.HTMLElement {
         get key() {
           return this.getAttribute("key");
         }
         connectedCallback() {
+          // The native PDP sample button is a direct, unslotted child.
+          if (this.slot === "remove-sample-btn") {
+            this.querySelector("button").checkVisibility = () => true;
+            return;
+          }
           this.attachShadow({ mode: "open" }).innerHTML = "<slot></slot>";
           this.shadowRoot
             .querySelector("slot")
@@ -217,13 +247,20 @@ function setup(
     return { ok: true, json: async () => structuredClone(initial) };
   };
   const deadlines = new Map();
+  const polls = new Map();
   let timerId = 0;
   window.setTimeout = (callback, delay) => {
-    assert.ok([15000, 35000].includes(delay));
+    assert.ok([800, 15000, 35000].includes(delay));
     deadlines.set(++timerId, {callback, delay});
     return timerId;
   };
   window.clearTimeout = (id) => deadlines.delete(id);
+  window.setInterval = (callback, delay) => {
+    assert.equal(delay, 50);
+    polls.set(++timerId, callback);
+    return timerId;
+  };
+  window.clearInterval = (id) => polls.delete(id);
   window.eval(
     `${bundle.outputFiles[0].text}\nwindow.RomanCartActions = RomanCartActions;`,
   );
@@ -252,6 +289,8 @@ function setup(
       ),
     timeout: (delay = 15000) => [...deadlines.values()].find((entry) => entry.delay === delay).callback(),
     hasDeadline: () => deadlines.size > 0,
+    poll: () => [...polls.values()].forEach((callback) => callback()),
+    hasPoll: () => polls.size > 0,
     requests: () => requests,
     nativeSubmissions: () => nativeSubmissions,
     setInitial: (value) => {
@@ -367,6 +406,95 @@ test("notification removal includes samples and explicit covers in one scoped na
   assert.equal(env.calls.length, 1);
   assert.equal(env.hasDeadline(), false);
   assert.equal(env.listeners.size, 0);
+});
+
+test("a stale PDP notification cart catches up after quantity change and removes the exact mixed batch once", async (t) => {
+  const [retained, retainedCover] = linkedBlind("123:retained", "cover:retained", 3, "retained");
+  const first = line("123:a", 1, { product_type: "Product", properties: { Width: "910" } });
+  const second = line("123:b", 1, { product_type: "Product", properties: { Width: "980" } });
+  const third = line("123:c", 1, { product_type: "Product", properties: { Width: "1040" } });
+  const sample = line("sample:a", 1, { product_type: "Sample", variant_id: 456, properties: {} });
+  const otherSample = line("sample:b", 1, { product_type: "Sample", variant_id: 789, properties: {} });
+  const env = setup(t, {
+    items: [first, second, third, retained, retainedCover, sample, otherSample],
+    quantityKeys: [],
+    removeKeys: [],
+    notification: true,
+    notificationRemoveKeys: [first.key],
+    pdpSample: { key: sample.key, variant: sample.variant_id },
+  });
+  env.window.history.replaceState({}, "", "/products/configured-blind");
+  const owner = env.notification();
+  const quantity = env.actions.setCartQuantity(retained.key, 2, env.controller.signal);
+  await flush();
+  assert.equal(env.calls[0].kind, "notification-quantity");
+  const updatedRetained = { ...retained, quantity: 2, final_line_price: 2_000 };
+  const updatedCover = { ...retainedCover, quantity: 2, final_line_price: 2_000 };
+  const updated = cart([first, second, third, updatedRetained, updatedCover, sample, otherSample]);
+  // The native change has settled, but the notification's bound cart and
+  // controls still hold the preceding three-unit cart at the next request.
+  env.setInitial(updated);
+  env.update(owner, updated);
+  assert.equal((await quantity).status, "updated");
+  assert.equal(owner.cart.items.find(({ key }) => key === retained.key).quantity, 3);
+
+  const removal = env.actions.removeFromCart(
+    [first.key, second.key, third.key, sample.key],
+    env.controller.signal,
+  );
+  await flush();
+  assert.equal(env.calls.length, 1);
+  assert.equal(env.hasPoll(), true);
+  env.settle(owner, updated);
+  env.poll();
+  await flush();
+  assert.equal(env.calls.length, 2);
+  assert.equal(env.calls[1].kind, "notification-remove");
+  assert.equal(env.calls[1].owner, owner);
+  assert.deepEqual(Array.from(env.calls[1].keys), [
+    first.key, second.key, third.key, sample.key,
+  ]);
+  assert.equal(env.requests(), 3, "repeat the cart read after waiting, before dispatch");
+  env.settle(owner, cart([updatedRetained, updatedCover, otherSample]));
+  const result = await removal;
+  assert.equal(result.status, "updated");
+  assert.deepEqual(Array.from(result.cart.items, ({ lineKey, quantity }) => ({ lineKey, quantity })), [
+    { lineKey: retained.key, quantity: 2 },
+    { lineKey: retainedCover.key, quantity: 2 },
+    { lineKey: otherSample.key, quantity: 1 },
+  ]);
+  assert.equal(env.calls.length, 2);
+  assert.equal(env.hasDeadline(), false);
+  assert.equal(env.hasPoll(), false);
+});
+
+test("a waiting native removal cannot write if the live cart changes or navigation interrupts readiness", async (t) => {
+  const [product, cover] = linkedBlind("123:a", "cover:a", 1, "a");
+  for (const scenario of ["cart changed", "navigation", "abort"]) {
+    await t.test(scenario, async (t) => {
+      const env = setup(t, { items: [product, cover], removeKeys: [], notification: true });
+      const owner = env.notification();
+      owner.cart = cart([]);
+      const pending = env.actions.removeFromCart([product.key], env.controller.signal);
+      await flush();
+      assert.equal(env.hasPoll(), true);
+      if (scenario === "cart changed") {
+        owner.cart = cart([product, cover]);
+        env.setInitial(cart([{ ...product, quantity: 2 }, { ...cover, quantity: 2 }]));
+        env.poll();
+        const result = await pending;
+        assert.equal(result.status, "unsupported");
+        assert.match(result.message, /The cart changed/);
+      } else {
+        if (scenario === "navigation") env.document.dispatchEvent(new env.window.Event("roman:navigation"));
+        else env.controller.abort();
+        await assert.rejects(pending, { name: "AbortError" });
+      }
+      assert.equal(env.calls.length, 0);
+      assert.equal(env.hasDeadline(), false);
+      assert.equal(env.hasPoll(), false);
+    });
+  }
 });
 
 test("standalone sample removal normalizes empty native properties and preserves unrelated cover", async (t) => {
@@ -497,6 +625,42 @@ test("native removal rejects unknown links and mixed controls before any write",
   }
 });
 
+test("a mixed batch rejects disabled or misbound PDP sample controls before any write", async (t) => {
+  const product = line("123:a", 1, { product_type: "Product", properties: { Width: "910" } });
+  const sample = line("sample:a", 1, { product_type: "Sample", variant_id: 456 });
+  for (const [name, pdpSample] of [
+    ["disabled", { key: sample.key, variant: sample.variant_id, disabled: true }],
+    ["incorrect variant", { key: sample.key, variant: 789 }],
+    ["nested recommendation", { key: sample.key, variant: sample.variant_id, recommendation: true }],
+  ]) {
+    await t.test(name, async (t) => {
+      const env = setup(t, { items: [product, sample], removeKeys: [], notification: true, pdpSample });
+      env.window.history.replaceState({}, "", "/products/configured-blind");
+      const result = await env.actions.removeFromCart([product.key, sample.key], env.controller.signal);
+      assert.equal(result.status, "needs_cart_page");
+      assert.equal(env.calls.length, 0);
+    });
+  }
+});
+
+test("a notification batch cannot bypass its existing disabled removal control", async (t) => {
+  const product = line("123:a", 1, { product_type: "Product", properties: { Width: "910" } });
+  const sample = line("sample:a", 1, { product_type: "Sample", variant_id: 456 });
+  const env = setup(t, {
+    items: [product, sample],
+    removeKeys: [],
+    notification: true,
+    notificationRemoveKeys: [product.key],
+  });
+  env.notification().querySelector("button").disabled = true;
+  assert.equal(
+    (await env.actions.removeFromCart([product.key, sample.key], env.controller.signal)).status,
+    "needs_cart_page",
+  );
+  assert.equal(env.calls.length, 0);
+  assert.equal(env.requests(), 1);
+});
+
 test("uncertain or unavailable native removal never replays a batch", async (t) => {
   const [product, cover] = linkedBlind("123:a", "cover:a", 1, "a");
   for (const state of ["stale-owner", "missing-method", "partial-result", "rejected-promise", "cancelled"]) {
@@ -511,6 +675,7 @@ test("uncertain or unavailable native removal never replays a batch", async (t) 
       const rejected = state === "rejected-promise" ? assert.rejects(action, /could not confirm/) : undefined;
       await flush();
       if (state === "stale-owner" || state === "missing-method") {
+        if (state === "stale-owner") env.timeout(800);
         assert.equal((await action).status, "needs_cart_page");
         assert.equal(env.calls.length, 0);
         return;

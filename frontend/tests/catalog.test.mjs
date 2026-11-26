@@ -3,7 +3,6 @@ import { setImmediate } from "node:timers";
 import { test } from "node:test";
 import { build } from "esbuild";
 import { JSDOM } from "jsdom";
-import { catalogHttpResponse } from "./fixtures/catalog-http.mjs";
 
 const bundle = await build({
   entryPoints: ["frontend/src/tools/catalog.ts"],
@@ -13,315 +12,225 @@ const bundle = await build({
   globalName: "RomanCatalog",
   platform: "browser",
 });
-const profile =
-  "https://cdn.shopify.com/extensions/roman/assets/roman-agent-profile.json?v=1";
+const origin = "https://hd-dev-single.myshopify.com";
 const productId = "gid://shopify/Product/123";
+const variantId = "gid://shopify/ProductVariant/456";
+const listing = "https://cdn.shopify.com/s/files/1/test/listing.jpg";
+const hero = "https://cdn.shopify.com/s/files/1/test/hero.jpg";
+const plain = (value) => JSON.parse(JSON.stringify(value));
 
 function setup(t, handler) {
   const dom = new JSDOM(
     '<!doctype html><base href="https://unrelated.example/">',
-    {
-      url: "https://hd-dev-single.myshopify.com/products/test",
-      runScripts: "outside-only",
-    },
+    { url: origin + "/products/test", runScripts: "outside-only" },
   );
-  t.after(() => dom.window.close());
-  dom.window.TextEncoder = TextEncoder;
-  dom.window.TextDecoder = TextDecoder;
+  const { window } = dom;
+  t.after(() => window.close());
+  window.TextEncoder = TextEncoder;
+  window.TextDecoder = TextDecoder;
   const requests = [];
-  dom.window.fetch = async (url, init) => {
+  window.fetch = async (url, init) => {
     const request = { url: String(url), init, body: JSON.parse(init.body) };
     requests.push(request);
-    return catalogHttpResponse(handler(request));
+    return handler(request);
   };
-  dom.window.eval(
-    `${bundle.outputFiles[0].text}\nwindow.RomanCatalog = RomanCatalog;`,
-  );
+  window.eval(bundle.outputFiles[0].text + "\nwindow.RomanCatalog = RomanCatalog;");
   return {
-    window: dom.window,
-    api: dom.window.RomanCatalog,
-    controller: new dom.window.AbortController(),
+    window,
+    api: window.RomanCatalog,
+    controller: new window.AbortController(),
     requests,
   };
 }
 
-function response(request, result) {
+function product(id = 123, fields = {}) {
   return {
-    ok: true,
-    status: 200,
-    json: async () => ({ jsonrpc: "2.0", id: request.body.id, result }),
-  };
-}
-
-const plain = (value) => JSON.parse(JSON.stringify(value));
-
-function discoveryError(request) {
-  return {
-    jsonrpc: "2.0",
-    id: request.body.id,
-    error: {
-      code: -32001,
-      message: "UCP discovery failed",
-      data: {
-        code: "profile_malformed",
-        content: "Unable to fetch agent profile: Missing services",
-        continue_url: "https://hd-dev-single.myshopify.com/",
-        internal: { customer: "CUSTOMER_SECRET" },
-        debug: "ARBITRARY_DATA_SECRET",
-      },
+    __typename: "Product",
+    id: "gid://shopify/Product/" + id,
+    handle: "blind-" + id,
+    title: "Cordless blind",
+    description: "Light & privacy",
+    onlineStoreUrl: "https://canonical.example/products/blind-" + id,
+    featuredImage: { url: hero },
+    priceRange: { minVariantPrice: { amount: "62.99", currencyCode: "GBP" } },
+    collections: { nodes: [{ title: "Pleated Blinds" }] },
+    selectedOrFirstAvailableVariant: {
+      image: { url: listing },
     },
+    ...fields,
   };
 }
 
-test("search uses the current storefront and Roman profile, returning only catalog data", async (t) => {
-  const products = [
-    { id: productId, title: "Roman blind", handle: "roman-blind" },
-  ];
-  const { api, controller, requests } = setup(t, (request) =>
-    response(request, {
-      structuredContent: {
-        ucp: { status: "success", payment_handlers: { ignored: true } },
-        products,
-        pagination: { has_next_page: false },
-        messages: [],
+function productVariant(fields = {}) {
+  return {
+    __typename: "ProductVariant",
+    id: variantId,
+    image: { url: listing },
+    product: product(),
+    ...fields,
+  };
+}
+
+function found(...nodes) {
+  return Response.json({ data: { search: { nodes } } });
+}
+
+const projected = {
+  id: productId,
+  title: "Cordless blind",
+  description: "Light & privacy",
+  url: origin + "/products/blind-123",
+  imageUrl: listing,
+  priceLabel: "From GBP\u00a062.99",
+  collectionTitles: ["Pleated Blinds"],
+};
+
+test("search uses the current storefront, preserves Shopify rank and projects public card fields", async (t) => {
+  const { api, controller, requests } = setup(t, () =>
+    found(product(123, {
+      onlineStoreUrl: "https://canonical.example/products/blind-123",
+      metadata: "PRIVATE_METADATA",
+      collections: { nodes: [
+        { title: " Pleated Blinds ", description: "PRIVATE_COLLECTION_CLAIM" },
+        { title: "Pleated Blinds" },
+      ] },
+    }), product(1, {
+      title: "Roller blind",
+      featuredImage: { url: hero },
+      selectedOrFirstAvailableVariant: {
+        image: { url: "https://unrelated.example/private.jpg" },
       },
-    }),
+    })),
   );
-  const result = await api.searchProducts(
-    ["  roman blinds  "],
-    controller.signal,
-    profile,
-  );
-  assert.deepEqual(plain(result), {
+  const result = plain(await api.searchProducts(["  pleated blinds  "], controller.signal));
+  assert.deepEqual(result, {
     products: [
+      projected,
       {
-        id: productId,
-        title: "Roman blind",
-        description: "",
-        url: "https://hd-dev-single.myshopify.com/products/roman-blind",
+        ...projected, id: "gid://shopify/Product/1", title: "Roller blind",
+        url: origin + "/products/blind-1", imageUrl: hero,
       },
     ],
     messages: [],
-    queries: [
-      { query: "roman blinds", status: "succeeded", productIds: [productId] },
-    ],
+    queries: [{
+      query: "pleated blinds", status: "succeeded",
+      productIds: [productId, "gid://shopify/Product/1"],
+    }],
   });
+  const [request] = requests;
   assert.equal(requests.length, 1);
-  const request = requests[0];
-  assert.equal(request.url, "https://hd-dev-single.myshopify.com/api/ucp/mcp");
+  assert.equal(request.url, origin + "/api/2026-07/graphql.json");
   assert.equal(request.init.method, "POST");
-  assert.equal(request.init.redirect, "error");
   assert.equal(request.init.mode, "same-origin");
   assert.equal(request.init.credentials, "same-origin");
-  assert.notEqual(request.init.signal, controller.signal);
-  assert.equal(request.init.signal.aborted, false);
-  assert.deepEqual(request.body, {
-    jsonrpc: "2.0",
-    id: request.body.id,
-    method: "tools/call",
-    params: {
-      name: "search_catalog",
-      arguments: {
-        meta: { "ucp-agent": { profile } },
-        catalog: { query: "roman blinds", pagination: { limit: 10 } },
-      },
-    },
-  });
+  assert.equal(request.init.redirect, "error");
+  assert.equal(new Headers(request.init.headers).get("Content-Type"), "application/json");
+  assert.equal(new Headers(request.init.headers).get("X-Shopify-Storefront-Access-Token"), null);
+  assert.equal(request.body.variables.query, "pleated blinds");
+  assert.doesNotMatch(request.body.query, /pleated blinds/);
+  assert.match(request.body.query, /search\s*\(/);
+  assert.match(request.body.query, /types\s*:\s*\[PRODUCT\]/);
 });
 
-test("one search batch starts all bounded queries together and retains deterministic provenance after deduplication", async (t) => {
+test("batched searches start together and retain deterministic first-match provenance", async (t) => {
   const pending = [];
   const { api, controller, requests } = setup(
     t,
-    (request) => new Promise((resolve) => pending.push({ request, resolve })),
+    () => new Promise((resolve) => pending.push(resolve)),
   );
-  const searching = api.searchProducts(
-    ["roller", "roman", "venetian"],
-    controller.signal,
-    profile,
-  );
-  assert.equal(
-    requests.length,
-    3,
-    "all three independent requests start before any completes",
-  );
-  assert.equal(
-    new Set(requests.map(({ init }) => init.signal)).size,
-    1,
-    "one shared deadline signal",
-  );
-  const product = (id, title) => ({
-    id: `gid://shopify/Product/${id}`,
-    title,
-    handle: `blind-${id}`,
-  });
-  pending[2].resolve(
-    response(pending[2].request, {
-      structuredContent: { products: [product(3, "Venetian")] },
-    }),
-  );
-  pending[1].resolve(
-    response(pending[1].request, {
-      structuredContent: {
-        products: [product(2, "Roman"), product(1, "Duplicate")],
-      },
-    }),
-  );
-  pending[0].resolve(
-    response(pending[0].request, {
-      structuredContent: { products: [product(1, "Roller")] },
-    }),
-  );
-  const result = plain(await searching);
-  assert.deepEqual(
-    result.products.map(({ title }) => title),
-    ["Roller", "Roman", "Venetian"],
-  );
-  assert.deepEqual(result.queries, [
-    {
-      query: "roller",
-      status: "succeeded",
-      productIds: ["gid://shopify/Product/1"],
-    },
-    {
-      query: "roman",
-      status: "succeeded",
-      productIds: ["gid://shopify/Product/2", "gid://shopify/Product/1"],
-    },
-    {
-      query: "venetian",
-      status: "succeeded",
-      productIds: ["gid://shopify/Product/3"],
-    },
-  ]);
-});
-
-test("failed and malformed queries keep successful siblings without exposing provider exception content", async (t) => {
-  const { api, controller } = setup(t, (request) => {
-    const query = request.body.params.arguments.catalog.query;
-    if (query === "failed") throw new Error("SECRET_PROVIDER_BODY");
-    return response(request, {
-      structuredContent: {
-        products:
-          query === "malformed"
-            ? [
-                {
-                  id: productId,
-                  title: "Bad URL",
-                  url: "https://attacker.example/products/test",
-                },
-              ]
-            : [{ id: productId, title: "Good", handle: "good" }],
-      },
-    });
-  });
-  const result = plain(
-    await api.searchProducts(
-      ["good", "failed", "malformed"],
-      controller.signal,
-      profile,
-    ),
-  );
-  assert.equal(result.products.length, 1);
-  assert.deepEqual(result.queries, [
-    { query: "good", status: "succeeded", productIds: [productId] },
-    {
-      query: "failed",
-      status: "failed",
-      productIds: [],
-      error: "request_failed",
-    },
-    {
-      query: "malformed",
-      status: "failed",
-      productIds: [],
-      error: "invalid_response",
-    },
-  ]);
-  assert.doesNotMatch(JSON.stringify(result), /SECRET|attacker/);
-});
-
-test("HTTP failures retain safe categories alongside successful candidates without retrying", async (t) => {
-  const { api, controller, requests } = setup(t, (request) => {
-    const query = request.body.params.arguments.catalog.query;
-    if (query === "good")
-      return response(request, {
-        structuredContent: {
-          products: [{ id: productId, title: "Good", handle: "good" }],
-        },
-      });
-    return {
-      ok: false,
-      status: query === "limited" ? 429 : 403,
-      json: async () => ({
-        jsonrpc: "2.0",
-        id: request.body.id,
-        error: {
-          message: "SECRET_PROVIDER_BODY https://upstream.example/private",
-          data: { content: "PRIVATE_CONTENT", continue_url: "PRIVATE_URL" },
-        },
-      }),
-    };
-  });
-  const result = plain(
-    await api.searchProducts(
-      ["good", "limited", "denied"],
-      controller.signal,
-      profile,
-    ),
-  );
-  assert.deepEqual(result.queries, [
-    { query: "good", status: "succeeded", productIds: [productId] },
-    {
-      query: "limited",
-      status: "failed",
-      productIds: [],
-      error: "rate_limited",
-    },
-    {
-      query: "denied",
-      status: "failed",
-      productIds: [],
-      error: "unauthorized",
-    },
-  ]);
-  assert.equal(result.products.length, 1);
-  assert.equal(requests.length, 3, "each query is dispatched once");
+  const searching = api.searchProducts(["roller", "roman", "venetian"], controller.signal);
+  assert.equal(requests.length, 3);
   assert.equal(new Set(requests.map(({ init }) => init.signal)).size, 1);
-  assert.doesNotMatch(JSON.stringify(result), /SECRET|PRIVATE|upstream/);
+  pending[2](found(product(3, { title: "Venetian" })));
+  pending[1](found(product(2, { title: "Roman" }), product(1, { title: "Duplicate" })));
+  pending[0](found(product(1, { title: "Roller" })));
+  const result = plain(await searching);
+  assert.deepEqual(result.products.map(({ title }) => title), ["Roller", "Roman", "Venetian"]);
+  assert.deepEqual(result.queries, [
+    { query: "roller", status: "succeeded", productIds: ["gid://shopify/Product/1"] },
+    { query: "roman", status: "succeeded", productIds: ["gid://shopify/Product/2", "gid://shopify/Product/1"] },
+    { query: "venetian", status: "succeeded", productIds: ["gid://shopify/Product/3"] },
+  ]);
 });
 
-test("HTTP status determines the search category even with unusable or misleading bodies", async (t) => {
+test("Shopify decimal prices use currency precision and unverified optional card fields are omitted", async (t) => {
+  const rows = [
+    ["6299.0", "JPY", "From JPY\u00a06,299"],
+    ["6.299", "BHD", "From BHD\u00a06.299"],
+    ["-1.50", "GBP", undefined],
+    [1299, "GBP", undefined],
+  ];
+  const { api, controller } = setup(t, () => found(...rows.map(([amount, currencyCode], index) =>
+    product(index + 1, {
+      description: "",
+      featuredImage: { url: "https://cdn.shopify.com.unrelated.example/shade.jpg" },
+      selectedOrFirstAvailableVariant: null,
+      priceRange: { minVariantPrice: { amount, currencyCode } },
+    }),
+  )));
+  const result = await api.searchProducts(["blinds"], controller.signal);
+  assert.equal(result.products.length, rows.length);
+  result.products.forEach(({ imageUrl, description, priceLabel }, index) => {
+    assert.equal(imageUrl, undefined);
+    assert.equal(description, "");
+    assert.equal(priceLabel, rows[index][2]);
+  });
+});
+
+test("HTTP and GraphQL throttles preserve successful siblings and report usable delays without retrying", async (t) => {
+  const { api, controller, requests } = setup(t, ({ body }) => {
+    const query = body.variables.query;
+    if (query === "available") return found(product());
+    if (query === "http limited") {
+      return new Response("PRIVATE_PROVIDER_BODY", {
+        status: 429,
+        headers: { "Retry-After": "3.2" },
+      });
+    }
+    return Response.json({ errors: [{
+      message: "PRIVATE_GRAPHQL_DIAGNOSTIC",
+      extensions: { code: "THROTTLED" },
+    }] });
+  });
+  assert.deepEqual(plain(await api.searchProducts(
+    ["available", "http limited", "graphql limited"], controller.signal,
+  )), {
+    products: [projected],
+    messages: [],
+    queries: [
+      { query: "available", status: "succeeded", productIds: [productId] },
+      { query: "http limited", status: "failed", productIds: [], error: "rate_limited", retryAfterSeconds: 4 },
+      { query: "graphql limited", status: "failed", productIds: [], error: "rate_limited" },
+    ],
+  });
+  assert.equal(requests.length, 3);
+});
+
+test("an HTTP 200 GraphQL throttle honors Retry-After without exposing provider diagnostics", async (t) => {
+  const { api, controller } = setup(t, () => Response.json({
+    errors: [{ message: "PRIVATE_DIAGNOSTIC", extensions: { code: "THROTTLED" } }],
+  }, { headers: { "Retry-After": "3.2" } }));
+  await assert.rejects(api.lookupCatalog([productId], controller.signal), (error) => {
+    assert.equal(error.code, "rate_limited");
+    assert.equal(error.retryAfterSeconds, 4);
+    assert.doesNotMatch(error.message, /PRIVATE_DIAGNOSTIC/);
+    return true;
+  });
+});
+
+test("HTTP status wins over misleading success data or error text", async (t) => {
   for (const [status, error] of [
-    [401, "unauthorized"],
-    [403, "unauthorized"],
-    [429, "rate_limited"],
-    [500, "service_unavailable"],
-    [502, "service_unavailable"],
-    [503, "service_unavailable"],
-    [504, "service_unavailable"],
-    [404, "request_failed"],
-    [422, "request_failed"],
+    [401, "unauthorized"], [403, "unauthorized"], [429, "rate_limited"],
+    [500, "service_unavailable"], [502, "service_unavailable"],
+    [503, "service_unavailable"], [504, "service_unavailable"],
+    [404, "request_failed"], [422, "request_failed"],
   ]) {
-    await t.test(`HTTP ${status}`, async (t) => {
-      const { api, controller, requests } = setup(t, (request) => ({
-        ok: false,
-        status,
-        json: async () => {
-          if (status % 2) throw new SyntaxError("<html>PRIVATE_BODY</html>");
-          // A plausible success or a body saying "rate limited" cannot override HTTP.
-          return {
-            jsonrpc: "2.0",
-            id: request.body.id,
-            result: { structuredContent: { products: [] } },
-            debug: "rate limited PRIVATE_URL",
-          };
-        },
-      }));
-      const result = plain(
-        await api.searchProducts(["blinds"], controller.signal, profile),
+    await t.test(String(status), async (t) => {
+      const { api, controller, requests } = setup(t, () => status % 2
+        ? new Response("<html>PRIVATE_BODY</html>", { status })
+        : Response.json({ data: { search: { nodes: [product()] } } }, { status }),
       );
-      assert.deepEqual(result, {
+      assert.deepEqual(plain(await api.searchProducts(["blinds"], controller.signal)), {
         products: [],
         messages: [],
         queries: [{ query: "blinds", status: "failed", productIds: [], error }],
@@ -331,803 +240,324 @@ test("HTTP status determines the search category even with unusable or misleadin
   }
 });
 
-test("a successful empty search and unavailable service stay distinct in the same batch", async (t) => {
-  const { api, controller } = setup(t, (request) => {
-    if (request.body.params.arguments.catalog.query === "empty")
-      return response(request, { structuredContent: { products: [] } });
-    return { ok: false, status: 503 };
+test("empty, network failure and malformed results stay distinct in the same batch", async (t) => {
+  const { api, controller } = setup(t, ({ body }) => {
+    const query = body.variables.query;
+    if (query === "empty") return found();
+    if (query === "unavailable") throw new Error("PRIVATE_NETWORK_URL");
+    return found(product(123, { handle: "../PRIVATE_HANDLE" }));
   });
-  const result = plain(
-    await api.searchProducts(["empty", "unavailable"], controller.signal, profile),
-  );
-  assert.deepEqual(result.queries, [
-    { query: "empty", status: "succeeded", productIds: [] },
-    {
-      query: "unavailable",
-      status: "failed",
-      productIds: [],
-      error: "service_unavailable",
-    },
-  ]);
+  assert.deepEqual(plain(await api.searchProducts(
+    ["empty", "unavailable", "invalid"], controller.signal,
+  )), {
+    products: [],
+    messages: [],
+    queries: [
+      { query: "empty", status: "succeeded", productIds: [] },
+      { query: "unavailable", status: "failed", productIds: [], error: "request_failed" },
+      { query: "invalid", status: "failed", productIds: [], error: "invalid_response" },
+    ],
+  });
 });
 
-test("malformed successful responses are invalid results rather than empty matches", async (t) => {
-  for (const [name, reply] of [
-    [
-      "non-JSON",
-      () => ({
-        ok: true,
-        status: 200,
-        json: async () => {
-          throw new SyntaxError("PRIVATE_BODY");
-        },
-      }),
-    ],
-    [
-      "wrong request ID",
-      () => ({
-        ok: true,
-        status: 200,
-        json: async () => ({ jsonrpc: "2.0", id: -1, result: {} }),
-      }),
-    ],
-    [
-      "missing products",
-      (request) => response(request, { structuredContent: { products: null } }),
-    ],
-    [
-      "invalid structured content",
-      (request) => response(request, { structuredContent: null }),
-    ],
+test("malformed success envelopes cannot become empty matches", async (t) => {
+  for (const [name, respond] of [
+    ["non-JSON", () => new Response("<html>PRIVATE_BODY</html>")],
+    ["absent data", () => Response.json({})],
+    ["missing nodes", () => Response.json({ data: { search: {} } })],
+    ["null nodes", () => Response.json({ data: { search: { nodes: null } } })],
+    ["non-product", () => found({ id: variantId, title: "Variant", handle: "variant" })],
+    ["excess nodes", () => found(...Array(11).fill(product()))],
   ]) {
     await t.test(name, async (t) => {
-      const { api, controller } = setup(t, reply);
-      assert.deepEqual(
-        plain(await api.searchProducts(["blinds"], controller.signal, profile)),
-        {
-          products: [],
-          messages: [],
-          queries: [
-            {
-              query: "blinds",
-              status: "failed",
-              productIds: [],
-              error: "invalid_response",
-            },
-          ],
-        },
-      );
+      const { api, controller } = setup(t, respond);
+      assert.deepEqual(plain(await api.searchProducts(["blinds"], controller.signal)), {
+        products: [],
+        messages: [],
+        queries: [{ query: "blinds", status: "failed", productIds: [], error: "invalid_response" }],
+      });
     });
   }
 });
 
-test("a protocol business error does not imply an HTTP category from remote wording", async (t) => {
-  const { api, controller } = setup(t, (request) => ({
-    ok: true,
-    status: 200,
-    json: async () => ({
-      jsonrpc: "2.0",
-      id: request.body.id,
-      error: { message: "Rate limited: unauthorized PRIVATE_URL" },
-    }),
-  }));
-  const result = plain(
-    await api.searchProducts(["blinds"], controller.signal, profile),
-  );
-  assert.deepEqual(result.queries, [
-    {
-      query: "blinds",
-      status: "failed",
-      productIds: [],
-      error: "request_failed",
-    },
-  ]);
-  assert.doesNotMatch(JSON.stringify(result), /Rate limited|PRIVATE_URL/);
-});
-
-test("caller cancellation during an HTTP failure rejects the batch instead of reporting empty failures", async (t) => {
-  const { api, controller, requests } = setup(t, () => ({
-    ok: false,
-    status: 429,
-    json: async () => {
-      controller.abort(new Error("Cancelled by customer"));
-      throw new SyntaxError("PRIVATE_BODY");
-    },
-  }));
-  await assert.rejects(
-    api.searchProducts(["roller", "roman", "venetian"], controller.signal, profile),
-    (error) => error === controller.signal.reason,
-  );
-  assert.equal(requests.length, 3);
-  assert.ok(requests.every(({ init }) => init.signal.aborted));
-});
-
-test("the shared deadline ends unfinished queries and preserves completed results", async (t) => {
-  const { api, controller, window, requests } = setup(t, (request) => {
-    if (request.body.params.arguments.catalog.query === "quick")
-      return response(request, {
-        structuredContent: {
-          products: [{ id: productId, title: "Quick", handle: "quick" }],
-        },
+test("GraphQL errors use structured codes and never expose upstream diagnostics", async (t) => {
+  for (const [code, category] of [
+    ["ACCESS_DENIED", "unauthorized"], ["INTERNAL_SERVER_ERROR", "service_unavailable"],
+    [undefined, "request_failed"],
+  ]) {
+    await t.test(String(code), async (t) => {
+      const { api, controller } = setup(t, () => Response.json({
+        errors: [{
+          message: "Rate limited: unauthorized PRIVATE_URL",
+          extensions: { code },
+        }],
+        data: { search: { nodes: [product()] } },
+      }));
+      assert.deepEqual(plain(await api.searchProducts(["blinds"], controller.signal)), {
+        products: [],
+        messages: [],
+        queries: [{ query: "blinds", status: "failed", productIds: [], error: category }],
       });
-    return new Promise((_resolve, reject) =>
-      request.init.signal.addEventListener(
-        "abort",
-        () => reject(request.init.signal.reason),
-        { once: true },
-      ),
-    );
+    });
+  }
+});
+
+test("unpublished products produce neither product cards nor forged storefront links", async (t) => {
+  const unpublished = product(999, { onlineStoreUrl: null });
+  const { api, controller } = setup(t, () => Response.json({
+    data: {
+      search: { nodes: [unpublished, product()] },
+      node: unpublished,
+      nodes: [unpublished],
+    },
+  }));
+  assert.deepEqual(plain(await api.searchProducts(["roman"], controller.signal)), {
+    products: [projected],
+    messages: [],
+    queries: [{ query: "roman", status: "succeeded", productIds: [productId] }],
+  });
+  await assert.rejects(api.getProduct(unpublished.id, controller.signal), /did not return this product/);
+  const lookup = plain(await api.lookupCatalog([unpublished.id], controller.signal));
+  assert.deepEqual(lookup.products, []);
+  assert.ok(lookup.messages.some(({ code, text }) =>
+    code === "not_found" && text.includes(unpublished.id)));
+});
+
+test("get_product resolves the exact Shopify product or variant node", async (t) => {
+  const exactImage = "https://cdn.shopify.com/s/files/1/test/exact.jpg";
+  const { api, controller, requests } = setup(t, ({ body }) => Response.json({
+    data: { node: body.variables.id === variantId
+      ? productVariant({ image: { url: exactImage } })
+      : product() },
+  }));
+  assert.deepEqual(plain(await api.getProduct(" " + productId + " ", controller.signal)), {
+    products: [projected],
+    messages: [],
+  });
+  assert.deepEqual(plain(await api.getProduct(variantId, controller.signal)), {
+    products: [{ ...projected, imageUrl: exactImage }],
+    messages: [],
+  });
+  assert.deepEqual(requests.map(({ body }) => body.variables.id), [productId, variantId]);
+  for (const { body } of requests) {
+    assert.match(body.query, /\bnode\s*\(/);
+    assert.match(body.query, /\.\.\. on ProductVariant/);
+  }
+});
+
+test("lookup_catalog groups matching product and variant nodes and preserves missing identifiers", async (t) => {
+  const missingId = "gid://shopify/Product/999";
+  const otherId = "gid://shopify/Product/345";
+  const ids = [productId, variantId, missingId, otherId];
+  const { api, controller, requests } = setup(t, () => Response.json({
+    data: { nodes: [product(), productVariant(), null, product(345)] },
+  }));
+  const result = plain(await api.lookupCatalog([" " + productId + " ", ...ids.slice(1)], controller.signal));
+  assert.deepEqual(result.products, [
+    projected,
+    { ...projected, id: otherId, url: origin + "/products/blind-345" },
+  ]);
+  assert.equal(result.messages.length, 1);
+  assert.equal(result.messages[0].type, "info");
+  assert.equal(result.messages[0].code, "not_found");
+  assert.ok(result.messages[0].text.includes(missingId));
+  assert.equal(requests.length, 1);
+  assert.match(requests[0].body.query, /\bnodes\s*\(/);
+  assert.deepEqual(requests[0].body.variables.ids, ids);
+});
+
+test("a ten-identifier batch preserves a missing result for each requested ID", async (t) => {
+  const ids = Array.from({ length: 10 }, (_, i) => "gid://shopify/Product/" + (i + 1));
+  const { api, controller, requests } = setup(t, () => Response.json({
+    data: { nodes: Array(10).fill(null) },
+  }));
+  const result = plain(await api.lookupCatalog(ids, controller.signal));
+  assert.deepEqual(result.products, []);
+  assert.deepEqual(result.messages.map(({ code }) => code), Array(10).fill("not_found"));
+  result.messages.forEach(({ text }, index) => assert.ok(text.includes(ids[index])));
+  assert.deepEqual(requests[0].body.variables.ids, ids);
+});
+
+test("exact and batch lookup reject wrong IDs, types and node counts", async (t) => {
+  for (const [label, node, nodes] of [
+    ["different ID", product(999), [product(999)]],
+    ["unexpected type", { ...product(), __typename: "Collection" }, [{ ...product(), __typename: "Collection" }]],
+    ["wrong length", undefined, []],
+  ]) {
+    await t.test(label, async (t) => {
+      const { api, controller } = setup(t, () => Response.json({ data: { node, nodes } }));
+      const verify = (error) => {
+        assert.equal(error.code, "invalid_response");
+        return true;
+      };
+      await assert.rejects(api.getProduct(productId, controller.signal), verify);
+      await assert.rejects(api.lookupCatalog([productId], controller.signal), verify);
+    });
+  }
+});
+
+test("an absent exact product is surfaced separately from a malformed response", async (t) => {
+  const { api, controller } = setup(t, () => Response.json({ data: { node: null } }));
+  await assert.rejects(api.getProduct(productId, controller.signal), /did not return this product/);
+});
+
+test("exact and batch lookups preserve rounded fractional and date Retry-After values", async (t) => {
+  const now = Date.UTC(2026, 10, 26, 12, 0, 0, 250);
+  for (const [header, expected] of [
+    ["12.1", 13], [".1", 1], ["0", 0],
+    ["Thu, 26 Nov 2026 12:00:08 GMT", 8],
+    ["Thursday, 26-Nov-26 12:00:08 GMT", 8],
+    ["Thu Nov 26 12:00:08 2026", 8],
+    ["Thu, 26 Nov 2026 11:59:59 GMT", 0],
+    ["Xxx, 26 Nov 2026 12:00:08 GMT", undefined],
+    ["Sun, 31 Feb 2027 12:00:08 GMT", undefined],
+    ["Fri Nov 31 12:00:08 2026", undefined],
+    [null, undefined], ["-3", undefined], ["not a duration", undefined],
+    ["9007199254740992", undefined],
+  ]) {
+    await t.test(String(header), async (t) => {
+      const headers = header == null ? undefined : { "Retry-After": header };
+      const { api, window, controller } = setup(t, () =>
+        new Response("PRIVATE_BODY", { status: 429, headers }));
+      window.Date.now = () => now;
+      for (const operation of [
+        () => api.getProduct(productId, controller.signal),
+        () => api.lookupCatalog([productId], controller.signal),
+      ]) {
+        await assert.rejects(operation, (error) => {
+          assert.equal(error.code, "rate_limited");
+          assert.equal(error.retryAfterSeconds, expected);
+          assert.doesNotMatch(error.message, /PRIVATE_BODY/);
+          return true;
+        });
+      }
+    });
+  }
+});
+
+test("bounds reject invalid queries and identifiers before contacting Shopify", async (t) => {
+  const { api, controller, requests } = setup(t, () => assert.fail("Unexpected fetch"));
+  for (const queries of [[], [" "], [42], ["a", "b", "c", "d"], ["same", " same "], "old query", ["x".repeat(501)]])
+    await assert.rejects(api.searchProducts(queries, controller.signal), /catalog tool or its arguments/);
+  for (const id of ["123", "gid://shopify/Collection/123", "https://another-shop.example/products/test", " ", "gid://shopify/Product/" + "1".repeat(100)])
+    await assert.rejects(api.getProduct(id, controller.signal), /catalog tool or its arguments/);
+  for (const ids of [[], Array(11).fill(productId), ["123"], [productId, " "], [productId, 123], productId, null])
+    await assert.rejects(api.lookupCatalog(ids, controller.signal), /catalog tool or its arguments/);
+  assert.equal(requests.length, 0);
+});
+
+test("market variables are used for search and both lookup operations", async (t) => {
+  const { api, controller, requests } = setup(t, () => Response.json({
+    data: { search: { nodes: [] }, node: product(), nodes: [product()] },
+  }));
+  const context = { country: "GB", language: "en-GB" };
+  await api.searchProducts(["roman"], controller.signal, context);
+  await api.getProduct(productId, controller.signal, context);
+  await api.lookupCatalog([productId], controller.signal, context);
+  assert.equal(requests.length, 3);
+  for (const { body } of requests) {
+    assert.equal(body.variables.country, "GB");
+    assert.equal(body.variables.language, "EN");
+    assert.match(body.query, /@inContext/);
+  }
+});
+
+test("batch size limits preserve all product IDs, ranked query coverage and collection labels", async (t) => {
+  const { api, controller } = setup(t, ({ body }) => {
+    const group = Number(body.variables.query);
+    return found(...Array.from({ length: 10 }, (_, index) => product(group * 10 + index + 1, {
+      title: "\u754c".repeat(200),
+      description: "\u754c".repeat(2000),
+      collections: { nodes: [{ title: "No Drill Pleated Blinds" }] },
+    })));
+  });
+  const result = plain(await api.searchProducts(["0", "1", "2"], controller.signal));
+  assert.equal(result.products.length, 30);
+  assert.deepEqual(result.queries.map(({ productIds }) => productIds.length), [10, 10, 10]);
+  assert.ok(result.products.every(({ description, collectionTitles }) =>
+    description.length > 0 && description.length < 2000 &&
+    collectionTitles.length === 1 && collectionTitles[0] === "No Drill Pleated Blinds",
+  ));
+  assert.equal(result.messages.at(-1).code, "result_size_limit");
+  assert.ok(new TextEncoder().encode(JSON.stringify(result)).byteLength <= 120 * 1024);
+});
+
+test("advertised and streamed bodies over 1 MiB are rejected and readers are cancelled", async (t) => {
+  for (const advertised of [true, false]) {
+    await t.test(advertised ? "advertised" : "streamed", async (t) => {
+      let cancelled = 0;
+      const { api, controller } = setup(t, ({ body }) => {
+        if (body.variables.query === "good") return found(product());
+        return new Response(new ReadableStream({
+          pull(stream) { stream.enqueue(new Uint8Array(512 * 1024)); },
+          cancel() { cancelled++; },
+        }), { headers: advertised ? { "Content-Length": String(1024 * 1024 + 1) } : {} });
+      });
+      const result = plain(await api.searchProducts(["oversize", "good"], controller.signal));
+      assert.equal(cancelled, 1);
+      assert.deepEqual(result.queries.map(({ error }) => error), ["invalid_response", undefined]);
+      assert.deepEqual(result.products, [projected]);
+    });
+  }
+});
+
+test("the shared deadline preserves faster successes and clears its timer", async (t) => {
+  const { api, controller, window, requests } = setup(t, (request) => {
+    if (request.body.variables.query === "quick") return found(product());
+    return new Promise((_resolve, reject) => request.init.signal.addEventListener(
+      "abort", () => reject(request.init.signal.reason), { once: true },
+    ));
   });
   const timers = new Map();
-  window.setTimeout = (callback, ms) => {
-    assert.equal(ms, 20000);
+  window.setTimeout = (callback, delay) => {
+    assert.equal(delay, 20000);
     timers.set(1, callback);
     return 1;
   };
   window.clearTimeout = (id) => timers.delete(id);
-  const searching = api.searchProducts(
-    ["quick", "slow", "slowest"],
-    controller.signal,
-    profile,
-  );
+  const searching = api.searchProducts(["quick", "slow", "slowest"], controller.signal);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(timers.size, 1);
   timers.get(1)();
   const result = plain(await searching);
-  assert.equal(result.products.length, 1);
-  assert.deepEqual(
-    result.queries.map(({ status, error }) => [status, error]),
-    [
-      ["succeeded", undefined],
-      ["failed", "timeout"],
-      ["failed", "timeout"],
-    ],
-  );
-  assert.equal(
-    requests.every(({ init }) => init.signal.aborted),
-    true,
-  );
-  assert.equal(
-    controller.signal.aborted,
-    false,
-    "deadline is distinct from caller cancellation",
-  );
+  assert.deepEqual(result.products, [projected]);
+  assert.deepEqual(result.queries.map(({ status, error }) => [status, error]), [
+    ["succeeded", undefined], ["failed", "timeout"], ["failed", "timeout"],
+  ]);
+  assert.ok(requests.every(({ init }) => init.signal.aborted));
+  assert.equal(controller.signal.aborted, false);
   assert.equal(timers.size, 0);
 });
 
-test("caller cancellation aborts every query and rejects partial results", async (t) => {
-  const { api, controller, requests } = setup(
-    t,
-    (request) =>
-      new Promise((_resolve, reject) =>
-        request.init.signal.addEventListener(
-          "abort",
-          () => reject(request.init.signal.reason),
-          { once: true },
-        ),
-      ),
+test("caller cancellation before and during fetch rejects the entire batch", async (t) => {
+  const { api, controller, requests } = setup(t, (request) =>
+    new Promise((_resolve, reject) => request.init.signal.addEventListener(
+      "abort", () => reject(request.init.signal.reason), { once: true },
+    )),
   );
-  const searching = api.searchProducts(
-    ["roller", "roman", "venetian"],
-    controller.signal,
-    profile,
-  );
+  const searching = api.searchProducts(["roller", "roman", "venetian"], controller.signal);
   controller.abort(new Error("Cancelled by customer"));
-  await assert.rejects(
-    searching,
-    (error) => error === controller.signal.reason,
-  );
+  await assert.rejects(searching, (error) => error === controller.signal.reason);
   assert.equal(requests.length, 3);
   assert.ok(requests.every(({ init }) => init.signal.aborted));
+  await assert.rejects(api.searchProducts(["roller"], controller.signal),
+    (error) => error === controller.signal.reason);
+  assert.equal(requests.length, 3);
 });
 
-test("batch query validation rejects empty, repeated, excessive and retired arguments before requests", async (t) => {
-  const { api, controller, requests } = setup(t, () =>
-    assert.fail("No request permitted"),
-  );
-  for (const queries of [
-    [],
-    [" "],
-    [42],
-    ["a", "b", "c", "d"],
-    ["same", " same "],
-    "retired single query",
-    ["x".repeat(501)],
-  ])
-    await assert.rejects(
-      api.searchProducts(queries, controller.signal, profile),
-      /catalog tool or its arguments/,
-    );
-  assert.equal(requests.length, 0);
-});
-
-test("batch results admit thirty candidates but keep multibyte payloads bounded", async (t) => {
-  for (const oversized of [false, true]) {
-    const { api, controller } = setup(t, (request) => {
-      const group = Number(request.body.params.arguments.catalog.query);
-      return response(request, {
-        structuredContent: {
-          products: Array.from({ length: 10 }, (_, i) => ({
-            id: `gid://shopify/Product/${group * 10 + i + 1}`,
-            title: `Blind ${i}`,
-            handle: `blind-${group}-${i}`,
-            description: {
-              plain: oversized ? "織".repeat(2000) : "Useful catalog evidence",
-            },
-            collections: [{ title: "No Drill Pleated Blinds" }],
-          })),
-        },
-      });
-    });
-    const result = plain(
-      await api.searchProducts(["0", "1", "2"], controller.signal, profile),
-    );
-    assert.ok(
-      new TextEncoder().encode(JSON.stringify(result)).byteLength <= 120 * 1024,
-    );
-    assert.equal(result.products.length, 30);
-    assert.ok(result.products.every(({ collectionTitles }) =>
-      JSON.stringify(collectionTitles) === JSON.stringify(["No Drill Pleated Blinds"]),
-    ), "Payload bounds preserve supplied collection evidence");
-    assert.deepEqual(
-      result.queries.map(({ productIds }) => productIds.length),
-      [10, 10, 10],
-      "Payload bounds preserve every category's candidates",
-    );
-    assert.equal(
-      result.queries.flatMap(({ productIds }) => productIds).length,
-      result.products.length,
-    );
-    if (oversized) {
-      assert.equal(result.messages.at(-1).code, "result_size_limit");
-      assert.ok(
-        result.products.every(
-          ({ description }) =>
-            description.length > 0 && description.length < 2000,
-        ),
-      );
-      assert.equal(
-        new Set(result.products.map(({ description }) => description.length))
-          .size,
-        1,
-      );
-    }
-  }
-});
-
-test("oversized optional imagery is omitted before verified product references or query coverage", async (t) => {
-  const origin = "https://hd-dev-single.myshopify.com";
-  const { api, controller } = setup(t, (request) => {
-    const group = Number(request.body.params.arguments.catalog.query);
-    return response(request, {
-      structuredContent: {
-        products: Array.from({ length: 10 }, (_, index) => ({
-          id: `gid://shopify/Product/${group * 10 + index + 1}`,
-          title: "\u754c".repeat(200),
-          url: `${origin}/products/${group}-${index}-${"x".repeat(1950)}`,
-          description: { plain: "Useful evidence" },
-          media: [
-            {
-              type: "image",
-              url: `https://cdn.shopify.com/${"x".repeat(1980)}`,
-            },
-          ],
-        })),
-      },
-    });
-  });
-  const result = plain(
-    await api.searchProducts(["0", "1", "2"], controller.signal, profile),
-  );
-  assert.equal(result.products.length, 30);
-  assert.deepEqual(
-    result.queries.map(({ productIds }) => productIds.length),
-    [10, 10, 10],
-  );
-  assert.ok(
-    result.products.every(
-      ({ title, url, imageUrl, description }) =>
-        title === "\u754c".repeat(200) &&
-        url.length > 1950 &&
-        imageUrl === undefined &&
-        description === "Useful evidence",
-    ),
-  );
-  assert.equal(result.messages.at(-1).code, "result_size_limit");
-  assert.ok(
-    new TextEncoder().encode(JSON.stringify(result)).byteLength <= 120 * 1024,
-  );
-});
-
-test("catalog transport rejects advertised and streamed bodies over 1 MiB and cancels their readers", async (t) => {
-  for (const advertised of [true, false]) {
-    let cancelled = 0;
-    const { api, controller } = setup(t, (request) => {
-      if (request.body.params.arguments.catalog.query === "good")
-        return response(request, {
-          structuredContent: {
-            products: [{ id: productId, title: "Good", handle: "good" }],
-          },
-        });
-      return {
-        ok: true,
-        headers: new Headers(
-          advertised ? { "content-length": String(1024 * 1024 + 1) } : {},
-        ),
-        body: new ReadableStream({
-          pull(controller) {
-            controller.enqueue(new Uint8Array(512 * 1024));
-          },
-          cancel() {
-            cancelled++;
-          },
-        }),
-      };
-    });
-    const result = await api.searchProducts(
-      ["oversize", "good"],
-      controller.signal,
-      profile,
-    );
-    assert.equal(cancelled, 1);
-    assert.equal(result.queries[0].status, "failed");
-    assert.equal(result.products[0].title, "Good");
-  }
-});
-
-test("product details use get_product with the supplied Shopify identifier", async (t) => {
-  const product = {
-    id: productId,
-    description: { html: "<script>untrusted()</script>" },
-  };
-  const { api, controller, requests } = setup(t, (request) =>
-    response(request, {
-      structuredContent: { product, messages: [] },
-    }),
-  );
-  assert.deepEqual(
-    plain(await api.getProduct(productId, controller.signal, profile)),
-    {
-      product,
-      messages: [],
-    },
-  );
-  assert.equal(requests[0].body.params.name, "get_product");
-  assert.deepEqual(requests[0].body.params.arguments.catalog, {
-    id: productId,
-  });
-});
-
-test("catalog lookup batches product and variant GIDs, preserving matches and missing IDs", async (t) => {
-  const variantId = "gid://shopify/ProductVariant/456";
-  const missingId = "gid://shopify/Product/999";
-  const products = [
-    {
-      id: productId,
-      variants: [
-        {
-          id: variantId,
-          inputs: [
-            { id: productId, match: "featured" },
-            { id: variantId, match: "exact" },
-          ],
-        },
-      ],
-    },
-  ];
-  const messages = [{ type: "info", code: "not_found", content: missingId }];
-  const { api, controller, requests } = setup(t, (request) =>
-    response(request, {
-      structuredContent: {
-        ucp: { status: "success", payment_handlers: { ignored: true } },
-        products,
-        messages,
-      },
-    }),
-  );
-  assert.deepEqual(
-    plain(
-      await api.lookupCatalog(
-        [` ${productId} `, variantId, missingId],
-        controller.signal,
-        profile,
-      ),
-    ),
-    { products, messages },
-  );
-  assert.equal(requests.length, 1);
-  assert.equal(requests[0].body.params.name, "lookup_catalog");
-  assert.deepEqual(requests[0].body.params.arguments, {
-    meta: { "ucp-agent": { profile } },
-    catalog: { ids: [productId, variantId, missingId] },
-  });
-});
-
-test("lookup accepts the Storefront MCP ten-identifier limit and reports no matches", async (t) => {
-  const ids = Array.from(
-    { length: 10 },
-    (_, index) => `gid://shopify/Product/${index + 1}`,
-  );
-  const messages = ids.map((id) => ({
-    type: "info",
-    code: "not_found",
-    content: id,
-  }));
-  const { api, controller, requests } = setup(t, (request) =>
-    response(request, {
-      structuredContent: { products: [], messages },
-    }),
-  );
-  assert.deepEqual(
-    plain(await api.lookupCatalog(ids, controller.signal, profile)),
-    { products: [], messages },
-  );
-  assert.deepEqual(requests[0].body.params.arguments.catalog, { ids });
-});
-
-test("lookup rejects unsupported identifiers and batch sizes before requesting Shopify", async (t) => {
-  const { api, controller, requests } = setup(t, () =>
-    assert.fail("Unexpected fetch"),
-  );
-  for (const ids of [
-    [],
-    Array(11).fill(productId),
-    ["https://hd-dev-single.myshopify.com/products/roman"],
-    ["123"],
-    ["gid://shopify/Collection/123"],
-    ["gid://shopify/p/123"],
-    [productId, " "],
-    [productId, 123],
-    [productId, null],
-    productId,
-    null,
-  ]) {
-    await assert.rejects(
-      api.lookupCatalog(ids, controller.signal, profile),
-      /between 1 and 10 Shopify product or variant GIDs/,
-    );
-  }
-  assert.equal(requests.length, 0);
-});
-
-test("lookup does not treat malformed data or business errors as an empty match", async (t) => {
-  for (const [data, expected] of [
-    [{ products: null }, /without products/],
-    [
-      {
-        products: [],
-        messages: [
-          { type: "error", content: "Catalog temporarily unavailable" },
-        ],
-      },
-      /Catalog temporarily unavailable/,
-    ],
-  ]) {
-    const { api, controller } = setup(t, (request) =>
-      response(request, { structuredContent: data }),
-    );
-    await assert.rejects(
-      api.lookupCatalog([productId], controller.signal, profile),
-      expected,
-    );
-  }
-});
-
-test("MCP JSON text content is accepted when structuredContent is absent", async (t) => {
-  const { api, controller } = setup(t, (request) =>
-    response(request, {
-      content: [{ type: "text", text: JSON.stringify({ products: [] }) }],
-    }),
-  );
-  assert.deepEqual(
-    plain(await api.searchProducts(["nothing"], controller.signal, profile)),
-    {
-      products: [],
-      messages: [],
-      queries: [{ query: "nothing", status: "succeeded", productIds: [] }],
-    },
-  );
-});
-
-test("HTTP 422 discovery failures expose actionable UCP details without unrelated response data", async (t) => {
-  const { api, controller } = setup(t, (request) => ({
-    ok: false,
-    status: 422,
-    json: async () => discoveryError(request),
-  }));
-  await assert.rejects(
-    api.lookupCatalog([productId], controller.signal, profile),
-    (error) => {
-      assert.match(error.message, /HTTP 422/);
-      assert.match(error.message, /UCP discovery failed/);
-      assert.match(
-        error.message,
-        /Unable to fetch agent profile: Missing services/,
-      );
-      assert.match(error.message, /profile_malformed/);
-      assert.doesNotMatch(
-        error.message,
-        /continue_url|https:\/\/hd-dev-single|SECRET|\[object Object\]/,
-      );
-      return true;
-    },
-  );
-});
-
-test("HTTP failures without a usable JSON error retain the HTTP diagnostic", async (t) => {
-  for (const [name, reply] of [
-    [
-      "non-JSON body",
-      () => ({
-        ok: false,
-        status: 503,
-        json: async () => {
-          throw new SyntaxError("<html>SERVER_SECRET</html>");
-        },
-      }),
-    ],
-    ["missing body", () => ({ ok: false, status: 503 })],
-    [
-      "unstructured JSON body",
-      () => ({
-        ok: false,
-        status: 503,
-        json: async () => ({ debug: "SERVER_SECRET" }),
-      }),
-    ],
-  ]) {
-    await t.test(name, async (t) => {
-      const { api, controller } = setup(t, reply);
-      await assert.rejects(
-        api.lookupCatalog([productId], controller.signal, profile),
-        (error) => {
-          assert.match(error.message, /HTTP 503/);
-          assert.doesNotMatch(error.message, /SERVER_SECRET|<html>/);
-          return true;
-        },
-      );
-    });
-  }
-});
-
-test("a valid success envelope cannot turn a failed HTTP response into catalog success", async (t) => {
-  const { api, controller } = setup(t, (request) => ({
-    ...response(request, {
-      structuredContent: { products: [{ id: productId }] },
-    }),
-    ok: false,
-    status: 502,
-  }));
-  await assert.rejects(
-    api.lookupCatalog([productId], controller.signal, profile),
-    /HTTP 502/,
-  );
-});
-
-test("cancellation while reading an HTTP error body remains cancellation", async (t) => {
-  for (const parseFails of [false, true]) {
-    await t.test(
-      parseFails ? "JSON parsing rejects" : "JSON parsing resolves",
-      async (t) => {
-        const { api, controller } = setup(t, (request) => ({
-          ok: false,
-          status: 422,
-          json: async () => {
-            controller.abort();
-            if (parseFails) throw new SyntaxError("Invalid JSON");
-            return discoveryError(request);
-          },
-        }));
-        await assert.rejects(
-          api.lookupCatalog([productId], controller.signal, profile),
-          (error) => error === controller.signal.reason,
-        );
-      },
-    );
-  }
-});
-
-for (const [label, reply, expected] of [
-  ["HTTP failure", () => ({ ok: false, status: 429 }), /HTTP 429/],
-  [
-    "network failure",
-    () => {
-      throw new TypeError("Failed to fetch");
-    },
-    /Could not reach/,
-  ],
-  [
-    "non-JSON storefront response",
-    () => ({
-      ok: true,
-      json: async () => {
-        throw new SyntaxError();
-      },
-    }),
-    /did not return JSON/,
-  ],
-  [
-    "wrong JSON-RPC request ID",
-    () => ({
-      ok: true,
-      json: async () => ({ jsonrpc: "2.0", id: -1, result: {} }),
-    }),
-    /invalid catalog protocol/,
-  ],
-  [
-    "JSON-RPC error",
-    (request) => ({
-      ok: true,
-      json: async () => ({
-        jsonrpc: "2.0",
-        id: request.body.id,
-        error: { code: -32602, message: "Profile unavailable" },
-      }),
-    }),
-    /Profile unavailable/,
-  ],
-  [
-    "MCP tool failure",
-    (request) =>
-      response(request, {
-        isError: true,
-        content: [{ type: "text", text: "Failed" }],
-      }),
-    /could not run the catalog tool/,
-  ],
-  [
-    "UCP negotiation failure",
-    (request) =>
-      response(request, {
-        structuredContent: { ucp: { status: "error" }, messages: [] },
-      }),
-    /UCP negotiation/,
-  ],
-  [
-    "UCP business error",
-    (request) =>
-      response(request, {
-        structuredContent: {
-          ucp: { status: "success" },
-          products: [],
-          messages: [{ type: "error", content: "This catalog is unavailable" }],
-        },
-      }),
-    /This catalog is unavailable/,
-  ],
-  [
-    "malformed structured content",
-    (request) =>
-      response(request, {
-        structuredContent: null,
-        content: [{ type: "text", text: '{"products":[]}' }],
-      }),
-    /invalid catalog response/,
-  ],
-  [
-    "remote markup instead of data",
-    (request) =>
-      response(request, {
-        content: [{ type: "text", text: "<html>Store login</html>" }],
-      }),
-    /invalid catalog response/,
-  ],
-  [
-    "missing products",
-    (request) => response(request, { structuredContent: { products: null } }),
-    /without products/,
-  ],
-]) {
-  test(`catalog rejects ${label}`, async (t) => {
-    const { api, controller } = setup(t, reply);
-    await assert.rejects(
-      api.lookupCatalog([productId], controller.signal, profile),
-      expected,
-    );
-  });
-}
-
-test("missing products are not reported as successful product lookups", async (t) => {
-  const { api, controller } = setup(t, (request) =>
-    response(request, {
-      structuredContent: { product: null, messages: [] },
-    }),
-  );
-  await assert.rejects(
-    api.getProduct(productId, controller.signal, profile),
-    /did not return this product/,
-  );
-});
-
-test("invalid user inputs and unpublished profiles fail before requesting Shopify", async (t) => {
-  const { api, controller, requests } = setup(t, () =>
-    assert.fail("Unexpected fetch"),
-  );
-  for (const query of ["   ", "r".repeat(501)]) {
-    await assert.rejects(
-      api.searchProducts([query], controller.signal, profile),
-      /catalog tool or its arguments/,
-    );
-  }
-  await assert.rejects(
-    api.getProduct(
-      "https://another-shop.example/products/test",
-      controller.signal,
-      profile,
-    ),
-    /Shopify product or variant GID/,
-  );
-  for (const invalidProfile of [
-    undefined,
-    "",
-    "http://localhost/profile.json",
-    "https://user:secret@example.com/profile.json",
-  ]) {
-    await assert.rejects(
-      api.searchProducts(["roman"], controller.signal, invalidProfile),
-      /Publish Roman's agent profile/,
-    );
-  }
-  assert.equal(requests.length, 0);
-});
-
-test("cancellation before and during the request remains cancellation", async (t) => {
-  const initial = setup(t, () => assert.fail("Unexpected fetch"));
-  initial.controller.abort();
-  await assert.rejects(
-    initial.api.searchProducts(["roman"], initial.controller.signal, profile),
-    (error) => error === initial.controller.signal.reason,
-  );
-
-  const active = setup(t, async (request) => {
-    active.controller.abort();
-    throw request.init.signal.reason;
-  });
-  await assert.rejects(
-    active.api.searchProducts(["roman"], active.controller.signal, profile),
-    (error) => error === active.controller.signal.reason,
-  );
-});
-
-test("cancellation while reading JSON cannot publish a stale success", async (t) => {
-  const { api, controller } = setup(t, (request) => ({
-    ok: true,
-    json: async () => {
-      controller.abort();
-      return {
-        jsonrpc: "2.0",
-        id: request.body.id,
-        result: { structuredContent: { products: [] } },
-      };
-    },
-  }));
-  await assert.rejects(
-    api.searchProducts(["roman"], controller.signal, profile),
-    (error) => error === controller.signal.reason,
-  );
-});
-
-test("simultaneous calls correlate their own response IDs", async (t) => {
-  const pending = [];
-  const { api, controller, requests } = setup(
-    t,
-    (request) => new Promise((resolve) => pending.push({ request, resolve })),
-  );
-  const first = api.searchProducts(["roman"], controller.signal, profile);
-  const second = api.getProduct(productId, controller.signal, profile);
-  assert.notEqual(requests[0].body.id, requests[1].body.id);
-  pending[1].resolve(
-    response(pending[1].request, {
-      structuredContent: { product: { id: productId } },
-    }),
-  );
-  pending[0].resolve(
-    response(pending[0].request, { structuredContent: { products: [] } }),
-  );
-  assert.deepEqual(plain(await second), { product: { id: productId } });
-  assert.deepEqual(plain(await first), {
-    products: [],
-    messages: [],
-    queries: [{ query: "roman", status: "succeeded", productIds: [] }],
-  });
+test("cancellation while reading a success body cannot publish a stale result", async (t) => {
+  let controller;
+  let cancelled = 0;
+  let pulled;
+  const reading = new Promise((resolve) => { pulled = resolve; });
+  const ctx = setup(t, () => new Response(new ReadableStream({
+    pull() { pulled(); return new Promise(() => {}); },
+    cancel() { cancelled++; },
+  }, { highWaterMark: 0 })));
+  controller = ctx.controller;
+  const searching = ctx.api.searchProducts(["roman"], controller.signal);
+  await reading;
+  controller.abort(new Error("Cancelled while reading"));
+  await assert.rejects(searching, (error) => error === controller.signal.reason);
+  assert.equal(cancelled, 1);
 });

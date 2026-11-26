@@ -45,6 +45,7 @@ import { brandLogoUrl } from "./brand-logo";
 import { useVisualizations, committedMediaIntent } from "./visualizations/useVisualizations";
 import { currentVisualizationProduct } from "./visualizations/entry";
 import {
+  CATALOGUE_RETRY_ANSWER,
   isQuestionAnswer,
   currentQuestion,
   type QuestionPart,
@@ -100,8 +101,11 @@ function Assistant({
   } | null>(null);
   const scrollPositions = useRef({ chat: 0, cart: 0, gallery: 0 });
   const following = useRef(true);
-  const manualScroll = useRef(false);
-  const manualScrollTop = useRef(0);
+  const manualScroll = useRef<{
+    top: number;
+    width: number;
+    height: number;
+  }>();
   const scrollTouch = useRef<{ id: number; x: number; y: number }>();
   const [readingHistory, setReadingHistory] = useState(false);
   const historyAnchor = useRef<ReturnType<typeof captureHistoryAnchor> | null>(null);
@@ -238,6 +242,18 @@ function Assistant({
     state.conversation?.status === "active" && !state.optimisticMessage
       ? currentQuestion(state.conversation, storefront.url)
       : undefined;
+  const questionDisabled =
+    suspended ||
+    ending ||
+    answering ||
+    messageQueue.messages.length > 0 ||
+    (!!activeQuestion?.measurement && storefront.pending) ||
+    state.pending ||
+    !!state.conversation?.busy ||
+    waitingForVoice ||
+    (voice.status === "error" && voice.muted) ||
+    voice.status === "starting" ||
+    voice.status === "stopping";
 
   async function sendMessage(text: string, requestId?: string) {
     if (session.getSnapshot().availability === "suspended")
@@ -319,6 +335,10 @@ function Assistant({
       throw new Error(
         "This question is no longer waiting for an answer. Continue with the latest message.",
       );
+    const catalogueRetry =
+      answer === CATALOGUE_RETRY_ANSWER ? current.conversation.current?.catalogueRetry : undefined;
+    if (catalogueRetry && (!current.open || Date.now() < catalogueRetry.at))
+      throw new Error("Product search is still busy.");
     answeringRef.current = true;
     setAnswering(true);
     try {
@@ -330,7 +350,7 @@ function Assistant({
           "Wait until voice is connected here before choosing an answer.",
         );
       } else {
-        await session.sendMessage(answer);
+        await session.sendMessage(answer, undefined, catalogueRetry ? part.invocationId : undefined);
       }
     } finally {
       answeringRef.current = false;
@@ -414,7 +434,7 @@ function Assistant({
   const followConversation = useCallback(() => {
     const scroll = viewport.current;
     if (view === "chat" && hasCustomerReply && following.current && scroll) {
-      manualScroll.current = false;
+      manualScroll.current = undefined;
       let anchor = textReplyAnchor.current?.element ?? null;
       if (
         voiceMode ||
@@ -444,14 +464,48 @@ function Assistant({
         )
       )
         anchor = null;
-      // Keep the start of a fresh text reply in view, even after its reserved
-      // space becomes visible. Voice captions and the next customer turn resume
-      // ordinary bottom following; manual history reading never enters here.
+      // Keep the start readable during reveal. Once the current controls are
+      // usable, hand off to them without taking focus or moving a history reader.
       textReplyAnchor.current = anchor
         ? textReplyAnchor.current?.element === anchor
           ? textReplyAnchor.current
           : { element: anchor, released: false }
         : null;
+      const panel = scroll.querySelector<HTMLElement>(
+        ".roman-message[data-current-turn][data-active-question] .roman-question",
+      );
+      const control = panel?.querySelector<HTMLElement>(
+        "input:not(:disabled), button:not(:disabled)",
+      );
+      if (
+        anchor && control && panel?.getAttribute("aria-busy") !== "true" &&
+        !scroll.querySelector(
+          ".roman-message-assistant[data-current-turn][aria-busy=true], " +
+          ".roman-message-assistant[data-current-turn] .roman-reply-reservation",
+        )
+      ) {
+        const viewportBounds = scroll.getBoundingClientRect();
+        const panelBounds = panel!.getBoundingClientRect();
+        const availableHeight = scroll.clientHeight - 32;
+        // An oversized panel cannot fit: expose its first usable input/action,
+        // leaving the rest reachable through the same transcript scroll area.
+        const target = panelBounds.height <= availableHeight
+          ? panelBounds
+          : control.getBoundingClientRect();
+        if (target.height > 0) {
+          textReplyAnchor.current!.released = true;
+          const top = viewportBounds.top + 16;
+          const bottom = viewportBounds.bottom - 16;
+          const delta = target.height > availableHeight || target.top < top
+            ? target.top - top
+            : Math.max(0, target.bottom - bottom);
+          scroll.scrollTop = Math.max(0, Math.min(
+            scroll.scrollHeight - scroll.clientHeight,
+            scroll.scrollTop + delta,
+          ));
+          return;
+        }
+      }
       const bounds = !textReplyAnchor.current?.released
         ? anchor?.getBoundingClientRect()
         : undefined;
@@ -474,8 +528,11 @@ function Assistant({
     scroll: HTMLDivElement,
     releaseTextAnchor = false,
   ) {
-    manualScroll.current = true;
-    manualScrollTop.current = scroll.scrollTop;
+    manualScroll.current = {
+      top: scroll.scrollTop,
+      width: scroll.clientWidth,
+      height: scroll.clientHeight,
+    };
     // Passive input can arrive after compositor scrolling. Release on explicit
     // vertical intent; a later scroll-position comparison is not reliable here.
     if (releaseTextAnchor && textReplyAnchor.current)
@@ -515,6 +572,8 @@ function Assistant({
     messages,
     view,
     followConversation,
+    questionDisabled,
+    activeQuestion?.invocationId,
   ]);
 
   const visualization = useVisualizations({
@@ -610,7 +669,7 @@ function Assistant({
                   scrollTouch.current = touch
                     ? { id: touch.identifier, x: touch.clientX, y: touch.clientY }
                     : undefined;
-                  manualScroll.current = false;
+                  manualScroll.current = undefined;
                 }}
                 onTouchMove={(event) => {
                   const start = scrollTouch.current;
@@ -625,11 +684,11 @@ function Assistant({
                 }}
                 onTouchEnd={() => {
                   scrollTouch.current = undefined;
-                  manualScroll.current = false;
+                  manualScroll.current = undefined;
                 }}
                 onTouchCancel={() => {
                   scrollTouch.current = undefined;
-                  manualScroll.current = false;
+                  manualScroll.current = undefined;
                 }}
                 onPointerDown={(event) => {
                   if (view === "chat" && event.target === event.currentTarget)
@@ -651,12 +710,24 @@ function Assistant({
                   )
                     markManualScroll(event.currentTarget, true);
                 }}
+                onBlur={(event) => {
+                  // A key at the scroll boundary may never produce a scroll event.
+                  if (event.target === event.currentTarget)
+                    manualScroll.current = undefined;
+                }}
                 onScroll={(event) => {
                   const scroll = event.currentTarget;
+                  if (event.target !== scroll) return;
+                  const intent = manualScroll.current;
+                  manualScroll.current = undefined;
+                  // A resize can move the transcript after an input that did not scroll.
+                  // The compositor may move it before the input handler runs.
                   const movedManually =
-                    event.target === scroll &&
-                    manualScroll.current &&
-                    scroll.scrollTop !== manualScrollTop.current;
+                    intent &&
+                    scroll.clientWidth === intent.width &&
+                    scroll.clientHeight === intent.height &&
+                    (scroll.scrollTop !== intent.top ||
+                      scroll.scrollTop !== scrollPositions.current[view]);
                   if (movedManually && textReplyAnchor.current)
                     textReplyAnchor.current.released = true;
                   if (
@@ -672,18 +743,14 @@ function Assistant({
                       active.blur();
                   }
                   scrollPositions.current[view] = scroll.scrollTop;
-                  if (view !== "chat") {
-                    manualScroll.current = false;
-                    return;
-                  }
+                  if (view !== "chat") return;
                   const atBottom =
                     scroll.scrollHeight -
                       scroll.scrollTop -
                       scroll.clientHeight <
                     48;
                   if (atBottom) following.current = true;
-                  else if (manualScroll.current) following.current = false;
-                  manualScroll.current = false;
+                  else if (movedManually) following.current = false;
                   setReadingHistory(!following.current);
                   if (movedManually || !following.current) loadEarlierMessages(scroll);
                 }}
@@ -711,25 +778,15 @@ function Assistant({
                       navigation={navigation}
                       onContentChange={followConversation}
                       activeQuestionId={activeQuestion?.invocationId}
+                      catalogueRetry={state.open && view === "chat" && !confirmingEnd
+                        ? state.conversation?.current?.catalogueRetry : undefined}
                       productsDisabled={
                         suspended ||
                         ending ||
                         microphoneDenied ||
                         state.conversation?.status !== "active"
                       }
-                      questionDisabled={
-                        suspended ||
-                        ending ||
-                        answering ||
-                        messageQueue.messages.length > 0 ||
-                        (!!activeQuestion?.measurement && storefront.pending) ||
-                        state.pending ||
-                        !!state.conversation?.busy ||
-                        waitingForVoice ||
-                        (voice.status === "error" && voice.muted) ||
-                        voice.status === "starting" ||
-                        voice.status === "stopping"
-                      }
+                      questionDisabled={questionDisabled}
                       voice={localVoice || waitingForVoice}
                       onAnswer={answerQuestion}
                       onNavigate={showView}

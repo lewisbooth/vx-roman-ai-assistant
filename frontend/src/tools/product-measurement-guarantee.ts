@@ -13,6 +13,8 @@ type PricingElement = HTMLElement & {
   _isInsuranceAutoApplied?: unknown;
   productLevelInsuranceVariantId?: unknown;
 };
+
+const MAX_DESCRIPTION_LENGTH = 1200;
 export interface MeasurementGuarantee {
   form: HTMLFormElement;
   component: GuaranteeElement;
@@ -38,6 +40,23 @@ function text(element: Element | undefined, limit: number) {
 function one<T extends Element>(element: Element, selector: string) {
   const found = element.querySelectorAll<T>(selector);
   return found.length === 1 ? found[0] : undefined;
+}
+
+function guaranteePolicy(heading: HTMLElement, variant: string) {
+  // The theme uses this ID on the product's inline modal, as well as on its
+  // opener. Keep the lookup inside the verified product guarantee heading.
+  const id = `cart_level_insurance_tooltip_${variant}`;
+  const modal = one(heading, `:scope > modal-dialog[id="${id}"]`);
+  const opener = one(heading, `:scope > dialog-toggle[modal-id="${id}"]`);
+  if (
+    !modal ||
+    modal.getAttribute("type") !== "modal" ||
+    modal.getAttribute("url") !== "" ||
+    !opener ||
+    !one(opener, `:scope > button[aria-haspopup="dialog"][aria-controls="${id}"]`)
+  )
+    return;
+  return text(one(modal, ":scope > .body-md:not([slot])"), MAX_DESCRIPTION_LENGTH);
 }
 
 /** Only the shipped, initialized product guarantee; cart insurance stays separate. */
@@ -119,7 +138,7 @@ export function readMeasurementGuarantee(
     if (!label) return;
     let priceLabel: string | undefined;
     if (value === "true") {
-      description = text(one(toggle, ".body-sm:not(.whitespace-nowrap)"), 1200);
+      description = text(one(toggle, ".body-sm:not(.whitespace-nowrap)"), MAX_DESCRIPTION_LENGTH);
       const price = one(toggle, ".body-sm.whitespace-nowrap");
       priceLabel =
         price && controlVisible(price)
@@ -146,13 +165,22 @@ export function readMeasurementGuarantee(
     active[0].input.value !== hidden.value
   )
     return;
+  if (!description) return;
+  const policy = guaranteePolicy(heading, variant);
+  if (
+    policy &&
+    !description.includes(policy) &&
+    description.length + policy.length < MAX_DESCRIPTION_LENGTH
+  ) {
+    description = `${description} ${policy}`;
+  }
   return {
     form,
     component,
     pricing,
     hidden,
     title,
-    description: description!,
+    description,
     options,
     elements: [component, hidden, heading, group, ...toggles],
     fingerprint: JSON.stringify([

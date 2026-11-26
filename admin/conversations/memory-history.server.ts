@@ -2,24 +2,28 @@ import prisma from "../db.server";
 import { parseRecallHistory } from "./memory.server";
 
 /** Private, conversation-scoped evidence retrieval. Never a customer API/tool. */
-export async function recallConversationHistory(conversationId: string, input: unknown, signal: AbortSignal) {
+export async function recallConversationHistory(conversationId: string, input: unknown, signal: AbortSignal, requestSequence: number, includeOpening: boolean) {
   const { query, beforeSequence } = parseRecallHistory(input);
   const terms = query.split(/\s+/u).filter(Boolean).slice(0, 8);
   signal.throwIfAborted();
-  const sequence = beforeSequence === null ? {} : { sequence: { lt: beforeSequence } };
+  const ceiling = Math.min(beforeSequence ?? requestSequence, requestSequence);
+  const sequence = { sequence: { lt: ceiling } };
+  const messageWhere = { conversationId, status: { not: "pending" }, ...sequence };
+  const matchWhere = { ...messageWhere, AND: terms.map((term) => ({ partsJson: { contains: term } })) };
+  const messageSelect = { id: true, sequence: true, role: true, partsJson: true, createdAt: true } as const;
   const toolWhere = {
     conversationId, status: { in: ["complete", "failed"] },
-    ...(beforeSequence === null ? {} : { assistant: { sequence: { lt: beforeSequence } } }),
+    assistant: sequence,
     name: { notIn: ["ask_question", "ask_measurement", "present_photos", "show_products"] },
   };
   const toolSelect = { id: true, name: true, status: true, argumentsJson: true, resultJson: true, error: true, completedAt: true, assistant: { select: { sequence: true } } } as const;
-  const [messages, captions, directTools] = await Promise.all([
+  const [matches, firstCustomer, captions, directTools] = await Promise.all([
     prisma.conversationMessage.findMany({
-      where: { conversationId, status: { not: "pending" }, ...sequence,
-        ...(terms.length ? { AND: terms.map((term) => ({ partsJson: { contains: term } })) } : {}),
-      }, orderBy: { sequence: "desc" }, take: 12,
-      select: { id: true, sequence: true, role: true, partsJson: true, createdAt: true },
+      where: matchWhere, orderBy: { sequence: "desc" }, take: 12, select: messageSelect,
     }),
+    terms.length && includeOpening ? prisma.conversationMessage.findFirst({
+      where: { ...matchWhere, role: "user" }, orderBy: { sequence: "asc" }, select: { sequence: true },
+    }) : null,
     prisma.voiceTranscript.findMany({
       where: { conversationId, ...sequence,
         ...(terms.length ? { OR: terms.map((term) => ({ text: { contains: term } })) } : {}),
@@ -36,12 +40,25 @@ export async function recallConversationHistory(conversationId: string, input: u
     }),
   ]);
   signal.throwIfAborted();
+  // Names often appear in the introduction, while corrections and open decisions
+  // follow as "it" or "the bay". Reserve up to four customer messages around
+  // that first mention, leaving the rest of the page for the latest matches.
+  const opening = firstCustomer ? await prisma.conversationMessage.findMany({
+    where: { ...messageWhere, role: "user", sequence: {
+      gte: firstCustomer.sequence, lte: firstCustomer.sequence + 6, lt: ceiling,
+    } },
+    orderBy: { sequence: "asc" }, take: 4, select: messageSelect,
+  }) : [];
+  signal.throwIfAborted();
+  const recent = matches.slice(0, 12 - opening.length);
+  const messages = [...new Map([...opening, ...recent].map((message) => [message.id, message])).values()];
+  const nearbyCustomerIds = new Set(opening.slice(1).map((message) => message.id));
   // Customer window/layer names usually occur in prose, not native arguments.
-  // Recover proof from that exact assistant turn without expanding to adjacent
-  // messages or inferring a relationship from a shared product or timestamp.
+  // Only a matching assistant turn can contribute linked proof. Nearby customer
+  // statements do not establish a relationship to any receipt.
   // Voice advisor turns are stored as context messages, but own the same
   // confirmed tool receipts as text assistant turns.
-  const assistantIds = messages.filter((message) =>
+  const assistantIds = recent.filter((message) =>
     message.role === "assistant" || message.role === "context").map((message) => message.id);
   const linkedTools = terms.length && assistantIds.length ? await prisma.toolInvocation.findMany({
     where: { ...toolWhere, assistantId: { in: assistantIds } },
@@ -51,7 +68,7 @@ export async function recallConversationHistory(conversationId: string, input: u
   const tools = [...new Map([...linkedTools, ...directTools].map((tool) => [tool.id, tool])).values()].slice(0, 8);
   const fragments = captions.length ? await prisma.voiceTranscript.findMany({
     where: { conversationId, ...sequence, OR: captions.map((caption) => ({
-      voiceId: caption.voiceId, sequence: { gte: Math.max(0, caption.sequence - 12), lte: caption.sequence + 12, ...(beforeSequence === null ? {} : { lt: beforeSequence }) },
+      voiceId: caption.voiceId, sequence: { gte: Math.max(0, caption.sequence - 12), lte: caption.sequence + 12, lt: ceiling },
     })) }, orderBy: { sequence: "asc" }, take: 150,
     select: { sequence: true, role: true, text: true, createdAt: true },
   }) : [];
@@ -71,14 +88,20 @@ export async function recallConversationHistory(conversationId: string, input: u
   const linkedIds = new Set(linkedTools.map((tool) => tool.id));
   for (const tool of tools.filter((tool) => linkedIds.has(tool.id))) appendTool(tool);
   for (const message of messages)
-    append(`message:${message.sequence}`, message.sequence, { role: message.role, at: message.createdAt, parts: JSON.parse(message.partsJson) });
+    append(`message:${message.sequence}`, message.sequence, {
+      role: message.role, at: message.createdAt, parts: JSON.parse(message.partsJson),
+      ...(nearbyCustomerIds.has(message.id) ? { nearby: true } : {}),
+    });
   for (const tool of tools.filter((tool) => !linkedIds.has(tool.id))) appendTool(tool);
   if (fragments.length) append(`voice:${fragments[0].sequence}`, fragments[0].sequence, fragments);
-  const sequences = [...messages.map((row) => row.sequence), ...tools.map((row) => row.assistant.sequence), ...captions.map((row) => row.sequence)];
+  const sequences = [...recent.map((row) => row.sequence), ...tools.map((row) => row.assistant.sequence), ...captions.map((row) => row.sequence)];
+  // An early opening must not skip the middle of a full match page.
+  const nextBeforeSequence = matches.length > recent.length ? recent[recent.length - 1].sequence :
+    sequences.length ? Math.min(...sequences) : null;
   return {
     referenceOnly: true,
     entries: entries.sort((a, b) => a.sequence - b.sequence),
-    nextBeforeSequence: sequences.length ? Math.min(...sequences) : null,
+    nextBeforeSequence,
     note: "Historical reference, not live state or fresh consent. Results are bounded; narrow the query or use nextBeforeSequence to look further back. Raw records remain stored.",
   };
 }

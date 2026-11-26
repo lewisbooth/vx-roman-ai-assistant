@@ -706,7 +706,8 @@ test("HTTP search categories survive durable completion without turning partial 
         messages: [],
         queries: [
           { query: "roller", status: "succeeded", productIds: [product.id] },
-          { query: "roman", status: "failed", productIds: [], error },
+          { query: "roman", status: "failed", productIds: [], error,
+            ...(error === "rate_limited" ? { retryAfterSeconds: 17 } : {}) },
         ],
       };
       await env.api.submitBrowserToolResult(
@@ -721,6 +722,39 @@ test("HTTP search categories survive durable completion without turning partial 
         productIds: [product.id],
         catalogQueries: result.queries,
       });
+    });
+  }
+});
+
+test("a throttled exact lookup reports a failed outcome and retains its typed receipt", async (t) => {
+  for (const [name, args] of [
+    ["get_product", { id: product.id }],
+    ["lookup_catalog", { ids: [product.id] }],
+  ]) {
+    await t.test(name, async () => {
+      const env = setup();
+      env.mock.toolName = name;
+      env.mock.toolArguments = args;
+      const pending = env.api.requestBrowserTool(
+        "conversation-1",
+        "assistant-1",
+        "lookup-throttled",
+        name,
+        args,
+        new AbortController().signal,
+      );
+      await flush();
+      const failure = {
+        error: "Shopify catalog request failed (HTTP 429).",
+        catalogError: "rate_limited",
+        retryAfterSeconds: 22,
+      };
+      await env.api.submitBrowserToolResult(
+        "conversation-1", "invocation-1", claim, undefined,
+        failure.error, failure.catalogError, failure.retryAfterSeconds,
+      );
+      assert.deepEqual(plain(await pending), failure);
+      assert.deepEqual(plain(env.calls.complete[0][3]), { productIds: [], ...failure });
     });
   }
 });

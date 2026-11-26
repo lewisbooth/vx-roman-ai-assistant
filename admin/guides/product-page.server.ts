@@ -15,20 +15,29 @@ export function productPagePath(path: string): string | undefined {
   }
 }
 
-/** Duplicate observations retain the episode; leaving and returning starts another. */
-export function latestProductPage(
-  messages: readonly ConversationMessage[],
-): { productPath: string; pageId: string } | undefined {
-  let current: { productPath: string; pageId: string } | undefined;
-  for (const message of messages) {
+type PageMessage = Pick<ConversationMessage, "id" | "role" | "status" | "parts">;
+type ProductVisit = { productPath: string; pageId: string };
+
+/** Walk backwards to the first observation in the uninterrupted product visit. */
+export function scanProductVisit(messages: readonly PageMessage[], newer?: ProductVisit) {
+  let page = newer;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index];
     if (message.role !== "context" || message.status !== "complete") continue;
-    for (const part of message.parts) {
+    for (let partIndex = message.parts.length - 1; partIndex >= 0; partIndex--) {
+      const part = message.parts[partIndex];
       if (part.type !== "page_view" && part.type !== "navigation") continue;
       const productPath = productPagePath(part.path);
-      if (!productPath) current = undefined;
-      else if (current?.productPath !== productPath)
-        current = { productPath, pageId: message.id };
+      if (!productPath || (page && page.productPath !== productPath))
+        return { page, boundary: true };
+      page = { productPath, pageId: message.id };
     }
   }
-  return current;
+  return { page, boundary: false };
+}
+
+export function latestProductPage(
+  messages: readonly PageMessage[],
+): { productPath: string; pageId: string } | undefined {
+  return scanProductVisit(messages).page;
 }

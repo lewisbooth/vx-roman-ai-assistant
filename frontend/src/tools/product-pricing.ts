@@ -1,4 +1,7 @@
-import type { ProductMeasurements } from "../../../shared/product-configuration";
+import type {
+  ConfigureProductResult,
+  ProductMeasurements,
+} from "../../../shared/product-configuration";
 import {
   controlVisible,
   currentProductForm,
@@ -30,6 +33,51 @@ export function displayedPrice(element: Element): string | null {
   return value && value.length <= 120 && displayedAmount.test(value)
     ? value
     : null;
+}
+
+// Only compare the same displayed currency. Keep the integer and fraction exact.
+function priceParts(price: string | null | undefined) {
+  if (!price || !displayedAmount.test(price)) return;
+  const match = /^([+\-−]?)\s*([^\d]*?)(\d(?:[\d., ]*\d)?)([^\d]*)$/u.exec(price);
+  if (!match) return;
+  const [, sign, prefix, number, suffix] = match;
+  const currency = (prefix + suffix).trim();
+  const fraction = /([.,])(\d{1,2})$/.exec(number);
+  // On Roman's UK, Irish and US stores, £1,234 and 1.234 € are whole amounts.
+  // An unfamiliar currency such as BHD may use three decimal places.
+  if (!fraction && /[.,]/.test(number) && !/^(?:£|€|\$|US\$|GBP|EUR|USD)$/u.test(currency))
+    return;
+  const whole = number.slice(0, fraction?.index ?? number.length).replace(/[., ]/g, "");
+  const cents = BigInt(whole + (fraction?.[2] ?? "").padEnd(2, "0"));
+  return {
+    currency,
+    cents: sign === "-" || sign === "−" ? -cents : cents,
+    prefix, suffix, decimal: fraction?.[1] ?? ".",
+  };
+}
+
+export function compareOptionPrices(
+  before: string | null,
+  after: string | null,
+  priceLabel: string | undefined,
+): Pick<ConfigureProductResult, "message" | "priceReviewRequired"> {
+  const prices = `Configured price before: ${before ?? "unknown"}. After: ${after ?? "unknown"}. Original option surcharge: ${priceLabel ?? "unlabelled"}.`;
+  if (before !== null && before === after)
+    return { message: `Configured price stayed at ${after}.` };
+  const previous = priceParts(before), current = priceParts(after);
+  if (!previous || !current || previous.currency !== current.currency)
+    return { message: `${prices} The change could not be verified.`, priceReviewRequired: true };
+
+  const change = current.cents - previous.cents;
+  if (change === 0n) return { message: `Configured price stayed at ${after}.` };
+  const magnitude = change < 0n ? -change : change;
+  const amount = `${current.prefix}${magnitude / 100n}${current.decimal}${String(magnitude % 100n).padStart(2, "0")}${current.suffix}`;
+  const label = priceParts(priceLabel);
+  const needsReview = change > 0n && (!label || label.currency !== current.currency || change > label.cents);
+  return {
+    message: `${prices} Actual ${change < 0n ? "decrease" : "increase"}: ${amount}.`,
+    ...(needsReview ? { priceReviewRequired: true } : {}),
+  };
 }
 
 /** The theme's displayed configured price includes its own extras and discounts. */
@@ -209,11 +257,12 @@ export async function settleProductPrice(
         product.classList.contains("loading")
       )
         return;
-      if (form.classList.contains("blocking"))
+      if (form.classList.contains("blocking") || product.classList.contains("blocking"))
         return finish("needs_configuration");
       if (
         (!multistep || postPrice()) &&
-        !form.classList.contains("variant-loading")
+        !form.classList.contains("variant-loading") &&
+        !product.classList.contains("variant-loading")
       )
         finish("ready");
     };

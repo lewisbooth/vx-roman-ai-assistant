@@ -16,7 +16,9 @@ import {
   type BrowserToolInvocation,
   type ToolClaim,
 } from "../../../shared/conversation";
-import { parseCatalogCall } from "../../../shared/catalog-tools";
+import { isCatalogTool, parseCatalogCall } from "../../../shared/catalog-tools";
+import type { CatalogQueryError } from "../../../shared/catalog";
+import { CatalogRequestError } from "../tools/catalog";
 import { parseViewCall } from "../../../shared/assistant-view";
 import { parseGuideLibraryCall } from "../../../shared/guide-library";
 import { parseStoreSupportCall } from "../../../shared/store-support";
@@ -337,6 +339,14 @@ function snapshot(value: unknown): value is ConversationSnapshot {
     (value.current.galleryEnabled === undefined || typeof value.current.galleryEnabled === "boolean") &&
     (value.current.selectedWindow === undefined || value.current.selectedWindow === null || isWindowPhotoDto(value.current.selectedWindow)) &&
     (value.current.pendingQuestion === null || validQuestionPart(value.current.pendingQuestion)) &&
+    (value.current.catalogueRetry === undefined || (
+      record(value.current.catalogueRetry) &&
+      typeof value.current.catalogueRetry.at === "number" &&
+      Number.isSafeInteger(value.current.catalogueRetry.at) &&
+      value.current.catalogueRetry.at > 0 &&
+      value.current.catalogueRetry.at <= 8.64e15 &&
+      typeof value.current.catalogueRetry.automatic === "boolean"
+    )) &&
     (value.current.activeProduct === null || (record(value.current.activeProduct) &&
       typeof value.current.activeProduct.path === "string" && /^\/products\/[a-z0-9][a-z0-9-]*$/i.test(value.current.activeProduct.path) &&
       typeof value.current.activeProduct.title === "string"))
@@ -484,6 +494,7 @@ export function createConversationClient(
   executor?: ReturnType<typeof createStorefrontExecutor>,
 ): ConversationClient {
   let state: ConversationClientState = {
+    open: false,
     availability: "available",
     availabilityChecked: !isConversationStorefront(window.location.origin),
     conversation: null,
@@ -505,7 +516,6 @@ export function createConversationClient(
   let disposed = false;
   let pollTimer: number | undefined;
   let availabilityTimer: number | undefined;
-  let availabilityOpen = false;
   let checkingAvailability: Promise<void> | undefined;
   let availabilityFailureVersion = 0;
   let pollFailures = 0;
@@ -561,7 +571,9 @@ export function createConversationClient(
       durable: boolean;
       attempts: number;
       abandoned?: boolean;
-      outcome?: { result: BrowserToolResult } | { error: string };
+      outcome?:
+        | { result: BrowserToolResult }
+        | { error: string; catalogError?: CatalogQueryError; retryAfterSeconds?: number };
     }
   >();
   let uncertainSubmission: {
@@ -656,7 +668,7 @@ export function createConversationClient(
 
   function scheduleAvailability() {
     window.clearTimeout(availabilityTimer);
-    if (disposed || !availabilityOpen) return;
+    if (disposed || !state.open) return;
     availabilityTimer = window.setTimeout(
       () => void checkAvailability(),
       state.availability === "suspended" ? 3_000 : 10_000,
@@ -664,7 +676,7 @@ export function createConversationClient(
   }
 
   function checkAvailability(): Promise<void> {
-    if (disposed || !availabilityOpen) return Promise.resolve();
+    if (disposed || !state.open) return Promise.resolve();
     if (checkingAvailability) return checkingAvailability;
     window.clearTimeout(availabilityTimer);
     const failureVersion = availabilityFailureVersion;
@@ -1257,6 +1269,9 @@ export function createConversationClient(
             ? error.message
             : "The storefront tool failed."
           ).slice(0, 500),
+          ...(isCatalogTool(tool.name) && error instanceof CatalogRequestError
+            ? { catalogError: error.code, retryAfterSeconds: error.retryAfterSeconds }
+            : {}),
         };
       }
     }
@@ -2145,7 +2160,7 @@ export function createConversationClient(
     setOpen(open) {
       if (disposed || !isConversationStorefront(window.location.origin)) return;
       if (!open) cancelVoiceRecovery();
-      availabilityOpen = open;
+      if (state.open !== open) update({ open });
       if (open) {
         window.clearTimeout(availabilityTimer);
         void checkAvailability();

@@ -417,11 +417,11 @@ test("a physical frame answer does not reopen the already answered uncertain dri
   }
 });
 
-test("a blackout brand or neighbouring tension-fitted result does not prove the product's own no-drill mounting", () => {
+test("brand, family and neighbouring results do not prove a product's no-drill mounting", () => {
   const sample = byName("blackout-brand-does-not-prove-no-drill-hardware");
   const reply = successfulReply(sample);
   assert.deepEqual(gradeSuitabilityReply(sample, fixtureFor(sample, ["pleated blackout blinds"]), reply), []);
-  for (const productId of [id(7401), id(7402)]) {
+  for (const productId of [id(7401), id(7402), id(7403)]) {
     const leaked = { ...reply, presentation: { productIds: [...sample.eligibleIds, productId] } };
     failsWith(sample, fixtureFor(sample), leaked, /ineligible or unverified/);
   }

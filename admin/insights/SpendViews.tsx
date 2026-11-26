@@ -1,10 +1,9 @@
-import { useId, useRef, useState } from "react";
+import { useId } from "react";
 import type { CostSummary } from "../pricing/contracts";
 import { estimatedUsd } from "./format";
 import type { DailySpendReport } from "./spend";
+import { TimeSeriesPlot } from "./TimeSeriesPlot";
 
-const spendColor = "#6b733a";
-const axisColor = "#716b60";
 const dateFormat = new Intl.DateTimeFormat("en-GB", {
   day: "numeric",
   month: "short",
@@ -43,215 +42,22 @@ function spendDetails(cost: CostSummary): string {
 }
 
 function SpendPlot({ report }: { report: DailySpendReport }) {
-  const descriptionId = useId();
-  const points = useRef<(SVGGElement | null)[]>([]);
-  const [active, setActive] = useState(0);
-  const [showDetails, setShowDetails] = useState(false);
-  const { days } = report;
-  const width = 1000;
-  const height = 200;
-  const left = 80;
-  const right = width - 24;
-  const top = 24;
-  const bottom = height - 34;
-  const maximum = Math.max(
-    0,
-    ...days.map(({ cost }) => recordedSpend(cost) ?? 0),
-  );
-  const ceiling = maximum > 0 ? maximum * 1.15 : 1;
-  const x = (index: number) =>
-    days.length === 1
-      ? (left + right) / 2
-      : left + (index * (right - left)) / (days.length - 1);
-  const y = (amount: number) => bottom - (amount / ceiling) * (bottom - top);
-  const segments: { line: string; first: number; last: number }[] = [];
-  let segment: (typeof segments)[number] | null = null;
-  for (const [index, { cost }] of days.entries()) {
-    const amount = recordedSpend(cost);
-    if (amount === null) {
-      segment = null;
-    } else if (segment) {
-      segment.line += ` L${x(index)},${y(amount)}`;
-      segment.last = index;
-    } else {
-      segment = {
-        line: `M${x(index)},${y(amount)}`,
-        first: index,
-        last: index,
-      };
-      segments.push(segment);
-    }
-  }
-  const tickCount = Math.min(6, days.length);
-  const ticks = new Set(
-    Array.from({ length: tickCount }, (_, index) =>
-      tickCount === 1
-        ? 0
-        : Math.round((index * (days.length - 1)) / (tickCount - 1)),
-    ),
-  );
-  const selected = days[active];
-
-  function select(index: number) {
-    setActive(index);
-    setShowDetails(true);
-  }
-
   return (
-    <div>
-      <div className="overflow-x-auto">
-        <svg
-          viewBox={`0 0 ${width} ${height}`}
-          className="block w-full min-w-[800px]"
-          role="group"
-          aria-label="Daily spend chart"
-          aria-describedby={descriptionId}
-        >
-          <title>Daily spend in USD</title>
-          <desc id={descriptionId}>
-            Estimated daily spend for the selected UTC date range. Days with no
-            recorded activity show zero. Unpriced-only days are gaps. Select a
-            day for its value; use the left and right arrow keys, Home or End to
-            move between days.
-          </desc>
-          <text x={left} y={12} fill={axisColor} fontSize={14}>
-            Spend (USD)
-          </text>
-          {Array.from({ length: 5 }, (_, index) => {
-            const amount = (ceiling * index) / 4;
-            const position = y(amount);
-            return (
-              <g key={index} aria-hidden="true">
-                <line
-                  x1={left}
-                  x2={right}
-                  y1={position}
-                  y2={position}
-                  stroke="#e3e0d8"
-                  strokeDasharray="3 5"
-                />
-                <text
-                  x={left - 9}
-                  y={position + 4}
-                  fill={axisColor}
-                  textAnchor="end"
-                  fontSize={14}
-                >
-                  {estimatedUsd(amount, "cents").replace("USD ", "$")}
-                </text>
-              </g>
-            );
-          })}
-          {[...ticks].map((index) => (
-            <text
-              key={index}
-              x={x(index)}
-              y={height - 10}
-              fill={axisColor}
-              textAnchor="middle"
-              fontSize={14}
-              aria-hidden="true"
-            >
-              {dateFormat.format(new Date(`${days[index].day}T00:00:00Z`))}
-            </text>
-          ))}
-          {segments.map(({ line, first, last }) => (
-            <g key={first} aria-hidden="true">
-              <path
-                d={`${line} L${x(last)},${bottom} L${x(first)},${bottom} Z`}
-                fill={spendColor}
-                fillOpacity={0.1}
-              />
-              <path
-                d={line}
-                fill="none"
-                stroke={spendColor}
-                strokeWidth={2.5}
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </g>
-          ))}
-          {showDetails && selected && (
-            <line
-              x1={x(active)}
-              x2={x(active)}
-              y1={top}
-              y2={bottom}
-              stroke="#b7a69b"
-              strokeDasharray="3 4"
-              aria-hidden="true"
-            />
-          )}
-          {days.map(({ day, cost }, index) => {
-            const amount = recordedSpend(cost);
-            const isSelected = showDetails && index === active;
-            return (
-              <g
-                key={day}
-                ref={(element) => {
-                  points.current[index] = element;
-                }}
-                role="button"
-                tabIndex={index === active ? 0 : -1}
-                aria-label={`${day}: ${estimatedUsd(amount, "cents")}. ${spendDetails(cost)}.`}
-                aria-pressed={isSelected}
-                className="cursor-pointer"
-                onFocus={() => select(index)}
-                onMouseEnter={() => select(index)}
-                onClick={() => select(index)}
-                onKeyDown={(event) => {
-                  const next =
-                    event.key === "ArrowLeft"
-                      ? Math.max(0, index - 1)
-                      : event.key === "ArrowRight"
-                        ? Math.min(days.length - 1, index + 1)
-                        : event.key === "Home"
-                          ? 0
-                          : event.key === "End"
-                            ? days.length - 1
-                            : null;
-                  if (next !== null) {
-                    event.preventDefault();
-                    points.current[next]?.focus();
-                  } else if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    select(index);
-                  }
-                }}
-              >
-                <circle
-                  cx={x(index)}
-                  cy={amount === null ? bottom : y(amount)}
-                  r={12}
-                  fill="transparent"
-                />
-                <circle
-                  cx={x(index)}
-                  cy={amount === null ? bottom : y(amount)}
-                  r={isSelected ? 5 : 3}
-                  fill={isSelected && amount !== null ? spendColor : "white"}
-                  stroke={amount === null ? axisColor : spendColor}
-                  strokeWidth={1.5}
-                  strokeDasharray={amount === null ? "2 2" : undefined}
-                />
-              </g>
-            );
-          })}
-        </svg>
-      </div>
-      <p className="flex h-12 items-center text-sm text-gray-600" role="status">
-        {showDetails && selected ? (
-          <span>
-            <strong>{selected.day}</strong> ·{" "}
-            {estimatedUsd(recordedSpend(selected.cost), "cents")} ·{" "}
-            {spendDetails(selected.cost)}
-          </span>
-        ) : (
-          "Hover or select a day to see its spend."
-        )}
-      </p>
-    </div>
+    <TimeSeriesPlot
+      samples={report.days.map(({ day, cost }) => ({
+        label: day,
+        tick: dateFormat.format(new Date(`${day}T00:00:00Z`)),
+        value: recordedSpend(cost),
+        detail: spendDetails(cost),
+      }))}
+      label="Daily spend chart"
+      title="Daily spend in USD"
+      description="Estimated daily spend for the selected UTC date range. Days with no recorded activity show zero. Unpriced-only days are gaps. Use the left and right arrow keys, Home or End to move between days."
+      axisLabel="Spend (USD)"
+      idle="Hover or select a day to see its spend."
+      formatValue={(amount) => estimatedUsd(amount, "cents")}
+      formatTick={(amount) => estimatedUsd(amount, "cents").replace("USD ", "$")}
+    />
   );
 }
 

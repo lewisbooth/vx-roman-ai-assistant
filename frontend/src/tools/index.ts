@@ -11,7 +11,7 @@ import {
   type CartActionResult,
 } from "./cart-actions";
 import { getProduct, lookupCatalog, searchProducts } from "./catalog";
-import { parseCatalogCall } from "../../../shared/catalog-tools";
+import { isCatalogTool, parseCatalogCall } from "../../../shared/catalog-tools";
 import { addConfiguredProduct } from "./product";
 import { addProductSample } from "./product-sample";
 import { createProductConfigurationTools } from "./product-configuration";
@@ -125,8 +125,11 @@ export function createAssistantTools(
         // handed-off, timed-out or failed mutation after navigation.
         if (result.status !== "needs_cart_page") return result;
         request.signal.throwIfAborted();
-        if (window.location.href !== initialUrl || navigation.getSnapshot().pending)
+        if (window.location.href !== initialUrl || navigation.getSnapshot().pending) {
+          if (name === "remove_from_cart")
+            console.warn("[Roman] Native cart preparation unavailable.", { reason: "storefront_changed" });
           return { ...result, message: "The storefront changed before cart preparation. No cart change was submitted." };
+        }
         const path = cartPagePath();
         const outcome = await navigation.navigate(path, request.signal, {
           source: "model",
@@ -141,33 +144,37 @@ export function createAssistantTools(
           loadedUrl.origin !== destination.origin ||
           loadedUrl.pathname !== destination.pathname ||
           window.location.href !== page.url
-        )
+        ) {
+          if (name === "remove_from_cart")
+            console.warn("[Roman] Native cart preparation unavailable.", {
+              reason: outcome === "navigated" ? "cart_page_not_ready" : outcome,
+            });
           return {
             ...result,
             message: "Roman could not prepare the storefront cart controls. No cart change was submitted.",
           };
+        }
         // Native owners reread the cart and revalidate exact keys before writing.
         return action();
       }
       try {
         const result = await (async () => {
+          const catalogTool = isCatalogTool(name);
           if (
-            [
-              "search_products",
-              "get_product",
-              "lookup_catalog",
-              "get_product_guides",
-              "discover_guides",
-              "get_store_support",
-              "get_cart",
-              "add_to_cart",
-              "add_sample_to_cart",
-              "get_product_configuration",
-              "configure_product",
-              "remove_from_cart",
-              "set_cart_quantity",
-              "clear_cart",
-            ].includes(name) &&
+            (catalogTool ||
+              [
+                "get_product_guides",
+                "discover_guides",
+                "get_store_support",
+                "get_cart",
+                "add_to_cart",
+                "add_sample_to_cart",
+                "get_product_configuration",
+                "configure_product",
+                "remove_from_cart",
+                "set_cart_quantity",
+                "clear_cart",
+              ].includes(name)) &&
             ["localhost", "127.0.0.1", "[::1]"].includes(
               window.location.hostname,
             )
@@ -175,14 +182,35 @@ export function createAssistantTools(
             throw new Error(
               "Live Shopify tools run on the installed storefront. The local preview has no Shopify session.",
             );
+          if (catalogTool) {
+            const call = parseCatalogCall(name, input);
+            const context = {
+              country: host.dataset.shopifyCountry,
+              language: host.dataset.shopifyLanguage,
+            };
+            switch (call.name) {
+              case "search_products":
+                return searchProducts(
+                  call.arguments.queries,
+                  request.signal,
+                  context,
+                );
+              case "get_product":
+                return getProduct(call.arguments.id, request.signal, context);
+              case "lookup_catalog":
+                return lookupCatalog(
+                  call.arguments.ids,
+                  request.signal,
+                  context,
+                );
+            }
+          }
           switch (name) {
             case "open_checkout": {
               parseCheckoutCall(input);
               if (!showView)
                 throw new Error("Roman's Cart view is unavailable.");
-              await showView("cart");
-              request.signal.throwIfAborted();
-              return openCheckout();
+              return openCheckout(request.signal, () => showView("cart"));
             }
             case "show_view": {
               const { view } = parseViewCall(input);
@@ -198,37 +226,6 @@ export function createAssistantTools(
             case "get_store_support":
               parseStoreSupportCall(input);
               return getStoreSupport(request.signal);
-            case "search_products": {
-              const { arguments: args } = parseCatalogCall(name, input);
-              return searchProducts(
-                args.queries as string[],
-                request.signal,
-                host.dataset.agentProfileUrl,
-              );
-            }
-            case "get_product": {
-              const args = argumentsObject(input, ["id"]);
-              return getProduct(
-                textArgument(args, "id"),
-                request.signal,
-                host.dataset.agentProfileUrl,
-              );
-            }
-            case "lookup_catalog": {
-              const args = argumentsObject(input, ["ids"]);
-              if (
-                !Array.isArray(args.ids) ||
-                !args.ids.every((id) => typeof id === "string")
-              )
-                throw new Error(
-                  "Provide ids as an array of product or variant IDs.",
-                );
-              return lookupCatalog(
-                args.ids,
-                request.signal,
-                host.dataset.agentProfileUrl,
-              );
-            }
             case "get_product_guides": {
               const args = argumentsObject(input, ["productPath"]);
               const call = parseProductGuidesCall({

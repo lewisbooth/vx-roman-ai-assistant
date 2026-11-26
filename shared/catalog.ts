@@ -28,11 +28,20 @@ const catalogQueryErrors = [
 ] as const;
 export type CatalogQueryError = (typeof catalogQueryErrors)[number];
 
+export function isCatalogQueryError(value: unknown): value is CatalogQueryError {
+  return catalogQueryErrors.some((error) => error === value);
+}
+
+export function isCatalogRetryAfterSeconds(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
 export interface CatalogQueryOutcome {
   query: string;
   status: "succeeded" | "failed";
   productIds: string[];
   error?: CatalogQueryError;
+  retryAfterSeconds?: number;
 }
 
 export interface CatalogResult {
@@ -99,7 +108,7 @@ function productUrl(
   }
 }
 
-function imageUrl(
+export function catalogImageUrl(
   value: unknown,
   storefrontOrigin: string,
 ): string | undefined {
@@ -121,7 +130,7 @@ function imageUrl(
   }
 }
 
-function compact(value: string, limit: number): string {
+export function compactCatalogText(value: string, limit: number): string {
   return (
     value
       // eslint-disable-next-line no-control-regex -- Strip non-printing catalog data before display.
@@ -130,189 +139,6 @@ function compact(value: string, limit: number): string {
       .trim()
       .slice(0, limit)
   );
-}
-
-function description(value: unknown): string {
-  if (!object(value)) return "";
-  if (typeof value.plain === "string") return compact(value.plain, 2000);
-  if (typeof value.html !== "string") return "";
-  // Convert to display text only; catalog HTML is never inserted into a DOM.
-  const text = value.html
-    .slice(0, 40_000)
-    .replace(/<(script|style)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, " ")
-    .replace(/<!--[\s\S]*?(?:-->|$)/g, " ")
-    .replace(/<\/?[a-z][^>]*>/gi, " ")
-    .replace(
-      /&(#x[\da-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi,
-      (entity, name: string) => {
-        const named: Record<string, string> = {
-          amp: "&",
-          lt: "<",
-          gt: ">",
-          quot: '"',
-          apos: "'",
-          nbsp: " ",
-        };
-        if (!name.startsWith("#")) return named[name.toLowerCase()] ?? entity;
-        const code =
-          name[1].toLowerCase() === "x"
-            ? Number.parseInt(name.slice(2), 16)
-            : Number.parseInt(name.slice(1), 10);
-        return code > 0 &&
-          code <= 0x10ffff &&
-          !(code >= 0xd800 && code <= 0xdfff)
-          ? String.fromCodePoint(code)
-          : " ";
-      },
-    );
-  return compact(text, 2000);
-}
-
-function startingPrice(value: unknown): string | undefined {
-  if (!object(value) || !object(value.min)) return;
-  const { amount, currency } = value.min;
-  if (
-    typeof amount !== "number" ||
-    !Number.isSafeInteger(amount) ||
-    amount < 0 ||
-    typeof currency !== "string" ||
-    !/^[A-Z]{3}$/.test(currency)
-  )
-    return;
-  try {
-    const format = new Intl.NumberFormat("en", {
-      style: "currency",
-      currency,
-      currencyDisplay: "code",
-    });
-    const fractionDigits = format.resolvedOptions().maximumFractionDigits;
-    if (fractionDigits === undefined) return;
-    return `From ${format.format(amount / 10 ** fractionDigits)}`;
-  } catch {
-    return;
-  }
-}
-
-function collectionTitles(value: unknown, path: string): string[] | undefined {
-  if (value === undefined) return;
-  if (!Array.isArray(value)) invalid(path, "an array of collections");
-  // Preserve only the provided grouping labels, not collection descriptions:
-  // a broad collection can describe features only some members support.
-  const titles = value.slice(0, 10).map((collection, index) => {
-    const field = `${path}[${index}].title`;
-    if (!object(collection) || typeof collection.title !== "string")
-      invalid(field, "non-empty text");
-    const title = compact(collection.title, 100);
-    if (!title) invalid(field, "non-empty text");
-    return title;
-  });
-  return [...new Set(titles)];
-}
-
-function normalizeProduct(
-  value: unknown,
-  storefrontOrigin: string,
-  path: string,
-): CatalogProduct {
-  if (!object(value)) invalid(path, "a product object");
-  if (
-    typeof value.id !== "string" ||
-    value.id.length > 100 ||
-    !productId.test(value.id)
-  )
-    invalid(`${path}.id`, "a Shopify Product GID of at most 100 characters");
-  if (typeof value.title !== "string")
-    invalid(`${path}.title`, "non-empty text");
-  const title = compact(value.title, 200);
-  if (!title) invalid(`${path}.title`, "non-empty text");
-  // Storefront MCP is scoped to this shop. Its Shopify handle is the routing
-  // source; the optional catalog URL can refer to a different canonical domain.
-  let url: string | undefined;
-  if (value.handle !== undefined) {
-    if (
-      typeof value.handle !== "string" ||
-      !/^[a-z0-9-]{1,255}$/i.test(value.handle)
-    )
-      invalid(`${path}.handle`, "1-255 letters, numbers or hyphens");
-    url = `${storefrontOrigin}/products/${value.handle}`;
-  } else {
-    url = productUrl(value.url, storefrontOrigin);
-  }
-  if (!url)
-    invalid(`${path}.url`, "a current-storefront /products/<handle> URL");
-  const media = Array.isArray(value.media) ? value.media : [];
-  const variantMedia = Array.isArray(value.variants)
-    ? value.variants.flatMap((variant) =>
-        object(variant) && Array.isArray(variant.media) ? variant.media : [],
-      )
-    : [];
-  // The variant photo is the listing image; product media may be a zoomed hero.
-  // Keep Shopify's supplied order and URLs, with product media as the fallback.
-  const image = [...variantMedia, ...media]
-    .filter((item) => object(item) && item.type === "image")
-    .map((item) => imageUrl(item.url, storefrontOrigin))
-    .find(Boolean);
-  const priceLabel = startingPrice(value.price_range);
-  const collections = collectionTitles(value.collections, `${path}.collections`);
-  return {
-    id: value.id,
-    title,
-    description: description(value.description),
-    url,
-    ...(image ? { imageUrl: image } : {}),
-    ...(priceLabel ? { priceLabel } : {}),
-    ...(collections ? { collectionTitles: collections } : {}),
-  };
-}
-
-/** Project the decoded UCP search, lookup or single-product result for one turn.
- * Store product IDs for later lookup, not this live catalog data. */
-export function normalizeCatalogResult(
-  value: unknown,
-  storefrontOrigin: string,
-): CatalogResult {
-  const store = origin(storefrontOrigin);
-  if (!object(value)) invalid("$", "a catalog result object");
-  const productArray = Array.isArray(value.products);
-  const products = Array.isArray(value.products)
-    ? value.products
-    : object(value.product)
-      ? [value.product]
-      : undefined;
-  if (!products) invalid("$", "a products array or a product object");
-  if (products.length > 10) invalid("products", "at most 10 products");
-  const rawMessages = value.messages === undefined ? [] : value.messages;
-  if (!Array.isArray(rawMessages) || rawMessages.length > 10)
-    invalid("messages", "an array of at most 10 messages");
-  const messages: CatalogMessage[] = rawMessages.map(
-    (message: unknown, index) => {
-      const path = `messages[${index}]`;
-      if (!object(message)) invalid(path, "a message object");
-      if (message.type !== "info" && message.type !== "warning")
-        invalid(`${path}.type`, '"info" or "warning"');
-      if (typeof message.content !== "string")
-        invalid(`${path}.content`, "non-empty text");
-      const text = compact(message.content, 300);
-      if (!text) invalid(`${path}.content`, "non-empty text");
-      return {
-        type: message.type,
-        ...(typeof message.code === "string" && codePattern.test(message.code)
-          ? { code: message.code }
-          : {}),
-        text,
-      };
-    },
-  );
-  const unique = new Map<string, CatalogProduct>();
-  for (const [index, value] of products.entries()) {
-    const product = normalizeProduct(
-      value,
-      store,
-      productArray ? `products[${index}]` : "product",
-    );
-    if (!unique.has(product.id)) unique.set(product.id, product);
-  }
-  return { products: [...unique.values()], messages };
 }
 
 function onlyKeys(
@@ -379,7 +205,7 @@ export function parseCatalogResult(
     const image =
       product.imageUrl === undefined
         ? undefined
-        : imageUrl(product.imageUrl, store);
+        : catalogImageUrl(product.imageUrl, store);
     if (
       product.imageUrl !== undefined &&
       (!image || image !== product.imageUrl)
@@ -465,7 +291,7 @@ export function parseCatalogQueryOutcomes(
   const queries = value.map((outcome, index): CatalogQueryOutcome => {
     const path = `queries[${index}]`;
     if (!object(outcome)) invalid(path, "a query outcome");
-    onlyKeys(outcome, ["query", "status", "productIds", "error"], path);
+    onlyKeys(outcome, ["query", "status", "productIds", "error", "retryAfterSeconds"], path);
     const query = text(outcome.query, `${path}.query`, 500);
     if (query !== query.trim() || queryTexts.has(query))
       invalid(`${path}.query`, "a unique trimmed query");
@@ -483,7 +309,7 @@ export function parseCatalogQueryOutcomes(
     if (outcome.status === "failed") {
       if (
         ids.length ||
-        !catalogQueryErrors.some((error) => error === outcome.error)
+        !isCatalogQueryError(outcome.error)
       )
         invalid(
           path,
@@ -494,6 +320,10 @@ export function parseCatalogQueryOutcomes(
         invalid(`${path}.error`, "no error for a successful query");
       ids.forEach((id) => covered.add(id));
     }
+    const retryAfterSeconds = outcome.retryAfterSeconds;
+    if (retryAfterSeconds !== undefined &&
+        (outcome.error !== "rate_limited" || !isCatalogRetryAfterSeconds(retryAfterSeconds)))
+      invalid(`${path}.retryAfterSeconds`, "a nonnegative whole-second delay for a rate-limited query");
     return {
       query,
       status: outcome.status,
@@ -501,6 +331,7 @@ export function parseCatalogQueryOutcomes(
       ...(outcome.error === undefined
         ? {}
         : { error: outcome.error as CatalogQueryOutcome["error"] }),
+      ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
     };
   });
   if (productIds.some((id) => !covered.has(id)))

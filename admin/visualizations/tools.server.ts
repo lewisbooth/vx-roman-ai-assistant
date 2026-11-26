@@ -9,7 +9,7 @@ import {
 } from "../../shared/visualizations";
 import { isStorefrontPagePath } from "../../shared/journey";
 import { visualizationsEnabled } from "./config.server";
-import { ownedPhoto, renameWindow } from "./repository.server";
+import { ownedPhoto, renameWindow, selectWindow } from "./repository.server";
 import { startVisualization } from "./jobs.server";
 import { photoDto, photoAnalysisFacts } from "./photo-metadata.server";
 
@@ -212,7 +212,10 @@ export async function createVisualizationTurn(
               400,
               "Use a known saved window from current application state or list_windows first.",
             );
-          if (name === "rename_window") {
+          if (name === "select_window") {
+            exact(raw, ["windowId", "title"]);
+            result = await selectWindow(owner.id, conversationId, id, windowTitle(raw.title));
+          } else if (name === "rename_window") {
             exact(raw, ["windowId", "title", "revision"]);
             const title = windowTitle(raw.title);
             if (!Number.isSafeInteger(raw.revision) || Number(raw.revision) < 1)

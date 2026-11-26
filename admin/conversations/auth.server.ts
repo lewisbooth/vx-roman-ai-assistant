@@ -1,6 +1,7 @@
 ﻿import { authenticate } from "../shopify.server";
 import { authorizeCredential } from "./repository.server";
 import { ConversationError } from "./errors.server";
+import { MAX_NEW_CHATS_PER_WINDOW, NEW_CHAT_WINDOW_MS } from "./limits.server";
 import {
   CONVERSATION_STOREFRONTS,
   isConversationStorefront,
@@ -68,11 +69,11 @@ export function throttleConversationCreation(shop: string) {
     );
   const now = Date.now();
   let window = creationWindows.get(shop);
-  if (!window || now - window.startedAt >= 10 * 60 * 1000) {
+  if (!window || now - window.startedAt >= NEW_CHAT_WINDOW_MS) {
     window = { startedAt: now, count: 0 };
     creationWindows.set(shop, window);
   }
-  if (window.count >= 20)
+  if (window.count >= MAX_NEW_CHATS_PER_WINDOW)
     throw new ConversationError(
       429,
       "Too many new conversations. Please try again later.",

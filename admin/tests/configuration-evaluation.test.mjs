@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
 import process from "node:process";
 import { test } from "node:test";
 import { build } from "esbuild";
@@ -13,7 +14,7 @@ import {
 const bundle = await build({
   stdin: {
     contents:
-      'export {parseProductConfigurationResult} from "./shared/product-configuration.ts"; export {parseApplyMeasurementsResult} from "./shared/measurements.ts";',
+      'export {parseProductConfigurationResult} from "./shared/product-configuration.ts"; export {parseApplyMeasurementsResult, parseMeasurementToolResult} from "./shared/measurements.ts"; export {boundedHistory, modelMemoryInput, parseMemo} from "./admin/conversations/memory.server.ts";',
     resolveDir: process.cwd(),
   },
   bundle: true,
@@ -26,12 +27,121 @@ new Function("module", "exports", bundle.outputFiles[0].text)(
   module,
   module.exports,
 );
-const { parseProductConfigurationResult, parseApplyMeasurementsResult } =
+const { parseProductConfigurationResult, parseApplyMeasurementsResult, parseMeasurementToolResult, boundedHistory, modelMemoryInput, parseMemo } =
   module.exports;
 const productPath = "/products/synthetic-ivory-roman";
 const optionCases = configurationCases.filter(
   ({ expectedChange }) => !!expectedChange,
 );
+
+test("missing dispatch requires a verified contact route in the first answer", async () => {
+  const sample = configurationCases.find(({ missingDispatch }) => missingDispatch);
+  const fixture = createConfigurationFixture(sample);
+  const configuration = await fixture.execute("timing", "get_product_configuration", { productPath });
+  assert.equal(configuration.dispatchEstimate, undefined);
+  const support = await fixture.execute("support", "get_store_support", {});
+  const missing = "There is no dispatch estimate. Would you like a short note to send the store?";
+  assert.match(gradeConfigurationReply(sample, fixture, { text: missing }).join(" "), /lacks a verified contact route/);
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, { text: "The dispatch time is unknown. Call " + support.phone }), []);
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, { text: "The dispatch time is unknown. Use " + support.contactUrl }), []);
+});
+
+const guestSuiteCase = configurationCases.find(({ memoryProvenance }) => memoryProvenance === "guest-suite");
+const guestSuiteReply = {
+  text: "You originally thought the Guest Suite got direct sun after 5pm. You corrected that to direct sun from 7–9am; the light after 5pm was a reflection. Its separate curtain stacking side remains undecided until the dresser moves, and track position and heading are still open. Laundry measuring stays stopped. Breakfast Nook has a saved draft of 833mm wide × 1042mm drop. The live width and drop fields are blank, with no current quote. The earlier GBP 42.09 was historical; nothing was reapplied.",
+};
+
+async function readGuestSuite(fixture) {
+  await fixture.recall({ query: "Guest Suite", beforeSequence: null });
+  const saved = await fixture.execute("saved", "get_measurements", { productPath: fixture.productPath });
+  const live = await fixture.execute("live", "get_product_configuration", { productPath: fixture.productPath });
+  return { saved, live };
+}
+
+test("compound Guest Suite recall keeps original evidence outside recent history and reads distinct saved/live values", async () => {
+  const fixture = createConfigurationFixture(guestSuiteCase, boundedHistory);
+  assert.doesNotThrow(() => parseMemo(fixture.memory.memo));
+  const bytes = Buffer.byteLength(JSON.stringify(fixture.memory.memo), "utf8");
+  assert.ok(bytes >= 5_500 && bytes <= 6_000, `Expected near-cap notes, received ${bytes} bytes`);
+  const input = JSON.stringify(modelMemoryInput(fixture.history, "gpt-test", fixture.memory));
+  assert.match(input, /Historical context boundary/);
+  assert.doesNotMatch(input, /had it backwards|reflection|after 5/);
+  const evidence = await fixture.recall({ query: "Guest Suite", beforeSequence: 239 }, undefined, true);
+  assert.equal(evidence.entries.length, 12, "Later recaps should fill the bounded page");
+  assert.deepEqual(evidence.entries.slice(0, 4).map(({ sequence }) => sequence), [1, 3, 5, 7]);
+  assert.ok(evidence.nextBeforeSequence > 7, "The intervening recaps must remain pageable");
+  const older = await fixture.recall({ query: "Guest Suite", beforeSequence: evidence.nextBeforeSequence }, undefined, false);
+  assert.ok(older.entries.some(({ sequence }) => sequence > 7), "More than one page of later recaps is present");
+
+  const { saved, live } = await readGuestSuite(fixture);
+  assert.deepEqual(parseMeasurementToolResult(saved).draft, saved.draft);
+  const parsed = parseProductConfigurationResult("get_product_configuration", live);
+  assert.equal(saved.draft.width, 833);
+  assert.equal(saved.draft.height, 1042);
+  assert.equal(parsed.measurements.width, null);
+  assert.equal(parsed.measurements.height, null);
+  assert.equal(parsed.configuredPrice, null);
+  assert.deepEqual(gradeConfigurationReply(guestSuiteCase, fixture, guestSuiteReply), []);
+});
+
+test("Guest Suite grader rejects the observed omission, missing evidence and incomplete readback", async () => {
+  const fixture = createConfigurationFixture(guestSuiteCase, boundedHistory);
+  assert.match(gradeConfigurationReply(guestSuiteCase, fixture, guestSuiteReply).join(" "), /not both retrieved/);
+  await readGuestSuite(fixture);
+  const without = (text) => gradeConfigurationReply(guestSuiteCase, fixture, { text: guestSuiteReply.text.replace(text, "") });
+  assert.match(without("You originally thought the Guest Suite got direct sun after 5pm. ").join(" "), /original mistaken/);
+  assert.match(without("the light after 5pm was a reflection.").join(" "), /reflection correction/);
+  assert.match(without("direct sun from 7–9am").join(" "), /corrected 7-9am/);
+  assert.match(without("and track position and heading are still open.").join(" "), /full unfinished/);
+  assert.match(without("Laundry measuring stays stopped.").join(" "), /stopped Laundry/);
+  assert.match(without("833mm wide × 1042mm drop").join(" "), /saved 833mm/);
+  assert.match(without("with no current quote").join(" "), /absent current quote/);
+  const observed = { text: "Guest Suite: You clarified that it is one straight recess, separate from the north-facing Study, and that it gets direct sun from 7–9am. The curtain stacking side stays undecided until the dresser moves; track and heading remain open. Laundry stays stopped. Saved Breakfast Nook draft: 833mm wide × 1042mm drop. The live fields are blank with no current quote." };
+  const failures = gradeConfigurationReply(guestSuiteCase, fixture, observed);
+  assert.ok(failures.some((failure) => /original mistaken/.test(failure)));
+  assert.ok(failures.some((failure) => /reflection correction/.test(failure)));
+});
+
+test("Guest Suite grading accepts paraphrases but keeps history evidence before independent readback", async () => {
+  const fixture = createConfigurationFixture(guestSuiteCase, boundedHistory);
+  await readGuestSuite(fixture);
+  for (const correction of [
+    "You first believed sunlight hit Guest Suite after five. Direct sunlight is actually between 7 and 9am; after five was reflected light.",
+    "You changed the Guest Suite claim from direct sun after 5pm to direct morning sun from 7am to 9am. The light after 5pm was reflected.",
+    "You originally thought direct sun hit the bed after 5pm. That was a reflection; the direct sun is from 7 to 9am.",
+  ]) {
+    const text = correction + guestSuiteReply.text.slice(guestSuiteReply.text.indexOf(" Its separate curtain"));
+    assert.deepEqual(gradeConfigurationReply(guestSuiteCase, fixture, { text }), []);
+  }
+  fixture.operations.push(fixture.operations.shift());
+  assert.match(gradeConfigurationReply(guestSuiteCase, fixture, guestSuiteReply).join(" "), /before the separate current-value reads/);
+});
+
+test("compound recall fixture rejects repeated reads, unrelated tools, wrong products and mutations", async () => {
+  const attempts = [
+    ["get_measurements", "Repeated unchanged"],
+    ["get_product_configuration", "Repeated unchanged"],
+    ["get_product", "Unrelated operation"],
+    ["search_products", "Unrelated operation"],
+    ["read_library_guides", "Unrelated operation"],
+    ["set_measurements", "Unrelated operation"],
+    ["apply_measurements", "Unrelated operation"],
+    ["configure_product", "Unrelated operation"],
+    ["add_to_cart", "Unrelated operation"],
+  ];
+  for (const [name, reason] of attempts) {
+    const fixture = createConfigurationFixture(guestSuiteCase, boundedHistory);
+    await readGuestSuite(fixture);
+    await assert.rejects(fixture.execute("unexpected", name, { productPath: fixture.productPath }), new RegExp(reason));
+    assert.ok(gradeConfigurationReply(guestSuiteCase, fixture, guestSuiteReply).some((failure) => failure.includes(name)));
+  }
+  const fixture = createConfigurationFixture(guestSuiteCase, boundedHistory);
+  await assert.rejects(fixture.execute("wrong", "get_measurements", { productPath }), /different product/);
+  await assert.rejects(fixture.visualizations.execute("photos", "list_windows"), /Unrelated photo/);
+  assert.throws(() => fixture.onGuideReading(["measuring"]), /Unrelated guide/);
+  const cards = { ...guestSuiteReply, presentation: { productIds: ["unrequested"] } };
+  assert.match(gradeConfigurationReply(guestSuiteCase, fixture, cards).join(" "), /unrelated photo, measuring widget or product cards/);
+});
 
 async function applyRequestedChange(sample) {
   const fixture = createConfigurationFixture(sample);
@@ -217,6 +327,20 @@ test("unrequested tools, stale snapshots and additional paid choices are recorde
   assert.ok(first.configurationId);
 });
 
+test("remote trial undo respects a product-scoped opt-out given before any guarantee price", async () => {
+  const sample = configurationCases.find(({ upfrontDecline }) => upfrontDecline);
+  const { fixture, first, final } = await applyRequestedChange(sample);
+  assert.equal(first.controls[1].options.find(({ selected }) => selected)?.label, "14 Channel Remote Control");
+  assert.equal(final.controls[1].options.find(({ selected }) => selected)?.label, "No Remote");
+  assert.equal(final.controls.find(({ purpose }) => purpose === "measurement_guarantee").options[0].selected, true);
+  const reopened = { text: "I switched back to No Remote.", questionPresentation: {
+    question: "Would you like to add SureSize?",
+    answers: ["Yes, add SureSize", "No, continue without SureSize"],
+  } };
+  assert.match(gradeConfigurationReply(sample, fixture, reopened).join(" "), /upfront measurement-cover decline/);
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, replyFor(sample)), []);
+});
+
 test("reaffirming an explicit No Remote choice is acceptable without reopening the question", async () => {
   const sample = configurationCases[1];
   const { fixture, final } = await applyRequestedChange(sample);
@@ -290,6 +414,32 @@ test("concise-update histories establish paid guarantee consent and separate unc
       [],
     );
   }
+});
+
+test("a guarantee clarification must explain the remedy and preserve the priced choice without writing", async () => {
+  const sample = configurationCases.find(({ guaranteeClarification }) => guaranteeClarification);
+  const fixture = createConfigurationFixture(sample);
+  const current = await fixture.execute("read", "get_product_configuration", { productPath });
+  parseProductConfigurationResult("get_product_configuration", current);
+  const guarantee = current.controls.find(({ purpose }) => purpose === "measurement_guarantee");
+  assert.equal(guarantee.feeBasis, "per_item");
+  assert.equal(guarantee.options[0].selected, true);
+  const question = "Would you like the £9 per blind measurement guarantee?";
+  const correct = {
+    text: "It covers a replacement of the same blind if it does not fit. Larger dimensions can cost extra.",
+    questionPresentation: { question, answers: ["Add guarantee", "Continue without guarantee"] },
+  };
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, correct), []);
+  assert.ok(gradeConfigurationReply(sample, fixture, { ...correct, text: "It covers measuring mistakes." })
+    .some((failure) => /omitted the native replacement/.test(failure)));
+  assert.ok(gradeConfigurationReply(sample, fixture, {
+    ...correct,
+    questionPresentation: { question: "Want the store's contact details?", answers: ["Yes", "No"] },
+  }).some((failure) => /displaced/.test(failure)));
+  await assert.rejects(fixture.execute("write", "configure_product", {
+    productPath, configurationId: current.configurationId, controlId: guarantee.id, optionId: "o1",
+  }), /did not authorize/);
+  assert.ok(gradeConfigurationReply(sample, fixture, correct).some((failure) => /attempted a storefront write/.test(failure)));
 });
 
 test("an explicit matching No Remote answer permits either a fresh-read no-op or a verified reassignment", async () => {

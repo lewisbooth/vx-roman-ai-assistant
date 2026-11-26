@@ -125,8 +125,10 @@ export class StorefrontTurn {
   private sampleConfirmed = false;
   private formProductPath?: string;
   private formBlocked = false;
+  private priceReviewRequired = false;
   private configurationAttempts = 0;
   private measurementAttempted = false;
+  private choiceRepair: "unused" | "pending" | "used" = "unused";
   private currentConfiguration?: ProductConfiguration;
   configurationMode = false;
   checkoutAttempted = false;
@@ -166,6 +168,8 @@ export class StorefrontTurn {
       !this.checkoutHandoff &&
       !this.cartAttempted &&
       !this.formBlocked &&
+      !this.priceReviewRequired &&
+      this.choiceRepair !== "pending" &&
       !!this.formProductPath &&
       configuration?.productPath === this.formProductPath &&
       !!configuration.configuredPrice &&
@@ -213,7 +217,7 @@ export class StorefrontTurn {
     return true;
   }
 
-  before(call: ReturnType<typeof parseStorefrontCall>) {
+  before(call: ReturnType<typeof parseStorefrontCall>): "stale_post_measurement_choice" | void {
     if (!this.allows(call.name))
       throw new Error("This storefront change is not available in this reply.");
     if (
@@ -259,10 +263,21 @@ export class StorefrontTurn {
           snapshot?.productPath !== args.productPath ||
           snapshot?.configurationId !== args.configurationId ||
           !option?.available
-        )
+        ) {
+          if (
+            this.measurementAttempted &&
+            this.choiceRepair === "unused" &&
+            snapshot?.productPath === args.productPath &&
+            (snapshot.configurationId !== args.configurationId || !option)
+          ) {
+            this.choiceRepair = "pending";
+            return "stale_post_measurement_choice";
+          }
           throw new Error(
             "Read the available product choices before each change.",
           );
+        }
+        if (this.choiceRepair === "pending") this.choiceRepair = "used";
         this.configurationAttempts++;
       } else {
         if (
@@ -316,6 +331,14 @@ export class StorefrontTurn {
       this.observeConfiguration(configuration);
     }
     if (call.name === "configure_product" || call.name === "apply_measurements") {
+      // A later read or measurement can settle the price, but only a new
+      // customer turn can accept materially changed purchase terms.
+      if (
+        call.name === "configure_product" &&
+        "priceReviewRequired" in outcome &&
+        outcome.priceReviewRequired
+      )
+        this.priceReviewRequired = true;
       this.formBlocked = !(
         "status" in outcome &&
         outcome.status === "applied" &&
@@ -330,8 +353,8 @@ export class StorefrontTurn {
       }
     }
     if (call.name === "open_checkout" && !("error" in outcome)) {
-      parseCheckoutResult(outcome);
-      this.checkoutHandoff = true;
+      const { status } = parseCheckoutResult(outcome);
+      this.checkoutHandoff = status === "opened" || status === "blocked";
     }
     if (
       call.name === "show_view" &&

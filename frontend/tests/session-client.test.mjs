@@ -7,7 +7,13 @@ import { JSDOM } from "jsdom";
 import { voiceMedia } from "./helpers/voice-media.mjs";
 
 const bundle = await build({
-  entryPoints: ["frontend/src/session/client.ts"],
+  stdin: {
+    contents: `
+      export { createConversationClient } from "./frontend/src/session/client";
+      export { CatalogRequestError } from "./frontend/src/tools/catalog";
+    `,
+    resolveDir: ".",
+  },
   bundle: true,
   write: false,
   format: "iife",
@@ -1845,6 +1851,38 @@ test("only a tab granted the tool claim executes the catalog command", async (t)
     () => !first.client.getSnapshot().conversation.busy,
     "Catalog result did not settle",
   );
+});
+
+test("throttled catalogue lookups submit a categorized failure without a successful result", async (t) => {
+  for (const [name, args] of [
+    ["get_product", { id: "gid://shopify/Product/1" }],
+    ["lookup_catalog", { ids: ["gid://shopify/Product/1"] }],
+  ]) {
+    await t.test(name, async (t) => {
+      const message = "Shopify catalog request failed (HTTP 429).";
+      const ctx = setup(t, {
+        saved: access,
+        executor: {
+          execute: async () => {
+            throw new ctx.window.RomanSession.CatalogRequestError("rate_limited", message, 8);
+          },
+        },
+      });
+      await resume(ctx, {
+        ...needsTool,
+        tools: [{ ...needsTool.tools[0], name, arguments: args }],
+      });
+      await until(() => ctx.calls.length === 3, "Lookup was not claimed");
+      ctx.respond(2, { claimed: true });
+      await until(() => ctx.calls.length === 4, "Lookup failure was not submitted");
+      const { catalogError, error, result, retryAfterSeconds } = ctx.calls[3].body;
+      assert.equal(catalogError, "rate_limited");
+      assert.equal(retryAfterSeconds, 8);
+      assert.equal(error, message);
+      assert.equal(result, undefined);
+      ctx.respond(3, complete);
+    });
+  }
 });
 
 const addedResult = {

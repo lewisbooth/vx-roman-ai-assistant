@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
-import process from "node:process";
 import { setImmediate } from "node:timers";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { build } from "esbuild";
 
 const bundle = await build({
-  stdin: { contents: "export * from './frontend/src/session/storefront-executor'; export {normalizeCatalogResult} from './shared/catalog';", resolveDir: process.cwd() },
+  entryPoints: ["frontend/src/session/storefront-executor.ts"],
   bundle: true,
   write: false,
   format: "cjs",
@@ -32,7 +31,7 @@ const product = {
   id: "gid://shopify/Product/123",
   title: "Live shade",
   url: `${origin}/products/shade`,
-  description: { html: "" },
+  description: "",
 };
 const plain = (value) => JSON.parse(JSON.stringify(value));
 const flush = () => new Promise((resolve) => setImmediate(resolve));
@@ -45,7 +44,7 @@ function deferred() {
   });
   return { promise, resolve, reject };
 }
-function setup(execute, projectedSearch = false) {
+function setup(execute) {
   const module = { exports: {} };
   const warnings = [];
   const location = { origin, href: `${origin}/` };
@@ -70,12 +69,22 @@ function setup(execute, projectedSearch = false) {
   });
   const calls = [];
   const executor = module.exports.createStorefrontExecutor({
-    execute: async (...args) => {
-      calls.push(args.slice(0, 2));
-      const result = await execute(...args);
-      if (args[0] !== "search_products" || projectedSearch) return result;
-      const projected = module.exports.normalizeCatalogResult(result, location.origin);
-      return { ...projected, queries: args[1].queries.map(query => ({query, status:"succeeded", productIds:projected.products.map(p=>p.id)})) };
+    execute: async (name, args, ...options) => {
+      calls.push([name, args]);
+      const result = await execute(name, args, ...options);
+      if (!["search_products", "get_product", "lookup_catalog"].includes(name))
+        return result;
+      if (name !== "search_products" || result.queries)
+        return { messages: [], ...result };
+      return {
+        messages: [],
+        ...result,
+        queries: args.queries.map((query) => ({
+          query,
+          status: "succeeded",
+          productIds: result.products.map(({ id }) => id),
+        })),
+      };
     },
   });
   return { executor, calls, warnings, location, clock, document };
@@ -84,7 +93,7 @@ function setup(execute, projectedSearch = false) {
 test("rejected product data logs the failing field without dumping the catalog", async () => {
   const { executor, warnings } = setup(async () => ({
     products: [{ ...product, description: "", url: "https://private.example/products/shade" }], messages: [], queries: [{ query: "shade", status: "succeeded", productIds: [product.id] }],
-  }), true);
+  }));
   await assert.rejects(
     executor.execute("search_products", { queries: ["shade"] }),
     /products\[0\]\.url expected/,
@@ -108,10 +117,7 @@ test("model catalog tools share serial execution and always fetch fresh projecti
   const lookup = executor.execute("lookup_catalog", { ids: [product.id] });
   await flush();
   assert.deepEqual(plain(calls), [["search_products", { queries: ["no drill"] }]]);
-  gate.resolve({
-    products: [product],
-    ucp: { private: "NEGOTIATION_METADATA" },
-  });
+  gate.resolve({ products: [product] });
   assert.deepEqual(plain(await search), {
     products: [
       {
@@ -144,8 +150,8 @@ test("display hydration reuses a pending search and concurrent card lookups with
   const first = executor.loadProducts([product.id]);
   const second = executor.loadProducts([product.id]);
   gate.resolve({
-    products: [{ ...product, collections: [{ title: "No Drill Pleated Blinds" }] }],
-    messages: [{ type: "warning", content: "Starting price only." }],
+    products: [{ ...product, collectionTitles: ["No Drill Pleated Blinds"] }],
+    messages: [{ type: "warning", text: "Starting price only." }],
   });
   const modelResult = await search;
   modelResult.products[0].title = "Changed outside the cache";
@@ -209,8 +215,8 @@ test("display hydration fetches only missing IDs and preserves requested order w
   const absent = "gid://shopify/Product/789";
   let count = 0;
   const { executor, calls } = setup(async () => ({
-    products: ++count === 1 ? [product] : [unrelated, other, other],
-    messages: [{ type: "warning", content: "Starting price only." }],
+    products: ++count === 1 ? [product] : [unrelated, other],
+    messages: [{ type: "warning", text: "Starting price only." }],
   }));
   await executor.execute("search_products", { queries: ["shade"] });
   const cards = await executor.loadProducts([
@@ -335,29 +341,17 @@ test("display data stays within one storefront runtime and disposal rejects late
   );
 });
 
-test("handle-based search and card hydration return same-store links without catalog URLs", async () => {
-  const handles = Array.from({ length: 10 }, (_, index) => ({
-    id: `gid://shopify/Product/${index + 1}`,
-    title: `No drill shade ${index + 1}`,
-    handle: `no-drill-shade-${index + 1}`,
-  }));
-  const { executor, warnings } = setup(async () => ({
-    products: handles,
-    messages: [],
-  }));
-  const search = await executor.execute("search_products", {
-    queries: ["no drill"],
-  });
-  const cards = await executor.execute("lookup_catalog", {
-    ids: search.products.map((item) => item.id),
-  });
-  for (const result of [search, cards]) {
-    assert.equal(result.products.length, 10);
-    result.products.forEach((item, index) => {
-      assert.equal(item.url, `${origin}/products/${handles[index].handle}`);
-    });
+test("card hydration rejects duplicate or malformed projected products", async () => {
+  for (const products of [
+    [product, product],
+    [{ ...product, url: "https://other.example/products/shade" }],
+  ]) {
+    const { executor, warnings } = setup(async () => ({ products }));
+    await assert.rejects(executor.loadProducts([product.id]), /invalid catalog response/);
+    assert.deepEqual(plain(executor.getCachedProducts([product.id])), []);
+    assert.equal(warnings.length, 1);
+    assert.doesNotMatch(JSON.stringify(warnings), /other\.example/);
   }
-  assert.deepEqual(warnings, []);
 });
 
 test("the queue bounds accepted lookups and releases capacity after completion", async () => {
@@ -387,7 +381,7 @@ test("one failed lookup is not replayed and does not poison later queued work", 
   let count = 0;
   const { executor, calls } = setup(async () => {
     if (++count === 1) return gate.promise;
-    return { product };
+    return { products: [product] };
   });
   const first = executor.execute("search_products", { queries: ["shade"] });
   const rejected = assert.rejects(first, /catalog unavailable/);

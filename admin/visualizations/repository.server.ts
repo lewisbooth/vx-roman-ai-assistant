@@ -92,7 +92,7 @@ export async function selectWindow(
   ownerId: string,
   conversationId: string,
   windowId: string,
-  customerIntent = true,
+  namedTitle?: string,
 ) {
   return prisma.$transaction(async (tx) => {
     const photo = await ownedPhoto(ownerId, windowId, tx);
@@ -104,6 +104,16 @@ export async function selectWindow(
         409,
         "Start a chat before choosing this window.",
       );
+    if (namedTitle !== undefined) {
+      if (photo.title !== namedTitle)
+        throw new ConversationError(409, "This image name changed. Check the current saved photos.");
+      const others = await tx.windowPhoto.findMany({
+        where: { ownerId, id: { not: photo.id }, uploadStatus: "ready", deletedAt: null },
+        select: { title: true },
+      });
+      if (others.some(({ title }) => title.toLowerCase() === namedTitle.toLowerCase()))
+        throw new ConversationError(409, "Several saved photos have that title. Show the photo picker.");
+    }
     // Upload already selects its photo. Repeated selection acknowledgements
     // must not add another card or advance the conversation revision.
     if (conversation.selectedWindowPhotoId === photo.id) return photoDto(photo);
@@ -117,7 +127,7 @@ export async function selectWindow(
       kind: "window",
       windowId: photo.id,
       title: photo.title,
-      customerIntent,
+      customerIntent: namedTitle === undefined,
     });
     return photoDto(photo);
   });

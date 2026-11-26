@@ -1,5 +1,7 @@
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import type { ConversationCurrentState } from "../../../shared/conversation";
 import {
+  CATALOGUE_RETRY_ANSWER,
   formatMeasurementAnswer,
   MAX_QUESTION_ANSWER_LENGTH,
   questionActions,
@@ -17,6 +19,7 @@ export function Question({
   currentTurn = false,
   historySequence,
   historyId,
+  catalogueRetry,
 }: {
   part: QuestionPart;
   active: boolean;
@@ -27,6 +30,7 @@ export function Question({
   currentTurn?: boolean;
   historySequence?: number;
   historyId?: string;
+  catalogueRetry?: ConversationCurrentState["catalogueRetry"];
 }) {
   const id = useId();
   const text = useRef<HTMLParagraphElement>(null);
@@ -37,6 +41,8 @@ export function Question({
   const [error, setError] = useState<string>();
   const [invalid, setInvalid] = useState(false);
   const [measurementValue, setMeasurementValue] = useState("");
+  const autoRetried = useRef(false);
+  const [now, setNow] = useState(Date.now);
 
   useLayoutEffect(() => {
     if (!active && submittedFocus.current) {
@@ -59,6 +65,7 @@ export function Question({
 
   async function answer(value: string) {
     if (!active || disabled || sending.current) return;
+    if (value === CATALOGUE_RETRY_ANSWER && catalogueRetry && Date.now() < catalogueRetry.at) return;
     const view = questionNavigationView(value);
     if (view && onNavigate) { onNavigate(view); return; }
     sending.current = true;
@@ -85,22 +92,58 @@ export function Question({
     }
   }
 
+  const answerRef = useRef(answer);
+  useLayoutEffect(() => { answerRef.current = answer; });
+  const retryAt = catalogueRetry?.at;
+  const automatic = catalogueRetry?.automatic;
+  useEffect(() => {
+    if (!active || retryAt === undefined) return;
+    const deadline = retryAt;
+    let timer: number | undefined;
+    function tick() {
+      window.clearTimeout(timer);
+      const time = Date.now();
+      setNow(time);
+      const remaining = deadline - time;
+      if (remaining > 0) {
+        timer = window.setTimeout(tick, (remaining % 1000) || 1000);
+      } else if (automatic && !disabled && !voice && !document.hidden &&
+        !sending.current && !autoRetried.current) {
+        autoRetried.current = true;
+        void answerRef.current(CATALOGUE_RETRY_ANSWER);
+      }
+    }
+    tick();
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", tick);
+    };
+  }, [active, retryAt, automatic, disabled, voice]);
+
+  const seconds = retryAt === undefined ? 0 : Math.max(0, Math.ceil((retryAt - now) / 1000));
+  const remaining = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
   const measurement = part.measurement;
   const actionButtons = questionActions(part)
     .filter((action) => action.kind !== "navigation" || onNavigate)
-    .map((action) => (
-      <button
-        key={action.label}
-        type="button"
-        disabled={disabled || pending}
-        onClick={() => {
-          if (action.kind === "navigation") onNavigate?.(action.view);
-          else void answer(action.label);
-        }}
-      >
-        {action.label}
-      </button>
-    ));
+    .map((action) => {
+      const countingDown = action.label === CATALOGUE_RETRY_ANSWER && seconds > 0;
+      return (
+        <button
+          key={action.label}
+          type="button"
+          disabled={disabled || pending || countingDown}
+          aria-label={countingDown ? action.label : undefined}
+          onClick={() => {
+            if (action.kind === "navigation") onNavigate?.(action.view);
+            else void answer(action.label);
+          }}
+        >
+          {action.label}
+          {countingDown && <span aria-hidden="true"> ({remaining})</span>}
+        </button>
+      );
+    });
   // Keep the component mounted when an optimistic voice answer retires it.
   // Failed submissions can restore the numeric draft and error without a
   // manufactured transcript row or a separate question-state cache.

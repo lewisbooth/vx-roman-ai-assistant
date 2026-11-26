@@ -61,7 +61,7 @@ function setup(t) {
   dom.window.console.error = (...args) => errors.push(args);
   Object.defineProperty(dom.window.performance, "now", { value: () => now });
   dom.window.setTimeout = (callback, delay, ...args) => {
-    if (delay !== 32) return nativeSetTimeout(callback, delay, ...args);
+    if (!(delay > 0 && delay <= 32)) return nativeSetTimeout(callback, delay, ...args);
     const id = ++timerId;
     timers.set(id, callback);
     return id;
@@ -325,6 +325,41 @@ test("streamed appends keep quick answers visible before source and reveal finis
   assert.equal(choices(ctx), panel);
   ctx.tick(1000);
   assert.ok(choices(ctx));
+});
+
+test("long committed multipart prose finishes in 1.5 seconds across polls", (t) => {
+  const ctx = setup(t);
+  const first = "a".repeat(200);
+  const second = "b".repeat(400);
+  ctx.render({ messages: [user()] });
+  const props = {
+    messages: [user(), message("reply", "assistant", [text(first), text(second), question()])],
+    activeQuestionId: "q",
+  };
+  ctx.render(props);
+  const panel = choices(ctx);
+  assert.ok(panel);
+  ctx.tick(750);
+  assert.equal(displayed(ctx), first + second.slice(0, 100));
+  ctx.render(structuredClone(props));
+  ctx.tick(750);
+  assert.equal(displayed(ctx), first + second);
+  assert.equal(choices(ctx), panel);
+  assert.equal(ctx.timers.size, 0);
+});
+
+test("reduced motion shows a newly committed answer and its controls immediately", (t) => {
+  const ctx = setup(t);
+  ctx.window.matchMedia = () => ({ matches: true });
+  ctx.render({ messages: [user()] });
+  const response = "Visible immediately. ".repeat(30).trim();
+  ctx.render({
+    messages: [user(), message("reply", "assistant", [text(response), question()])],
+    activeQuestionId: "q",
+  });
+  assert.equal(displayed(ctx), response);
+  assert.ok(choices(ctx));
+  assert.equal(ctx.timers.size, 0);
 });
 
 test("measurement input appears while its accompanying text reveals", (t) => {

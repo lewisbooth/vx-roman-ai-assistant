@@ -1570,10 +1570,6 @@
     .roman-message:not([data-current-turn]) {
       font-size: 15px;
     }
-    .roman-dialogue:has(textarea[data-roman-composer]:focus)
-      [data-active-question] {
-      visibility: hidden;
-    }
     .roman-action-panel {
       padding: 14px;
       border-radius: 18px;

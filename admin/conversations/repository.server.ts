@@ -47,12 +47,17 @@ import type {
 import { CONVERSATION_HISTORY_PAGE_SIZE, MAX_MESSAGE_LENGTH, MAX_PRODUCT_CARDS } from "../../shared/conversation";
 import {
   MAX_CATALOG_CANDIDATES,
+  isCatalogQueryError,
+  isCatalogRetryAfterSeconds,
   parseCatalogQueryOutcomes,
   assertCatalogQueryProvenance,
+  type CatalogQueryError,
   type CatalogQueryOutcome,
 } from "../../shared/catalog";
 import { activeProduct } from "../../shared/active-product";
 import {
+  CATALOGUE_RETRY_ANSWER,
+  CATALOGUE_RETRY_NOTICE,
   isQuestionAnswer,
   MAX_QUESTION_ANSWER_LENGTH,
   latestQuestion,
@@ -68,9 +73,11 @@ import {
   parseProductChoiceReference,
   parseProductChoice,
   productChoiceText,
+  type DisplayedProductReference,
   type ProductChoice,
 } from "../../shared/product-choice";
-import { parseCatalogCall } from "../../shared/catalog-tools";
+import { parseProductPath } from "../../shared/product-path";
+import { isCatalogTool, parseCatalogCall } from "../../shared/catalog-tools";
 import {
   parseViewCall,
   parseViewResult,
@@ -131,8 +138,9 @@ import prisma from "../db.server";
 import {
   latestProductPage,
   productPagePath,
+  scanProductVisit,
 } from "../guides/product-page.server";
-import { ConversationError } from "./errors.server";
+import { ConversationError, StaleMeasurementGuideError } from "./errors.server";
 import { PRIMARY_TEXT_MODEL } from "./availability.server";
 import { MAX_TURN_TOOL_CALLS } from "./limits.server";
 import type { ModelMessage } from "./history.server";
@@ -151,8 +159,6 @@ import {
 
 const processStartedAt = new Date();
 const credentialLifetimeMs = 7 * 24 * 60 * 60 * 1000;
-const creationWindowMs = 24 * 60 * 60 * 1000;
-const maxDailyConversationsPerShop = 100;
 const productIdPattern = /^gid:\/\/shopify\/Product\/\d+$/;
 const uuidPattern =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -180,21 +186,24 @@ function validProductIds(value: unknown, limit = MAX_PRODUCT_CARDS): value is st
 function validProductRefs(
   value: unknown,
   productIds: string[],
-): value is { id: string; title: string }[] {
+): value is DisplayedProductReference[] {
   return (
     Array.isArray(value) &&
     value.length === productIds.length &&
-    value.every(
-      (ref, index) =>
-        ref &&
-        typeof ref === "object" &&
-        !Array.isArray(ref) &&
-        Object.keys(ref).length === 2 &&
-        ref.id === productIds[index] &&
-        typeof ref.title === "string" &&
-        ref.title.length > 0 &&
-        ref.title.length <= 200,
-    )
+    value.every((ref, index) => {
+      if (!ref || typeof ref !== "object" || Array.isArray(ref) ||
+          ref.id !== productIds[index] || typeof ref.title !== "string" ||
+          !ref.title.length || ref.title.length > 200) return false;
+      const hasPath = Object.hasOwn(ref, "productPath");
+      if (Object.keys(ref).length !== (hasPath ? 3 : 2)) return false;
+      if (!hasPath) return true;
+      try {
+        parseProductPath(ref.productPath);
+        return true;
+      } catch {
+        return false;
+      }
+    })
   );
 }
 
@@ -678,6 +687,8 @@ function modelHistory(
   context?: Awaited<ReturnType<typeof getCurrentContext>>,
 ): ModelMessage[] {
   const timeline = conversationTimeline(conversation);
+  const spokenTurn = timeline.find((message) => message.status === "pending")
+    ?.parts.find((part) => part.type === "voice_turn");
   const pageEpisodes: ConversationPart[] = [];
   let lastPageKey: string | undefined;
   let backgroundPage: { title: string; path: string } | undefined;
@@ -733,6 +744,19 @@ function modelHistory(
   const history: ModelMessage[] = timeline.flatMap((message) => {
     if (message.status === "pending") return [];
     const content = message.parts;
+    const spokenAnswer = spokenTurn && message.role === "user" &&
+      message.sourceEndSequence === spokenTurn.throughSequence
+      ? content.find((part) => part.type === "voice")
+      : undefined;
+    // Audio intervals can overlap even when the assistant bubble appears
+    // first. Only this delegated answer needs that uncertainty in its context.
+    const overlappingWords = spokenAnswer
+      ? conversation.voiceTranscripts.filter((fragment) =>
+          fragment.voiceId === spokenAnswer.voiceId && fragment.role === "assistant" &&
+          (fragment.startMs === spokenAnswer.startMs ||
+            (fragment.startMs < spokenAnswer.startMs && fragment.endMs > spokenAnswer.startMs)),
+        ).map((fragment) => fragment.text).join("")
+      : "";
     const text = (message.status === "complete" ? content : [])
       .filter((part) => part.type === "text" || part.type === "voice")
       .map((part) => part.text)
@@ -752,6 +776,10 @@ function modelHistory(
           historicalPages.has(part)),
     );
     const entries: ModelMessage[] = [
+      ...(overlappingWords.trim() ? [{
+        role: "user" as const,
+        text: `Caption timing: Roman was still saying ${JSON.stringify(overlappingWords.trim())} as the customer began this answer. Those words may not have been heard before the answer.`,
+      }] : []),
       ...content
         .filter((part) => part.type === "media")
         .map((part) => ({
@@ -891,29 +919,15 @@ export async function createConversation(
   const apiBaseUrl = conversationApiBaseUrl();
   const token = randomBytes(32).toString("base64url");
   const now = new Date();
-  const conversation = await prisma.$transaction(async (transaction) => {
-    const recentCount = await transaction.conversation.count({
-      where: {
-        shop,
-        createdAt: { gte: new Date(now.getTime() - creationWindowMs) },
-      },
-    });
-    if (recentCount >= maxDailyConversationsPerShop) {
-      throw new ConversationError(
-        429,
-        "The daily chat limit has been reached. Please try again tomorrow.",
-      );
-    }
-    return transaction.conversation.create({
-      data: {
-        id: randomUUID(),
-        shop,
-        origin,
-        credentialHash: tokenHash(token),
-        credentialExpiresAt: new Date(now.getTime() + credentialLifetimeMs),
-      },
-      include: { ...withMessages, voiceTranscripts: true },
-    });
+  const conversation = await prisma.conversation.create({
+    data: {
+      id: randomUUID(),
+      shop,
+      origin,
+      credentialHash: tokenHash(token),
+      credentialExpiresAt: new Date(now.getTime() + credentialLifetimeMs),
+    },
+    include: { ...withMessages, voiceTranscripts: true },
   });
   return {
     conversationId: conversation.id,
@@ -1003,6 +1017,47 @@ export async function getSnapshot(id: string): Promise<ConversationSnapshot> {
       toolInvocations,
       voiceSessions,
     }, context.current, photoPickerOwners);
+  });
+}
+
+// A guide belongs to the uninterrupted product visit, which may start before
+// the public history page. Only completed storefront page observations define it.
+function pageObservations(conversation: Pick<StoredConversation, "origin" | "messages">) {
+  return conversation.messages
+    .filter((row) => row.role === "context" && row.status === "complete" &&
+      (row.partsJson.includes('"type":"page_view"') || row.partsJson.includes('"type":"navigation"')))
+    .map((row) => ({
+      id: row.id, role: "context" as const, status: "complete" as const,
+      parts: parts(row, conversation.origin),
+    }));
+}
+
+export async function getGuideProductPage(id: string) {
+  return prisma.$transaction(async (transaction) => {
+    const conversation = await transaction.conversation.findFirst({
+      where: { id, status: "active" }, select: { origin: true },
+    });
+    if (!conversation) return undefined;
+    const batchSize = 32;
+    let before: number | undefined;
+    let visit: ReturnType<typeof latestProductPage>;
+    for (;;) {
+      const messages: StoredMessage[] = await transaction.conversationMessage.findMany({
+        where: {
+          conversationId: id, role: "context", status: "complete",
+          ...(before === undefined ? {} : { sequence: { lt: before } }),
+          OR: [
+            { partsJson: { contains: '"type":"page_view"' } },
+            { partsJson: { contains: '"type":"navigation"' } },
+          ],
+        },
+        orderBy: { sequence: "desc" }, take: batchSize,
+      });
+      const scan = scanProductVisit(pageObservations({ ...conversation, messages: messages.reverse() }), visit);
+      if (scan.boundary || messages.length < batchSize) return scan.page;
+      visit = scan.page;
+      before = messages[0].sequence;
+    }
   });
 }
 
@@ -1112,6 +1167,38 @@ export async function getCurrentContext(
     voiceTranscripts,
     toolInvocations: photoPickerOwners,
   });
+  const pendingQuestion = latestQuestion(timeline);
+  let catalogueRetry: ConversationCurrentState["catalogueRetry"];
+  if (
+    question && pendingQuestion &&
+    pendingQuestion.answers.includes(CATALOGUE_RETRY_ANSWER) &&
+    pendingQuestion.question.startsWith(`${CATALOGUE_RETRY_NOTICE} in `)
+  ) {
+    const receipts = await transaction.toolInvocation.findMany({
+      where: { assistantId: question.id, name: { in: ["search_products", "get_product", "lookup_catalog"] } },
+      select: { resultJson: true, completedAt: true },
+    });
+    let at = 0;
+    for (const { resultJson, completedAt } of receipts) {
+      if (!resultJson || !completedAt) continue;
+      const result = JSON.parse(resultJson);
+      const delays = [
+        ...(result.queries ?? []).filter((query: CatalogQueryOutcome) => query.error === "rate_limited"),
+        ...(result.catalogError === "rate_limited" ? [result] : []),
+      ];
+      for (const { retryAfterSeconds } of delays) {
+        if (!isCatalogRetryAfterSeconds(retryAfterSeconds)) continue;
+        const deadline = completedAt.getTime() + retryAfterSeconds * 1000;
+        if (deadline <= 8.64e15) at = Math.max(at, deadline);
+      }
+    }
+    if (at) {
+      // A single automatic retry per search keeps repeated throttles bounded.
+      const retryTurn = customer && parts(customer, conversation.origin)
+        .some((part) => part.type === "text" && part.text === CATALOGUE_RETRY_ANSWER);
+      catalogueRetry = { at, automatic: !retryTurn };
+    }
+  }
   return {
     messages,
     voiceTranscripts,
@@ -1122,7 +1209,8 @@ export async function getCurrentContext(
           status: conversation.status === "active" ? "active" : "ended",
           messages: timeline,
         }) ?? null,
-      pendingQuestion: latestQuestion(timeline) ?? null,
+      pendingQuestion: pendingQuestion ?? null,
+      ...(catalogueRetry ? { catalogueRetry } : {}),
       hasCustomerReply:
         !!customer ||
         !!caption ||
@@ -1134,7 +1222,6 @@ export async function getCurrentContext(
         ),
       ...(ownerId ? { selectedWindow, galleryEnabled } : {}),
     } satisfies ConversationCurrentState,
-    backgroundPage: latestProductPage(timeline),
     galleryFacts: ownerId
       ? {
           enabled: galleryEnabled,
@@ -1402,24 +1489,22 @@ function selectedCarouselProduct(
   conversation: StoredConversation,
   input: ProductChoice,
 ): ProductChoice {
-  const found = conversation.messages.some(
-    (message) =>
-      message.status === "complete" &&
-      ["assistant", "context"].includes(message.role) &&
-      parts(message, conversation.origin).some(
-        (part) =>
-          part.type === "products" &&
-          part.invocationId === input.carouselId &&
-          part.productIds.includes(input.productId),
-      ),
-  );
-  if (!found)
-    throw new ConversationError(
-      409,
-      "Choose a product shown in this conversation's carousel.",
-    );
   const { carouselId, productId, title, productPath } = input;
-  return { carouselId, productId, title, productPath };
+  for (const message of conversation.messages) {
+    if (message.status !== "complete" || !["assistant", "context"].includes(message.role)) continue;
+    for (const part of parts(message, conversation.origin)) {
+      if (part.type !== "products" || part.invocationId !== carouselId ||
+          !part.productIds.includes(productId)) continue;
+      const reference = part.productRefs?.find((ref) => ref.id === productId);
+      if (reference?.productPath && reference.productPath !== productPath)
+        throw new ConversationError(409, "This product card has changed. Refresh the product choices and try again.");
+      return { carouselId, productId, title, productPath };
+    }
+  }
+  throw new ConversationError(
+    409,
+    "Choose a product shown in this conversation's carousel.",
+  );
 }
 
 async function voiceQuestionAnswerReceipt(
@@ -1694,6 +1779,7 @@ export async function beginTurn(
   history: ModelMessage[];
   memory?: ModelMemory;
   origin: string;
+  guidePage?: ReturnType<typeof latestProductPage>;
 }> {
   if (
     !uuidPattern.test(input.requestId) ||
@@ -1864,10 +1950,11 @@ export async function beginTurn(
     const history = await readHistoryForModel(transaction, updated, context, throughSequence, checkpoints, PRIMARY_TEXT_MODEL);
     return {
       snapshot: snapshot(updated, context.current),
+      guidePage: latestProductPage(pageObservations(updated)),
       assistantId,
       history,
       memory: {
-        recall: (input, signal) => recallConversationHistory(id, input, signal),
+        recall: (input, signal, includeOpening) => recallConversationHistory(id, input, signal, voiceTurn?.throughSequence ?? conversation.nextSequence, includeOpening),
         memo: parseMemo(JSON.parse(updated.memoJson)),
         memoThroughSequence: updated.memoThroughSequence,
         throughSequence,
@@ -1888,7 +1975,7 @@ function validateLibraryMeasurementSource(
   bound: BoundLibrarySource,
 ): void {
   const source = parseLibrarySourceReceipt(bound.source);
-  const page = latestProductPage(conversationTimeline(conversation));
+  const page = latestProductPage(pageObservations(conversation));
   const cached = readBoundLibrarySource(
     conversation.id,
     conversation.origin,
@@ -1896,18 +1983,19 @@ function validateLibraryMeasurementSource(
   );
   if (
     Object.keys(bound).length !== 3 ||
-    !page ||
     bound.productPath !== productPath ||
-    page.productPath !== productPath ||
-    page.pageId !== bound.pageId ||
-    sourceCallId !== source.sourceCallId ||
-    !cached ||
-    JSON.stringify(cached) !== JSON.stringify(bound)
+    sourceCallId !== source.sourceCallId
   )
     throw new ConversationError(
       400,
       "The library measurement source is no longer valid for this product.",
     );
+  if (!page || page.productPath !== productPath || page.pageId !== bound.pageId)
+    throw new StaleMeasurementGuideError("product_visit_changed", "The library measurement source is no longer valid for this product.");
+  if (!cached)
+    throw new StaleMeasurementGuideError("guide_unavailable", "The bound measuring guide is no longer available.");
+  if (JSON.stringify(cached) !== JSON.stringify(bound))
+    throw new ConversationError(400, "The library measurement source is no longer valid for this product.");
   verifiedLibrarySource(conversation, assistantId, source);
 }
 
@@ -1978,7 +2066,6 @@ function guideSourceResult(
       cached.sourceCallId !== sourceCallId ||
       cached.productPath !== productPath ||
       !Number.isFinite(cached.expiresAt) ||
-      cached.expiresAt <= Date.now() ||
       !Array.isArray(cached.kinds) ||
       !cached.kinds.length ||
       cached.kinds.length > 2 ||
@@ -1986,8 +2073,13 @@ function guideSourceResult(
       cached.kinds.some((kind) => kind !== "measuring" && kind !== "fitting") ||
       !original ||
       original.status !== "complete" ||
-      !["assistant", "context"].includes(original.role) ||
-      latestProductPage(conversationTimeline(conversation))?.productPath !==
+      !["assistant", "context"].includes(original.role)
+    )
+      throw new ConversationError(400, "The cached guide source is no longer valid for this product.");
+    if (cached.expiresAt <= Date.now())
+      throw new StaleMeasurementGuideError("guide_unavailable", "The cached measuring guide has expired.");
+    if (
+      latestProductPage(pageObservations(conversation))?.productPath !==
         productPath ||
       conversation.messages.some(
         (message) =>
@@ -2001,8 +2093,8 @@ function guideSourceResult(
           ),
       )
     )
-      throw new ConversationError(
-        400,
+      throw new StaleMeasurementGuideError(
+        "product_visit_changed",
         "The cached guide source is no longer valid for this product.",
       );
     source = conversation.toolInvocations.find(
@@ -2858,6 +2950,8 @@ export async function completeToolInvocation(
   result: {
     productIds: string[];
     catalogQueries?: CatalogQueryOutcome[];
+    catalogError?: CatalogQueryError;
+    retryAfterSeconds?: number;
     error?: string;
     outcome?:
       | StoredActionResult
@@ -2890,6 +2984,13 @@ export async function completeToolInvocation(
         401,
         "This storefront result belongs to another executor.",
       );
+    if (
+      (result.catalogError !== undefined &&
+        (!error || !isCatalogTool(tool.name) || !isCatalogQueryError(result.catalogError))) ||
+      (result.retryAfterSeconds !== undefined &&
+        (result.catalogError !== "rate_limited" || !isCatalogRetryAfterSeconds(result.retryAfterSeconds)))
+    )
+      throw new ConversationError(400, "Invalid storefront catalog error.");
     let catalogQueries: CatalogQueryOutcome[] | undefined;
     try {
       if (tool.name === "search_products" && !error) {
@@ -2974,7 +3075,9 @@ export async function completeToolInvocation(
       throw new ConversationError(400, "Invalid storefront completion.");
     const resultJson = catalogQueries
       ? JSON.stringify({ queries: catalogQueries })
-      : outcome === undefined ? null : JSON.stringify(outcome);
+      : result.catalogError !== undefined
+        ? JSON.stringify({ catalogError: result.catalogError, retryAfterSeconds: result.retryAfterSeconds })
+        : outcome === undefined ? null : JSON.stringify(outcome);
     if (tool.status === "complete" || tool.status === "failed") {
       if (
         tool.productIdsJson === productIdsJson &&

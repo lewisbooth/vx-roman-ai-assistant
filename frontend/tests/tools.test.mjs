@@ -3,7 +3,6 @@ import { test } from "node:test";
 import { setImmediate } from "node:timers";
 import { build } from "esbuild";
 import { JSDOM } from "jsdom";
-import { catalogHttpResponse } from "./fixtures/catalog-http.mjs";
 
 const origin = "https://hd-dev-multi.myshopify.com";
 const productOne = "/products/traditional-room-darkening-zebra-shades";
@@ -63,8 +62,10 @@ function setup(t, options = {}) {
   window.TextDecoder = TextDecoder;
   const host = window.document.querySelector("roman-ai-assistant");
   host.dataset.shop = options.shop ?? "hd-dev-multi.myshopify.com";
-  host.dataset.agentProfileUrl =
-    "https://cdn.shopify.com/extensions/roman/assets/roman-agent-profile.json";
+  if (options.market) {
+    host.dataset.shopifyCountry = options.market.country;
+    host.dataset.shopifyLanguage = options.market.language;
+  }
   const calls = [];
   const visits = [];
   const timers = new Map();
@@ -72,8 +73,7 @@ function setup(t, options = {}) {
   let snapshot = { url: window.location.href, pending: false, error: null };
   window.fetch = (url, request) => {
     calls.push({ url: String(url), ...request });
-    const response = options.fetch?.(url, request) ?? Promise.resolve(cartResponse());
-    return String(url).endsWith("/api/ucp/mcp") ? catalogHttpResponse(response) : response;
+    return options.fetch?.(url, request) ?? Promise.resolve(cartResponse());
   };
   const originalSetTimeout = window.setTimeout.bind(window);
   const originalClearTimeout = window.clearTimeout.bind(window);
@@ -165,7 +165,7 @@ test("tool calls reject malformed arguments and unknown names before requesting 
       { queries: ["x".repeat(501)] },
       /catalog tool or its arguments/,
     ],
-    ["missing product id", "get_product", {}, /id must be/],
+    ["missing product id", "get_product", {}, /catalog tool or its arguments/],
     [
       "extra navigation argument",
       "navigate",
@@ -239,7 +239,7 @@ test("the single-operation guard encloses parallel catalog reads and keeps other
   const { tools, calls } = setup(t, {
     fetch: (url, request) =>
       new Promise((resolve, reject) => {
-        pending.push({ request, resolve });
+        pending.push(resolve);
         request.signal.addEventListener(
           "abort",
           () => reject(request.signal.reason),
@@ -260,53 +260,39 @@ test("the single-operation guard encloses parallel catalog reads and keeps other
     tools.execute("search_products", { queries: ["more"] }),
     /Another tool is still running/,
   );
-  pending.forEach(({ request, resolve }) =>
-    resolve({
-      ok: true,
-      json: async () => ({
-        jsonrpc: "2.0",
-        id: JSON.parse(request.body).id,
-        result: { structuredContent: { products: [] } },
-      }),
-    }),
-  );
+  const emptySearch = () => Response.json({ data: { search: { nodes: [] } } });
+  pending.forEach((resolve) => resolve(emptySearch()));
   const result = await searching;
   assert.equal(result.queries.length, 3);
+  assert.ok(result.queries.every(({ status }) => status === "succeeded"));
   const next = tools.execute("search_products", { queries: ["next"] });
-  const last = pending.at(-1);
-  last.resolve({
-    ok: true,
-    json: async () => ({
-      jsonrpc: "2.0",
-      id: JSON.parse(last.request.body).id,
-      result: { structuredContent: { products: [] } },
-    }),
-  });
+  pending.at(-1)(emptySearch());
   assert.equal((await next).queries[0].query, "next");
 });
 
 test("catalog lookup and cart mutation arguments are validated before any request", async (t) => {
   const { tools, calls, timers } = setup(t);
+  const rejectedCatalog = /catalog tool or its arguments/;
   for (const [name, tool, input, expected] of [
     [
       "missing lookup IDs",
       "lookup_catalog",
       {},
-      /array of product or variant IDs/,
+      rejectedCatalog,
     ],
     [
       "lookup scalar",
       "lookup_catalog",
       { ids: "gid://shopify/Product/1" },
-      /array of product or variant IDs/,
+      rejectedCatalog,
     ],
     [
       "lookup numeric ID",
       "lookup_catalog",
       { ids: [1] },
-      /array of product or variant IDs/,
+      rejectedCatalog,
     ],
-    ["empty lookup", "lookup_catalog", { ids: [] }, /between 1 and 10/],
+    ["empty lookup", "lookup_catalog", { ids: [] }, rejectedCatalog],
     [
       "oversized lookup",
       "lookup_catalog",
@@ -316,25 +302,25 @@ test("catalog lookup and cart mutation arguments are validated before any reques
           (_, i) => `gid://shopify/Product/${i + 1}`,
         ),
       },
-      /between 1 and 10/,
+      rejectedCatalog,
     ],
     [
       "non-product GID",
       "lookup_catalog",
       { ids: ["gid://shopify/Customer/1"] },
-      /product or variant GIDs/,
+      rejectedCatalog,
     ],
     [
       "mixed invalid lookup",
       "lookup_catalog",
       { ids: ["gid://shopify/Product/1", "/products/blind"] },
-      /product or variant GIDs/,
+      rejectedCatalog,
     ],
     [
       "extra lookup argument",
       "lookup_catalog",
       { ids: ["gid://shopify/Product/1"], queries: ["blind"] },
-      /only/,
+      rejectedCatalog,
     ],
     ["missing removal key", "remove_from_cart", {}, /Unexpected cart fields/],
     [
@@ -387,40 +373,55 @@ test("catalog lookup and cart mutation arguments are validated before any reques
   assert.deepEqual(calls, []);
 });
 
-test("lookup_catalog dispatches validated IDs through the real catalog client", async (t) => {
-  const ids = ["gid://shopify/Product/123", "gid://shopify/ProductVariant/456"];
+test("storefront catalog tools dispatch through the real GraphQL client with market context", async (t) => {
+  const id = "gid://shopify/Product/123";
+  const variantId = "gid://shopify/ProductVariant/456";
+  const product = {
+    __typename: "Product",
+    id,
+    handle: "roman-blind",
+    title: "Roman blind",
+    description: "",
+    onlineStoreUrl: "https://canonical.example/products/roman-blind",
+    collections: { nodes: [] },
+    metadata: "INTERNAL_SECRET",
+  };
+  const variant = { __typename: "ProductVariant", id: variantId, product, image: null };
   const { tools, calls } = setup(t, {
+    market: { country: "GB", language: "en-GB" },
     fetch: (_url, request) => {
       const body = JSON.parse(request.body);
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          jsonrpc: "2.0",
-          id: body.id,
-          result: {
-            structuredContent: {
-              products: [{ id: ids[0], title: "Roman blind" }],
-              messages: [],
-              ucp: { status: "success", private_metadata: "INTERNAL_SECRET" },
-            },
-          },
-        }),
-      };
+      if (body.variables.query)
+        return Response.json({ data: { search: { nodes: [product] } } });
+      if (body.variables.id)
+        return Response.json({ data: { node: product } });
+      return Response.json({ data: { nodes: [product, variant] } });
     },
   });
-  const result = await tools.execute("lookup_catalog", {
-    ids: [` ${ids[0]} `, ids[1]],
-  });
-  assert.equal(calls.length, 1);
-  const request = JSON.parse(calls[0].body);
-  assert.equal(request.params.name, "lookup_catalog");
-  assert.deepEqual(request.params.arguments.catalog.ids, ids);
-  assert.deepEqual(plain(result), {
-    products: [{ id: ids[0], title: "Roman blind" }],
-    messages: [],
-  });
-  assert.doesNotMatch(JSON.stringify(result), /INTERNAL_SECRET/);
+  const results = [
+    await tools.execute("search_products", { queries: [" roller "] }),
+    await tools.execute("get_product", { id: " " + id }),
+    await tools.execute("lookup_catalog", { ids: [id + " ", variantId, id] }),
+  ];
+  assert.equal(calls.length, 3);
+  for (const call of calls)
+    assert.equal(call.url, origin + "/api/2026-07/graphql.json");
+  assert.deepEqual(calls.map(({ body }) => JSON.parse(body).variables), [
+    { query: "roller", country: "GB", language: "EN" },
+    { id, country: "GB", language: "EN" },
+    { ids: [id, variantId], country: "GB", language: "EN" },
+  ]);
+  for (const result of results) {
+    assert.deepEqual(plain(result.products), [{
+      id,
+      title: "Roman blind",
+      url: origin + "/products/roman-blind",
+      description: "",
+      collectionTitles: [],
+    }]);
+    assert.deepEqual(plain(result.messages), []);
+    assert.doesNotMatch(JSON.stringify(result), /INTERNAL_SECRET/);
+  }
 });
 
 test("manual measurements delegate canonical product drafts to the conversation owner without modifying theme inputs", async (t) => {
@@ -1091,15 +1092,60 @@ test("ending model navigation aborts the navigator request through the existing 
   await tools.execute("get_measurements", {});
 });
 
-for (const opened of [true, false]) test('checkout shows Cart and reports its actual new-tab outcome: '+opened, async (t) => {
- const views=[]; const ctx=setup(t,{showView: async view=>views.push(view)}); const operations=[];
- const tab={set opener(value){operations.push(['opener',value])},location:{replace(url){operations.push(['navigate',url])}},close(){operations.push(['close'])}};
- ctx.window.open=(...args)=>{operations.push(['open',...args]);return opened?tab:null};
- assert.deepEqual(plain(await ctx.tools.execute('open_checkout',{})),{status:opened?'opened':'blocked'});
- assert.deepEqual(views,['cart']);
- assert.deepEqual(operations,opened?[['open','about:blank','_blank'],['opener',null],['navigate',origin+'/checkout']]:[['open','about:blank','_blank']]);
- assert.deepEqual(ctx.visits,[]); assert.deepEqual(ctx.calls,[]); assert.equal(ctx.window.location.href,origin+productOne);
+for (const opened of [true, false]) {
+  test(`checkout checks the current cart and reports the popup outcome: ${opened}`, async (t) => {
+    const views = [];
+    const operations = [];
+    let currentCart = cartData;
+    const ctx = setup(t, {
+      fetch: async () => cartResponse(currentCart),
+      showView: async (view) => { views.push(view); },
+    });
+    const tab = {
+      set opener(value) { operations.push(["opener", value]); },
+      location: { replace(url) { operations.push(["navigate", url]); } },
+      close() { operations.push(["close"]); },
+    };
+    ctx.window.open = (...args) => {
+      operations.push(["open", ...args]);
+      return opened ? tab : null;
+    };
+
+    assert.deepEqual(plain(await ctx.tools.execute("open_checkout", {})), {
+      status: opened ? "opened" : "blocked",
+    });
+    assert.deepEqual(views, ["cart"]);
+    const expectedPopup = [["open", "about:blank", "_blank"]];
+    if (opened) expectedPopup.push(["opener", null], ["navigate", `${origin}/checkout`]);
+    assert.deepEqual(operations, expectedPopup);
+
+    currentCart = { ...cartData, item_count: 0, total_price: 0, items: [] };
+    assert.deepEqual(plain(await ctx.tools.execute("open_checkout", {})), { status: "empty" });
+    assert.deepEqual(views, ["cart"]);
+    assert.deepEqual(operations, expectedPopup);
+    assert.deepEqual(ctx.visits, []);
+    assert.equal(ctx.window.location.href, origin + productOne);
+    assert.equal(ctx.calls.length, 2);
+    for (const { url, method = "GET", cache, credentials } of ctx.calls) {
+      assert.equal(url, `${origin}/cart.js`);
+      assert.equal(method, "GET");
+      assert.equal(cache, "no-store");
+      assert.equal(credentials, "same-origin");
+    }
+  });
+}
+
+test("checkout leaves Cart and popup untouched when the current cart cannot be verified", async (t) => {
+  const { window, tools, calls } = setup(t, {
+    fetch: async () => cartResponse({ ...cartData, item_count: 0 }),
+    showView: async () => assert.fail("Unverified Cart must not claim a checkout handoff"),
+  });
+  window.open = () => assert.fail("Unverified Cart must not open a tab");
+
+  assert.deepEqual(plain(await tools.execute("open_checkout", {})), { status: "unavailable" });
+  assert.equal(calls.length, 1);
 });
+
 test('checkout rejects arbitrary destinations and closes a blank tab if navigation fails', async (t) => {
  const ctx=setup(t,{showView:async()=>{}});let opens=0,closed=0;
  ctx.window.open=()=>{opens++;return{opener:'Roman',location:{replace(){throw Error('navigation denied')}},close(){closed++}}};

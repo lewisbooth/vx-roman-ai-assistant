@@ -1,4 +1,8 @@
-import type { ProductChoice, ProductChoiceReference } from "./product-choice";
+import type {
+  DisplayedProductReference,
+  ProductChoice,
+  ProductChoiceReference,
+} from "./product-choice";
 import type { VoiceTranscriptFragment } from "./voice-transcript";
 
 export type MessageStatus = "pending" | "complete" | "failed";
@@ -40,8 +44,8 @@ export interface ProductListPart {
   version: 1;
   invocationId: string;
   productIds: string[];
-  /** Titles verified when these cards were shown; refresh before using current details. */
-  productRefs?: { id: string; title: string }[];
+  /** Verified identity as shown. Current price, stock and fitting need fresh evidence. */
+  productRefs?: DisplayedProductReference[];
   /** Display association for a voice result; never evidence of heard speech. */
   voiceReply?: { voiceId: string; afterSequence: number };
 }
@@ -169,6 +173,8 @@ export interface ConversationSnapshot {
 export interface ConversationCurrentState {
   activeProduct: { path: string; title: string } | null;
   pendingQuestion: QuestionPart | null;
+  /** Deadline for the current timed catalogue question, in Unix milliseconds. */
+  catalogueRetry?: { at: number; automatic: boolean };
   hasCustomerReply: boolean;
   selectedWindow?: WindowPhotoDto | null;
   galleryEnabled?: boolean;

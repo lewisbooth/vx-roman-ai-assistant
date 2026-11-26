@@ -5,6 +5,7 @@ import {
   type StoreCart,
 } from "./cart";
 import { parseCartCall, type CartSnapshot } from "../../../shared/cart-tools";
+import { currentProductPath } from "./product-controls";
 
 export type CartActionResult = {
   status: "updated" | "unsupported" | "needs_cart_page" | "handed_off";
@@ -43,6 +44,18 @@ const handedOff: CartActionResult = {
 function registered(element: Element): element is CartElement {
   const definition = customElements.get(element.localName);
   return !!definition && element instanceof definition && element.isConnected;
+}
+
+function removalButton(owner: Element): HTMLButtonElement | HTMLAnchorElement | undefined {
+  const controls = owner.querySelectorAll<HTMLButtonElement | HTMLAnchorElement>("button, a[href]");
+  if (controls.length !== 1) return;
+  const control = controls[0];
+  if (
+    control.matches(':disabled, [aria-disabled="true"]') ||
+    control.closest('[inert], [aria-disabled="true"]') ||
+    !Array.from(owner.children).some((child) => child.contains(control) && child.assignedSlot)
+  ) return;
+  return control;
 }
 
 function matchingCart(value: unknown, current: StoreCart): boolean {
@@ -482,7 +495,8 @@ async function runAction(
   }
 
   const providers = document.querySelectorAll("app-provider");
-  if (providers.length !== 1 || !registered(providers[0])) return needsCartPage;
+  if (providers.length !== 1 || !registered(providers[0]))
+    return action.kind === "remove" ? removalUnavailable("provider_unavailable") : needsCartPage;
   const provider = providers[0];
   const selector =
     action.kind === "clear"
@@ -541,10 +555,11 @@ async function runAction(
     candidates.find((element) => element.closest("main#main")) ?? candidates[0];
   if (
     !owner ||
-    owner.closest('[inert], [aria-disabled="true"]') ||
-    !matchingCart(owner.cart, cart)
+    owner.closest('[inert], [aria-disabled="true"]')
   )
-    return needsCartPage;
+    return action.kind === "remove" ? removalUnavailable("line_owner_unavailable") : needsCartPage;
+  if (!matchingCart(owner.cart, cart))
+    return action.kind === "remove" ? removalUnavailable("stale_cart_snapshot") : needsCartPage;
   if (owner.shopifyCartLoading || owner.classList.contains("loading"))
     throw new Error("Wait for the storefront's current cart update to finish.");
 
@@ -552,20 +567,8 @@ async function runAction(
     return await observeAction(owner, action, cart, signal, () => owner.clearCart!());
 
   if (action.kind === "remove") {
-    const controls = owner.querySelectorAll<
-      HTMLButtonElement | HTMLAnchorElement
-    >("button, a[href]");
-    if (
-      controls.length !== 1 ||
-      controls[0].matches(':disabled, [aria-disabled="true"]') ||
-      controls[0].closest("[inert]")
-    )
-      return needsCartPage;
-    const control = controls[0];
-    const slottedChild = Array.from(owner.children).find((child) =>
-      child.contains(control),
-    );
-    if (!slottedChild?.assignedSlot) return needsCartPage;
+    const control = removalButton(owner);
+    if (!control) return removalUnavailable("line_control_unavailable");
     return await observeAction(owner, action, cart, signal, () => {
       // The theme handles its slot's click. Block the native link/form default
       // even if that handler stops working; Roman must not submit a raw form.
@@ -645,45 +648,155 @@ async function exclusively(operation: () => Promise<CartActionResult>) {
   }
 }
 
-async function removeWithoutLineControls(
-  keys: string[],
-  cart: StoreCart,
-  signal: AbortSignal,
-): Promise<CartActionResult | undefined> {
+function removalUnavailable(
+  reason: "provider_unavailable" | "notification_owner_missing" | "notification_owner_unavailable" |
+    "mixed_controls" | "stale_cart_snapshot" | "line_owner_unavailable" | "line_control_unavailable",
+): CartActionResult {
+  console.warn("[Roman] Native cart removal unavailable.", { reason });
+  return needsCartPage;
+}
+
+function isPdpSampleRemovalControl(element: Element, cart: StoreCart, provider: Element): boolean {
+  if (
+    !registered(element) ||
+    !element.hasAttribute("data-cart-remove-toggle") ||
+    element.assignedSlot?.name !== "remove-sample-btn"
+  ) return false;
+  const sample = element.parentElement;
+  if (
+    !sample?.matches("dynamic-pricing-sample-option[data-dynamic-pricing-sample-option]") ||
+    !registered(sample)
+  ) return false;
+  const main = sample.closest("main#main");
+  if (main?.parentElement !== provider) return false;
+  const products = main.querySelectorAll(
+    'main-product[update-url="true"]:not([data-product-card]):not([section-id="product-card"])',
+  );
+  const product = products[0];
+  const path = currentProductPath();
+  if (
+    products.length !== 1 ||
+    !registered(product) ||
+    sample.closest("main-product") !== product ||
+    !path ||
+    product.getAttribute("product-url") !== path
+  ) return false;
+  const line = cart.items.find((item) => item.key === element.key);
+  if (
+    line?.product_type !== "Sample" ||
+    line.parent_relationship != null ||
+    sample.dataset.sampleId !== String(line.variant_id)
+  ) return false;
+  const buttons = element.querySelectorAll("button, a[href]");
+  const button = buttons[0];
+  return buttons.length === 1 && button.localName === "button" &&
+    button.parentElement === element &&
+    !button.matches(':disabled, [aria-disabled="true"]') &&
+    !button.closest('[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"]') &&
+    button.checkVisibility({ visibilityProperty: true });
+}
+
+function inspectRemovalControls(keys: string[], cart: StoreCart) {
   const providers = document.querySelectorAll("app-provider");
-  if (providers.length !== 1 || !registered(providers[0])) return needsCartPage;
+  if (providers.length !== 1 || !registered(providers[0]))
+    return { kind: "unavailable", reason: "provider_unavailable" } as const;
   const provider = providers[0];
   const controls = Array.from(provider.querySelectorAll("cart-remove-toggle"));
-  const present = keys.map((key) => controls.some((control) =>
+  const matches = keys.map((key) => controls.filter((control) =>
     control.getAttribute("key") === key || (control as CartElement).key === key,
   ));
-  if (present.every(Boolean)) return;
-  // A present control remains authoritative even if it is disabled or stale.
-  // A requested dependent without its own control may be removed by an earlier
-  // native toggle; the serial path confirms that before considering another write.
-  if (present.some(Boolean))
-    return keys.every((key, index) => present[index] ||
-      ["Insurance", "Warranty"].includes(String(cart.items.find((item) => item.key === key)?.product_type)))
-      ? undefined : needsCartPage;
-  const notification = Array.from(
+  const present = matches.flat();
+  const missing = keys.filter((_, index) => !matches[index].length);
+  const pdpSamples = new Set(present.filter((control) =>
+    isPdpSampleRemovalControl(control, cart, provider),
+  ));
+  // The serial path confirms linked-cover removal from the preceding toggle.
+  if (present.length && !pdpSamples.size && missing.every((key) =>
+    ["Insurance", "Warranty"].includes(String(cart.items.find((item) => item.key === key)?.product_type)),
+  ))
+    return { kind: "serial" } as const;
+  const notifications = Array.from(
     provider.querySelectorAll("cart-sections[data-cart-notification-mode]"),
-  ).find((element): element is CartElement =>
+  );
+  const owners = notifications.filter((element): element is CartElement =>
     registered(element) &&
     typeof element.removeItemFromCart === "function" &&
-    !element.closest('[inert], [aria-disabled="true"]') &&
-    matchingCart(element.cart, cart),
+    !element.closest('[inert], [aria-disabled="true"]'),
   );
-  if (!notification) return needsCartPage;
-  if (notification.shopifyCartLoading || notification.classList.contains("loading"))
+  if (!owners.length) return {
+    kind: "unavailable",
+    reason: !notifications.length ? "notification_owner_missing" : "notification_owner_unavailable",
+  } as const;
+  // The PDP projects a separate toggle for its sample. The notification
+  // owner can still remove that exact standalone line as part of its batch.
+  if (matches.some((controls) => controls.length > 1) || !present.every((control) =>
+    registered(control) && (pdpSamples.has(control) || removalButton(control)) &&
+    keys.includes(control.key ?? "") && control.getAttribute("key") === control.key,
+  )) return { kind: "unavailable", reason: "mixed_controls" } as const;
+  const compatibleOwners = owners.filter((owner) =>
+    present.every((control) => pdpSamples.has(control) || control.closest("cart-sections") === owner),
+  );
+  if (!compatibleOwners.length)
+    return { kind: "unavailable", reason: "mixed_controls" } as const;
+  const owner = compatibleOwners.find((owner) => matchingCart(owner.cart, cart)) ??
+    (compatibleOwners.length === 1 ? compatibleOwners[0] : undefined);
+  if (!owner) return { kind: "unavailable", reason: "stale_cart_snapshot" } as const;
+  const busy = !!owner.shopifyCartLoading || owner.classList.contains("loading") || present.some(
+    (control) => (control as CartElement).shopifyCartLoading || control.classList.contains("loading"),
+  );
+  const fresh = matchingCart(owner.cart, cart) && present.every(
+    (control) => matchingCart((control as CartElement).cart, cart),
+  );
+  return { kind: "notification", owner, busy, fresh } as const;
+}
+
+async function removeWithoutLineControls(
+  keys: string[],
+  baseline: StoreCart,
+  signal: AbortSignal,
+): Promise<CartActionResult | undefined> {
+  let cart = baseline;
+  let controls = inspectRemovalControls(keys, cart);
+  if (controls.kind === "notification" && (controls.busy || !controls.fresh)) {
+    // Allow the theme to propagate its settled cart after a previous
+    // quantity change, with no cart mutation during the readiness wait.
+    await new Promise<void>((resolve) => {
+      const finish = () => {
+        window.clearTimeout(timeout);
+        window.clearInterval(poll);
+        signal.removeEventListener("abort", finish);
+        resolve();
+      };
+      const timeout = window.setTimeout(finish, 800);
+      const poll = window.setInterval(() => {
+        const current = inspectRemovalControls(keys, baseline);
+        if (current.kind === "serial" ||
+          (current.kind === "notification" && current.fresh && !current.busy)) finish();
+      }, 50);
+      signal.addEventListener("abort", finish, { once: true });
+      if (signal.aborted) finish();
+    });
+    signal.throwIfAborted();
+    cart = await getStoreCart(signal);
+    signal.throwIfAborted();
+    if (!matchingCart(cart, baseline))
+      return unsupportedRemoval("The cart changed before the removal could be prepared. Read get_cart for current lineKeys.");
+    controls = inspectRemovalControls(keys, cart);
+  }
+  if (controls.kind === "serial") return;
+  if (controls.kind === "unavailable") return removalUnavailable(controls.reason);
+  if (controls.busy)
     return unsupportedRemoval("Wait for the storefront's current cart update to finish.");
+  if (!controls.fresh) return removalUnavailable("stale_cart_snapshot");
+  const { owner } = controls;
   const plan = nativeRemovalPlan(cart, keys);
   if ("status" in plan) return plan;
   return await observeAction(
-    notification,
+    owner,
     { kind: "remove", lineKey: keys[0] },
     cart,
     signal,
-    () => notification.removeItemFromCart!(plan.removed.map((target) => target.key)),
+    () => owner.removeItemFromCart!(plan.removed.map((target) => target.key)),
     [],
     plan,
   );

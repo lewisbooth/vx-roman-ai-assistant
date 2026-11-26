@@ -11,6 +11,7 @@ import type { ProductGallerySnapshot } from "../tools/product-image";
 import type { VisualizationPreparation } from "../../../shared/visualizations";
 
 export interface ConversationClientState {
+  open: boolean;
   availability: "available" | "degraded" | "suspended";
   availabilityChecked: boolean;
   conversation: ConversationSnapshot | null;

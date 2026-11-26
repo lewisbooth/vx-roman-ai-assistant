@@ -403,6 +403,21 @@ test("model writes atomically persist a completed call and replay its exact outc
   );
 });
 
+test("identical draft saves preserve the existing version and actual changes advance it", async () => {
+  const id = await conversation();
+  const saved = await manual(id, input);
+  const assistantId = await assistant(id);
+  const save = (callId, values) => api.executeMeasurementTool(id, assistantId, callId, "set_measurements", values);
+  for (const callId of ["first-repeat", "second-repeat"])
+    assert.deepEqual(await save(callId, input), saved);
+  const order = await save("make-order", { ...input, kind: "order" });
+  assert.ok(order.draft.updatedAt > saved.draft.updatedAt);
+  const corrected = await save("correct-width", { ...input, kind: "order", width: input.width + 1 });
+  assert.ok(corrected.draft.updatedAt > order.draft.updatedAt);
+  assert.deepEqual(await api.getMeasurementDraft(id, input.productPath), corrected.draft);
+  assert.equal(await database.toolInvocation.count({ where: { assistantId } }), 4);
+});
+
 test("model read tools record explicit missing data and support delegated context replies", async () => {
   const id = await conversation();
   const assistantId = await assistant(id, "context");

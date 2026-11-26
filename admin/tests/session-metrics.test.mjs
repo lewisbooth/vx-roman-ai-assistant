@@ -14,7 +14,10 @@ import { migrateTestDatabase } from "./helpers/database.mjs";
 const require = createRequire(import.meta.url);
 const bundle = await build({
   stdin: {
-    contents: "export * from './admin/insights/session-metrics.server';",
+    contents: `
+      export * from './admin/insights/session-metrics.server';
+      export * from './admin/insights/chat-volume.server';
+    `,
     resolveDir: process.cwd(),
   },
   bundle: true,
@@ -89,6 +92,23 @@ function conversationData(overrides = {}) {
     ...overrides,
   };
 }
+
+test("chat volume fills a shop's 24-hour timeline with accurate ten-minute buckets", async () => {
+  const start = at.getTime() - 24 * 60 * 60 * 1000;
+  const dates = [start - 1, start, start + 599_999, start + 600_000, at.getTime() - 1, at.getTime()];
+  await database.conversation.createMany({
+    data: [
+      ...dates.map((time) => conversationData({ createdAt: new Date(time) })),
+      conversationData({ shop: "other.myshopify.com", createdAt: new Date(start) }),
+    ],
+  });
+  const report = await repository.getChatVolume(shop, at);
+  const counts = Array(144).fill(0);
+  counts[0] = 2;
+  counts[1] = 1;
+  counts[143] = 1;
+  assert.deepEqual(report, { limit: 20, windowMs: 600_000, start, counts });
+});
 
 async function conversation(overrides = {}) {
   return database.conversation.create({ data: conversationData(overrides) });

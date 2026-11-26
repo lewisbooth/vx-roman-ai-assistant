@@ -58,10 +58,29 @@ test("measurement cases share the existing bounded configuration runner in both 
   const { samples, maxRequests } = parseEvaluationOptions([
     `--case=${measurementUnitCases.map(({ name }) => name).join(",")}`,
   ]);
-  assert.equal(samples.length, 10);
-  assert.equal(maxRequests, 60);
+  assert.equal(samples.length, measurementUnitCases.length * 2);
+  assert.equal(maxRequests, samples.length * 6);
   assert.deepEqual(new Set(samples.map(({ mode }) => mode)), new Set(["text", "voice"]));
   assert.ok(samples.every(({ measurementUnits }) => measurementUnits));
+});
+
+test("inspection reads a retained draft and blank live form while an explicit restore applies it once", async () => {
+  const inspect = measurementUnitCases.find(({ savedDraftRequest }) => savedDraftRequest === "inspect");
+  const fixture = createConfigurationFixture(inspect);
+  const args = { productPath: fixture.productPath };
+  const reply = { text: "The saved pair is 833 × 1042 mm. The live form is blank with no native quote." };
+  const draft = await fixture.execute("draft", "get_measurements", args);
+  const form = await fixture.execute("form", "get_product_configuration", args);
+  assert.equal(parseMeasurementToolResult(draft).draft.width, 833);
+  assert.equal(parseProductConfigurationResult("get_product_configuration", form).configuredPrice, null);
+  assert.deepEqual(gradeConfigurationReply(inspect, fixture, reply), []);
+  await assert.rejects(fixture.execute("unwanted", "apply_measurements", args), /Read-only inspection/);
+  assert.ok(gradeConfigurationReply(inspect, fixture, reply).length > 0);
+  const restore = measurementUnitCases.find(({ savedDraftRequest }) => savedDraftRequest === "restore");
+  const next = createConfigurationFixture(restore);
+  const applied = parseApplyMeasurementsResult(await next.execute("restore", "apply_measurements", args));
+  assert.equal(applied.configuration.measurements.height, 1042);
+  assert.deepEqual(gradeConfigurationReply(restore, next, { text: "I restored 833mm × 1042mm and verified the £93.60 quote." }), []);
 });
 
 test("mixed explicit units and unlabeled continuation save and apply the exact inherited cm pair", async () => {

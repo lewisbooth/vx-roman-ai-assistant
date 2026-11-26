@@ -31,6 +31,7 @@ const {
   validateProviderImage,
   isPublicImageAddress,
   validateProductImageUrl,
+  ProductImageError,
   fetchProductReferences,
   buildVisualizationPrompt,
   VISUALIZATION_PROMPT_VERSION,
@@ -434,6 +435,54 @@ test("reference preparation cancellation aborts pending DNS and never starts a d
   controller.abort();
   await assert.rejects(pending, { name: "AbortError" });
   assert.equal(requests, 0);
+});
+
+test("only an interrupted public product GET retries, using the previously validated addresses and deadline", async () => {
+  const references = [
+    { url: productUrl, role: "installation" },
+    { url: productUrl.replace("product.jpg", "side.jpg"), role: "unknown" },
+  ];
+  const addresses = [{ address: "8.8.8.8", family: 4 }, { address: "1.1.1.1", family: 4 }];
+  const downloads = [];
+  const input = { bytes: await photo(), contentType: "image/png" };
+  const interrupted = () => Object.assign(new Error("reset"), { code: "ECONNRESET" });
+  const options = {
+    allowedOrigins: [cdn], resolve: async () => addresses,
+    download: async (url, pinned, signal) => {
+      downloads.push({ url: url.href, address: pinned[0], signal });
+      if (downloads.length === 2) throw interrupted();
+      return input;
+    },
+  };
+  const result = await fetchProductReferences(references, options);
+  assert.equal(result.length, 2);
+  assert.deepEqual(downloads.map((d) => [d.url, d.address]), [
+    [references[0].url, addresses[0]], [references[1].url, addresses[0]], [references[1].url, addresses[1]],
+  ]);
+  assert.ok(downloads.every((d) => d.signal === downloads[0].signal));
+
+  for (const [failure, expectedRequests, code] of [
+    [interrupted(), 2, "download_interrupted"],
+    [new ProductImageError("http_404"), 1, "http_404"],
+    [new ProductImageError("invalid_response_length"), 1, "invalid_response_length"],
+    [Object.assign(new Error("unverified"), { code: "CERT_HAS_EXPIRED" }), 1, "download"],
+  ]) {
+    let calls = 0;
+    await assert.rejects(fetchProductReferences(references, {
+      ...options, download: async () => { calls++; throw failure; },
+    }), { name: "ProductImageError", code });
+    assert.equal(calls, expectedRequests);
+  }
+  const cancellation = new AbortController();
+  let calls = 0;
+  await assert.rejects(fetchProductReferences(references, {
+    ...options, signal: cancellation.signal, download: async () => {
+      calls++;
+      cancellation.abort();
+      throw interrupted();
+    },
+  }), { name: "AbortError" });
+  assert.equal(calls, 1);
 });
 
 const room = (await normalizeRoomPhoto(await photo())).image;

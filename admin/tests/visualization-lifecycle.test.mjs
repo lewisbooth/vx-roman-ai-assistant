@@ -25,6 +25,7 @@ const bundle = await build({
       export * from './admin/visualizations/jobs.server';
       export * from './admin/visualizations/auth.server';
       export * from './admin/visualizations/storage.server';
+      export { ProductImageError } from './admin/visualizations/product-images.server';
       export { MODEL_PRICES } from './admin/pricing/rates.server';`,
     resolveDir: process.cwd(),
   },
@@ -46,7 +47,10 @@ const bundle = await build({
         builder.onLoad(
           { filter: /visualizations[\\/]product-images\.server\.ts$/ },
           () => ({
-            contents: `export const fetchProductReferences = (...args) => global.__romanImageTest.references(...args);`,
+            contents: `export class ProductImageError extends Error {
+              constructor(readonly code: string, message?: string) { super(message); }
+            }
+            export const fetchProductReferences = (...args) => global.__romanImageTest.references(...args);`,
             loader: "ts",
           }),
         );
@@ -430,6 +434,35 @@ test("selecting an already uploaded window does not duplicate its chat card", as
   await api.selectWindow(f.owner.id, next.id, f.photo.id);
   await api.selectWindow(f.owner.id, next.id, f.photo.id);
   assert.equal(await countCards(next.id), 1);
+});
+
+test("spoken or typed photo choices require a current unique name and record one effect without a second customer intent", async () => {
+  const f = await fixture();
+  const duplicate = await api.saveWindow(f.owner, f.conversation.id, {
+    ...f.upload, title: f.photo.title.toLowerCase(), requestId: randomUUID(),
+  });
+  const selectNamed = () => api.selectWindow(f.owner.id, f.conversation.id, f.photo.id, f.photo.title);
+  const events = () => database.conversationMessage.findMany({
+    where: { conversationId: f.conversation.id, partsJson: { contains: '"kind":"window"' } },
+    orderBy: { sequence: "asc" },
+  });
+  const selected = async () => (await database.conversation.findUniqueOrThrow({
+    where: { id: f.conversation.id },
+  })).selectedWindowPhotoId;
+  await assert.rejects(selectNamed(), /Several saved photos/);
+  assert.equal(await selected(), duplicate.id);
+  assert.equal((await events()).length, 2);
+  await api.renameWindow(f.owner.id, duplicate.id, "Alcove", duplicate.revision);
+  await assert.rejects(api.selectWindow(f.owner.id, f.conversation.id, duplicate.id, duplicate.title), /name changed/);
+  await selectNamed();
+  await selectNamed();
+  assert.equal(await selected(), f.photo.id);
+  const cards = await events();
+  assert.equal(cards.length, 3);
+  assert.deepEqual(JSON.parse(cards.at(-1).partsJson), [{
+    type: "media", version: 1, kind: "window", windowId: f.photo.id, title: f.photo.title, customerIntent: false,
+  }]);
+  assert.equal(await database.visualizationJob.count({ where: { conversationId: f.conversation.id } }), 0);
 });
 
 test("generation needs an actively selected blind, admission is idempotent, and claims expire atomically", async () => {
@@ -891,6 +924,23 @@ test("detail-only preparations release the reservation without downloading or di
   assert.equal(stored.reservedBytes, 0);
   assert.deepEqual(JSON.parse(stored.referencesJson), []);
   assert.equal(await database.imageGenerationAttempt.count(), 0);
+});
+
+test("a product reference failure gives a safe diagnostic and finishes before provider dispatch", async (t) => {
+  const f = await fixture();
+  const warning = t.mock.method(console, "warn", () => {});
+  global.__romanImageTest.references = async () => {
+    throw new api.ProductImageError("http_502", "private reference URL");
+  };
+  const job = await prepare(f);
+  const stored = await settled(job.id);
+  assert.equal(stored.status, "failed");
+  assert.equal(stored.error, "The product images could not be prepared. Please try again.");
+  assert.equal(stored.reservedBytes, 0);
+  assert.equal(await database.imageGenerationAttempt.count(), 0);
+  assert.deepEqual(warning.mock.calls.map((call) => call.arguments), [[
+    "[Roman] Visualization job failed.", { jobId: job.id, providerAttempted: false, code: "http_502" },
+  ]]);
 });
 
 test("admin can inspect a same-owner photo explicitly reused in another chat", async () => {

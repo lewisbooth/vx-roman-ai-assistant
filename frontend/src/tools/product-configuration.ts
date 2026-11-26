@@ -1,4 +1,6 @@
 import {
+  MAX_PRODUCT_DESCRIPTION_LENGTH,
+  dispatchEstimatePattern,
   parseProductConfigurationCall,
   parseProductConfigurationResult,
   type ConfigureProductResult,
@@ -15,6 +17,7 @@ import {
   type MeasurementGuarantee,
 } from "./product-measurement-guarantee";
 import {
+  compareOptionPrices,
   readConfiguredProductPrice,
   readProductOptionPrice,
   settleProductPrice,
@@ -75,6 +78,66 @@ function available(control: NativeControl) {
     !control.closest('[aria-disabled="true"]') &&
     controlVisible(control)
   );
+}
+
+function readProductPageEvidence(
+  productPath: string,
+): Pick<ProductConfiguration, "dispatchEstimate" | "productDescription"> {
+  if (!isCurrentProduct(productPath)) return {};
+  const roots = document.querySelectorAll(
+    'app-provider > main#main main-product[update-url="true"]:not([data-product-card]):not([section-id="product-card"])',
+  );
+  if (roots.length !== 1 || roots[0].getAttribute("product-url") !== productPath) return {};
+
+  const estimates = new Set<string>();
+  // The theme prints the dispatch notice in its own block below the primary gallery.
+  for (const notice of roots[0].querySelectorAll('[after-media="true"] > div > span')) {
+    if (notice.closest("main-product") !== roots[0] || notice.childElementCount) continue;
+    const estimate = notice.textContent?.replace(/\s+/g, " ").trim();
+    if (estimate && dispatchEstimatePattern.test(estimate) && controlVisible(notice))
+      estimates.add(estimate);
+  }
+  const [dispatchEstimate] = estimates;
+  const evidence = estimates.size === 1 ? { dispatchEstimate } : {};
+  const descriptions = [
+    ...roots[0].querySelectorAll(
+      '[id="accordion-content-description"][role="region"][aria-labelledby="accordion-title-description"]',
+    ),
+  ].filter((region) => region.closest("main-product") === roots[0]);
+  if (
+    descriptions.length !== 1 ||
+    descriptions[0].closest('[hidden],[inert],[aria-hidden="true"]')
+  )
+    return evidence;
+
+  // The theme's description accordion retains its copy while collapsed.
+  const walker = document.createTreeWalker(
+    descriptions[0],
+    NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+    {
+      acceptNode(node) {
+        return node instanceof Element &&
+          node.matches('script,style,template,noscript,main-product,[hidden],[inert],[aria-hidden="true"]')
+          ? NodeFilter.FILTER_REJECT
+          : NodeFilter.FILTER_ACCEPT;
+      },
+    },
+  );
+  // Bound authored whitespace as well as the normalized receipt. An oversize
+  // description is omitted so its qualifiers cannot be lost to truncation.
+  const maxSourceLength = MAX_PRODUCT_DESCRIPTION_LENGTH * 4;
+  let source = "";
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const part = node.nodeType === Node.TEXT_NODE
+      ? node.textContent ?? ""
+      : node instanceof Element && node.matches("p,li,br") ? " " : "";
+    if (source.length + part.length > maxSourceLength) return evidence;
+    source += part;
+  }
+  const productDescription = source.replace(/\s+/gu, " ").trim();
+  return productDescription && productDescription.length <= MAX_PRODUCT_DESCRIPTION_LENGTH
+    ? { ...evidence, productDescription }
+    : evidence;
 }
 
 function inspect(productPath: string): Inspection {
@@ -409,8 +472,9 @@ export function createProductConfigurationTools() {
       status: "available", productPath, configurationId: id,
       controls: current.controls, measurements: current.measurements,
       configuredPrice: current.configuredPrice,
+      ...readProductPageEvidence(productPath),
       actions: { sampleAvailable: isSampleAvailable(productPath) },
-      message: "Listed native choices and their current selectability, dependencies, dimensions and settled quote. Available ordinary choices without a displayed surcharge add no charge. Disabled choices do not establish stock, permanent incompatibility or their eventual price; a missing configured quote remains unknown.",
+      message: "Current native configuration.",
     });
     snapshot = { ...current, id, productPath, createdAt: Date.now() };
     return configuration;
@@ -449,6 +513,7 @@ export function createProductConfigurationTools() {
           controls: [],
           measurements: null,
           configuredPrice: null,
+          ...readProductPageEvidence(productPath),
           actions,
           message: unavailable,
         };
@@ -579,13 +644,14 @@ export function createProductConfigurationTools() {
             "uncertain",
             "The theme changed while applying this option. Review the product controls and price before continuing; nothing was added to the cart.",
           );
-        return result(
-          "applied",
-          price === "needs_configuration"
-            ? "The requested option is selected. Fresh configuration is included; its quote remains unknown until the theme's required steps are complete. Nothing was added to the cart."
-            : "The requested option is selected. Fresh configuration includes changed choices and the settled quote. Nothing was added to the cart.",
-          capture(input.productPath, settled),
-        );
+        if (price === "needs_configuration") settled.configuredPrice = null;
+        const configuration = capture(input.productPath, settled);
+        const pricing = !choice.guarantee && !option.selected
+          ? compareOptionPrices(saved.configuredPrice, settled.configuredPrice, option.priceLabel)
+          : { message: choice.guarantee
+            ? "The measurement guarantee selection was verified. Its fee is separate from the configured product price."
+            : "This option was already selected." };
+        return { status: "applied", productPath: input.productPath, configuration, ...pricing };
       } catch {
         return result(
           "uncertain",

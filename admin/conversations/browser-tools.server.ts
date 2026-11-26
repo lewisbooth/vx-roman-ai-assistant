@@ -3,8 +3,15 @@ import {
   parseCheckoutResult,
   type CheckoutResult,
 } from "../../shared/checkout";
-import { assertCatalogQueryProvenance, parseCatalogResult, type CatalogResult } from "../../shared/catalog";
-import { parseCatalogCall } from "../../shared/catalog-tools";
+import {
+  assertCatalogQueryProvenance,
+  isCatalogQueryError,
+  isCatalogRetryAfterSeconds,
+  parseCatalogResult,
+  type CatalogQueryError,
+  type CatalogResult,
+} from "../../shared/catalog";
+import { isCatalogTool, parseCatalogCall } from "../../shared/catalog-tools";
 import {
   parseViewCall,
   parseViewResult,
@@ -72,7 +79,7 @@ export type BrowserToolOutcome =
   | GuideLibraryResult
   | StoreSupportResult
   | ProductConfigurationResult
-  | { error: string };
+  | { error: string; catalogError?: CatalogQueryError; retryAfterSeconds?: number };
 interface BrowserWaiter {
   invocationId?: string;
   resolve?: (result: BrowserToolOutcome) => void;
@@ -207,9 +214,18 @@ export async function submitBrowserToolResult(
   claim: ToolClaim,
   result: unknown,
   error?: string,
+  catalogError?: CatalogQueryError,
+  retryAfterSeconds?: number,
 ): Promise<void> {
   let outcome: BrowserToolOutcome;
   const context = await getBrowserToolContext(conversationId, invocationId);
+  if (
+    (catalogError !== undefined &&
+      (error === undefined || !isCatalogTool(context.name) || !isCatalogQueryError(catalogError))) ||
+    (retryAfterSeconds !== undefined &&
+      (catalogError !== "rate_limited" || !isCatalogRetryAfterSeconds(retryAfterSeconds)))
+  )
+    throw new ConversationError(400, "Invalid storefront catalog error.");
   if (error !== undefined) {
     if (typeof error !== "string" || !error.trim() || error.length > 500)
       throw new ConversationError(400, "Invalid storefront action error.");
@@ -236,7 +252,11 @@ export async function submitBrowserToolResult(
     } else
       outcome = isCartMutation(context.name)
         ? interruptedCartResult(true)
-        : { error };
+        : {
+            error,
+            ...(catalogError === undefined ? {} : { catalogError }),
+            ...(retryAfterSeconds === undefined ? {} : { retryAfterSeconds }),
+          };
   } else {
     try {
       if (context.name === "open_checkout") {
@@ -287,7 +307,7 @@ export async function submitBrowserToolResult(
     invocationId,
     claim,
     "error" in outcome
-      ? { productIds: [], error: outcome.error }
+      ? { productIds: [], ...outcome }
       : {
           productIds:
             "products" in outcome

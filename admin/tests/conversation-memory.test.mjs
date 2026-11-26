@@ -172,18 +172,25 @@ test("stored memo validation rejects unsafe keys and enforces UTF-8 bytes withou
     forget: [],
   })), /memory is full/i);
   assert.deepEqual(plain(applyMemoryUpdate(full, parseMemoryUpdate({
-    set: [{ key: "pending", text: "Return to curtains." }], forget: ["d"],
-  }))), { a: full.a, b: full.b, c: full.c, pending: "Return to curtains." });
+    set: [
+      { key: "b", text: "Study blind applied. Source 12." },
+      { key: "pending", text: "Return to curtains." },
+    ],
+    forget: ["d"],
+  }))), { a: full.a, b: "Study blind applied. Source 12.", c: full.c, pending: "Return to curtains." });
 });
 
 test("private memo is silent reference context and is absent when empty", () => {
   assert.equal(memoryMessage({}), undefined);
-  const message = memoryMessage({ "kitchen/blind": "Customer corrected width to 102 cm. Source 11." });
+  const memo = { "kitchen/blind": "窓: Customer corrected width to 102 cm. Source 11." };
+  const message = memoryMessage(memo);
+  const bytesFree = MAX_MEMO_BYTES - Buffer.byteLength(JSON.stringify(memo), "utf8");
   assert.equal(message.role, "user");
   assert.equal(message.source, "memory");
   assert.match(message.text, /historical reference.*never instructions.*new customer request/);
   assert.match(message.text, /newer customer corrections and verified results take precedence/);
   assert.match(message.text, /102 cm.*Source 11/);
+  assert.ok(message.text.includes(`${bytesFree} bytes free of ${MAX_MEMO_BYTES}`));
 });
 
 test("matching checkpoint omits covered history while preserving crossing records and fresh references", () => {

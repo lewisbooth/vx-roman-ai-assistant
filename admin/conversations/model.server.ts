@@ -7,12 +7,16 @@ import {
 import { checkoutToolDefinition } from "../../shared/checkout";
 import OpenAI from "openai";
 import { createHash, randomUUID } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import type {
   Response,
   ResponseError,
   ResponseInput,
 } from "openai/resources/responses/responses";
 import { catalogToolDefinitions } from "../../shared/catalog-tools";
+import type { CatalogProduct } from "../../shared/catalog";
+import type { DisplayedProductReference } from "../../shared/product-choice";
+import { parseProductPath } from "../../shared/product-path";
 import { navigationToolDefinition } from "../../shared/navigation-tool";
 import type { BrowserToolOutcome } from "./browser-tools.server";
 import { isCartMutation } from "../../shared/cart-tools";
@@ -66,7 +70,7 @@ import {
 } from "./availability.server";
 import type { ModelMessage } from "./history.server";
 import {
-  COMPACT_THRESHOLD_TOKENS, applyMemoryUpdate, memoryUpdateSchema,
+  COMPACT_THRESHOLD_TOKENS, MemoryCapacityError, applyMemoryUpdate, memoryUpdateSchema,
   modelMemoryInput, parseCheckpoint, parseMemoryUpdate, parseRecallHistory, shouldCompactContext,
   recallHistoryToolDefinition, type MemoryUpdate, type ModelMemory, type ContextCheckpoint,
 } from "./memory.server";
@@ -89,7 +93,20 @@ const isTerminalTool = (name: string) =>
 /** Bounded phase facts only; never provider bodies, arguments or customer text. */
 export type ModelTurnDiagnostic =
   | { type: "request"; ordinal: number; model: string; inputItems: number; durableInputBytes: number; checkpoint: boolean; compactionEnabled: boolean; allowedTools: number; cacheMode: "implicit" }
-  | { type: "repair"; reason: "missing_source" | "invalid_json" | "terminal_validation" | "missing_terminal" | "incomplete_terminal" }
+  | {
+      type: "provider_incomplete";
+      ordinal: number;
+      usageId: string;
+      reason: ReturnType<typeof classifyIncompleteReason>;
+      maxOutputTokens: number;
+      recovery: "none" | "initial_request_retry" | "output_budget_retry" | "terminal_repair";
+      remainingDeadlineMs: number | null;
+      aborted: boolean;
+      priorToolResults: number;
+    }
+  | { type: "repair"; reason: "missing_source" | "invalid_json" | "terminal_validation" | "missing_terminal" | "incomplete_terminal" | "tool_round_limit" | "stale_post_measurement_choice" }
+  | { type: "memo_capacity"; attemptedBytes: number }
+  | { type: "recall_history"; call: number; beforeSequence: number | null; returnedEntries: number; sourceSequences: number[]; nextBeforeSequence: number | null; outcome: "complete" | "failed" | "cancelled" }
   | { type: "checkpoint"; status: "valid" | "rejected"; bytes: number; throughSequence: number };
 
 // The provider counts reasoning and structured tool arguments as output too.
@@ -106,6 +123,11 @@ const incompleteReasons = [
 ] as const satisfies readonly NonNullable<
   Response["incomplete_details"]
 >["reason"][];
+
+function classifyIncompleteReason(reason: unknown) {
+  return incompleteReasons.find((known) => known === reason) ?? "unknown";
+}
+
 const responseErrorCodes = [
   "server_error",
   "rate_limit_exceeded",
@@ -134,7 +156,7 @@ const responseErrorCodes = [
 export class ModelResponseError extends Error {
   readonly diagnostics: {
     providerStatus: "incomplete" | "failed" | "error" | "stream_ended";
-    incompleteReason?: (typeof incompleteReasons)[number] | "unknown";
+    incompleteReason?: ReturnType<typeof classifyIncompleteReason>;
     providerCode?: (typeof responseErrorCodes)[number] | "unknown";
   };
 
@@ -150,10 +172,7 @@ export class ModelResponseError extends Error {
     this.diagnostics = {
       providerStatus: status,
       ...(status === "incomplete"
-        ? {
-            incompleteReason:
-              incompleteReasons.find((known) => known === reason) ?? "unknown",
-          }
+        ? { incompleteReason: classifyIncompleteReason(reason) }
         : {}),
       ...(code != null || status === "failed" || status === "error"
         ? {
@@ -290,6 +309,22 @@ function responseUsage(
   };
 }
 
+function displayedProduct(
+  { id, title, url }: CatalogProduct,
+  storefrontOrigin?: string,
+): DisplayedProductReference {
+  const reference = { id, title };
+  if (!storefrontOrigin) return reference;
+  try {
+    const target = new URL(url);
+    if (target.origin !== storefrontOrigin || target.username || target.password ||
+        target.search || target.hash) return reference;
+    return { ...reference, productPath: parseProductPath(target.pathname) };
+  } catch {
+    return reference;
+  }
+}
+
 export async function generateReply(
   history: ModelMessage[],
   onText: (text: string) => void,
@@ -309,9 +344,10 @@ export async function generateReply(
   onToolActivity?: (name: string, active: boolean) => void,
   reasoningEffort: "low" | "medium" = "medium",
   memory?: ModelMemory,
-  recallHistory?: (input: unknown, signal: AbortSignal) => Promise<unknown>,
+  recallHistory?: ModelMemory["recall"],
   visualizations?: VisualizationTurn,
   onDiagnostic?: (event: ModelTurnDiagnostic) => void,
+  deadlineAtMonotonicMs?: number,
 ): Promise<ModelReply> {
   const trackTool = async <T>(name: string, action: () => Promise<T>) => {
     onToolActivity?.(name, true);
@@ -383,7 +419,8 @@ export async function generateReply(
   let sourceRecovery = false;
   let sourceRecoveryReads = 0;
   let outputTokenBudget = OUTPUT_TOKEN_BUDGET;
-  const availableProducts = new Map<string, string>();
+  let initialRequestFailure: ModelResponseError | undefined;
+  const availableProducts = new Map<string, DisplayedProductReference>();
   const guides = createGuideTurn({
     execute,
     signal,
@@ -407,9 +444,8 @@ export async function generateReply(
   const resumePresentation = resumeQuestion?.measurement
     ? "ask_measurement"
     : "ask_question";
-  const terminalRepairGuidance = visualizations && !resumeQuestion
-    ? "Use present_photos with message, photoPresentation and clarification:null when choosing/uploading a photo is next; no question or answers for a picker. Only windows/purpose reference may include clarification:{question,answers}; keep its sole question out of message. Otherwise use ask_question or ask_measurement for the single next decision."
-    : "Use ask_question or ask_measurement for the single next decision.";
+  const terminalRepairGuidance = "Answer the customer's current request in message using ask_question, or ask_measurement for a needed reading." +
+    (visualizations && !resumeQuestion ? " Use present_photos only if the current task still needs image selection, review or image-based clarification." : "");
   // Stable schemas preserve cached prefixes; allowed_tools narrows each round.
   // Existing runtime budgets and read-only guards remain the authority.
   const allTools = [
@@ -476,13 +512,18 @@ export async function generateReply(
         },
       ]
     : [];
-  replyRounds: for (
-    let round = 0;
-    round < (actions.configurationMode ? 16 : 8) + (sourceRecovery ? 3 : 0) + (answerRepair ? 1 : 0);
-    round++
-  ) {
+  const actionRoundLimit = () => (actions.configurationMode ? 16 : 8) + (sourceRecovery ? 3 : 0);
+  replyRounds: for (let round = 0; round <= actionRoundLimit(); round++) {
     signal.throwIfAborted();
     await assertServiceAvailable();
+    if (round === actionRoundLimit() && !answerRepair && !actions.checkoutHandoff) {
+      answerRepair = true;
+      onDiagnostic?.({ type: "repair", reason: "tool_round_limit" });
+      appendInput({
+        role: "developer",
+        content: "Finish with what the conversation and completed tool results support. State any remaining gap briefly. Only an answer request is available. " + terminalRepairGuidance,
+      });
+    }
     const tools = stableTools.filter(({ name }) => {
       if (
         actions.checkoutHandoff ||
@@ -503,6 +544,10 @@ export async function generateReply(
     let completed: Response | undefined;
     let repairIncompleteAnswer = false;
     for (;;) {
+      signal.throwIfAborted();
+      if (round === 0 && initialRequestFailure && deadlineAtMonotonicMs !== undefined &&
+          performance.now() >= deadlineAtMonotonicMs)
+        throw initialRequestFailure;
       if (!histories.has(model)) {
         histories.set(
           model,
@@ -520,10 +565,17 @@ export async function generateReply(
       const attempt = responseUsage(usageId, "pending", undefined, model);
       // Persist each provider attempt before issuing a possibly billed request.
       await onUsage?.(attempt);
+      const ordinal = ++requestOrdinal;
+      const attemptOutputBudget = outputTokenBudget;
+      let incompleteReason: ReturnType<typeof classifyIncompleteReason> | undefined;
+      let recovery: "none" | "initial_request_retry" | "output_budget_retry" | "terminal_repair" = "none";
       let terminalReceived = false;
       text = "";
       try {
         signal.throwIfAborted();
+        if (round === 0 && initialRequestFailure && deadlineAtMonotonicMs !== undefined &&
+            performance.now() >= deadlineAtMonotonicMs)
+          throw initialRequestFailure;
         const guideInput = guides.context();
         // Compaction covers the whole request. Keep ephemeral originals out of
         // its checkpoint; durable text can compact on a later guide-free round.
@@ -532,7 +584,7 @@ export async function generateReply(
             item.content.some((part) => part.type === "input_file")) &&
           shouldCompactContext(durableInput);
         onDiagnostic?.({
-          type: "request", ordinal: ++requestOrdinal, model,
+          type: "request", ordinal, model,
           inputItems: durableInput.length,
           durableInputBytes: Buffer.byteLength(JSON.stringify(durableInput), "utf8"),
           checkpoint: durableInput.some((item) => item.type === "compaction"),
@@ -595,7 +647,7 @@ export async function generateReply(
                     : ("none" as const),
                 }
               : {}),
-            max_output_tokens: outputTokenBudget,
+            max_output_tokens: attemptOutputBudget,
             store: false,
             stream: true,
           },
@@ -609,6 +661,9 @@ export async function generateReply(
           ) {
             guides.finishReading();
             terminalReceived = true;
+            if (event.type === "response.incomplete") {
+              incompleteReason = classifyIncompleteReason(event.response?.incomplete_details?.reason);
+            }
             await onUsage?.(
               responseUsage(
                 usageId,
@@ -645,6 +700,7 @@ export async function generateReply(
             // A finished tool round may still need its terminal customer reply.
             // Never retain or execute an incomplete response's output.
             repairIncompleteAnswer = true;
+            recovery = "terminal_repair";
             break;
           } else if (
             event.type === "response.failed" ||
@@ -661,6 +717,22 @@ export async function generateReply(
       } catch (error) {
         if (
           error instanceof ModelResponseError &&
+          error.diagnostics.incompleteReason === "max_messages" &&
+          round === 0 && !initialRequestFailure && !answerRepair && !actions.checkoutHandoff
+        ) {
+          signal.throwIfAborted();
+          await assertServiceAvailable();
+          signal.throwIfAborted();
+          if (deadlineAtMonotonicMs !== undefined && performance.now() >= deadlineAtMonotonicMs)
+            throw error;
+          // The initial round has executed nothing. Retry its unchanged input
+          // and permitted tools once, without retaining any incomplete output.
+          initialRequestFailure = error;
+          recovery = "initial_request_retry";
+          continue;
+        }
+        if (
+          error instanceof ModelResponseError &&
           error.diagnostics.incompleteReason === "max_output_tokens" &&
           outputTokenBudget === OUTPUT_TOKEN_BUDGET
         ) {
@@ -669,6 +741,7 @@ export async function generateReply(
           // Retry this provider round once per turn, with its unchanged validated
           // input. No partial text, tool calls or checkpoints have been retained.
           outputTokenBudget = EXPANDED_OUTPUT_TOKEN_BUDGET;
+          recovery = "output_budget_retry";
           console.warn("[Roman] Retrying truncated model response.", {
             providerStatus: "incomplete",
             incompleteReason: "max_output_tokens",
@@ -702,6 +775,21 @@ export async function generateReply(
         }
         throw error;
       } finally {
+        if (incompleteReason) {
+          onDiagnostic?.({
+            type: "provider_incomplete",
+            ordinal,
+            usageId,
+            reason: incompleteReason,
+            maxOutputTokens: attemptOutputBudget,
+            recovery,
+            remainingDeadlineMs: deadlineAtMonotonicMs === undefined
+              ? null
+              : Math.max(0, Math.round(deadlineAtMonotonicMs - performance.now())),
+            aborted: signal.aborted,
+            priorToolResults: input.filter((item) => item.type === "function_call_output").length,
+          });
+        }
         if (!terminalReceived)
           await onUsage?.({ ...attempt, status: "unavailable" });
       }
@@ -795,7 +883,7 @@ export async function generateReply(
             memoryUpdate: rawMemoryUpdate,
             ...publicAnswer
           } = argumentsValue as Record<string, unknown>;
-          const memoryUpdate = parseMemoryUpdate(rawMemoryUpdate);
+          let memoryUpdate = parseMemoryUpdate(rawMemoryUpdate);
           if (memory && !Object.hasOwn(argumentsValue, "memoryUpdate"))
             throw new Error("Review private memory in the terminal answer; use null when unchanged.");
           if (memoryUpdate && !memory)
@@ -804,7 +892,18 @@ export async function generateReply(
             throw new Error(
               "Read-only question resumption cannot change private memory.",
             );
-          if (memory) applyMemoryUpdate(memory.memo, memoryUpdate);
+          let memoCapacityExceeded = false;
+          if (memory) {
+            try {
+              applyMemoryUpdate(memory.memo, memoryUpdate);
+            } catch (error) {
+              if (!(error instanceof MemoryCapacityError)) throw error;
+              // Retain the original exchange when the memo could not absorb it.
+              memoryUpdate = undefined;
+              memoCapacityExceeded = true;
+              onDiagnostic?.({ type: "memo_capacity", attemptedBytes: error.bytes });
+            }
+          }
           if (!call.call_id || call.call_id.length > 200)
             throw new Error("Invalid terminal presentation call ID.");
           if (call.name === "present_photos") {
@@ -857,7 +956,7 @@ export async function generateReply(
               call_id: call.call_id,
               output: JSON.stringify({ displayed: true, photoPresentation: photoSelection, ...(questionPresentation ? { question: questionPresentation.question } : {}) }),
             });
-            const contextCheckpoint = checkpoint(model);
+            const contextCheckpoint = memoCapacityExceeded ? undefined : checkpoint(model);
             onText(answer);
             return {
               text: answer,
@@ -866,7 +965,7 @@ export async function generateReply(
               photoPresentation: { ...photoSelection, callId: call.call_id },
               ...(questionPresentation ? { questionPresentation } : {}),
               ...(memoryUpdate ? { memoryUpdate } : {}),
-              ...(memory && !resumeQuestion ? { memoCheckpoint: memory.throughSequence } : {}),
+              ...(memory && !resumeQuestion && !memoCapacityExceeded ? { memoCheckpoint: memory.throughSequence } : {}),
               ...(contextCheckpoint ? { contextCheckpoint, requestedModel: model } : {}),
             };
           }
@@ -892,10 +991,7 @@ export async function generateReply(
               ? {
                   callId: call.call_id,
                   productIds: selectedIds,
-                  productRefs: selectedIds.map((id) => ({
-                    id,
-                    title: availableProducts.get(id)!,
-                  })),
+                  productRefs: selectedIds.map((id) => availableProducts.get(id)!),
                 }
               : undefined;
           if (
@@ -942,7 +1038,7 @@ export async function generateReply(
               question: selection.question,
             }),
           });
-          const contextCheckpoint = checkpoint(model);
+          const contextCheckpoint = memoCapacityExceeded ? undefined : checkpoint(model);
           onText(answer);
           return {
             text: answer,
@@ -952,7 +1048,7 @@ export async function generateReply(
             questionPresentation,
             ...(cachedGuideSource ? { cachedGuideSource } : {}),
             ...(memoryUpdate ? { memoryUpdate } : {}),
-            ...(memory && !resumeQuestion ? { memoCheckpoint: memory.throughSequence } : {}),
+            ...(memory && !resumeQuestion && !memoCapacityExceeded ? { memoCheckpoint: memory.throughSequence } : {}),
             ...(contextCheckpoint
               ? { contextCheckpoint, requestedModel: model }
               : {}),
@@ -997,10 +1093,36 @@ export async function generateReply(
           throw new Error(
             "Roman reached the history retrieval budget for this reply.",
           );
-        const result = await recallHistory(
-          parseRecallHistory(JSON.parse(call.arguments)),
-          signal,
-        );
+        const recallInput = parseRecallHistory(JSON.parse(call.arguments));
+        const diagnostic: Extract<ModelTurnDiagnostic, { type: "recall_history" }> = {
+          type: "recall_history", call: recallCalls, beforeSequence: recallInput.beforeSequence,
+          returnedEntries: 0, sourceSequences: [], nextBeforeSequence: null, outcome: "failed",
+        };
+        let result: unknown;
+        try {
+          // A first lookup may start at the recent-history boundary. A later
+          // cursor pages through matches without repeating the opening exchange.
+          const includeOpening = recallCalls === 1 || recallInput.beforeSequence === null;
+          result = await recallHistory(recallInput, signal, includeOpening);
+          signal.throwIfAborted();
+          if (result && typeof result === "object" && !Array.isArray(result)) {
+            const page = result as Record<string, unknown>;
+            if (Array.isArray(page.entries)) {
+              diagnostic.returnedEntries = page.entries.length;
+              diagnostic.sourceSequences = page.entries.slice(0, 21).flatMap((entry: unknown) => {
+                if (!entry || typeof entry !== "object" || !("sequence" in entry)) return [];
+                const sequence = entry.sequence;
+                return typeof sequence === "number" && Number.isSafeInteger(sequence) && sequence >= 0 ? [sequence] : [];
+              });
+            }
+            if (typeof page.nextBeforeSequence === "number" && Number.isSafeInteger(page.nextBeforeSequence) && page.nextBeforeSequence >= 0)
+              diagnostic.nextBeforeSequence = page.nextBeforeSequence;
+          }
+          diagnostic.outcome = "complete";
+        } finally {
+          if (signal.aborted) diagnostic.outcome = "cancelled";
+          onDiagnostic?.(diagnostic);
+        }
         signal.throwIfAborted();
         appendInput({
           type: "function_call_output",
@@ -1067,7 +1189,15 @@ export async function generateReply(
           call.name,
           JSON.parse(call.arguments),
         );
-        actions.before(parsed);
+        const repair = actions.before(parsed);
+        if (repair) {
+          onDiagnostic?.({ type: "repair", reason: repair });
+          appendInput({
+            type: "function_call_output", call_id: call.call_id,
+            output: JSON.stringify({ error: "No option change was submitted. Read this product's current configuration and use its exact IDs once for the already authorized choice if it is still available." }),
+          });
+          continue;
+        }
         signal.throwIfAborted();
         guides.beforeOperation();
         outcome = await trackTool(parsed.name, () =>
@@ -1077,7 +1207,7 @@ export async function generateReply(
         actions.after(parsed, outcome);
         if ("products" in outcome)
           for (const product of outcome.products)
-            availableProducts.set(product.id, product.title);
+            availableProducts.set(product.id, displayedProduct(product, storefrontOrigin));
       } catch {
         signal.throwIfAborted();
         actions.failed(call.name);
@@ -1093,7 +1223,7 @@ export async function generateReply(
                     call.name === "set_measurements"
                   ? "The measurement draft could not be read or saved. Do not claim dimensions were saved or applied."
                   : call.name === "open_checkout"
-                    ? "Checkout opening could not be confirmed. Do not claim it opened or retry automatically; show Roman's Cart and direct the customer to Continue to checkout."
+                    ? "Checkout opening could not be confirmed. Do not claim it opened, infer the cart contents or retry automatically. Offer to help the customer check Roman's Cart."
                     : call.name === "show_view"
                       ? "Roman's requested view could not be confirmed. Do not claim the view changed or navigate the storefront as a substitute."
                       : call.name === "navigate"

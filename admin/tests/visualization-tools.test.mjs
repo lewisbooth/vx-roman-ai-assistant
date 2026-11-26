@@ -28,7 +28,7 @@ const bundle = await build({
               ? "export const visualizationsEnabled=()=>mock.enabled;"
               : args.path.includes("jobs.server")
                 ? "export const startVisualization=(...args)=>mock.start(...args);"
-                : "export const ownedPhoto=(...args)=>mock.photo(...args); export const photoDto=p=>p; export const renameWindow=(...args)=>mock.rename(...args);",
+                : "export const ownedPhoto=(...args)=>mock.photo(...args); export const photoDto=p=>p; export const renameWindow=(...args)=>mock.rename(...args); export const selectWindow=(...args)=>mock.select(...args);",
         }));
       },
     },
@@ -63,7 +63,7 @@ function setup() {
           origin: "https://shop.example",
           status: "active",
           galleryOwnerId: mock.linked ? owner : null,
-          selectedWindowPhotoId: photoId,
+          selectedWindowPhotoId: mock.selectedWindowPhotoId,
           galleryOwner: { id: owner, revokedAt: null },
         }),
         findFirst: async (input) => {
@@ -103,6 +103,11 @@ function setup() {
       calls.push(["photo", args]);
       assert.equal(args[0], owner);
       assert.equal(args[1], photoId);
+      return photo;
+    },
+    selectedWindowPhotoId: photoId,
+    select: async (...args) => {
+      calls.push(["select", args]);
       return photo;
     },
     rename: async (...args) => {
@@ -202,6 +207,24 @@ test("cached observations are retrievable and reference cards cannot resurrect d
   const replay = await turn.execute("analysis-list", "list_windows", args);
   assert.deepEqual(replay.windows, []);
   await assert.rejects(turn.validatePresentation({ kind: "windows", windowIds: [app.photoId], purpose: "reference" }), /no longer available/);
+});
+
+test("the advisor can select a verified named saved photo once without dispatching a preview", async () => {
+  const app = setup();
+  app.mock.selectedWindowPhotoId = randomUUID();
+  const turn = await app.create();
+  const args = { windowId: app.photoId, title: app.photo.title };
+  const unverified = await turn.execute("unknown", "select_window", args);
+  assert.match(unverified.error, /known saved window/);
+  await turn.execute("find", "list_windows", { query: args.title, cursor: null });
+  assert.equal(app.calls.filter(([name]) => name === "select").length, 0);
+  const photo = await turn.execute("choose", "select_window", args);
+  assert.equal(photo.id, app.photoId);
+  assert.equal((await turn.execute("choose", "select_window", args)).id, app.photoId);
+  assert.deepEqual(app.calls.filter(([name]) => name === "select"), [
+    ["select", [app.owner, app.conversationId, app.photoId, app.photo.title]],
+  ]);
+  assert.equal(app.calls.filter(([name]) => name === "start").length, 0);
 });
 
 test("unknown photo IDs cannot rename or dispatch generation; renaming uses the supplied observed revision", async () => {

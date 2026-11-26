@@ -3,6 +3,8 @@ import { data, useLoaderData, useRevalidator } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { APP_NAME } from "../../shared/brand";
 import { authenticate } from "../shopify.server";
+import { getChatVolume } from "../insights/chat-volume.server";
+import { ChatVolumeView } from "../insights/ChatVolumeView";
 import { getConversationOverview } from "../insights/repository.server";
 import { getDailySpendReport } from "../insights/spend.server";
 import { readSpendRange } from "../insights/spend";
@@ -39,10 +41,11 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       headers: { "Cache-Control": "no-store" },
     });
   }
-  const [overview, spend, metrics] = await Promise.all([
+  const [overview, spend, metrics, chatVolume] = await Promise.all([
     getConversationOverview(session.shop, page),
     getDailySpendReport(session.shop, range),
     getSessionMetrics(session.shop, range),
+    getChatVolume(session.shop),
   ]);
   const themeEditorUrl = new URL(
     `https://${session.shop}/admin/themes/current/editor`,
@@ -54,7 +57,13 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   );
 
   return data(
-    { overview, spend, metrics, themeEditorUrl: themeEditorUrl.toString() },
+    {
+      overview,
+      spend,
+      metrics,
+      chatVolume,
+      themeEditorUrl: themeEditorUrl.toString(),
+    },
     {
       headers: { "Cache-Control": "no-store" },
     },
@@ -62,7 +71,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 };
 
 export default function Home() {
-  const { overview, spend, metrics, themeEditorUrl } =
+  const { overview, spend, metrics, chatVolume, themeEditorUrl } =
     useLoaderData<typeof loader>();
   const revalidator = useRevalidator();
 
@@ -77,6 +86,7 @@ export default function Home() {
       </s-button>
       <DailySpend report={spend} page={overview.page} />
       <SessionMetricsView metrics={metrics} range={spend} />
+      <ChatVolumeView report={chatVolume} />
       <s-section heading="Conversations">
         <s-stack gap="base">
           <s-paragraph>

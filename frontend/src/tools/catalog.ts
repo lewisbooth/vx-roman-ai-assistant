@@ -1,279 +1,188 @@
 import {
   MAX_CATALOG_RESULT_BYTES,
-  normalizeCatalogResult,
+  catalogImageUrl,
+  compactCatalogText,
   parseCatalogResult,
   type CatalogProduct,
-  type CatalogQueryError,
   type CatalogQueryOutcome,
   type CatalogResult,
 } from "../../../shared/catalog";
 import { parseCatalogCall } from "../../../shared/catalog-tools";
+import {
+  CatalogRequestError,
+  getProductQuery,
+  invalidCatalogResponse,
+  isObject,
+  lookupCatalogQuery,
+  requestStorefrontGraphQL,
+  searchProductsQuery,
+  type StorefrontCatalogContext,
+} from "./storefront-graphql";
 
-type CatalogTool = "search_catalog" | "get_product" | "lookup_catalog";
+export {
+  CatalogRequestError,
+  type StorefrontCatalogContext,
+} from "./storefront-graphql";
 
-const MAX_CATALOG_RESPONSE_BYTES = 1024 * 1024;
+const productIdPattern = /^gid:\/\/shopify\/Product\/\d+$/;
+const variantIdPrefix = "gid://shopify/ProductVariant/";
 
-class CatalogRequestError extends Error {
-  constructor(
-    readonly code: CatalogQueryError,
-    message: string,
-  ) {
-    super(message);
-  }
+function imageField(value: unknown, origin: string): string | undefined {
+  if (isObject(value)) return catalogImageUrl(value.url, origin);
 }
 
-function httpErrorCode(status: number): CatalogQueryError {
-  if (status === 401 || status === 403) return "unauthorized";
-  if (status === 429) return "rate_limited";
-  if (status >= 500 && status <= 599) return "service_unavailable";
-  return "request_failed";
+function startingPrice(value: unknown): string | undefined {
+  if (!isObject(value) || !isObject(value.minVariantPrice)) return;
+  const { amount, currencyCode } = value.minVariantPrice;
+  if (
+    typeof amount !== "string" ||
+    !/^\d+(?:\.\d+)?$/.test(amount) ||
+    typeof currencyCode !== "string" ||
+    !/^[A-Z]{3}$/.test(currencyCode)
+  )
+    return;
+  const price = Number(amount);
+  const format = new Intl.NumberFormat("en", {
+    style: "currency",
+    currency: currencyCode,
+    currencyDisplay: "code",
+  });
+  const digits = format.resolvedOptions().maximumFractionDigits ?? 0;
+  if (Number.isSafeInteger(Math.round(price * 10 ** digits)))
+    return `From ${format.format(price)}`;
 }
 
-async function readCatalogEnvelope(
-  response: Response,
-  signal: AbortSignal,
-): Promise<unknown> {
-  const reader = response.body?.getReader();
-  if (!reader) throw new Error("Shopify returned an empty catalog response.");
-  const cancel = () => {
-    void reader.cancel().catch(() => undefined);
-  };
-  signal.addEventListener("abort", cancel, { once: true });
+function projectProduct(
+  node: unknown,
+  origin: string,
+  variantImage?: unknown,
+): CatalogProduct | undefined {
+  if (
+    !isObject(node) ||
+    typeof node.id !== "string" ||
+    node.id.length > 100 ||
+    !productIdPattern.test(node.id) ||
+    typeof node.handle !== "string" ||
+    !/^[a-z0-9-]{1,255}$/i.test(node.handle) ||
+    typeof node.title !== "string" ||
+    typeof node.description !== "string"
+  )
+    throw invalidCatalogResponse(
+      "Shopify returned an invalid catalog product.",
+    );
+
+  // A Storefront API Product may exist without a public Online Store page.
+  if (node.onlineStoreUrl === null) return;
   try {
-    signal.throwIfAborted();
-    const length = response.headers.get("content-length");
-    if (
-      length &&
-      (!/^\d+$/.test(length) || Number(length) > MAX_CATALOG_RESPONSE_BYTES)
-    )
-      throw new Error("Shopify catalog response exceeds the size limit.");
-    const decoder = new TextDecoder("utf-8", { fatal: true });
-    let text = "",
-      bytes = 0;
-    for (;;) {
-      const chunk = await reader.read();
-      signal.throwIfAborted();
-      if (chunk.done) break;
-      bytes += chunk.value.byteLength;
-      if (bytes > MAX_CATALOG_RESPONSE_BYTES)
-        throw new Error("Shopify catalog response exceeds the size limit.");
-      text += decoder.decode(chunk.value, { stream: true });
-    }
-    return JSON.parse(text + decoder.decode());
-  } finally {
-    signal.removeEventListener("abort", cancel);
-    cancel();
-    reader.releaseLock();
-  }
-}
-
-const productIdPattern = /^gid:\/\/shopify\/(?:Product|ProductVariant)\/\d+$/;
-
-let nextRequestId = 0;
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function profileUrl(value: string | undefined): string {
-  let url: URL;
-  try {
-    if (!value?.trim()) throw new Error();
-    url = new URL(value, window.location.href);
-    if (url.protocol !== "https:" || url.username || url.password || url.hash)
+    if (typeof node.onlineStoreUrl !== "string") throw new Error();
+    const url = new URL(node.onlineStoreUrl);
+    if (url.protocol !== "https:" || url.username || url.password)
       throw new Error();
   } catch {
-    throw new Error(
-      "Publish Roman's agent profile and configure data-agent-profile-url before using Shopify catalog tools.",
+    throw invalidCatalogResponse(
+      "Shopify returned an invalid Online Store product URL.",
     );
   }
-  return url.href;
-}
 
-function errorMessage(value: unknown): string | undefined {
-  if (!isObject(value)) return undefined;
-  const message = value.content ?? value.message;
-  return typeof message === "string" && message.trim()
-    ? message.trim().slice(0, 500)
-    : undefined;
-}
-
-function protocolError(value: unknown): string {
-  if (!isObject(value)) return "JSON-RPC error.";
-  const data = isObject(value.data) ? value.data : undefined;
-  const details = [errorMessage(value), errorMessage(data)];
-  const message = [...new Set(details.filter(Boolean))].join(": ");
-  const code =
-    typeof data?.code === "string" && /^[a-zA-Z0-9_.-]{1,80}$/.test(data.code)
-      ? ` [${data.code}]`
-      : "";
-  // Only diagnostic strings are returned; never serialize the full response
-  // data, which can include URLs or unrelated request/customer information.
-  return `${message || "JSON-RPC error."}${code}`;
-}
-
-function readCatalog(result: Record<string, unknown>): Record<string, unknown> {
-  if ("structuredContent" in result) {
-    if (isObject(result.structuredContent)) return result.structuredContent;
-  } else if (Array.isArray(result.content)) {
-    // MCP also permits the structured response as a JSON text content block.
-    const content = result.content.filter(
-      (item) => isObject(item) && item.type === "text",
+  const title = compactCatalogText(node.title, 200);
+  if (!title)
+    throw invalidCatalogResponse(
+      "Shopify returned a catalog product without a title.",
     );
-    if (content.length === 1 && typeof content[0].text === "string") {
-      try {
-        const value: unknown = JSON.parse(content[0].text);
-        if (isObject(value)) return value;
-      } catch {
-        // Report the invalid protocol response without rendering remote markup.
-      }
-    }
-  }
-  throw new CatalogRequestError(
-    "invalid_response",
-    "Shopify returned an invalid catalog response.",
-  );
-}
-
-async function callCatalog(
-  name: CatalogTool,
-  catalog: Record<string, unknown>,
-  signal: AbortSignal,
-  agentProfileUrl: string | undefined,
-): Promise<Record<string, unknown>> {
-  signal.throwIfAborted();
-  const profile = profileUrl(agentProfileUrl);
-  const id = ++nextRequestId;
-  let response: Response;
-  try {
-    response = await fetch(new URL("/api/ucp/mcp", window.location.origin), {
-      method: "POST",
-      mode: "same-origin",
-      credentials: "same-origin",
-      redirect: "error",
-      headers: { "Content-Type": "application/json" },
-      signal,
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id,
-        method: "tools/call",
-        params: {
-          name,
-          arguments: { meta: { "ucp-agent": { profile } }, catalog },
-        },
-      }),
-    });
-  } catch {
-    signal.throwIfAborted();
-    throw new Error("Could not reach this storefront's Shopify catalog.");
-  }
-  signal.throwIfAborted();
-  let envelope: unknown;
-  try {
-    envelope = await readCatalogEnvelope(response, signal);
-  } catch {
-    signal.throwIfAborted();
-    if (!response.ok)
-      throw new CatalogRequestError(
-        httpErrorCode(response.status),
-        `Shopify catalog request failed (HTTP ${response.status}).`,
-      );
-    throw new CatalogRequestError(
-      "invalid_response",
-      "Shopify catalog did not return JSON. Check storefront access.",
-    );
-  }
-  signal.throwIfAborted();
-  if (!response.ok) {
-    const detail =
-      isObject(envelope) &&
-      envelope.jsonrpc === "2.0" &&
-      envelope.id === id &&
-      "error" in envelope
-        ? `: ${protocolError(envelope.error)}`
-        : ".";
-    throw new CatalogRequestError(
-      httpErrorCode(response.status),
-      `Shopify catalog request failed (HTTP ${response.status})${detail}`,
-    );
-  }
-  if (!isObject(envelope) || envelope.jsonrpc !== "2.0" || envelope.id !== id)
-    throw new CatalogRequestError(
-      "invalid_response",
-      "Shopify returned an invalid catalog protocol response.",
-    );
-  if ("error" in envelope) {
-    throw new Error(
-      `Shopify catalog request failed: ${protocolError(envelope.error)}`,
-    );
-  }
-  if (!isObject(envelope.result))
-    throw new CatalogRequestError(
-      "invalid_response",
-      "Shopify returned an invalid catalog protocol response.",
-    );
-  if (envelope.result.isError === true)
-    throw new Error(
-      "Shopify could not run the catalog tool. Check Roman's published agent profile and storefront access.",
-    );
-
-  const data = readCatalog(envelope.result);
-  const failure = Array.isArray(data.messages)
-    ? data.messages.find(
-        (message) => isObject(message) && message.type === "error",
-      )
-    : undefined;
   if (
-    failure ||
-    (isObject(data.ucp) &&
-      data.ucp.status !== undefined &&
-      data.ucp.status !== "success")
-  ) {
-    throw new Error(
-      `Shopify catalog could not complete the request: ${errorMessage(failure) ?? "UCP negotiation or catalog lookup failed."}`,
+    !isObject(node.collections) ||
+    !Array.isArray(node.collections.nodes) ||
+    node.collections.nodes.length > 10
+  )
+    throw invalidCatalogResponse(
+      "Shopify returned invalid product collections.",
     );
-  }
-  return data;
+  const collections = node.collections.nodes.map((collection: unknown) => {
+    const title =
+      isObject(collection) && typeof collection.title === "string"
+        ? compactCatalogText(collection.title, 100)
+        : "";
+    if (!title)
+      throw invalidCatalogResponse(
+        "Shopify returned an invalid product collection.",
+      );
+    return title;
+  });
+
+  // Shopify's publication URL can use a different canonical host. Keep PDP
+  // navigation on the branded origin where this browser resolved the product.
+  const listingVariant = node.selectedOrFirstAvailableVariant;
+  const image =
+    imageField(variantImage, origin) ??
+    (isObject(listingVariant)
+      ? imageField(listingVariant.image, origin)
+      : undefined) ??
+    imageField(node.featuredImage, origin);
+  const priceLabel = startingPrice(node.priceRange);
+  return {
+    id: node.id,
+    title,
+    description: compactCatalogText(node.description, 2000),
+    url: `${origin}/products/${node.handle}`,
+    ...(image ? { imageUrl: image } : {}),
+    ...(priceLabel ? { priceLabel } : {}),
+    collectionTitles: [...new Set(collections)],
+  };
+}
+
+function projectNode(node: unknown, needle: string, origin: string) {
+  if (node === null) return;
+  if (!isObject(node) || node.id !== needle)
+    throw invalidCatalogResponse("Shopify returned a different catalog ID.");
+  const isVariant = needle.startsWith(variantIdPrefix);
+  if (node.__typename !== (isVariant ? "ProductVariant" : "Product"))
+    throw invalidCatalogResponse(
+      "Shopify returned an invalid catalog node type.",
+    );
+  return isVariant
+    ? projectProduct(node.product, origin, node.image)
+    : projectProduct(node, origin);
 }
 
 async function searchQuery(
   query: string,
   signal: AbortSignal,
-  agentProfileUrl: string | undefined,
-): Promise<unknown> {
-  const text = query.trim();
-  if (!text || text.length > 500)
-    throw new Error("Enter a product search between 1 and 500 characters.");
-  const data = await callCatalog(
-    "search_catalog",
-    { query: text, pagination: { limit: 10 } },
+  origin: string,
+  context: StorefrontCatalogContext | undefined,
+): Promise<CatalogProduct[]> {
+  const { search } = await requestStorefrontGraphQL(
+    searchProductsQuery,
+    { query },
     signal,
-    agentProfileUrl,
+    context,
   );
-  if (!Array.isArray(data.products))
-    throw new CatalogRequestError(
-      "invalid_response",
-      "Shopify returned a catalog response without products.",
+  if (
+    !isObject(search) ||
+    !Array.isArray(search.nodes) ||
+    search.nodes.length > 10
+  )
+    throw invalidCatalogResponse(
+      "Shopify returned invalid catalog search results.",
     );
-  // Return public catalog data only, excluding the negotiated payment metadata.
-  return {
-    products: data.products,
-    pagination: data.pagination,
-    messages: data.messages,
-  };
+  const products = new Map<string, CatalogProduct>();
+  for (const node of search.nodes) {
+    const product = projectProduct(node, origin);
+    if (product && !products.has(product.id)) products.set(product.id, product);
+  }
+  return [...products.values()];
 }
 
 /** One public tool operation; independent read-only Shopify calls share a deadline. */
 export async function searchProducts(
   input: readonly string[],
   signal: AbortSignal,
-  agentProfileUrl: string | undefined,
+  context?: StorefrontCatalogContext,
 ): Promise<CatalogResult> {
-  const queries = parseCatalogCall("search_products", { queries: input })
-    .arguments.queries as string[];
+  const {
+    arguments: { queries },
+  } = parseCatalogCall("search_products", { queries: input });
   signal.throwIfAborted();
-  // Configuration errors are operation failures, not misleading empty searches.
-  profileUrl(agentProfileUrl);
+  const origin = window.location.origin;
   const request = new AbortController();
   const abort = () => request.abort(signal.reason);
   signal.addEventListener("abort", abort, { once: true });
@@ -290,34 +199,22 @@ export async function searchProducts(
         async (
           query,
         ): Promise<{
-          result?: CatalogResult;
+          products?: CatalogProduct[];
           outcome: CatalogQueryOutcome;
         }> => {
           try {
-            const raw = await searchQuery(
+            const products = await searchQuery(
               query,
               request.signal,
-              agentProfileUrl,
+              origin,
+              context,
             );
-            let result: CatalogResult;
-            try {
-              result = normalizeCatalogResult(raw, window.location.origin);
-            } catch {
-              return {
-                outcome: {
-                  query,
-                  status: "failed",
-                  productIds: [],
-                  error: "invalid_response",
-                },
-              };
-            }
             return {
-              result,
+              products,
               outcome: {
                 query,
                 status: "succeeded",
-                productIds: result.products.map(({ id }) => id),
+                productIds: products.map(({ id }) => id),
               },
             };
           } catch (error) {
@@ -332,6 +229,11 @@ export async function searchProducts(
                   : error instanceof CatalogRequestError
                     ? error.code
                     : "request_failed",
+                ...(!timedOut &&
+                error instanceof CatalogRequestError &&
+                error.retryAfterSeconds !== undefined
+                  ? { retryAfterSeconds: error.retryAfterSeconds }
+                  : {}),
               },
             };
           }
@@ -339,16 +241,13 @@ export async function searchProducts(
       ),
     );
     signal.throwIfAborted();
-    const products = new Map<string, CatalogProduct>();
-    const messages: CatalogResult["messages"] = [];
-    for (const { result } of results) {
-      for (const product of result?.products ?? [])
-        if (!products.has(product.id)) products.set(product.id, product);
-      messages.push(...(result?.messages ?? []));
-    }
+    const unique = new Map<string, CatalogProduct>();
+    for (const { products } of results)
+      for (const product of products ?? [])
+        if (!unique.has(product.id)) unique.set(product.id, product);
     const merged: CatalogResult = {
-      products: [...products.values()],
-      messages,
+      products: [...unique.values()],
+      messages: [],
       queries: results.map(({ outcome }) => outcome),
     };
     // Descriptions and URLs are independently bounded; the complete projection
@@ -356,13 +255,11 @@ export async function searchProducts(
     const size = () =>
       new TextEncoder().encode(JSON.stringify(merged)).byteLength;
     if (size() > MAX_CATALOG_RESULT_BYTES) {
-      merged.messages = messages.slice(0, 29);
-      const warning = {
+      merged.messages.push({
         type: "warning",
         code: "result_size_limit",
-        text: "Catalog descriptions, optional imagery or diagnostics were shortened or omitted to preserve every candidate within the result size limit.",
-      } as const;
-      merged.messages.push(warning);
+        text: "Catalog descriptions or optional imagery were shortened or omitted to preserve every candidate within the result size limit.",
+      });
       const descriptions = merged.products.map(({ description }) =>
         Array.from(description),
       );
@@ -377,7 +274,6 @@ export async function searchProducts(
       applyDescriptionFraction(0);
       if (size() > MAX_CATALOG_RESULT_BYTES)
         for (const product of merged.products) delete product.imageUrl;
-      if (size() > MAX_CATALOG_RESULT_BYTES) merged.messages = [warning];
       if (size() > MAX_CATALOG_RESULT_BYTES)
         throw new Error(
           "Verified catalog product references exceed the result size limit.",
@@ -396,7 +292,7 @@ export async function searchProducts(
       }
       applyDescriptionFraction(low);
     }
-    return parseCatalogResult(merged, window.location.origin);
+    return parseCatalogResult(merged, origin);
   } finally {
     window.clearTimeout(timeout);
     signal.removeEventListener("abort", abort);
@@ -406,53 +302,73 @@ export async function searchProducts(
 export async function getProduct(
   id: string,
   signal: AbortSignal,
-  agentProfileUrl: string | undefined,
-): Promise<unknown> {
-  const productId = id.trim();
-  if (!productIdPattern.test(productId))
-    throw new Error(
-      "Enter a Shopify product or variant GID returned by product search.",
-    );
-  const data = await callCatalog(
-    "get_product",
+  context?: StorefrontCatalogContext,
+): Promise<CatalogResult> {
+  const {
+    arguments: { id: productId },
+  } = parseCatalogCall("get_product", { id });
+  const origin = window.location.origin;
+  const { node } = await requestStorefrontGraphQL(
+    getProductQuery,
     { id: productId },
     signal,
-    agentProfileUrl,
+    context,
   );
-  if (!isObject(data.product))
+  const product = projectNode(node, productId, origin);
+  if (!product)
     throw new Error(
       "Shopify did not return this product. Check the ID and storefront.",
     );
-  return { product: data.product, messages: data.messages };
+  return parseCatalogResult({ products: [product], messages: [] }, origin);
 }
 
 export async function lookupCatalog(
   ids: readonly string[],
   signal: AbortSignal,
-  agentProfileUrl: string | undefined,
-): Promise<unknown> {
-  const productIds = Array.isArray(ids)
-    ? Array.from(ids, (id: unknown) =>
-        typeof id === "string" ? id.trim() : "",
-      )
-    : [];
-  if (
-    productIds.length < 1 ||
-    productIds.length > 10 ||
-    !productIds.every((id) => productIdPattern.test(id))
-  )
-    throw new Error(
-      "Enter between 1 and 10 Shopify product or variant GIDs returned by product search.",
-    );
-  const data = await callCatalog(
-    "lookup_catalog",
+  context?: StorefrontCatalogContext,
+): Promise<CatalogResult> {
+  const {
+    arguments: { ids: productIds },
+  } = parseCatalogCall("lookup_catalog", { ids });
+  const origin = window.location.origin;
+  const { nodes } = await requestStorefrontGraphQL(
+    lookupCatalogQuery,
     { ids: productIds },
     signal,
-    agentProfileUrl,
+    context,
   );
-  if (!Array.isArray(data.products))
-    throw new Error("Shopify returned a catalog response without products.");
-  // Keep per-variant input matches and not_found messages: a batch may resolve
-  // only some identifiers, with several identifiers grouped under one product.
-  return { products: data.products, messages: data.messages };
+  if (!Array.isArray(nodes) || nodes.length !== productIds.length)
+    throw invalidCatalogResponse(
+      "Shopify returned invalid batch catalog results.",
+    );
+
+  const products = new Map<string, CatalogProduct>();
+  const variantMatches = new Set<string>();
+  const messages: CatalogResult["messages"] = [];
+  for (const [index, requestedId] of productIds.entries()) {
+    const product = projectNode(nodes[index], requestedId, origin);
+    if (!product) {
+      messages.push({
+        type: "info",
+        code: "not_found",
+        text: `Shopify did not find ${requestedId} on this storefront.`,
+      });
+      continue;
+    }
+    // Collapse product and variant requests onto one PDP. The first requested
+    // variant supplies the listing image when a batch also asked for its parent.
+    if (
+      requestedId.startsWith(variantIdPrefix) &&
+      !variantMatches.has(product.id)
+    ) {
+      variantMatches.add(product.id);
+      products.set(product.id, product);
+    } else if (!products.has(product.id)) {
+      products.set(product.id, product);
+    }
+  }
+  return parseCatalogResult(
+    { products: [...products.values()], messages },
+    origin,
+  );
 }

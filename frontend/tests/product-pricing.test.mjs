@@ -74,6 +74,30 @@ test("configured price preserves agreed native display and excludes raw price ar
   );
 });
 
+test("settled option comparisons respect native currencies, included choices and unknown prices", (t) => {
+  const { window } = setup(t);
+  for (const [before, after, label, expectedReview, expectedEvidence] of [
+    ["£180.34", "£218.32", "+£37.98", undefined, "increase: £37.98"],
+    ["£180.34", "£200.00", "+£30", undefined, "increase: £19.66"],
+    ["£256.29", "£180.34", undefined, undefined, "decrease: £75.95"],
+    ["€1.234,56", "€1.260,00", "+€25,44", undefined, "increase: €25,44"],
+    ["£1,234", "£1,271.99", "+£37.98", true, "increase: £37.99"],
+    ["1 234,56 €", "1 261,20 €", "26,63 €", true, "increase: 26,64 €"],
+    ["USD 50.00", "USD 50.00", undefined, undefined, "stayed at USD 50.00"],
+    ["£50", "£50.00", undefined, undefined, "stayed at £50.00"],
+    ["£50", "€60", "€10", true, "could not be verified"],
+    ["£40", "£54", "+$14", true, "increase: £14.00"],
+    ["BHD 1.234", "BHD 1.299", undefined, true, "could not be verified"],
+    [null, "£60", "+£10", true, "before: unknown"],
+    ["£60", null, undefined, true, "After: unknown"],
+    [null, null, undefined, true, "could not be verified"],
+  ]) {
+    const result = window.Pricing.compareOptionPrices(before, after, label);
+    assert.equal(result.priceReviewRequired, expectedReview);
+    assert.ok(result.message.includes(expectedEvidence), result.message);
+  }
+});
+
 test("single locale-formatted native amounts remain unchanged but joined unmarked amounts are unknown", (t) => {
   const ctx = setup(t);
   for (const price of [

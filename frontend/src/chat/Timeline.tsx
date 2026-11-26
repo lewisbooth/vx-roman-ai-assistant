@@ -1,4 +1,4 @@
-import type { ConversationMessage } from "../../../shared/conversation";
+import type { ConversationCurrentState, ConversationMessage } from "../../../shared/conversation";
 import type { StorefrontNavigation } from "../navigation/shared";
 import type { ConversationClient } from "../session/types";
 import { ProductCards } from "./ProductCards";
@@ -20,6 +20,7 @@ export function Timeline({
   navigation,
   onContentChange,
   activeQuestionId,
+  catalogueRetry,
   questionDisabled = false,
   productsDisabled = false,
   voice = false,
@@ -33,6 +34,7 @@ export function Timeline({
   navigation: StorefrontNavigation;
   onContentChange: () => void;
   activeQuestionId?: string;
+  catalogueRetry?: ConversationCurrentState["catalogueRetry"];
   questionDisabled?: boolean;
   productsDisabled?: boolean;
   voice?: boolean;
@@ -119,6 +121,7 @@ export function Timeline({
               key={row.id}
               part={row.part}
               active={!!onAnswer && row.part.invocationId === activeQuestionId}
+              catalogueRetry={row.part.invocationId === activeQuestionId ? catalogueRetry : undefined}
               disabled={questionDisabled}
               voice={voice}
               onAnswer={onAnswer!}

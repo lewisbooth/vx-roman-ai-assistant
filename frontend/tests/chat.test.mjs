@@ -1358,7 +1358,7 @@ test("new messages preserve a reader's scroll position and resume following at t
   );
 });
 
-test("a fresh long text reply follows its beginning through reveal and keeps manual history control", async (t) => {
+test("a fresh long text reply hands off to ready controls after reveal and keeps manual history control", async (t) => {
   const geometry = { replyTop: 500, height: 1300 };
   const customer = message("customer", "user", "Help me measure");
   let rows = [customer];
@@ -1377,6 +1377,10 @@ test("a fresh long text reply follows its beginning through reveal and keeps man
               this.closest(".roman-chat-scroll").scrollTop,
             354,
             480,
+          );
+        if (this.classList.contains("roman-question"))
+          return new window.DOMRect(
+            0, 1300 - this.closest(".roman-chat-scroll").scrollTop, 354, 200,
           );
         return native.call(this);
       };
@@ -1406,7 +1410,9 @@ test("a fresh long text reply follows its beginning through reveal and keeps man
   const layout = ctx.container.querySelector(".roman-reply-layout");
   rows = [customer, { ...reply, status: "complete" }, questionMessage()];
   geometry.height = 1600;
-  ctx.update({ conversation: engagedConversation(rows) });
+  await ctx.type("Keep my draft");
+  ctx.input().focus();
+  ctx.update({ pending: true, conversation: engagedConversation(rows) });
   await until(
     () => ctx.container.querySelector(".roman-question"),
     "Final question missing",
@@ -1415,8 +1421,15 @@ test("a fresh long text reply follows its beginning through reveal and keeps man
   assert.equal(
     flow.scrollTop,
     484,
-    "Final controls must not jump past the reply",
+    "Disabled controls must not take over from the reply",
   );
+  ctx.update({ pending: false });
+  await until(() => flow.scrollTop === 1116, "Ready controls remained below the viewport");
+  assert.equal(ctx.input().getRootNode().activeElement, ctx.input());
+  assert.equal(ctx.input().value, "Keep my draft");
+  ctx.update({ conversation: engagedConversation([...rows]) });
+  await delay(0);
+  assert.equal(flow.scrollTop, 1116, "Repeated snapshots must not keep scrolling");
 
   flow.dispatchEvent(
     new ctx.window.WheelEvent("wheel", { deltaY: -100, bubbles: true }),
@@ -1428,8 +1441,8 @@ test("a fresh long text reply follows its beginning through reveal and keeps man
   assert.equal(flow.scrollTop, 100, "Manual history reading must not be moved");
   ctx.container.querySelector(".roman-return-current").click();
   await until(
-    () => flow.scrollTop === 1600,
-    "Return to conversation should resume bottom following after manual reading",
+    () => flow.scrollTop === 1116,
+    "Return to conversation should reveal the current controls after manual reading",
   );
 
   rows = [...rows, message("next-customer", "user", "I have measured it")];
@@ -1449,6 +1462,54 @@ test("a fresh long text reply follows its beginning through reveal and keeps man
     () => flow.scrollTop === 1300,
     "A short final turn should fit at the bottom",
   );
+});
+
+test("a settled oversized question reveals its first usable field without overriding history reading", async (t) => {
+  for (const readingHistory of [false, true]) {
+    await t.test(readingHistory ? "manual history during reveal" : "oversized measurement panel", async (t) => {
+      const customer = message("customer", "user", "Help me measure");
+      const ctx = await setup(t, {
+        state: { conversation: engagedConversation([customer]) },
+        beforeImport(window) {
+          const native = window.HTMLElement.prototype.getBoundingClientRect;
+          window.HTMLElement.prototype.getBoundingClientRect = function () {
+            if (this.classList.contains("roman-chat-scroll"))
+              return new window.DOMRect(0, 100, 390, 300);
+            const top = this.classList.contains("roman-reply-layout") ? 500
+              : this.classList.contains("roman-question") ? 1000
+                : this.matches(".roman-question input") ? 1200 : undefined;
+            if (top !== undefined)
+              return new window.DOMRect(0, 100 + top - this.closest(".roman-chat-scroll").scrollTop,
+                354, this.matches("input") ? 44 : 700);
+            return native.call(this);
+          };
+        },
+      });
+      const flow = ctx.container.querySelector(".roman-chat-scroll");
+      Object.defineProperties(flow, {
+        scrollHeight: { value: 1800 },
+        clientHeight: { value: 300 },
+      });
+      const reply = message("reply", "assistant", "Measure the full recess width.", "pending");
+      const question = questionMessage();
+      question.parts[0].measurement = {
+        productPath: "/products/example", label: "Width", unit: "mm",
+        instructions: "Measure across the recess.",
+      };
+      ctx.update({ conversation: engagedConversation([customer, reply, question]) });
+      await until(() => flow.scrollTop === 484, "Fresh reply did not anchor");
+      if (readingHistory) {
+        flow.dispatchEvent(new ctx.window.WheelEvent("wheel", { deltaY: -100, bubbles: true }));
+        flow.scrollTop = 100;
+        flow.dispatchEvent(new ctx.window.Event("scroll"));
+      }
+      ctx.update({ conversation: engagedConversation([customer, { ...reply, status: "complete" }, question]) });
+      await until(() => !ctx.container.querySelector(".roman-reply-reservation"), "Reply did not finish revealing");
+      assert.equal(flow.scrollTop, readingHistory ? 100 : 960,
+        readingHistory ? "Settled controls moved the history reader" : "First field is not minimally visible");
+      if (readingHistory) assert.ok(ctx.container.querySelector(".roman-return-current"));
+    });
+  }
 });
 
 for (const compositorFirst of [false, true])
@@ -1561,6 +1622,72 @@ for (const resumption of ["voice mode", "voice caption"])
     );
   });
 
+test("a scroll without current history intent retains composer focus and follows the conversation", async (t) => {
+  for (const input of ["clamped history key", "wheel before reflow"]) {
+    await t.test(input, async (t) => {
+      const reply = message("reply", "assistant", "Your existing reply");
+      let mobile = input === "clamped history key";
+      let width = 740;
+      let height = 736;
+      let contentHeight = 4523;
+      const ctx = await setup(t, {
+        state: { conversation: engagedConversation([reply]) },
+        beforeImport(window) {
+          window.matchMedia = (query) => ({
+            matches: mobile && query === "(max-width: 1023px)",
+            addEventListener() {},
+            removeEventListener() {},
+          });
+        },
+      });
+      await ctx.type("Keep my draft");
+      const composer = ctx.input();
+      const flow = ctx.container.querySelector(".roman-chat-scroll");
+      Object.defineProperties(flow, {
+        clientWidth: { get: () => width },
+        clientHeight: { get: () => height },
+        scrollHeight: { get: () => contentHeight },
+      });
+      flow.scrollTop = contentHeight - height;
+      flow.dispatchEvent(new ctx.window.Event("scroll"));
+
+      if (input === "clamped history key") {
+        flow.focus();
+        flow.dispatchEvent(
+          new ctx.window.KeyboardEvent("keydown", { key: "End", bubbles: true }),
+        );
+        composer.focus();
+      } else {
+        composer.focus();
+        flow.dispatchEvent(
+          new ctx.window.WheelEvent("wheel", { deltaY: 100, bubbles: true }),
+        );
+        mobile = true;
+        width = 390;
+        height = 490;
+        contentHeight = 4909;
+      }
+      flow.scrollTop = 2930;
+      flow.dispatchEvent(new ctx.window.Event("scroll"));
+
+      assert.equal(composer.getRootNode().activeElement, composer);
+      assert.equal(composer.value, "Keep my draft");
+      assert.deepEqual(ctx.calls, []);
+      ctx.update({
+        conversation: engagedConversation([
+          reply,
+          message("next", "assistant", "Your next reply"),
+        ]),
+      });
+      await until(
+        () => flow.scrollTop === contentHeight,
+        "The active conversation should still be followed",
+      );
+      assert.equal(ctx.container.querySelector(".roman-return-current"), null);
+    });
+  }
+});
+
 test("mobile manual vertical history scrolling dismisses the focused composer without changing its draft", async (t) => {
   for (const mobile of [true, false]) {
     for (const gesture of ["touch", "wheel"]) {
@@ -1614,6 +1741,10 @@ test("mobile manual vertical history scrolling dismisses the focused composer wi
           assert.equal(input.getRootNode().activeElement === input, !mobile);
           assert.equal(input.value, "Keep my draft");
           assert.deepEqual(ctx.calls, []);
+          await until(
+            () => ctx.container.querySelector(".roman-return-current"),
+            "Intentional history scrolling should offer a way back",
+          );
         },
       );
     }
@@ -3332,6 +3463,43 @@ function questionMessage(id = "question-one", question = "What matters most?") {
     ],
   };
 }
+
+test("a timed catalogue answer counts down and submits once at its deadline", async (t) => {
+  let now = Date.now();
+  const at = now + 5000;
+  const row = questionMessage(
+    "catalogue-retry",
+    "Product search is currently busy. Please try again in 5 seconds",
+  );
+  row.parts[0].answers = ["Try again", "Get store contact details"];
+  const current = {
+    activeProduct: null,
+    pendingQuestion: row.parts[0],
+    hasCustomerReply: true,
+    catalogueRetry: { at, automatic: true },
+  };
+  const ctx = await setup(t, {
+    beforeImport(window) { window.Date.now = () => now; },
+    state: { open: true, conversation: { ...engagedConversation([row]), current } },
+  });
+  const retry = ctx.container.querySelector('button[aria-label="Try again"]');
+  assert.equal(retry.disabled, true);
+  assert.equal(retry.textContent, "Try again (0:05)");
+  assert.equal([...ctx.container.querySelectorAll(".roman-question button")].find(
+    button => button.textContent === "Get store contact details",
+  ).disabled, false);
+  retry.click();
+  assert.deepEqual(ctx.calls, []);
+  now = at - 1000;
+  ctx.window.document.dispatchEvent(new ctx.window.Event("visibilitychange"));
+  await until(() => retry.textContent === "Try again (0:01)", "Countdown did not follow the clock");
+  now = at;
+  ctx.window.document.dispatchEvent(new ctx.window.Event("visibilitychange"));
+  await until(() => ctx.calls.length === 1, "Deadline did not send the retry");
+  ctx.window.document.dispatchEvent(new ctx.window.Event("visibilitychange"));
+  await delay(25);
+  assert.deepEqual(ctx.calls, ["Try again"]);
+});
 
 test("easy answers have one labelled panel below cards and the canonical question stays visible in the transcript", async (t) => {
   const row = questionMessage("question-one", "What matters most? <img src=x>");

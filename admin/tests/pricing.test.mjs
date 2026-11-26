@@ -108,6 +108,23 @@ test("Sol uses dated rates, returned tier and long context without repricing his
   assert.equal(estimateModelUsage({ ...sol, serviceTier: "unknown" }).reason, "missing_rate");
 });
 
+test("GPT-6.2 Sol uses its dated Standard and Fast rates across the long-context threshold", () => {
+  const sol = usage({ model: "gpt-6.2-sol", createdAt: "2026-11-24T00:00:00.000Z" });
+  const fastResult = estimateModelUsage(sol);
+  assert.equal(fastResult.rateId, "gpt-6.2-sol-fast-2026-11-24");
+  assert.deepEqual(estimateModelUsage({ ...sol, serviceTier: "fast" }), fastResult);
+  close(fastResult.usd, 0.00658);
+  close(estimateModelUsage({ ...sol, inputTokens: 272_000 }).usd, 1.09058);
+  close(estimateModelUsage({ ...sol, inputTokens: 272_001 }).usd, 2.179168);
+
+  const standardUsage = { ...sol, serviceTier: "default" };
+  const standardResult = estimateModelUsage(standardUsage);
+  assert.equal(standardResult.rateId, "gpt-6.2-sol-standard-2026-11-24");
+  close(standardResult.usd, 0.00329);
+  close(estimateModelUsage({ ...standardUsage, inputTokens: 272_001 }).usd, 1.089584);
+  assert.equal(estimateModelUsage({ ...sol, createdAt: "2026-11-23T23:59:59.999Z" }).reason, "missing_rate");
+});
+
 test("GPT-6.1 Terra uses its dated rates and the returned tier with 30-minute cache writes", () => {
   const terra = usage({
     model: "gpt-6.1-terra",

@@ -56,7 +56,7 @@ const {
   ROMAN_PREAMBLE,
   ROMAN_WELCOME_INTRO,
   ROMAN_WELCOME_QUESTION,
-  ROMAN_PDP_START_QUESTION,
+  ROMAN_PDP_START_ANSWERS,
   ROMAN_VOICE_OPENING_PROMPTS,
   ROMAN_VOICE_PENDING_QUESTION_OPENING,
   ROMAN_VOICE_UI_INPUT_INSTRUCTION,
@@ -379,11 +379,11 @@ test("welcome and voice resumption use canonical UI copy without raw private-sta
     "Explore products",
     "Find my style",
   ]);
-  assert.deepEqual(ROMAN_PDP_START_QUESTION.answers, [
+  assert.deepEqual(ROMAN_PDP_START_ANSWERS, [
     "This blind",
     "Something else",
   ]);
-  includesOnce(kb.shopping, JSON.stringify(ROMAN_PDP_START_QUESTION));
+  includesOnce(kb.shopping, JSON.stringify(ROMAN_PDP_START_ANSWERS));
   assert.ok(
     ROMAN_TEXT_PRESENTATION.includes(
       JSON.stringify({

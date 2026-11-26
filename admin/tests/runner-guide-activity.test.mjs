@@ -53,6 +53,7 @@ const bundle = await build({
                       : `export const beginTurn=(...args)=>mock.begin(...args);
                    export const finishTurn=(...args)=>mock.finish(...args);
                    export const getSnapshot=(...args)=>mock.snapshot(...args);
+                   export const getGuideProductPage=async()=>undefined;
                    export const getReadRevision=(id)=>mock.rows.get(id).revision;
                    export const failPending=async()=>{};
                    export const endConversation=(...args)=>mock.end(...args);`,
