@@ -377,6 +377,13 @@ export async function applyMeasurements(
   signal.throwIfAborted();
   if (draft.kind !== "order") throw new Error(unavailable);
   const form = currentProductForm(draft.productPath);
+  if (draft.width === 0 || draft.height === 0)
+    return {
+      status: "invalid_measurements",
+      productPath: draft.productPath,
+      draftUpdatedAt: draft.updatedAt,
+      message: `${draft.width === 0 ? "Width" : "Drop"} is below 1mm. No confirmed dimensions were entered.`,
+    };
   const { component, units } = measurementControls(form);
   const unit = themeUnit[draft.unit];
   if (
@@ -467,14 +474,15 @@ export async function applyMeasurements(
       measured.height !== draft.height
     )
       return uncertain();
+    const entered = `Entered ${draft.width}${draft.unit} width and ${draft.height}${draft.unit} drop.`;
     return {
       status: "applied",
       productPath: draft.productPath,
       draftUpdatedAt: draft.updatedAt,
       message:
         price === "needs_configuration"
-          ? "The confirmed units, width and drop are entered. The theme still needs product configuration before it can be added to the cart. Review its product controls; nothing was added."
-          : "The confirmed units, width and drop were entered in the product controls. Check the theme's price and fitting choice. Nothing was added to the cart.",
+          ? `${entered} The theme still needs product configuration before it can be added to the cart. Review its product controls; nothing was added.`
+          : `${entered} Check the theme's price and fitting choice. Nothing was added to the cart.`,
     };
   } catch (error) {
     if (error instanceof InvalidMeasurement && !dimensionsWritten)
@@ -482,7 +490,7 @@ export async function applyMeasurements(
         status: "invalid_measurements",
         productPath: draft.productPath,
         draftUpdatedAt: draft.updatedAt,
-        message: `${error.message} No confirmed dimensions were entered; no values were rounded or adjusted. The displayed unit is ${draft.unit}.`,
+        message: `${error.message} No confirmed dimensions were entered. The displayed unit is ${draft.unit}.`,
       };
     if (changed) return uncertain();
     throw error;

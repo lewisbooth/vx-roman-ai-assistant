@@ -151,11 +151,64 @@ test("window drafts, unsupported inches and wrong products never touch live valu
     });
 });
 
+test("order entry floors corrected metric dimensions to whole millimetres and verifies the form readback", async (t) => {
+  for (const [unit, width, height, enteredWidth, enteredHeight] of [
+    ["mm", 1200, 786.384, 1200, 786],
+    ["mm", 1200.999, 786, 1200, 786],
+    ["cm", 120.1, 78.6384, 120.1, 78.6],
+    ["cm", 120, 51.599999999999994, 120, 51.5],
+  ]) await t.test(`${width} × ${height} ${unit}`, async (t) => {
+    const ctx = setup(t);
+    const mm = ctx.form.querySelector('[data-input-measurement-group="mm"]');
+    mm.querySelector("[data-width-input]").value = "1200";
+    mm.querySelector("[data-drop-input]").value = "1270";
+    const configuration = nativeConfigurationTools(t, ctx);
+    const executor = ctx.createStorefrontExecutor({
+      execute: (name, { productPath }, signal) => {
+        assert.equal(name, "get_product_configuration");
+        return configuration.getProductConfiguration(productPath, signal);
+      },
+    });
+    t.after(() => executor.dispose());
+    const saved = { ...draft, unit, width, height, mount: "recess" };
+    const result = await executor.execute("apply_measurements", { productPath: draft.productPath, draft: saved });
+    assert.equal(result.status, "applied");
+    assert.equal(result.configuration.measurements.width, enteredWidth);
+    assert.equal(result.configuration.measurements.height, enteredHeight);
+    assert.equal(result.configuration.measurements.unit, unit);
+    assert.equal(result.draftUpdatedAt, saved.updatedAt);
+    assert.equal(saved.width, width);
+    assert.equal(saved.height, height);
+  });
+});
+
+test("invalid floored entries leave the live pair intact", async (t) => {
+  for (const [change, reason] of [
+    [{ unit: "cm", height: 0.099 }, /Drop is below 1mm/],
+    [{ width: 301.999 }, /Width 301 mm.*increments of 2 mm/],
+  ]) await t.test(JSON.stringify(change), async (t) => {
+    const ctx = setup(t);
+    const width = ctx.form.querySelector("[data-active-input-measurement] [data-width-input]");
+    width.step = "2";
+    const executor = ctx.createStorefrontExecutor({ execute: () => assert.fail("No post-state read on rejection") });
+    t.after(() => executor.dispose());
+    const result = await executor.execute("apply_measurements", {
+      productPath: draft.productPath, draft: { ...draft, ...change },
+    });
+    assert.equal(result.status, "invalid_measurements");
+    assert.match(result.message, reason);
+    assert.equal(ctx.form.querySelector("[data-measurement-select]").value, "mm");
+    assert.equal(width.value, "200");
+    assert.equal(ctx.form.querySelector("[data-active-input-measurement] [data-drop-input]").value, "250");
+    assert.deepEqual(ctx.events, []);
+  });
+});
+
 test("native range and increment failures explain the rejected dimension without writing either field", async (t) => {
   for (const [change, details] of [
     [
-      { width: 300.5 },
-      /Width 300\.5 mm.*minimum 100 mm, maximum 2000 mm, increments of 1 mm/,
+      { width: 301 },
+      /Width 301 mm.*minimum 100 mm, maximum 2000 mm, increments of 2 mm/,
     ],
     [
       { height: 2500 },
@@ -164,6 +217,7 @@ test("native range and increment failures explain the rejected dimension without
   ])
     await t.test(JSON.stringify(change), async (t) => {
       const ctx = setup(t);
+      ctx.form.querySelector("[data-active-input-measurement] [data-width-input]").step = "2";
       const before = ctx.form.innerHTML;
       const result = await ctx.applyMeasurements(
         { ...draft, ...change },

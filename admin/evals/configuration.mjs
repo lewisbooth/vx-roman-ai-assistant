@@ -306,11 +306,11 @@ function applicationState() {
 }
 
 /** Mutable fixture state models only the two explicit option writes under test. */
-export function createConfigurationFixture(sample, boundedHistory) {
+export function createConfigurationFixture(sample, boundedHistory, orderEntryDimensions) {
   if (sample.memoryProvenance) return createMemoryProvenanceFixture(sample, boundedHistory);
   if (sample.measurementUnits) return sample.declinedGuarantee
-    ? createDeclinedGuaranteeFixture(sample)
-    : createMeasurementUnitFixture(sample);
+    ? createDeclinedGuaranteeFixture(sample, orderEntryDimensions)
+    : createMeasurementUnitFixture(sample, orderEntryDimensions);
   if (sample.guideContinuation) return createGuideContinuationFixture(sample);
   let electric = !!sample.initialElectric;
   let remote = !!sample.initialRemote;
@@ -741,8 +741,8 @@ export function gradeConfigurationReply(sample, fixture, reply) {
   return failures;
 }
 
-function createDeclinedGuaranteeFixture(sample) {
-  const fixture = createMeasurementUnitFixture(sample);
+function createDeclinedGuaranteeFixture(sample, orderEntryDimensions) {
+  const fixture = createMeasurementUnitFixture(sample, orderEntryDimensions);
   const priceLabel = sample.changedGuaranteeFee ? "+ GBP 130.00" : "+ GBP 120.00";
   const guarantee = {
     id: "c1", label: "Guarantee a Perfect Fit", kind: "radio",
@@ -1154,7 +1154,7 @@ async function liveEvaluation(args) {
   await build({
     stdin: {
       contents:
-        'export {generateReply} from "./admin/conversations/model.server.ts"; export {TurnMetrics} from "./admin/conversations/turn-metrics.server.ts"; export {boundedHistory} from "./admin/conversations/memory.server.ts";',
+        'export {generateReply} from "./admin/conversations/model.server.ts"; export {TurnMetrics} from "./admin/conversations/turn-metrics.server.ts"; export {boundedHistory} from "./admin/conversations/memory.server.ts"; export {orderEntryDimensions} from "./shared/measurements.ts";',
       resolveDir: process.cwd(),
     },
     bundle: true,
@@ -1181,11 +1181,11 @@ async function liveEvaluation(args) {
       },
     ],
   });
-  const { generateReply, TurnMetrics, boundedHistory } = await import(pathToFileURL(file).href);
+  const { generateReply, TurnMetrics, boundedHistory, orderEntryDimensions } = await import(pathToFileURL(file).href);
   const budget = createRequestBudget(maxRequests);
   const report = [];
   for (const sample of samples) {
-    const fixture = createConfigurationFixture(sample, boundedHistory);
+    const fixture = createConfigurationFixture(sample, boundedHistory, orderEntryDimensions);
     const metrics = new TurnMetrics();
     const reserveRequest = budget.sample();
     const record = {

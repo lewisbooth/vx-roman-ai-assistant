@@ -51,6 +51,7 @@ import {
   type ProductConfigurationResult,
 } from "../../../shared/product-configuration";
 import {
+  orderEntryDimensions,
   parseApplyMeasurementsCommand,
   parseApplyMeasurementsResult,
   type ApplyMeasurementsResult,
@@ -488,7 +489,8 @@ export function createStorefrontExecutor(
         "foreground",
         async (signal) => {
           // Apply and capture fresh controls within the same foreground slot.
-          const result = await applyMeasurements(command.draft, signal);
+          const entered = orderEntryDimensions(command.draft);
+          const result = await applyMeasurements(entered, signal);
           if (result.status !== "applied") return parseApplyMeasurementsResult(result);
           requireCurrentStore();
           signal.throwIfAborted();
@@ -499,9 +501,9 @@ export function createStorefrontExecutor(
           requireCurrentStore();
           signal.throwIfAborted();
           if (configuration.status === "available" && (
-            configuration.measurements?.width !== command.draft.width ||
-            configuration.measurements?.height !== command.draft.height ||
-            configuration.measurements?.unit !== command.draft.unit
+            configuration.measurements?.width !== entered.width ||
+            configuration.measurements?.height !== entered.height ||
+            configuration.measurements?.unit !== entered.unit
           ))
             return parseApplyMeasurementsResult({
               ...result, status: "uncertain",

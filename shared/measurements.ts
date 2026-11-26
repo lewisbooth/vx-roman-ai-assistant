@@ -16,6 +16,21 @@ export interface MeasurementDraft extends MeasurementInput {
   updatedAt: string;
 }
 
+/** Submitted dimensions. Keep the saved reading intact and respect native inch fractions. */
+export function orderEntryDimensions(draft: MeasurementDraft): MeasurementDraft {
+  if (draft.unit === "in") return draft;
+  const millimetresPerUnit = draft.unit === "cm" ? 10 : 1;
+  const floorReading = (value: number) => {
+    if (Number.isInteger(value)) return value;
+    const mm = Math.floor(value * millimetresPerUnit);
+    const entered = mm / millimetresPerUnit;
+    // Multiplication can round a centimetre value just below a boundary up to
+    // that boundary (e.g. 51.599999999999994 * 10 === 516).
+    return entered > value ? (mm - 1) / millimetresPerUnit : entered;
+  };
+  return { ...draft, width: floorReading(draft.width), height: floorReading(draft.height) };
+}
+
 export type MeasurementCall =
   | { name: "set_measurements"; arguments: MeasurementInput }
   | { name: "get_measurements"; arguments: { productPath: string } };
@@ -55,7 +70,7 @@ export const measurementToolDefinitions = [
     type: "function",
     name: "set_measurements",
     description:
-      "Save a new or changed draft for a verified productPath. kind window is customer notes; kind order requires a clear customer-supplied pair and unit intended for this product's form, without a separate confirmation turn. unknown mount is supported. Arguments must already express width and height (drop) in the common unit; their exact equivalents from mixed-unit readings are valid. Supplied values are stored unchanged; this tool performs no conversion, rounding, allowances, form entry or fit validation.",
+      "Save a new or changed draft for a verified productPath. kind window is customer notes; kind order requires a clear customer-supplied pair intended for this product's form, without a separate confirmation turn. unknown mount is supported. Supply the exact width and drop in one common unit. Saving preserves the readings without entering the form or adding allowances.",
     strict: true,
     parameters: {
       type: "object",
@@ -90,7 +105,7 @@ export const applyMeasurementsToolDefinition = {
   type: "function",
   name: "apply_measurements",
   description:
-    "Enter the chosen product's saved order-kind draft when the customer is entering, correcting or restoring its dimensions. Fills mm/cm/in unchanged and waits for native pricing. Returns verified applied dimensions and fresh configuration/options/quote; native limits can reject the pair. No separate measurement confirmation, conversion, rounding, fit validation or cart addition.",
+    "Enter, correct or restore the chosen product's saved order dimensions. Metric entry rounds each dimension down to the whole millimetre in the saved mm or cm unit. Native inch fractions stay exact. Returns the verified entered pair, options and settled quote. Native limits still apply. No separate confirmation, fitting allowance or cart addition.",
   strict: true,
   parameters: {
     type: "object",

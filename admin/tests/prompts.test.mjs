@@ -258,16 +258,17 @@ test("measurement entry and explicit cart actions retain their shared tool contr
     applyMeasurementsToolDefinition.parameters.additionalProperties,
     false,
   );
-  assert.match(save.description, /customer-supplied pair and unit/);
+  assert.match(save.description, /customer-supplied pair/);
+  assert.match(save.description, /exact width and drop in one common unit/);
   assert.match(
     applyMeasurementsToolDefinition.description,
-    /No separate (?:customer|measurement) confirmation/,
+    /No separate confirmation/,
   );
   assert.match(
     applyMeasurementsToolDefinition.description,
-    /verified applied dimensions/,
+    /verified entered pair/,
   );
-  assert.match(applyMeasurementsToolDefinition.description, /native limits/);
+  assert.match(applyMeasurementsToolDefinition.description, /native limits/i);
   assert.deepEqual(
     cartToolDefinitions.map(({ name }) => name),
     [

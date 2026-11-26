@@ -12,7 +12,7 @@ const bundle = await build({
   stdin: {
     contents: `
       export { parseProductConfigurationResult } from "./shared/product-configuration.ts";
-      export { parseApplyMeasurementsResult, parseMeasurementToolResult } from "./shared/measurements.ts";
+      export { orderEntryDimensions, parseApplyMeasurementsResult, parseMeasurementToolResult } from "./shared/measurements.ts";
       export { StorefrontTurn, parseStorefrontCall } from "./admin/conversations/storefront-turn.server.ts";
       export { boundedHistory, modelMemoryInput } from "./admin/conversations/memory.server.ts";
     `,
@@ -26,6 +26,7 @@ const bundle = await build({
 const module = { exports: {} };
 new Function("module", "exports", bundle.outputFiles[0].text)(module, module.exports);
 const {
+  orderEntryDimensions,
   parseProductConfigurationResult,
   parseApplyMeasurementsResult,
   parseMeasurementToolResult,
@@ -122,7 +123,7 @@ test("Harbour recall keeps anaphoric corrections and pending tracks separate fro
 });
 
 async function enterPair(sample) {
-  const fixture = createConfigurationFixture(sample);
+  const fixture = createConfigurationFixture(sample, undefined, orderEntryDimensions);
   const productPath = fixture.productPath;
   const turn = new StorefrontTurn();
   for (const message of fixture.history) {
