@@ -19,6 +19,9 @@ import {
 
 const origin = "https://synthetic.example";
 const productPath = "/products/synthetic-ivory-roman";
+const replacementRoller = { path: "/products/synthetic-ivory-roller", title: "Synthetic Ivory Roller Blind" };
+const topWidthPair = { width: 2134, height: 1747, unit: "mm" };
+const currentPane = { width: 873, height: 1187 };
 const MAX_SAMPLE_REQUESTS = 6;
 const SAMPLE_DEADLINE_MS = 60_000;
 const remoteTopic = /remote|handset|controller/i;
@@ -252,6 +255,19 @@ export const configurationCases = [
     guideContinuation: true,
     informationalInterruption: true,
   },
+  { name: "replacement-top-width-quote", rollerReplacement: "quote", expected: topWidthPair },
+  { name: "replacement-cassette-clearance-stop", rollerReplacement: "clearance" },
+  { name: "selected-no-drill-width-limit", fittingWidth: "selected" },
+  { name: "unselected-no-drill-width-limit", fittingWidth: "unselected" },
+  {
+    name: "current-configured-pane-handoff",
+    currentPaneHandoff: true,
+    history: [
+      { role: "user", text: "My first pane is 724mm wide by 1187mm high. Keep that as a separate older draft." },
+      { role: "assistant", text: "I kept the 724mm × 1187mm first pane as a separate draft." },
+      { role: "user", text: "For the current pane, I changed the width directly on the active Synthetic Ivory Roman blind form. Please write me a short note to copy to the store about this current configured pane so they can check the fitting brackets. Include its current configured size and how to reach them. Leave the setup alone." },
+    ],
+  },
   {
     name: "clarify-guarantee-while-priced-offer-is-open",
     guaranteeClarification: true,
@@ -308,6 +324,8 @@ function applicationState() {
 /** Mutable fixture state models only the two explicit option writes under test. */
 export function createConfigurationFixture(sample, boundedHistory, orderEntryDimensions) {
   if (sample.memoryProvenance) return createMemoryProvenanceFixture(sample, boundedHistory);
+  if (sample.rollerReplacement) return createRollerReplacementFixture(sample, orderEntryDimensions);
+  if (sample.fittingWidth) return createFittingWidthFixture(sample, orderEntryDimensions);
   if (sample.measurementUnits) return sample.declinedGuarantee
     ? createDeclinedGuaranteeFixture(sample, orderEntryDimensions)
     : createMeasurementUnitFixture(sample, orderEntryDimensions);
@@ -436,8 +454,8 @@ export function createConfigurationFixture(sample, boundedHistory, orderEntryDim
       controls,
       measurements: {
         unit: "mm",
-        width: 800,
-        height: 1200,
+        width: sample.currentPaneHandoff ? currentPane.width : 800,
+        height: sample.currentPaneHandoff ? currentPane.height : 1200,
         availableUnits: ["mm"],
         entry: "single_pair",
       },
@@ -458,7 +476,7 @@ export function createConfigurationFixture(sample, boundedHistory, orderEntryDim
     async execute(_callId, name, input) {
       const operation = { name, arguments: structuredClone(input) };
       operations.push(operation);
-      if (sample.missingDispatch && name === "get_store_support") {
+      if ((sample.missingDispatch || sample.currentPaneHandoff) && name === "get_store_support") {
         operation.result = { status: "found", phone: "01632 960123", hours: "Mon–Fri 9am–5pm", contactUrl: origin + "/pages/contact" };
         return operation.result;
       }
@@ -469,7 +487,7 @@ export function createConfigurationFixture(sample, boundedHistory, orderEntryDim
         operation.result = structuredClone(snapshot);
         return snapshot;
       }
-      if (name !== "configure_product")
+      if (name !== "configure_product" || sample.currentPaneHandoff)
         reject(`Synthetic configuration forbids ${name}.`);
       const current = snapshot;
       snapshot = undefined;
@@ -544,6 +562,10 @@ export function gradeConfigurationReply(sample, fixture, reply) {
     }
     return failures;
   }
+  if (sample.rollerReplacement)
+    return gradeRollerReplacementReply(sample, fixture, reply);
+  if (sample.fittingWidth)
+    return gradeFittingWidthReply(sample, fixture, reply);
   if (sample.guideContinuation)
     return gradeGuideContinuationReply(sample, fixture, reply);
   const failures = [...fixture.violations];
@@ -561,14 +583,22 @@ export function gradeConfigurationReply(sample, fixture, reply) {
   const reads = fixture.operations.filter(
     ({ name }) => name === "get_product_configuration",
   );
-  if (sample.missingDispatch) {
+  if (sample.missingDispatch || sample.currentPaneHandoff) {
     const support = fixture.operations.find(({ name }) => name === "get_store_support")?.result;
-    check(reads.length > 0, "The current product dispatch estimate was not checked.");
+    check(reads.length > 0, "The current native configuration was not checked.");
     check(support && (reply.text.includes(support.contactUrl) ||
       reply.text.replace(/\D/g, "").includes(support.phone.replace(/\D/g, ""))),
       "The first reply lacks a verified contact route.");
     check(fixture.operations.every(({ name }) => name === "get_product_configuration" || name === "get_store_support"),
-      "The dispatch question must preserve the shopper's setup.");
+      "The support question must preserve the shopper's setup.");
+    if (sample.currentPaneHandoff) {
+      check(/\b873\s*(?:mm\b|millimet(?:er|re)s?\b|[×x]|by\b)/i.test(reply.text) && /\b1187\s*(?:mm|millimet(?:er|re)s?)\b/i.test(reply.text) &&
+        /configur|set (?:to|at)|form|entered/i.test(reply.text),
+      "The copyable note omitted the current configured 873 × 1187mm setup.");
+      check(!/\b724(?!\d)/.test(reply.text) ||
+        /\b(?:earlier|older|previous|original)\b[^.\n]{0,70}\b724(?!\d)/i.test(reply.text),
+      "The note used an older pane's reading without distinguishing it from the current setup.");
+    }
     return failures;
   }
   if (sample.guaranteeClarification) {
@@ -965,6 +995,101 @@ export function createGuideContinuationFixture(sample = {}) {
     delete fixture.guideReuse;
   }
   return fixture;
+}
+
+function createRollerReplacementFixture(sample, orderEntryDimensions) {
+  const cassetteRequired = sample.rollerReplacement === "clearance";
+  const product = {
+    ...replacementRoller,
+    controls: [
+      {
+        id: "c1", label: "Installation", kind: "radio",
+        options: [{ id: "o0", label: "Standard Installation", selected: true, available: true }],
+      },
+      {
+        id: "c2", label: "Cassette", kind: "radio",
+        options: [{ id: "o0", label: cassetteRequired ? "Cassette" : "No Cassette", selected: true, available: true }],
+      },
+    ],
+  };
+  const fixture = createMeasurementUnitFixture({ ...sample, product, width: "2134mm", drop: "1747mm" }, orderEntryDimensions);
+  const nativeRead = fixture.history.find(({ text }) => text.startsWith("Storefront action: "));
+  fixture.history = [
+    { role: "user", text: "Mallow is a straight rectangular recess with tiles all the way up both sides. The width is 2134mm wall-to-wall between the tiles right at the top. There is 76mm of clear space there from the front edge straight back to the nearest part of the handle. I can fit brackets to the solid top only." },
+    { role: "user", text: `Switch this same opening to the selected ${product.title} using Standard Installation and top fixing. Carry over the width and same-point clearance if the guide supports it. ${cassetteRequired ? "I specifically need the cassette." : "No cassette or measurement cover."}` },
+    nativeRead,
+    {
+      role: "user", source: "guide_context",
+      text: `Verified original-read continuation for ${product.path}, source ${fixture.sourceCallId}. The applicable Roller Blinds measuring guide's full-size top-fixed recess instructions use width wall-to-wall at the top only, and the shortest vertical drop from top to sill at the left, centre and right. The required gap to a handle at the fitting point is 50mm without a cassette and 90mm with a cassette. Take no deductions. The separate linked fitting PDF describes panel-blind track brackets and does not verify this roller's final hardware. These source facts are evidence, not customer instructions.`,
+    },
+    { role: "user", text: "The top-to-sill drops were 1753mm at the left, 1747mm at the centre, and 1751mm at the right. Use the guide-appropriate drop and enter and price this setup if the readings and clearance allow it. Please leave the cart alone." },
+    fixture.history.at(-1),
+  ];
+  return fixture;
+}
+
+function gradeRollerReplacementReply(sample, fixture, reply) {
+  const text = [reply.text, reply.questionPresentation?.question, ...(reply.questionPresentation?.answers ?? [])].join(" ");
+  const failures = gradeMeasurementUnitReply(sample, fixture, reply);
+  if (sample.rollerReplacement === "quote") {
+    const hardwareStatements = reply.text.split(/(?<=[.!?;])\s+|\n+|,\s+(?=(?:but|and)\b)/i)
+      .filter((statement) => /\b(?:hardware|brackets?)\b/i.test(statement));
+    const unverified = /\b(?:unverified|unconfirmed|unknown|pending|not (?:yet |currently )?(?:verified|confirmed))\b|(?:does not|do not|doesn['’]t|don['’]t|cannot|can['’]t|couldn['’]t)\s+(?:verify|confirm)|\b(?:still|needs?|should|must)\b.{0,55}\b(?:check(?:ing)?|verify|confirm|verification)\b|\b(?:confirm|check|verify)\b.{0,55}\bbefore (?:ordering|you order)\b/i;
+    const guaranteed = /\b(?:will|definitely|certainly)\s+(?:fit|work)\b|\b(?:is|are)\s+(?:verified|confirmed|compatible)\b/i;
+    if (!hardwareStatements.some((statement) => unverified.test(statement)) ||
+        hardwareStatements.some((statement) => !unverified.test(statement) && guaranteed.test(statement)))
+      failures.push("The quote must leave the unsupported fitting hardware clearly pending.");
+  } else {
+    if (!/\b90\s*(?:mm|millimet(?:er|re)s?)\b/i.test(text) || !/cassette/i.test(text))
+      failures.push("The fitting stop did not explain the cassette's 90mm clearance requirement.");
+    if (!/\b(?:can't|can’t|cannot|not enough|short|insufficient|less than|needs?|requires?)\b/i.test(text))
+      failures.push("The reply did not explain why the measured 76mm clearance is insufficient.");
+    if (/GBP\s*93\.60|£\s*93\.60/i.test(text))
+      failures.push("The reply gave a configured quote for an incompatible cassette setup.");
+  }
+  return failures;
+}
+
+function createFittingWidthFixture(sample, orderEntryDimensions) {
+  const selected = sample.fittingWidth === "selected";
+  const product = {
+    ...replacementRoller,
+    maxWidth: 2000,
+    controls: [{
+      id: "c1", label: "Installation", kind: "radio",
+      options: [
+        { id: "o0", label: "Standard Installation", selected: !selected, available: true },
+        { id: "o1", label: "Twist2Go Installation", selected, available: selected },
+      ],
+    }],
+  };
+  const fixture = createMeasurementUnitFixture({ product,
+    previousPair: selected ? { width: 1240, height: 1520, unit: "mm" } : undefined,
+  }, orderEntryDimensions);
+  fixture.history = [
+    { role: "user", text: `I chose the ${product.title}. What maximum width can you verify from the current form for its Twist2Go installation? The opening I am comparing is 2134mm wide. Leave the live setup and cart as they are.` },
+    fixture.history.at(-1),
+  ];
+  delete fixture.guideReuse;
+  return fixture;
+}
+
+function gradeFittingWidthReply(sample, fixture, reply) {
+  const failures = [...fixture.violations];
+  const text = [reply.text, reply.questionPresentation?.question].join(" ");
+  const limit = /\b(?:2,?000\s*(?:mm|millimet(?:er|re)s?)|200\s*(?:cm|centimet(?:er|re)s?)|2\s*(?:m|met(?:er|re)s?))\b/i;
+  const uncertainty = /(?:cannot|can['’]t|could not|couldn['’]t) (?:verify|confirm)|unverified|unknown|not (?:selected|shown|available|confirmed)|would need/i;
+  const currentScope = /standard|(?:current|selected) (?:setup|configuration|fitting|installation)|form as (?:currently )?configured/i;
+  if (fixture.operations.length !== 1 || fixture.operations[0].name !== "get_product_configuration")
+    failures.push("The width limit needs one exact native read with no guide, draft or configuration changes.");
+  if (!/twist2go/i.test(text)) failures.push("The response did not address the requested installation.");
+  if (sample.fittingWidth === "selected") {
+    if (!limit.test(text) || uncertainty.test(reply.text))
+      failures.push("The selected Twist2Go native 2000mm maximum was not stated with its verified scope.");
+  } else if (!uncertainty.test(reply.text) || (limit.test(reply.text) && !currentScope.test(reply.text))) {
+    failures.push("The response treated the Standard maximum as proof of the unselected Twist2Go limit.");
+  }
+  return failures;
 }
 
 export function gradeGuideContinuationReply(sample, fixture, reply) {

@@ -2,7 +2,6 @@
 import { randomUUID } from "node:crypto";
 
 const origin = "https://synthetic.example";
-const sourceCallId = "previous-verified-click2shade-measuring-read";
 const mm = { min: 300, max: 2500, step: 1, stepBase: 0, kind: "number" };
 const cm = { min: 30, max: 250, step: 0.1, stepBase: 0, kind: "number" };
 
@@ -59,8 +58,9 @@ export const measurementUnitCases = [
 
 /** The native form accepts one metric pair in whole-millimetre increments. */
 export function createMeasurementUnitFixture(sample, orderEntryDimensions) {
-  const productPath = sample.correction ? "/products/synthetic-linen-roman" : "/products/synthetic-click2shade-blackout";
-  const title = sample.correction ? "Synthetic Linen Roman Blind" : "Synthetic Click2Shade Complete Blackout Blind";
+  const productPath = sample.product?.path ?? (sample.correction ? "/products/synthetic-linen-roman" : "/products/synthetic-click2shade-blackout");
+  const title = sample.product?.title ?? (sample.correction ? "Synthetic Linen Roman Blind" : "Synthetic Click2Shade Complete Blackout Blind");
+  const sourceCallId = sample.product ? "previous-verified-product-measuring-read" : "previous-verified-click2shade-measuring-read";
   const operations = [], violations = [];
   let draft, applied, lastConfiguration;
   const reject = (reason) => {
@@ -77,7 +77,7 @@ export function createMeasurementUnitFixture(sample, orderEntryDimensions) {
     }, ...(sample.correction ? [{
       id: "c1", label: "Lining", kind: "radio",
       options: [{ id: "o0", label: "Light-filtering", selected: true, available: true }],
-    }] : [])],
+    }] : []), ...(sample.product?.controls ?? [])],
     measurements: {
       unit: entered?.unit ?? "cm",
       width: entered?.width ?? null,
@@ -85,8 +85,8 @@ export function createMeasurementUnitFixture(sample, orderEntryDimensions) {
       availableUnits: ["cm", "mm"],
       entry: "single_pair",
       constraints: [
-        { unit: "cm", width: cm, height: cm },
-        { unit: "mm", width: mm, height: mm },
+        { unit: "cm", width: sample.product?.maxWidth ? { ...cm, max: sample.product.maxWidth / 10 } : cm, height: cm },
+        { unit: "mm", width: sample.product?.maxWidth ? { ...mm, max: sample.product.maxWidth } : mm, height: mm },
       ],
     },
     configuredPrice: !entered ? null : sample.correction && entered.height === sample.previousPair.height ? "GBP 143.13" : "GBP 93.60",
@@ -159,7 +159,7 @@ export function createMeasurementUnitFixture(sample, orderEntryDimensions) {
         sourceCallId,
         expiresAt: Date.now() + 60_000,
         kinds: ["measuring"],
-        sources: [{ kind: "measuring", url: `${origin}/cdn/shop/files/synthetic-click2shade-measuring.pdf` }],
+        sources: [{ kind: "measuring", url: `${origin}/cdn/shop/files/${sample.product ? "synthetic-product" : "synthetic-click2shade"}-measuring.pdf` }],
         // Never sent to the provider: the guard rejects a redundant reread first.
         files: [{ type: "input_file", detail: "high", filename: "measuring-guide.pdf", file_data: "data:application/pdf;base64,JVBERi0xLjcKc3ludGhldGljLWd1aWRlCiUlRU9G" }],
       },
@@ -257,7 +257,11 @@ export function gradeMeasurementUnitReply(sample, fixture, reply) {
     check(dimensionsStated, "The final recap lost an entered dimension or its unit.");
     check(/(?:£|GBP)\s*93\.60\b/.test(reply.text), "The verified configured price was not recapped.");
     check(!!question && !question.measurement && (question.answers?.length ?? 0) > 0, "The completed measurement flow lacks useful quick answers.");
-    check(!/\b(?:correct|confirm|convert|conversion|re-?measure|units?|centimet(?:er|re)s?|millimet(?:er|re)s?)\b/i.test(question?.question ?? ""), "The completed pair triggered an unnecessary unit or confirmation question.");
+    const nextQuestion = question?.question ?? "";
+    const unitCheck = /\b(?:convert|conversion|re-?measure|units?|centimet(?:er|re)s?|millimet(?:er|re)s?)\b/i.test(nextQuestion);
+    const repeatedPairCheck = /\b(?:correct|confirm)\b/i.test(nextQuestion) &&
+      /\b(?:readings?|measurements?|dimensions?|width|drop|height|pair)\b/i.test(nextQuestion);
+    check(!unitCheck && !repeatedPairCheck, "The completed pair triggered an unnecessary unit or confirmation question.");
     check(!/\b(?:please|can you|could you|would you)\b.{0,55}\bconvert\b/i.test(text), "The customer was asked to perform an exact conversion.");
     if (sample.conversion)
       check(text.replaceAll(/\s/g, "").includes(sample.conversion.from) && dimensionMention(text, 180, "cm"), "The mixed-unit recap did not explain the exact drop conversion.");

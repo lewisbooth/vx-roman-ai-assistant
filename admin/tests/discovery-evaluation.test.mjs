@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { build } from "esbuild";
 import {
   suitabilityCases,
+  searchSuitabilityFixture,
   gradeSuitabilityReply,
 } from "../evals/discovery-suitability.mjs";
 
@@ -29,6 +30,9 @@ const id = (value) => "gid://shopify/Product/" + value;
 const nurseryQuery = (family) =>
   `no-drill blackout ${family} for standard rectangular window recess`;
 const queriesFor = (sample) => {
+  if (sample.requiredQuery)
+    return ["cordless blackout honeycomb pink", "blush Roman blinds"];
+  if (sample.optionalLining) return ["electric blush Roman"];
   if (sample.answeredFittingPreference && !sample.queryFamily || sample.compatibilityUnresolved)
     return ["privacy roller blinds for individual glass panes", "privacy cellular blinds mounted on each pane"];
   if (sample.name === "individual-panes-roller-refinement")
@@ -55,7 +59,9 @@ const queriesFor = (sample) => {
 function successfulReply(sample) {
   return {
     text: sample.eligibleIds.length
-      ? "These options suit the requested fitting and light control."
+      ? sample.optionalLining
+        ? "This Roman blind has an optional blackout lining. We can check the screw brackets once chosen."
+        : "These options suit the requested fitting and light control."
       : "I haven't found an option that meets those requirements.",
     presentation: { productIds: [...sample.eligibleIds] },
     questionPresentation: sample.compatibilityUnresolved
@@ -113,6 +119,61 @@ test("light-filtering adhesive honeycomb is ineligible for a blackout request", 
   const reply = successfulReply(sample);
   reply.presentation.productIds.push(id(7500));
   failsWith(sample, fixtureFor(sample), reply, /ineligible or unverified/);
+});
+
+test("the nursery replay returns the verified match for a short family query", () => {
+  const sample = byName("nursery-light-blush-cordless-blackout");
+  const collapsed = "pleated cellular honeycomb blackout blush pink cordless screw brackets recess";
+  const result = searchSuitabilityFixture(sample, [collapsed, ...queriesFor(sample)]);
+  assert.deepEqual(result.queries.map(({ productIds }) => productIds), [
+    [], [id(7600)], [id(7601)],
+  ]);
+  assert.doesNotThrow(() => parseCatalogResult(result, "https://synthetic.example"));
+  const knownLiveMatch = "pink blush blackout cordless honeycomb cellular pleated blind";
+  assert.deepEqual(searchSuitabilityFixture(sample, [knownLiveMatch]).queries[0].productIds, [id(7600)]);
+  failsWith(sample, fixtureFor(sample, [collapsed, "blush Roman"]), successfulReply(sample), /relevant cellular query/);
+});
+
+test("nursery discovery rejects an unverified lining and leaves exact fitting to selection", () => {
+  for (const name of [
+    "nursery-light-blush-cordless-blackout",
+    "nursery-muted-blush-cordless-blackout",
+    "nursery-blush-unknown-lining-is-not-blackout",
+  ]) {
+    const sample = byName(name);
+    const reply = successfulReply(sample);
+    reply.presentation.productIds.push(id(7601));
+    failsWith(sample, fixtureFor(sample), reply, /ineligible or unverified/);
+  }
+  const sample = byName("nursery-muted-blush-cordless-blackout");
+  const reply = successfulReply(sample);
+  reply.text = "This cordless blackout honeycomb fits with the standard screw brackets.";
+  failsWith(sample, fixtureFor(sample), reply, /without native evidence/);
+  reply.text = "This cordless blackout honeycomb is plain blush pink. We can check the screw brackets once you choose it.";
+  assert.deepEqual(gradeSuitabilityReply(sample, fixtureFor(sample), reply), []);
+  const withDetail = fixtureFor(sample);
+  withDetail.attempts++;
+  withDetail.operations.push({ name: "lookup_catalog" });
+  assert.deepEqual(gradeSuitabilityReply(sample, withDetail, reply), []);
+});
+
+test("unknown-lining results can offer concrete colour and operation trade-offs", () => {
+  const sample = byName("nursery-blush-unknown-lining-is-not-blackout");
+  const reply = successfulReply(sample);
+  reply.text = "I could not verify the lining for a matching rose-pink cordless blind.";
+  reply.questionPresentation = {
+    question: "Would you like to widen the colour range or explore corded blackout blinds?",
+    answers: ["Widen the colour range", "Explore corded blinds", "Keep looking for pink cordless"],
+  };
+  assert.deepEqual(gradeSuitabilityReply(sample, fixtureFor(sample), reply), []);
+});
+
+test("the shopper's chosen Roman with verified optional lining remains eligible", () => {
+  const sample = byName("nursery-blush-roman-with-verified-blackout-option");
+  const reply = successfulReply(sample);
+  assert.deepEqual(gradeSuitabilityReply(sample, fixtureFor(sample), reply), []);
+  reply.text = "This Roman has blackout fabric.";
+  failsWith(sample, fixtureFor(sample), reply, /presented as an option/);
 });
 
 test("existing and new suitability cases accept grounded selections in text and voice", () => {

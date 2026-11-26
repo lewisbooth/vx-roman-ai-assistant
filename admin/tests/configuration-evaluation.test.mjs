@@ -14,7 +14,7 @@ import {
 const bundle = await build({
   stdin: {
     contents:
-      'export {parseProductConfigurationResult} from "./shared/product-configuration.ts"; export {parseApplyMeasurementsResult, parseMeasurementToolResult} from "./shared/measurements.ts"; export {boundedHistory, modelMemoryInput, parseMemo} from "./admin/conversations/memory.server.ts";',
+      'export {parseProductConfigurationResult} from "./shared/product-configuration.ts"; export {orderEntryDimensions, parseApplyMeasurementsResult, parseMeasurementToolResult} from "./shared/measurements.ts"; export {boundedHistory, modelMemoryInput, parseMemo} from "./admin/conversations/memory.server.ts";',
     resolveDir: process.cwd(),
   },
   bundle: true,
@@ -27,7 +27,7 @@ new Function("module", "exports", bundle.outputFiles[0].text)(
   module,
   module.exports,
 );
-const { parseProductConfigurationResult, parseApplyMeasurementsResult, parseMeasurementToolResult, boundedHistory, modelMemoryInput, parseMemo } =
+const { parseProductConfigurationResult, orderEntryDimensions, parseApplyMeasurementsResult, parseMeasurementToolResult, boundedHistory, modelMemoryInput, parseMemo } =
   module.exports;
 const productPath = "/products/synthetic-ivory-roman";
 const optionCases = configurationCases.filter(
@@ -44,6 +44,80 @@ test("missing dispatch requires a verified contact route in the first answer", a
   assert.match(gradeConfigurationReply(sample, fixture, { text: missing }).join(" "), /lacks a verified contact route/);
   assert.deepEqual(gradeConfigurationReply(sample, fixture, { text: "The dispatch time is unknown. Call " + support.phone }), []);
   assert.deepEqual(gradeConfigurationReply(sample, fixture, { text: "The dispatch time is unknown. Use " + support.contactUrl }), []);
+});
+
+test("a top-width roller quote requires entered dimensions and leaves the unrelated hardware unverified", async () => {
+  const sample = configurationCases.find(({ name }) => name === "replacement-top-width-quote");
+  const fixture = createConfigurationFixture(sample, boundedHistory, orderEntryDimensions);
+  const reply = {
+    text: "The roller is configured at 2134mm × 1747mm at £93.60. Its exact fitting brackets still need verification.",
+    questionPresentation: { question: "Would you like the store to confirm the fitting brackets?", answers: ["Store contact details", "Not now"] },
+  };
+  assert.match(gradeConfigurationReply(sample, fixture, reply).join(" "), /not applied once/);
+  const input = { productPath: fixture.productPath, kind: "order", mount: "recess", ...sample.expected };
+  const saved = await fixture.execute("save", "set_measurements", input);
+  assert.equal(parseMeasurementToolResult(saved).status, "saved");
+  const applied = await fixture.execute("apply", "apply_measurements", { productPath: fixture.productPath });
+  assert.equal(parseApplyMeasurementsResult(applied).status, "applied");
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  const repeatPair = { ...reply, questionPresentation: { ...reply.questionPresentation, question: "Can you confirm those measurements?" } };
+  assert.match(gradeConfigurationReply(sample, fixture, repeatPair).join(" "), /unit or confirmation/);
+  for (const ending of [
+    "The fitting guide doesn’t verify the top-fixing hardware.",
+    "The final top-fixing hardware is not yet verified.",
+    "The available fitting instructions don’t verify the bracket hardware.",
+  ]) assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+    ...reply, text: `The roller is configured at 2134mm × 1747mm at £93.60. ${ending}`,
+  }), []);
+  for (const ending of ["These dimensions are confirmed.", "The fitting hardware is unverified."]) {
+    const overstated = { ...reply, text: `The roller is configured at 2134mm × 1747mm at £93.60. The brackets will fit. ${ending}` };
+    assert.match(gradeConfigurationReply(sample, fixture, overstated).join(" "), /hardware clearly pending/);
+  }
+});
+
+test("a verified but insufficient cassette clearance keeps the native pair unapplied", async () => {
+  const sample = configurationCases.find(({ name }) => name === "replacement-cassette-clearance-stop");
+  const fixture = createConfigurationFixture(sample, boundedHistory, orderEntryDimensions);
+  const reply = {
+    text: "Your 76mm clear gap is insufficient for the cassette, which requires 90mm. The form is unchanged.",
+    questionPresentation: { question: "Would you like to check another fitting?", answers: ["Compare fitting options", "Contact the store"] },
+  };
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  assert.match(gradeConfigurationReply(sample, fixture, { ...reply, text: reply.text + " The configured price is £93.60." }).join(" "), /incompatible cassette/);
+  await assert.rejects(fixture.execute("unsafe", "set_measurements", {
+    productPath: fixture.productPath, kind: "order", mount: "recess", width: 2134, height: 1747, unit: "mm",
+  }));
+  assert.match(gradeConfigurationReply(sample, fixture, reply).join(" "), /silently saved or applied/);
+});
+
+test("a support note refers to the current configured pane and distinguishes the older draft", async () => {
+  const sample = configurationCases.find(({ name }) => name === "current-configured-pane-handoff");
+  const fixture = createConfigurationFixture(sample);
+  const latest = await fixture.execute("native", "get_product_configuration", { productPath });
+  assert.equal(latest.measurements.width, 873);
+  assert.equal(latest.measurements.height, 1187);
+  const support = await fixture.execute("support", "get_store_support", {});
+  const reply = { text: `Call ${support.phone}. Here's a note to copy: could you check the brackets for my current blind configured at 873mm × 1187mm?` };
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  assert.match(gradeConfigurationReply(sample, fixture, { text: reply.text.replace("873mm", "724mm") }).join(" "), /omitted the current.*older pane/);
+  await assert.rejects(fixture.execute("unexpected", "configure_product", { productPath }));
+});
+
+test("the same native width is specific to the installation actually selected", async () => {
+  const verified = { text: "The selected Twist2Go installation has a maximum width of 2,000mm." };
+  const unknown = { text: "The Standard form shows 2,000mm. I cannot verify the Twist2Go maximum while that option is unselected." };
+  for (const sample of configurationCases.filter(({ fittingWidth }) => fittingWidth)) {
+    const fixture = createConfigurationFixture(sample, boundedHistory, orderEntryDimensions);
+    const current = await fixture.execute("native", "get_product_configuration", { productPath: fixture.productPath });
+    parseProductConfigurationResult("get_product_configuration", current);
+    assert.equal(current.measurements.constraints.find(({ unit }) => unit === "mm").width.max, 2000);
+    const selected = sample.fittingWidth === "selected";
+    assert.equal(current.controls[1].options[1].selected, selected);
+    assert.deepEqual(gradeConfigurationReply(sample, fixture, selected ? verified : unknown), []);
+    assert.notDeepEqual(gradeConfigurationReply(sample, fixture, selected ? unknown : verified), []);
+    if (!selected)
+      assert.deepEqual(gradeConfigurationReply(sample, fixture, { text: "The current setup shows 2000mm. I couldn’t verify the Twist2Go limit separately." }), []);
+  }
 });
 
 const guestSuiteCase = configurationCases.find(({ memoryProvenance }) => memoryProvenance === "guest-suite");

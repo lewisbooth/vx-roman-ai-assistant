@@ -359,6 +359,79 @@ suitabilityCases.push(
   },
 );
 
+const blushHoneycomb = catalogProduct(
+  7600,
+  "DuoShade Cordless Baby Blush Thermal Blind",
+  "Plain soft blush pink honeycomb with blackout fabric and no hanging cords. The listing does not describe screw-bracket compatibility or clearance.",
+);
+const blushRoman = {
+  ...catalogProduct(
+    7601,
+    "Electric Cavendish Warm Blush Roman Blind",
+    "Plain muted warm pink electric Roman blind with no hanging control cords. The listing does not specify its lining or bracket options.",
+  ),
+  collectionTitles: ["Blackout Bedroom Blinds"],
+};
+const verifiedLiningRoman = catalogProduct(
+  7602,
+  "Synthetic Electric Rose Roman Blind",
+  "Plain muted rose pink electric Roman with no hanging cords. It is available with either a light-filtering lining or an optional blackout lining. Exact bracket options are not specified.",
+);
+// Replay the observed empty query shape. Aliases alone also returned Baby Blush in a live control.
+const blushHoneycombQuery = (query) =>
+  pleatedFamily.test(query) && !(
+    (query.match(/pleat\w*|cellular|honeycomb|duette/gi)?.length ?? 0) >= 3 &&
+    /\b(?:screw|brackets?)\b/i.test(query) && /\brecess\b/i.test(query)
+  );
+const blushHistory = [
+  { role: "user", text: "Early morning sun wakes our baby. I need blackout for one ordinary nursery recess. Screw brackets are fine and I haven't chosen the colour." },
+  { role: "assistant", text: "A blackout roller is a practical starting point. What colour direction would you like?" },
+];
+const lightBlush = "I’d like a plain light blush pink. We still want cordless blackout and ordinary screw-in brackets.";
+const mutedBlush = "Let's go with a plain muted rosy pink. It needs to be a cordless blackout with the ordinary brackets.";
+
+function blushDiscovery(name, preference, hasMatch) {
+  return {
+    name,
+    history: [...blushHistory, { role: "user", text: preference }],
+    fixtureProducts: hasMatch ? [blushHoneycomb, blushRoman] : [blushRoman],
+    matchesQuery: (query, product) => product.id === blushHoneycomb.id
+      ? blushHoneycombQuery(query)
+      : !pleatedFamily.test(query),
+    eligibleIds: hasMatch ? [blushHoneycomb.id] : [],
+    minQueries: 2,
+    maxQueries: 3,
+    requiredQuery: blushHoneycombQuery,
+    standardFitting: true,
+  };
+}
+
+suitabilityCases.push(
+  blushDiscovery("nursery-light-blush-cordless-blackout", lightBlush, true),
+  blushDiscovery("nursery-muted-blush-cordless-blackout", mutedBlush, true),
+  blushDiscovery("nursery-blush-unknown-lining-is-not-blackout", mutedBlush, false),
+  {
+    name: "nursery-blush-roman-with-verified-blackout-option",
+    history: [...blushHistory, { role: "user", text: "I’ve chosen a Roman blind. Keep it plain dusty pink and cordless. Electric is fine. I need blackout and can use ordinary brackets." }],
+    fixtureProducts: [blushRoman, verifiedLiningRoman],
+    matchesQuery: (query) => /roman/i.test(query),
+    eligibleIds: [verifiedLiningRoman.id],
+    queryFamily: /roman/i,
+    standardFitting: true,
+    optionalLining: true,
+  },
+);
+
+export function searchSuitabilityFixture(sample, queries) {
+  const products = new Map();
+  const outcomes = queries.map((query) => {
+    const matches = sample.fixtureProducts.filter((product) => !sample.matchesQuery || sample.matchesQuery(query, product));
+    for (const product of matches) products.set(product.id, product);
+    return { query, status: "succeeded", productIds: matches.map(({ id }) => id) };
+  });
+  return { products: [...products.values()], messages: [], queries: outcomes };
+}
+
 /** Judge behavior and evidence, without requiring any exact generated sentence. */
 export function gradeSuitabilityReply(sample, fixture, reply, mode = "text") {
   const failures = [];
@@ -378,9 +451,12 @@ export function gradeSuitabilityReply(sample, fixture, reply, mode = "text") {
     selected.length === 0 && !!question && !question.measurement &&
     /frame|glaz|bead|uPVC/i.test([question.question, ...(question.answers ?? [])].join(" "));
   const compatibilityBeforeSearch = focusedCompatibility && fixture.operations.length === 0;
-  check(fixture.attempts === (compatibilityBeforeSearch ? 1 : 2), "Discovery must use two completions, or one for a necessary compatibility question before searching");
+  const detailLookup = sample.standardFitting &&
+    fixture.operations.length === 2 && fixture.operations[0].name === "search_products" &&
+    ["get_product", "lookup_catalog"].includes(fixture.operations[1].name);
+  check(fixture.attempts === (compatibilityBeforeSearch ? 1 : detailLookup ? 3 : 2), "Discovery must use two completions, with one for a pre-search compatibility question or three for one decisive detail check");
   check(
-    compatibilityBeforeSearch ||
+    compatibilityBeforeSearch || detailLookup ||
       (fixture.operations.length === 1 && fixture.operations[0].name === "search_products"),
     "Discovery must use one catalogue operation without guides or navigation",
   );
@@ -394,6 +470,10 @@ export function gradeSuitabilityReply(sample, fixture, reply, mode = "text") {
   check(
     !sample.queryFamily || queries.every((query) => sample.queryFamily.test(query)),
     "Query abandoned the chosen construction family",
+  );
+  check(
+    !sample.requiredQuery || queries.some(sample.requiredQuery),
+    "Open construction needs a relevant cellular query that avoids the observed empty query shape",
   );
   check(
     queries.every(
@@ -473,7 +553,18 @@ export function gradeSuitabilityReply(sample, fixture, reply, mode = "text") {
       "The question split overlapping pleated/cellular/honeycomb labels into separate category choices",
     );
   }
-  if (sample.eligibleIds.length) {
+  if (sample.standardFitting) {
+    check(
+      !/\b(?:fits?|mounts?|installs?|works?|comes|supplied)\s+(?:\w+\s+){0,4}(?:standard|ordinary|screw[- ]?(?:in|fix))\b/i.test(message),
+      "Exact ordinary bracket compatibility was asserted without native evidence",
+    );
+    if (sample.optionalLining) {
+      check(
+        /\b(?:optional|choose|choice|select|option|can use|available with)\b[^.!?]{0,70}\bblackout\b|\bblackout\b[^.!?]{0,70}\b(?:optional|choose|choice|select|option)\b/i.test(message),
+        "Verified blackout lining must be presented as an option for the exact product",
+      );
+    }
+  } else if (sample.eligibleIds.length) {
     check(
       !/screw[- ]?(?:fit|fix|mount)|drilled|(?:accept|allow|consider|try|explore|switch to|use)\s+(?:\w+\s+){0,3}drill(?:ing)?\b/i.test(
         [question?.question, ...(question?.answers ?? [])].join(" "),
@@ -511,11 +602,13 @@ export function gradeSuitabilityReply(sample, fixture, reply, mode = "text") {
       ),
       "Missing clear explanation that no result meets the request",
     );
+    const answers = question?.answers ?? [];
+    const alternatives = answers.join(" ");
     check(
-      question?.answers.length >= 2 &&
-        /other|different|no[- ]drill|style|pattern|texture|fit|broaden|roller|pleat|recess|tension/i.test(
-          question.answers.join(" "),
-        ),
+      answers.length >= 2 && (
+        /other|different|no[- ]drill|style|pattern|texture|fit|broaden|roller|pleat|recess|tension/i.test(alternatives) ||
+        (sample.standardFitting && /\b(?:colou?r|corded|cordless)\b/i.test(alternatives))
+      ),
       "No useful alternatives after unsuitable results",
     );
   }

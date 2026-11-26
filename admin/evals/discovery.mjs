@@ -14,6 +14,7 @@ import {
 
 import {
   suitabilityCases,
+  searchSuitabilityFixture,
   gradeSuitabilityReply,
 } from "./discovery-suitability.mjs";
 
@@ -203,16 +204,19 @@ assert.ok(
   !chosenEffort || ["low", "medium"].includes(chosenEffort),
   "Effort must be low or medium.",
 );
+const chosenMode = process.argv.find((arg) => arg.startsWith("--mode="))?.slice(7);
+assert.ok(!chosenMode || ["text", "voice"].includes(chosenMode), "Mode must be text or voice.");
+const modes = chosenMode ? [chosenMode] : ["text", "voice"];
 const cases = flow
   ? flowCases.flatMap((sample) =>
-      ["text", "voice"].map((mode) => ({
+      modes.map((mode) => ({
         ...sample,
         mode,
         effort: chosenEffort ?? "medium",
       })),
     )
   : (chosenEffort ? [chosenEffort] : ["medium", "low"]).flatMap((effort) =>
-      ["text", "voice"].map((mode) => ({
+      modes.map((mode) => ({
         name: "balanced-discovery",
         history,
         minQueries: 2,
@@ -263,25 +267,25 @@ for (const sample of samples) {
           await delay(100);
           return currentProductFixture.execute(_callId, name, input);
         }
-        operations.push({
+        const operation = {
           name,
           ...(name === "search_products" ? { queries: input.queries } : {}),
-        });
+        };
+        operations.push(operation);
+        if (sample.standardFitting &&
+            ["get_product", "lookup_catalog"].includes(name)) {
+          const ids = name === "get_product" ? [input.id] : input.ids;
+          return { products: ids.map((id) => products.get(id)).filter(Boolean), messages: [] };
+        }
         if (name !== "search_products")
           throw new Error("Synthetic discovery permits only search_products.");
         await delay(100);
         if (sample.fixtureProducts) {
-          for (const product of sample.fixtureProducts)
+          const result = searchSuitabilityFixture(sample, input.queries);
+          if (sample.matchesQuery) operation.outcomes = result.queries;
+          for (const product of result.products)
             products.set(product.id, product);
-          return {
-            products: [...products.values()],
-            messages: [],
-            queries: input.queries.map((query) => ({
-              query,
-              status: "succeeded",
-              productIds: [...products.keys()],
-            })),
-          };
+          return result;
         }
         const queries = input.queries.map((query, group) => {
           if (sample.throttle === "all" || (sample.throttle === "partial" && group > 0)) {
