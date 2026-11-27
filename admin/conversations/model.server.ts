@@ -415,6 +415,7 @@ export async function generateReply(
   };
   let browserCalls = 0;
   const actions = new StorefrontTurn();
+  const backgroundPath = [...history].reverse().find(({ source }) => source === "application_state")?.backgroundPath;
   const withinToolBudget = (name: string) =>
     browserCalls < 4 ||
     (actions.isSampleContinuation(name) && browserCalls < MAX_SAMPLE_TOOL_CALLS && browserCalls < MAX_TURN_TOOL_CALLS) ||
@@ -553,6 +554,10 @@ export async function generateReply(
       if (answerRepair) return false;
       if (sourceRecovery)
         return isGuideTool(name) && sourceRecoveryReads < 2 && browserCalls < MAX_TURN_TOOL_CALLS;
+      // A priced apply already verified the form. A guide refresh can still
+      // inspect the live form when either the source or native state changes.
+      if (name === "get_product_configuration" && actions.settledMeasurementQuote)
+        return false;
       if (name === "recall_history") return recallCalls < 2;
       if (isVisualizationTool(name)) return !!visualizations?.allows();
       return withinToolBudget(name) && actions.allows(name);
@@ -1226,6 +1231,7 @@ export async function generateReply(
         const parsed = parseStorefrontCall(
           call.name,
           JSON.parse(call.arguments),
+          backgroundPath,
         );
         const repair = actions.before(parsed);
         if (repair) {
@@ -1302,6 +1308,12 @@ export async function generateReply(
         call_id: call.call_id,
         output,
       });
+      if (call.name === "apply_measurements" && actions.settledMeasurementQuote) {
+        appendInput({
+          role: "developer",
+          content: "The apply receipt verifies the entered size and settled native price. Reuse applicable guidance. Check a missing fitting detail once against an applicable source. If the hardware remains unverified, give the quote and state the open fitting point.",
+        });
+      }
     }
   }
   throw new Error("Roman reached the tool limit for this reply.");

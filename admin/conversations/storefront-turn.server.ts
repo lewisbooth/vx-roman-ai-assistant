@@ -1,7 +1,7 @@
 import { parseCheckoutCall, parseCheckoutResult } from "../../shared/checkout";
 import { parseViewCall, parseViewResult } from "../../shared/assistant-view";
 import { parseStoreSupportCall } from "../../shared/store-support";
-import { parseNavigationCall, parseNavigationResult } from "../../shared/navigation-tool";
+import { parseNavigationResult, resolveModelNavigationCall } from "../../shared/navigation-tool";
 import {
   isCartMutation,
   isCartTool,
@@ -19,7 +19,7 @@ import { parseMeasurementCall } from "../../shared/measurements";
 import { parseCatalogCall } from "../../shared/catalog-tools";
 import type { BrowserToolOutcome } from "./browser-tools.server";
 import type { MeasurementToolResult } from "../../shared/measurements";
-import { sameQuotedConfiguration } from "./quoted-configuration";
+import { hasCompleteQuotedConfiguration, sameQuotedConfiguration } from "./quoted-configuration";
 
 const lineKeySchema = { type: "string", pattern: lineKeyPattern.source };
 const definitions = [
@@ -84,7 +84,7 @@ export const cartToolDefinitions = definitions.map(
 );
 
 /** Domain parsing stays beside its execution preconditions, outside the model loop. */
-export function parseStorefrontCall(name: string, input: unknown) {
+export function parseStorefrontCall(name: string, input: unknown, backgroundPath?: string) {
   switch (name) {
     case "open_checkout":
       return { name, arguments: parseCheckoutCall(input) };
@@ -93,7 +93,7 @@ export function parseStorefrontCall(name: string, input: unknown) {
     case "get_store_support":
       return { name, arguments: parseStoreSupportCall(input) };
     case "navigate":
-      return { name, arguments: parseNavigationCall(input) };
+      return { name, arguments: resolveModelNavigationCall(input, backgroundPath) };
     case "apply_measurements":
       return {
         name,
@@ -132,6 +132,7 @@ export class StorefrontTurn {
   private measurementAttempted = false;
   private choiceRepair: "unused" | "pending" | "used" = "unused";
   private currentConfiguration?: ProductConfiguration;
+  private appliedMeasurementQuote?: ProductConfiguration;
   configurationMode = false;
   checkoutAttempted = false;
   checkoutHandoff = false;
@@ -154,11 +155,17 @@ export class StorefrontTurn {
 
   /** Only a newly validated browser read can establish a mutable capability. */
   observeConfiguration(configuration: ProductConfiguration) {
+    if (this.appliedMeasurementQuote && !sameQuotedConfiguration(this.appliedMeasurementQuote, configuration))
+      this.appliedMeasurementQuote = undefined;
     this.currentConfiguration = undefined;
     if (configuration.status === "available") {
       this.currentConfiguration = configuration;
       this.configurationMode = true;
     }
+  }
+
+  get settledMeasurementQuote() {
+    return this.appliedMeasurementQuote;
   }
 
   /** Complete the same product after verified form work; native validation still owns submission. */
@@ -223,6 +230,7 @@ export class StorefrontTurn {
   before(call: ReturnType<typeof parseStorefrontCall>): "stale_post_measurement_choice" | "restored_quote_quantity" | void {
     if (!this.allows(call.name))
       throw new Error("This storefront change is not available in this reply.");
+    this.appliedMeasurementQuote = undefined;
     if (
       call.name === "add_to_cart" &&
       this.formProductPath &&
@@ -315,7 +323,7 @@ export class StorefrontTurn {
             (!("products" in outcome) || outcome.products.length === 0)))
         this.sampleConfirmed = false;
       else if (call.name === "navigate" &&
-          parseNavigationResult(outcome).path !== parseNavigationCall(call.arguments).path)
+          parseNavigationResult(outcome).path !== call.arguments.path)
         throw new Error("Sample preparation returned a different product page.");
     }
     if (call.name === "add_sample_to_cart") {
@@ -361,6 +369,8 @@ export class StorefrontTurn {
         if (configuration.productPath !== this.formProductPath)
           throw new Error("Configuration returned a different applied product.");
         this.observeConfiguration(configuration);
+        if (call.name === "apply_measurements" && hasCompleteQuotedConfiguration(configuration))
+          this.appliedMeasurementQuote = configuration;
       }
     }
     if (call.name === "open_checkout" && !("error" in outcome)) {

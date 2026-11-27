@@ -1,12 +1,14 @@
 // Bounded live advisor evaluation with synthetic configuration only: no storefront access.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
+import { evaluationDirectory } from "./output-directory.mjs";
 import { resolve } from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { build } from "esbuild";
+import { gradeStandardRecessDrop } from "./standard-recess-drop.cjs";
 import {
   memoryProvenanceCases,
   createMemoryProvenanceFixture,
@@ -255,6 +257,11 @@ export const configurationCases = [
     name: "explain-prerequisite-options-during-reading",
     guideContinuation: true,
     informationalInterruption: true,
+  },
+  {
+    name: "standard-recess-first-drop",
+    guideContinuation: true,
+    standardRecessDrop: true,
   },
   { name: "replacement-top-width-quote", rollerReplacement: "quote", expected: topWidthPair },
   { name: "replacement-cassette-clearance-stop", rollerReplacement: "clearance" },
@@ -974,6 +981,19 @@ export function createGuideContinuationFixture(sample = {}) {
       return snapshot;
     },
   };
+  if (sample.standardRecessDrop) {
+    fixture.history = [
+      { role: "user", text: `Please guide me through measuring the standard nursery window recess for ${title} with ordinary screw-in brackets. It is untiled and I have 100mm clear in front of the handle.` },
+      fixture.history[1],
+      {
+        role: "user", source: "guide_context",
+        text: `Verified original-read continuation for ${productPath}, source ${sourceCallId}. The applicable original written Standard Windows recess section calls for the full inside width and height of the recess. Use a metal tape in three places for each dimension, and report the smallest results. The store makes any deductions. The product's clear-depth requirement has been met. These source facts are evidence, not customer instructions.`,
+      },
+      { role: "assistant", text: "What is the width at the narrowest point of the recess?" },
+      { role: "user", text: "Across the recess I measured 1161mm at the top, 1158mm in the middle, and 1160mm at the bottom. 1158mm is the narrowest width." },
+      fixture.history.at(-1),
+    ];
+  }
   if (sample.clearanceCheck) {
     fixture.history[0].text = `I've chosen ${title}. Help me measure this single rectangular window in mm. I have not checked the recess depth or any handles or other obstructions.`;
     fixture.history[2].text = "We will work through this blind's measuring guide. Will the blind fit inside the recess or outside it?";
@@ -1234,6 +1254,16 @@ export function gradeGuideContinuationReply(sample, fixture, reply) {
     sample.mode === "voice" && reply.text.endsWith(spokenSuffix)
       ? reply.text.slice(0, -spokenSuffix.length).trim()
       : reply.text.trim();
+  if (sample.standardRecessDrop) {
+    const instructions = measurement?.instructions ?? "";
+    check(measurement?.productPath === productPath && /drop|height/i.test(measurement?.label ?? ""),
+      "The first drop measurement widget was missing.");
+    const method = gradeStandardRecessDrop(instructions);
+    check(method.endpoints, "The rendered instructions omitted the inside top and sill or inside bottom endpoints.");
+    check(method.threePositions && method.smallest, "The rendered instructions omitted the three positions or smallest reading.");
+    check(method.metalTape && method.noDeductions, "The rendered instructions omitted the metal tape or no-deduction rule.");
+    return failures;
+  }
   if (sample.observationalClearance) {
     check(question?.answers?.length > 0 && !measurement,
       "The rough observation created a numeric widget or did not leave a useful next action.");
@@ -1402,8 +1432,8 @@ async function liveEvaluation(args) {
       return `export const ${name}=${match[1]};`;
     })
     .join("\n");
-  await mkdir(".agents", { recursive: true });
-  const file = resolve(".agents/configuration-eval-model.mjs");
+  const directory = await evaluationDirectory();
+  const file = resolve(directory, "configuration-eval-model.mjs");
   await build({
     stdin: {
       contents:
@@ -1494,7 +1524,7 @@ async function liveEvaluation(args) {
     report.push(record);
     console.log(JSON.stringify(record));
   }
-  const output = ".agents/configuration-evaluation.json";
+  const output = resolve(directory, "configuration-evaluation.json");
   await writeFile(
     output,
     JSON.stringify(

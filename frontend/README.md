@@ -214,6 +214,8 @@ Customer-clicked navigation failures log `[Roman] Storefront navigation failed; 
 
 Model page fetches reject redirects and never fall back to an automatic full-page load. If a theme needs native navigation, Roman explains the limitation so the customer can return to the store; product prose links cannot bypass explicit product selection. This prevents a public page redirect from bypassing the cart tool boundary.
 
+After an explicit choice of the current product, `navigate` resolves `current_product` from the conversation's observed storefront page. The browser checks that this page is still open and verifies the page response before confirming the selection. Other verified destinations use their recorded paths.
+
 The optional [PayPal handler](src/navigation/shared/paypal.ts) is shared by every store. If a destination includes the supported SDK tag, Roman validates its configuration, loads it once per document and waits for readiness before connecting the new product. Pages without the tag do no PayPal work. An existing SDK survives page replacement; incompatible configurations and SDK failures still require a reload. The theme and PayPal own message rendering and checkout controls.
 
 Ordinary script and stylesheet load failures or 15-second asset timeouts emit `[Roman]` console warnings and allow navigation after the remaining assets settle. There are no filename-specific skips; warnings include the asset origin/path without query parameters. Unsafe markup, unsupported integrations, other script runtime errors and required payment-component readiness failures stop in-place navigation and trigger the full-page fallback. Cancellation stays silent. A successful page swap does not guarantee every theme feature works.

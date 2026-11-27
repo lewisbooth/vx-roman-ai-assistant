@@ -84,6 +84,29 @@ test("automatic navigation still commits an ordinary product page", async (t) =>
   assert.deepEqual(ctx.native, []);
 });
 
+test("current-product selection verifies the still-open product without replacing its page", async (t) => {
+  const ctx = setup(t, undefined, { url: `${origin}${productOne}?variant=123`, html: page(productOne) });
+  const main = ctx.window.document.querySelector("main");
+  const options = { source: "model", currentProduct: true };
+  await assert.rejects(ctx.navigation.navigate(productTwo, undefined, options), /page changed/);
+  assert.equal(ctx.calls.length, 0);
+  assert.equal(await ctx.navigation.navigate(productOne, undefined, options), "navigated");
+  assert.equal(ctx.calls[0].url, `${origin}${productOne}`);
+  assert.equal(ctx.calls[0].options.cache, "no-store");
+  assert.equal(ctx.window.document.querySelector("main"), main);
+  assert.equal(ctx.window.location.search, "?variant=123");
+});
+
+test("a real 404 on the observed product fails selection even at the current URL", async (t) => {
+  const ctx = setup(t, async () => response(productOne, { ok: false, status: 404 }), {
+    url: `${origin}${productOne}`,
+    html: page(productOne),
+  });
+  assert.equal(await ctx.navigation.navigate(productOne, undefined, { source: "model", currentProduct: true }), "failed");
+  assert.match(ctx.navigation.getSnapshot().error, /HTTP 404/);
+  assert.deepEqual(ctx.native, []);
+});
+
 
 
 function response(path, options = {}) {

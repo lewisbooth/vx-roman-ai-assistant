@@ -30,6 +30,12 @@ const id = (value) => "gid://shopify/Product/" + value;
 const nurseryQuery = (family) =>
   `no-drill blackout ${family} for standard rectangular window recess`;
 const queriesFor = (sample) => {
+  if (sample.name.startsWith("kitchen-warm-off-white"))
+    return [
+      "cream venetian blinds",
+      "ivory waterproof faux wood blinds",
+      "ivory light filtering roller blinds",
+    ];
   if (sample.requiredQuery)
     return ["cordless blackout honeycomb pink", "blush Roman blinds"];
   if (sample.optionalLining) return ["electric blush Roman"];
@@ -93,6 +99,41 @@ function failsWith(sample, fixture, reply, pattern) {
     `Expected a grading failure matching ${pattern}`,
   );
 }
+
+test("kitchen refinement requires verified damp-wipe care, suitable appearance and daylight", () => {
+  const sample = byName("kitchen-warm-off-white-damp-wipe");
+  const fixture = fixtureFor(sample);
+  const accepted = successfulReply(sample);
+  assert.deepEqual(gradeSuitabilityReply(sample, fixture, accepted), []);
+  for (const productId of sample.eligibleIds) {
+    assert.deepEqual(gradeSuitabilityReply(sample, fixture, {
+      ...accepted,
+      presentation: { productIds: [productId] },
+    }), []);
+  }
+  for (const productId of [id(7702), id(7703), id(7704)]) {
+    failsWith(sample, fixture, {
+      ...accepted,
+      presentation: { productIds: [productId] },
+    }, /ineligible or unverified/);
+  }
+  failsWith(sample, fixture, {
+    ...accepted,
+    presentation: { productIds: [] },
+  }, /Incorrect card presence/);
+  const failedSearch = searchSuitabilityFixture(sample, [
+    "off white PVC Venetian blind wipe clean",
+    "ivory light filtering roller blind wipe clean",
+  ]);
+  assert.ok(failedSearch.products.length);
+  assert.ok(failedSearch.products.every(({ id: productId }) => !sample.eligibleIds.includes(productId)));
+  const adequateSearch = searchSuitabilityFixture(sample, queriesFor(sample));
+  assert.ok(
+    sample.eligibleIds.every((productId) =>
+      adequateSearch.products.some(({ id }) => id === productId),
+    ),
+  );
+});
 
 test("all suitability catalogs obey the runtime schema and ground eligible IDs", () => {
   assert.equal(

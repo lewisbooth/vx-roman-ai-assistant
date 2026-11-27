@@ -1,3 +1,5 @@
+import { productPagePath } from "./product-path";
+
 export interface NavigationResult {
   status: "navigated";
   path: string;
@@ -93,7 +95,7 @@ export const navigationToolDefinition = {
   type: "function",
   name: "navigate",
   description:
-    "Synchronize a verified root-relative storefront path behind Roman after an explicit first product choice or replacement request. Changes background page, not Roman's visible tab. Account, checkout, app/API and cart-action URLs are forbidden. Redirects or unsafe swaps fail without reloading.",
+    "Synchronize the storefront behind Roman after an explicit product choice or replacement. Set path to the literal current_product when the shopper chooses the product verified by Application state's current background page. For a different verified destination, use its exact root-relative path. Redirects or unsafe swaps fail without reloading.",
   strict: true,
   parameters: {
     type: "object",
@@ -102,6 +104,32 @@ export const navigationToolDefinition = {
     additionalProperties: false,
   },
 } as const;
+
+export function resolveModelNavigationCall(input: unknown, backgroundPath?: string) {
+  if (
+    input && typeof input === "object" && !Array.isArray(input) &&
+    Object.keys(input).length === 1 && "path" in input &&
+    input.path === "current_product"
+  ) {
+    if (!backgroundPath)
+      throw new Error("The current product page was not observed. Use a verified product choice.");
+    return parseNavigationCommand({ path: backgroundPath, currentProduct: true });
+  }
+  return parseNavigationCall(input);
+}
+
+/** A resolved current-product command carries its expected browser location. */
+export function parseNavigationCommand(input: unknown): { path: string; currentProduct?: true } {
+  if (input && typeof input === "object" && !Array.isArray(input) &&
+    Object.keys(input).length === 2 && "path" in input &&
+    "currentProduct" in input && input.currentProduct === true) {
+    const { path } = parseNavigationCall({ path: input.path });
+    if (!productPagePath(path))
+      throw new Error("The observed background page is not a product page.");
+    return { path, currentProduct: true };
+  }
+  return parseNavigationCall(input);
+}
 
 export function parseNavigationCall(input: unknown): { path: string } {
   if (!input || typeof input !== "object" || Array.isArray(input))

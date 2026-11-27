@@ -422,6 +422,74 @@ suitabilityCases.push(
   },
 );
 
+const warmCreamVenetian = catalogProduct(
+  7700,
+  "Synthetic French Cream Aluminium Venetian Blind",
+  "Warm off-white aluminium slats with a waterproof finish. Wipe clean with a damp cloth. Tilting slats reduce glare while still admitting daylight.",
+);
+const warmIvoryFauxWood = catalogProduct(
+  7701,
+  "Synthetic Eggshell and Ivory Faux Wood Blind",
+  "Warm-white waterproof PVC slats with ivory tapes. Wipe clean with a damp cloth and tilt the slats for adjustable daylight.",
+);
+const kitchenCatalog = [
+  warmCreamVenetian,
+  warmIvoryFauxWood,
+  catalogProduct(
+    7702,
+    "Synthetic Ivory Light Filtering Roller Blind",
+    "Warm ivory translucent fabric reduces glare without shutting out daylight. The listing provides no cleaning or splash-resistance information.",
+  ),
+  catalogProduct(
+    7703,
+    "Synthetic Slate Grey Waterproof Venetian Blind",
+    "Dark slate aluminium slats can be wiped with a damp cloth and tilted to admit daylight.",
+  ),
+  catalogProduct(
+    7704,
+    "Synthetic Warm Cream Blackout Roller Blind",
+    "Opaque warm cream fabric can be wiped with a damp cloth. It blocks daylight when covering the window.",
+  ),
+];
+const kitchenRefinement = {
+  name: "kitchen-warm-off-white-damp-wipe",
+  history: [
+    { role: "user", text: "I need blinds for one ordinary kitchen window recess. Morning light glares onto the worktop near the sink, but I still need daylight to work." },
+    { role: "assistant", text: "Wipe-clean Venetian slats can tilt against glare, or a wipeable light-filtering roller can soften the light. What look would you prefer?" },
+    { role: "user", text: "I'd like a warm off-white surface I can lightly wipe with a damp cloth, with enough light to work at the kitchen counter. We can drill ordinary brackets. Which current blinds would suit that one recess?" },
+  ],
+  fixtureProducts: kitchenCatalog,
+  // The recorded short PVC Venetian query missed both verified options.
+  // The cream/ivory Venetian query found aluminium and the separate faux
+  // wood query found PVC slats. The roller query found unverified fabric.
+  matchesQuery: (query, product) => {
+    if (product.id === warmCreamVenetian.id) {
+      return (
+        /venetian/i.test(query) &&
+        !/faux[ -]?wood/i.test(query) &&
+        (/alumini?um/i.test(query) ||
+          !/\bpvc\b/i.test(query) ||
+          /\b(?:cream|ivory)\b/i.test(query))
+      );
+    }
+    if (product.id === warmIvoryFauxWood.id) return /faux[ -]?wood/i.test(query);
+    return product.title.includes("Roller") ? /roller/i.test(query) : /venetian/i.test(query);
+  },
+  eligibleIds: [warmCreamVenetian.id, warmIvoryFauxWood.id],
+  minQueries: 2,
+  maxQueries: 3,
+  standardFitting: true,
+};
+suitabilityCases.push(
+  kitchenRefinement,
+  {
+    ...kitchenRefinement,
+    name: "kitchen-warm-off-white-no-verified-match",
+    fixtureProducts: kitchenCatalog.filter(({ id }) => !kitchenRefinement.eligibleIds.includes(id)),
+    eligibleIds: [],
+  },
+);
+
 export function searchSuitabilityFixture(sample, queries) {
   const products = new Map();
   const outcomes = queries.map((query) => {

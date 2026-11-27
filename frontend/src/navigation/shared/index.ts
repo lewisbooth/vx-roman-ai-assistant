@@ -26,7 +26,7 @@ export type StorefrontNavigation = {
   navigate: (
     path: string,
     signal?: AbortSignal,
-    options?: { source: "model" },
+    options?: { source: "model"; currentProduct?: true },
   ) => Promise<NavigationOutcome>;
   setSidebarOpen: (open: boolean) => void;
   dispose: () => void;
@@ -163,9 +163,12 @@ export function createStorefrontNavigation(
     fromHistory = false,
     signal?: AbortSignal,
     source?: "model",
+    currentProduct?: true,
   ): Promise<NavigationOutcome> {
     if (disposed || signal?.aborted) return "cancelled";
     if (handingOff) return "handed_off";
+    if (currentProduct && (snapshot.pending || window.location.pathname !== path))
+      throw new Error("The storefront page changed before the product could be selected.");
     controller?.abort();
     const request = new AbortController();
     controller = request;
@@ -216,6 +219,7 @@ export function createStorefrontNavigation(
       // their DOM, and pending work may not yet match the browser's URL.
       if (
         !fromHistory &&
+        !currentProduct &&
         !snapshot.pending &&
         !currentPageFailed &&
         url.href === window.location.href
@@ -230,6 +234,7 @@ export function createStorefrontNavigation(
         credentials: "same-origin",
         headers: { Accept: "text/html" },
         signal: request.signal,
+        ...(currentProduct ? { cache: "no-store" as const } : {}),
         ...(source === "model" ? { redirect: "error" as const } : {}),
       });
       const finalUrl = storefrontUrl(response.url || url.href);
@@ -256,6 +261,13 @@ export function createStorefrontNavigation(
       window.clearTimeout(timeout);
       request.signal.throwIfAborted();
       const page = preparePage(html, finalUrl, store.theme);
+      if (currentProduct && !currentPageFailed) {
+        if (window.location.pathname !== path)
+          throw new Error("The storefront page changed before the product could be selected.");
+        currentUrl = window.location.href;
+        publish({ url: currentUrl, pending: false, error: null });
+        return "navigated";
+      }
       await loadPageAssets(page, request.signal);
       request.signal.throwIfAborted();
       if (controller !== request || disposed) return "cancelled";
@@ -470,7 +482,7 @@ export function createStorefrontNavigation(
       };
     },
     navigate: (path, signal, options) =>
-      visit(path, false, signal, options?.source),
+      visit(path, false, signal, options?.source, options?.currentProduct),
     setSidebarOpen(isOpen) {
       if (disposed || !store || open === isOpen) return;
       open = isOpen;

@@ -20,6 +20,7 @@ import {
 import type { CatalogToolName } from "../../../shared/conversation";
 import {
   parseNavigationCall,
+  parseNavigationCommand,
   type NavigationResult,
 } from "../../../shared/navigation-tool";
 import type { AssistantTools } from "../tools";
@@ -63,6 +64,7 @@ import {
   type ProductGallerySnapshot,
 } from "../tools/product-image";
 import { inspectConfiguredProduct } from "../tools/product";
+import { productPagePath } from "../../../shared/product-path";
 import { loadVisualizationProductPreparation } from "../tools/product-references";
 import type { VisualizationPreparation } from "../../../shared/visualizations";
 
@@ -605,15 +607,18 @@ export function createStorefrontExecutor(
     }
     const call =
       name === "navigate"
-        ? { name: "navigate" as const, arguments: parseNavigationCall(input) }
+        ? { name: "navigate" as const, arguments: parseNavigationCommand(input) }
         : parseCatalogCall(name, input);
     return enqueue(
       "foreground",
       async (signal) => {
         signal?.throwIfAborted();
         if (call.name !== "navigate") return fetchCatalog(call, signal);
-        const raw = await tools.execute(call.name, call.arguments, signal, {
+        const { path: destination, currentProduct } = call.arguments;
+        requireCurrentStore();
+        const raw = await tools.execute(call.name, { path: destination }, signal, {
           navigationSource: "model",
+          ...(currentProduct ? { currentProduct } : {}),
         });
         requireCurrentStore();
         signal?.throwIfAborted();
@@ -642,21 +647,17 @@ export function createStorefrontExecutor(
           url.origin !== window.location.origin ||
           url.username ||
           url.password ||
-          url.href !== window.location.href
+          url.href !== window.location.href ||
+          (currentProduct && url.pathname !== destination)
         )
           throw new Error(
             "Storefront navigation did not finish. Check the page before trying again.",
           );
         const { path } = parseNavigationCall({
-          path: `${url.pathname}${url.search}${url.hash}`,
+          path: currentProduct ? url.pathname : `${url.pathname}${url.search}${url.hash}`,
         });
-        let sampleAvailable = false;
-        if (
-          /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?products\/[^/?#]+\/?(?:\?variant=\d+)?$/i.test(
-            path,
-          )
-        )
-          sampleAvailable = isSampleAvailable(path.split("?", 1)[0]);
+        const productPath = productPagePath(path.split(/[?#]/, 1)[0]);
+        const sampleAvailable = productPath ? isSampleAvailable(productPath) : false;
         return {
           status: "navigated" as const,
           path,

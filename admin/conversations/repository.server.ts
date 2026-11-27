@@ -76,7 +76,7 @@ import {
   type DisplayedProductReference,
   type ProductChoice,
 } from "../../shared/product-choice";
-import { parseProductPath } from "../../shared/product-path";
+import { parseProductPath, productPagePath } from "../../shared/product-path";
 import { isCatalogTool, parseCatalogCall } from "../../shared/catalog-tools";
 import {
   parseViewCall,
@@ -84,7 +84,7 @@ import {
   type ViewResult,
 } from "../../shared/assistant-view";
 import {
-  parseNavigationCall,
+  parseNavigationCommand,
   parseNavigationResult,
   parseNavigationPart,
   type NavigationResult,
@@ -137,7 +137,6 @@ import {
 import prisma from "../db.server";
 import {
   latestProductPage,
-  productPagePath,
   scanProductVisit,
 } from "../guides/product-page.server";
 import { ConversationError, StaleMeasurementGuideError } from "./errors.server";
@@ -343,7 +342,7 @@ function storedBrowserCall(
   input: unknown,
 ): { name: BrowserToolName; arguments: Record<string, unknown> } {
   if (name === "navigate")
-    return { name, arguments: parseNavigationCall(input) };
+    return { name, arguments: parseNavigationCommand(input) };
   if (name === "show_view") return { name, arguments: parseViewCall(input) };
   if (name === "open_checkout") return { name, arguments: parseCheckoutCall(input) };
   if (name === "get_product_guides")
@@ -879,6 +878,7 @@ function modelHistory(
     history.push({
       role: "user",
       source: "application_state",
+      ...(backgroundPage ? { backgroundPath: backgroundPage.path } : {}),
       ...(pendingQuestion ? { pendingQuestion } : {}),
       text: `Application state: ${JSON.stringify({
         activeBlind: activeBlind ?? null,

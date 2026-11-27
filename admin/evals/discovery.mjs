@@ -1,6 +1,7 @@
 // Live, bounded advisor evaluation. Synthetic history/catalog/navigation only; no storefront actions.
 import assert from "node:assert/strict";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
+import { evaluationDirectory } from "./output-directory.mjs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import process from "node:process";
@@ -33,8 +34,8 @@ const declarations = ["PRIMARY_TEXT_MODEL", "FALLBACK_TEXT_MODEL", "TEXT_SERVICE
   assert.ok(match, `Cannot read current ${name}; evaluation must not choose a substitute.`);
   return `export const ${name}=${match[1]};`;
 }).join("\n");
-await mkdir(".agents", { recursive: true });
-const file = resolve(".agents/discovery-eval-model.mjs");
+const directory = await evaluationDirectory();
+const file = resolve(directory, "discovery-eval-model.mjs");
 await build({
   stdin: {
     contents:
@@ -467,7 +468,7 @@ for (const sample of samples) {
   console.log(JSON.stringify(report.at(-1)));
 }
 await writeFile(
-  `.agents/discovery-${flow ? "flow-" : ""}evaluation.json`,
+  resolve(directory, `discovery-${flow ? "flow-" : ""}evaluation.json`),
   JSON.stringify(
     {
       fixture:

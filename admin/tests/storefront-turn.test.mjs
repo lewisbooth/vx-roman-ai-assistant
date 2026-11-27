@@ -205,6 +205,34 @@ test("fresh mutation state resolves new controls and permits one priced same-pro
   assert.equal(turn.allows("add_to_cart"), false);
 });
 
+test("settled measurement evidence survives rotated IDs and expires on different native terms or an operation", () => {
+  const priced = configuration();
+  const applied = { status: "applied", productPath, configuration: priced };
+  const turn = new StorefrontTurn();
+  applyMeasurements(turn, applied);
+  assert.equal(turn.settledMeasurementQuote?.configuredPrice, priced.configuredPrice);
+  turn.observeConfiguration(configuration({ configurationId: "20000000-0000-4000-8000-000000000002" }));
+  assert.ok(turn.settledMeasurementQuote);
+  turn.observeConfiguration(configuration({ measurements: { ...priced.measurements, width: 1100 } }));
+  assert.equal(turn.settledMeasurementQuote, undefined);
+  turn.observeConfiguration(priced);
+  assert.equal(turn.settledMeasurementQuote, undefined);
+
+  const moved = new StorefrontTurn();
+  applyMeasurements(moved, applied);
+  moved.before(parseStorefrontCall("navigate", { path: "/products/other" }));
+  assert.equal(moved.settledMeasurementQuote, undefined);
+
+  const pending = new StorefrontTurn();
+  applyMeasurements(pending, { ...applied, configuration: configuration({ configuredPrice: null }) });
+  assert.equal(pending.settledMeasurementQuote, undefined);
+
+  const changedPrice = new StorefrontTurn();
+  applyMeasurements(changedPrice, applied);
+  changedPrice.observeConfiguration(configuration({ configuredPrice: "£46.00" }));
+  assert.equal(changedPrice.settledMeasurementQuote, undefined);
+});
+
 test("missing quote, foreign state and uncertainty in mutation readback never authorize a cart completion", () => {
   for (const [result, rejects] of [
     [{status: "applied", productPath, configuration: configuration({configuredPrice: null})}, false],

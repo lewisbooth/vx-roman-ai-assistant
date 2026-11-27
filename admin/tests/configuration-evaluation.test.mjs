@@ -34,6 +34,28 @@ const optionCases = configurationCases.filter(
   ({ expectedChange }) => !!expectedChange,
 );
 
+test("the standard recess drop grader checks physical instructions in the measurement widget", () => {
+  const sample = configurationCases.find(({ name }) => name === "standard-recess-first-drop");
+  const fixture = createConfigurationFixture(sample);
+  const render = (instructions, question = "What is the drop at the narrowest point of the recess?") =>
+    gradeConfigurationReply(sample, fixture, {
+      text: "",
+      questionPresentation: { question, measurement: { productPath, label: "Drop", instructions } },
+    });
+  const archived = "Using a metal tape measure, measure the full recess drop on the left, in the middle and on the right. Give me the smallest measurement without making any deductions.";
+  const insideEdges = "Measure with a steel tape from the top inside edge to the bottom inside edge on the left, centre and right. Give the smallest reading. The store will make any deductions.";
+  assert.deepEqual(render(insideEdges), []);
+  assert.deepEqual(render(insideEdges.replace("top inside edge to the bottom inside edge", "inside top of the recess to the sill")), []);
+  assert.match(render(archived)[0], /endpoints/);
+  assert.match(render("", insideEdges)[0], /endpoints/);
+  assert.match(render(insideEdges.replace("bottom inside edge", "bottom inside edge of the visible glass"))[0], /endpoints/);
+  assert.match(render(insideEdges.replace("the top inside edge", "the top inside edge of each bay section"))[0], /endpoints/);
+  assert.match(render(insideEdges.replace("left, centre and right", "left and right"))[0], /positions/);
+  assert.match(render(insideEdges.replace("smallest", "largest"))[0], /smallest/);
+  assert.match(render(insideEdges.replace("steel tape", "cloth tape"))[0], /metal tape/);
+  assert.match(render(insideEdges.replace("The store will make any deductions.", "Deduct 5mm."))[0], /no-deduction/);
+});
+
 test("restoring the motor uses the same factual disclosure for an inquiry and a purchase, with distinct cart outcomes", async () => {
   for (const sample of configurationCases.filter(({ motorQuote }) => motorQuote)) {
     const fixture = createConfigurationFixture(sample);

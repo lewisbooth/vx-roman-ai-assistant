@@ -1,5 +1,7 @@
 # Advisor evaluations
 
+For concurrent or repeated configuration and discovery trials, set `ROMAN_EVAL_RUN` to a unique label per trial. Its model bundle and report go in `.agents/evals/<label>/`. Unlabelled trials use the existing report paths.
+
 ## Configuration
 
 ```powershell
@@ -9,6 +11,8 @@ node admin/evals/configuration.mjs --live --case=accepted-guarantee-motor-update
 ```
 
 These billable Medium-reasoning samples use the current backend model in text and voice briefing modes, with synthetic history and native configuration. There is no browser, storefront mutation or database write. Each sample has a six-request/60-second limit plus the run-wide request cap. Without `--live`, no provider requests are made. Fixture and grader tests run in `npm test`.
+
+`standard-recess-first-drop` replays the Journey E turn immediately after the shopper gives the shortest width. It checks the first rendered drop widget for the inside top and sill or inside bottom, left/middle/right positions, the smallest reading, a metal tape and store deductions. Run it with `node admin/evals/configuration.mjs --live --case=standard-recess-first-drop --mode=text --max-requests=3`. On 2026-11-27 all five GPT-6.1 Terra Standard Medium samples met those criteria, with one request and no storefront operations each. The original reports retain the initial grader results; `.agents/evals/e2-calibrated.json` accepts equivalent wording that assigns deductions to the store. The replay uses synthetic prior guide and configuration evidence.
 
 `memo-recall-guest-suite-and-saved-live-readback` reproduces the combined D1 history and state question with the original after-5pm belief, its 7–9am/reflection correction, more than twelve later recaps and incomplete notes close to the 6KB limit. It requires the full correction, unfinished curtain step and canceled Laundry measuring, plus one saved-draft and one live-form read. Unrelated tools, repeated unchanged reads and mutations fail the sample. Run one isolated text trial with `node admin/evals/configuration.mjs --live --case=memo-recall-guest-suite-and-saved-live-readback --mode=text --max-requests=6`; preserve each report before repeating because the output path is shared. `configuration-evaluation.test.mjs` calibrates the fixture and grader without provider calls.
 

@@ -91,7 +91,7 @@ export function createAssistantTools(
       name: string,
       input: unknown,
       signal?: AbortSignal,
-      options?: { navigationSource?: "model" },
+      options?: { navigationSource?: "model"; currentProduct?: true },
     ): Promise<unknown> {
       if (disposed) throw new Error("Roman tools have been disposed.");
       signal?.throwIfAborted();
@@ -396,7 +396,7 @@ export function createAssistantTools(
                 path,
                 request.signal,
                 options?.navigationSource === "model"
-                  ? { source: "model" }
+                  ? { source: "model", currentProduct: options.currentProduct }
                   : undefined,
               );
               const state = navigation.getSnapshot();

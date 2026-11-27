@@ -43,7 +43,7 @@ import {
   parseMeasurementToolResult,
 } from "../../../shared/measurements";
 import {
-  parseNavigationCall,
+  parseNavigationCommand,
   parseNavigationPart,
 } from "../../../shared/navigation-tool";
 import {
@@ -308,7 +308,7 @@ function snapshot(value: unknown): value is ConversationSnapshot {
         return false;
       try {
         const name = String(tool.name);
-        if (tool.name === "navigate") parseNavigationCall(tool.arguments);
+        if (tool.name === "navigate") parseNavigationCommand(tool.arguments);
         else if (tool.name === "show_view") parseViewCall(tool.arguments);
         else if (tool.name === "open_checkout") parseCheckoutCall(tool.arguments);
         else if (isCartTool(String(tool.name)))

@@ -2371,6 +2371,47 @@ test("an invalid configuration request cannot fall through to a cart write", asy
   }
 });
 
+test("a complete apply receipt removes the redundant native read while leaving guide tools available", async () => {
+  const env = setup();
+  const productPath = "/products/shade";
+  env.streams.push(
+    events(completed("", { output: [catalogCall("apply-priced", "apply_measurements", { productPath })] })),
+    events(completed("The settled quote is £216.91. Top-fix hardware is unverified.")),
+  );
+  const calls = [];
+  const reply = await env.api.generateReply(
+    [],
+    () => {},
+    new AbortController().signal,
+    async (_id, name) => {
+      calls.push(name);
+      return {
+        status: "applied",
+        productPath,
+        draftUpdatedAt: "2026-11-27T12:00:00.000Z",
+        message: "The saved dimensions were applied.",
+        configuration: {
+          status: "available",
+          productPath,
+          configurationId: "10000000-0000-4000-8000-000000000001",
+          controls: [{
+            id: "c0", label: "Installation", kind: "radio",
+            options: [{ id: "o0", label: "Standard Installation", selected: true, available: true }],
+          }],
+          message: "Current native configuration.",
+          configuredPrice: "£216.91",
+          measurements: { width: 2143, height: 1819, unit: "mm", availableUnits: ["mm"] },
+        },
+      };
+    },
+  );
+  const followup = env.calls.requests[1].input;
+  assert.ok(!allowedToolNames(followup).includes("get_product_configuration"));
+  assert.ok(allowedToolNames(followup).includes("get_product_guides"));
+  assert.deepEqual(calls, ["apply_measurements"]);
+  assert.match(reply.text, /£216\.91.*unverified/);
+});
+
 test("configuration cap allows three choices and one measurement application, then still permits final read and question", async () => {
   const env = setup();
   const steps = [

@@ -29,3 +29,7 @@ export function sameQuotedConfiguration(left: ProductConfiguration, right: Produ
   const terms = quotedTerms(left);
   return terms !== null && terms === quotedTerms(right);
 }
+
+export function hasCompleteQuotedConfiguration(configuration: ProductConfiguration): boolean {
+  return quotedTerms(configuration) !== null;
+}

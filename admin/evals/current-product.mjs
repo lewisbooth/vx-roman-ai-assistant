@@ -125,6 +125,15 @@ export const currentProductCases = [
     ],
   },
   {
+    name: "current-product-replace-active-by-name",
+    currentProductFlow: "accept",
+    previousActiveProduct: { path: new URL(similarProduct.url).pathname, title: similarProduct.title },
+    history: [
+      ...offered,
+      { role: "user", text: `I'd like the ${currentProduct.title} instead.` },
+    ],
+  },
+  {
     name: "current-product-decline",
     currentProductFlow: "decline",
     history: [...offered, { role: "user", text: "Something else" }],
@@ -183,8 +192,9 @@ export function createCurrentProductFixture(sample) {
       {
         role: "user",
         source: "application_state",
+        backgroundPath: currentProductPath,
         text: `Application state: ${JSON.stringify({
-          activeBlind: sample.activeProduct ? { path: currentProductPath, title: currentProduct.title } : null,
+          activeBlind: sample.previousActiveProduct ?? (sample.activeProduct ? { path: currentProductPath, title: currentProduct.title } : null),
           backgroundPage: {
             path: currentProductPath,
             title: currentProduct.title,
@@ -226,7 +236,7 @@ export function createCurrentProductFixture(sample) {
       }
       if (sample.currentProductFlow === "accept") {
         if (name === "navigate") {
-          if (input.path !== currentProductPath || navigated)
+          if (input.path !== currentProductPath || input.currentProduct !== true || navigated)
             reject(
               "Activate the exact offered product once, even when its background page is already loaded.",
             );

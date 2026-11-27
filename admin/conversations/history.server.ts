@@ -11,4 +11,6 @@ export interface ModelMessage {
   endSequence?: number;
   /** Typed metadata for channel lifecycle decisions; text owns the model projection. */
   pendingQuestion?: QuestionSelection;
+  /** Latest storefront observation for resolving a current-product tool target. */
+  backgroundPath?: string;
 }

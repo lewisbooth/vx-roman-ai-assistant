@@ -18,7 +18,7 @@ import {
   type ViewResult,
 } from "../../shared/assistant-view";
 import {
-  parseNavigationCall,
+  parseNavigationCommand,
   parseNavigationResult,
   type NavigationResult,
 } from "../../shared/navigation-tool";
@@ -142,7 +142,7 @@ export async function requestBrowserTool(
                 : name === "navigate"
                   ? {
                       name: "navigate" as const,
-                      arguments: parseNavigationCall(input),
+                      arguments: parseNavigationCommand(input),
                     }
                   : isCartTool(name)
                     ? parseCartCall(name, input)
@@ -281,6 +281,8 @@ export async function submitBrowserToolResult(
         outcome = guides;
       } else if (context.name === "navigate") {
         outcome = parseNavigationResult(result);
+        if (context.arguments?.currentProduct === true && outcome.path !== context.arguments.path)
+          throw new Error("The browser confirmed a different product page.");
       } else if (context.name === "apply_measurements") {
         outcome = parseApplyMeasurementsResult(result);
       } else if (isCartTool(context.name)) {

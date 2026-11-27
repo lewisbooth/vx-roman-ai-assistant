@@ -54,14 +54,14 @@ function productActions() {
 }
 
 test("current-product histories preserve card/question provenance and distinguish a selected blind from the background page", () => {
-  assert.equal(currentProductCases.length, 12);
-  assert.equal(accepted.length, 3);
+  assert.equal(currentProductCases.length, 13);
+  assert.equal(accepted.length, 4);
   for (const sample of currentProductCases) {
     const fixture = createCurrentProductFixture(sample);
     const state = JSON.parse(
       fixture.history.at(-1).text.slice("Application state: ".length),
     );
-    assert.deepEqual(state.activeBlind, sample.activeProduct ? { path: currentProductPath, title: currentProduct.title } : null);
+    assert.deepEqual(state.activeBlind, sample.previousActiveProduct ?? (sample.activeProduct ? { path: currentProductPath, title: currentProduct.title } : null));
     assert.equal(state.backgroundPage.path, currentProductPath);
     assert.equal(state.pendingQuestion, null);
     if (["accept", "decline"].includes(sample.currentProductFlow)) {
@@ -247,6 +247,7 @@ test("all acceptance forms require exact navigation even on the already loaded b
     }
     const result = await fixture.execute("select", "navigate", {
       path: currentProductPath,
+      currentProduct: true,
     });
     parseNavigationResult(result);
     assert.deepEqual(
@@ -336,9 +337,9 @@ test("unrequested searches, early selection, wrong paths and repeated navigation
     );
   }
   const fixture = createCurrentProductFixture(accepted[0]);
-  await fixture.execute("select", "navigate", { path: currentProductPath });
+  await fixture.execute("select", "navigate", { path: currentProductPath, currentProduct: true });
   await assert.rejects(
-    fixture.execute("repeat", "navigate", { path: currentProductPath }),
+    fixture.execute("repeat", "navigate", { path: currentProductPath, currentProduct: true }),
     /once/,
   );
 });

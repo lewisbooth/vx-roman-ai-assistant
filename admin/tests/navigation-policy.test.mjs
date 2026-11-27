@@ -10,10 +10,25 @@ const bundle = await build({
   format: "esm",
   platform: "node",
 });
-const { parseNavigationCall, parseNavigationResult, parseNavigationPart } =
+const { parseNavigationCall, parseNavigationCommand, parseNavigationResult, parseNavigationPart, resolveModelNavigationCall } =
   await import(
     `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString("base64")}`
   );
+
+test("current-product model targets require same-store PDP evidence and resolve its exact path", () => {
+  const path = "/en-gb/products/woven-linen-40";
+  for (const observedPath of [path, "/en-gb/collections/roman-blinds/products/woven-linen-40/"])
+    assert.deepEqual(resolveModelNavigationCall({ path: "current_product" }, observedPath), {
+      path: observedPath,
+      currentProduct: true,
+    });
+  for (const background of [undefined, "/collections/blinds", "https://other.example/products/woven-linen-40"])
+    assert.throws(() => resolveModelNavigationCall({ path: "current_product" }, background));
+  assert.throws(() => parseNavigationCommand({ path: "current_product" }));
+  assert.throws(() => resolveModelNavigationCall({ path, currentProduct: true }, path));
+  const typo = "/en-gb/products/woven-linen-4";
+  assert.deepEqual(resolveModelNavigationCall({ path: typo }, path), { path: typo });
+});
 
 test("navigation results accept old executors and literal bounded titles; notifications remove queries and fragments", () => {
   const result = { status: "navigated", path: "/search?q=roller#results" };
