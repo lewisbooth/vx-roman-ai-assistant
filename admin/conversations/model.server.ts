@@ -24,6 +24,7 @@ import type { BrowserToolOutcome } from "./browser-tools.server";
 import { isCartMutation } from "../../shared/cart-tools";
 import {
   productConfigurationToolDefinitions,
+  type ProductConfiguration,
   type ProductConfigurationResult,
 } from "../../shared/product-configuration";
 import {
@@ -107,7 +108,7 @@ export type ModelTurnDiagnostic =
       aborted: boolean;
       priorToolResults: number;
     }
-  | { type: "repair"; reason: "missing_source" | "invalid_json" | "terminal_validation" | "missing_terminal" | "incomplete_terminal" | "tool_round_limit" | "stale_post_measurement_choice" }
+  | { type: "repair"; reason: "missing_source" | "invalid_json" | "terminal_validation" | "missing_terminal" | "incomplete_terminal" | "tool_round_limit" | "stale_post_measurement_choice" | "restored_quote_quantity" }
   | { type: "memo_capacity"; attemptedBytes: number }
   | { type: "recall_history"; call: number; beforeSequence: number | null; returnedEntries: number; sourceSequences: number[]; nextBeforeSequence: number | null; outcome: "complete" | "failed" | "cancelled" }
   | { type: "checkpoint"; status: "valid" | "rejected"; bytes: number; throughSequence: number };
@@ -352,6 +353,7 @@ export async function generateReply(
   onDiagnostic?: (event: ModelTurnDiagnostic) => void,
   deadlineAtMonotonicMs?: number,
   onDraft?: (draft: ReplyDraftContent | null) => void,
+  requestedQuoteWasDisclosed?: (configuration: ProductConfiguration) => Promise<boolean>,
 ): Promise<ModelReply> {
   const trackTool = async <T>(name: string, action: () => Promise<T>) => {
     onToolActivity?.(name, true);
@@ -1230,7 +1232,9 @@ export async function generateReply(
           onDiagnostic?.({ type: "repair", reason: repair });
           appendInput({
             type: "function_call_output", call_id: call.call_id,
-            output: JSON.stringify({ error: "No option change was submitted. Read this product's current configuration and use its exact IDs once for the already authorized choice if it is still available." }),
+            output: JSON.stringify({ error: repair === "restored_quote_quantity"
+              ? "No cart addition was submitted. The restored quote covers one blind. Give the shopper the total for the requested quantity and ask for their priced decision."
+              : "No option change was submitted. Read this product's current configuration and use its exact IDs once for the already authorized choice if it is still available." }),
           });
           continue;
         }
@@ -1240,7 +1244,26 @@ export async function generateReply(
           execute(call.call_id, parsed.name, parsed.arguments),
         );
         signal.throwIfAborted();
-        actions.after(parsed, outcome);
+        let previouslyDisclosed = false;
+        if (parsed.name === "configure_product" && "priceReviewRequired" in outcome &&
+            outcome.priceReviewRequired && outcome.status === "applied" && outcome.configuration &&
+            requestedQuoteWasDisclosed) {
+          try {
+            previouslyDisclosed = await requestedQuoteWasDisclosed(outcome.configuration);
+          } catch {
+            // The native change already succeeded. Keep its price review in place.
+            signal.throwIfAborted();
+            console.warn("[Roman] Previous price disclosure could not be verified.");
+          }
+          signal.throwIfAborted();
+        }
+        actions.after(parsed, outcome, previouslyDisclosed);
+        if (previouslyDisclosed && actions.isConfigurationCompletion("add_to_cart") && "priceReviewRequired" in outcome) {
+          const receipt = { ...outcome };
+          delete receipt.priceReviewRequired;
+          receipt.message += " The exact previously quoted setup and price referenced by the shopper have been restored.";
+          outcome = receipt;
+        }
         if ("products" in outcome)
           for (const product of outcome.products)
             availableProducts.set(product.id, displayedProduct(product, storefrontOrigin));

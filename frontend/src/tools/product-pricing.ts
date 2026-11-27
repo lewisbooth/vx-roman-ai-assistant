@@ -1,6 +1,7 @@
-import type {
-  ConfigureProductResult,
-  ProductMeasurements,
+import {
+  displayedAmountPattern,
+  type ConfigureProductResult,
+  type ProductMeasurements,
 } from "../../../shared/product-configuration";
 import {
   controlVisible,
@@ -14,11 +15,6 @@ type PricingElement = HTMLElement & {
   _addToCartButtons?: unknown;
   _features?: unknown;
 };
-// Recognize one native display amount without converting currency or decimals.
-// Unknown combined discounts/prices stay unavailable rather than becoming a quote.
-const displayedAmount =
-  /^(?:[+\-−]\s*)?(?:(?:[A-Z]{0,3}\p{Sc}|[A-Z]{3})\s*(?:\d+(?:[.,]\d{1,2})?|\d{1,3}(?:[., ]\d{3})+(?:[.,]\d{1,2})?)|(?:\d+(?:[.,]\d{1,2})?|\d{1,3}(?:[., ]\d{3})+(?:[.,]\d{1,2})?)\s*(?:[A-Z]{0,3}\p{Sc}|[A-Z]{3}))$/u;
-
 export function displayedPrice(element: Element): string | null {
   if (element.querySelector(".text-error,[role=alert]")) return null;
   const sales = [...element.querySelectorAll(".sale-price")].filter(
@@ -30,14 +26,14 @@ export function displayedPrice(element: Element): string | null {
   )
     return null;
   const value = (sales[0] ?? element).textContent?.replace(/\s+/gu, " ").trim();
-  return value && value.length <= 120 && displayedAmount.test(value)
+  return value && value.length <= 120 && displayedAmountPattern.test(value)
     ? value
     : null;
 }
 
 // Only compare the same displayed currency. Keep the integer and fraction exact.
 function priceParts(price: string | null | undefined) {
-  if (!price || !displayedAmount.test(price)) return;
+  if (!price || !displayedAmountPattern.test(price)) return;
   const match = /^([+\-−]?)\s*([^\d]*?)(\d(?:[\d., ]*\d)?)([^\d]*)$/u.exec(price);
   if (!match) return;
   const [, sign, prefix, number, suffix] = match;

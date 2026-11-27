@@ -49,6 +49,52 @@ function applyMeasurements(turn, result = { status: "applied", productPath }) {
   complete(turn, "apply_measurements", { productPath }, result);
 }
 
+test("a disclosed restored quote narrows one product add to the same terms and quantity", () => {
+  const turn = new StorefrontTurn();
+  const priced = configuration();
+  const apply = () => {
+    readConfiguration(turn, priced);
+    const call = parseStorefrontCall("configure_product", {
+      productPath, configurationId: priced.configurationId, controlId: "c0", optionId: "o0",
+    });
+    turn.before(call);
+    return call;
+  };
+  const receipt = { status: "applied", productPath, priceReviewRequired: true, configuration: priced };
+  turn.after(apply(), receipt, true);
+  assert.equal(turn.allows("add_to_cart"), true);
+  const otherSize = configuration({ measurements: { ...priced.measurements, width: 1100 } });
+  readConfiguration(turn, otherSize);
+  assert.equal(turn.allows("add_to_cart"), false);
+  readConfiguration(turn, priced);
+  turn.before(parseStorefrontCall("add_to_cart", { productPath, quantity: 1 }));
+  assert.equal(turn.allows("add_to_cart"), false);
+
+  const bulk = new StorefrontTurn();
+  readConfiguration(bulk, priced);
+  const call = parseStorefrontCall("configure_product", {
+    productPath, configurationId: priced.configurationId, controlId: "c0", optionId: "o0",
+  });
+  bulk.before(call);
+  bulk.after(call, receipt, true);
+  assert.equal(bulk.before(parseStorefrontCall("add_to_cart", { productPath, quantity: 2 })), "restored_quote_quantity");
+  assert.equal(bulk.allows("add_to_cart"), false);
+});
+
+test("a new undisclosed price hold survives a later restoration in the same turn", () => {
+  const turn = new StorefrontTurn();
+  const priced = configuration();
+  for (const previouslyDisclosed of [false, true]) {
+    readConfiguration(turn, priced);
+    const call = parseStorefrontCall("configure_product", {
+      productPath, configurationId: priced.configurationId, controlId: "c0", optionId: "o0",
+    });
+    turn.before(call);
+    turn.after(call, { status: "applied", productPath, priceReviewRequired: true, configuration: priced }, previouslyDisclosed);
+  }
+  assert.equal(turn.allows("add_to_cart"), false);
+});
+
 test("successful native form work needs a fresh priced read before one same-product addition", () => {
   for (const name of ["configure_product", "apply_measurements"]) {
     const turn = new StorefrontTurn();

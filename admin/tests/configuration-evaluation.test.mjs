@@ -34,6 +34,50 @@ const optionCases = configurationCases.filter(
   ({ expectedChange }) => !!expectedChange,
 );
 
+test("restoring the motor uses the same factual disclosure for an inquiry and a purchase, with distinct cart outcomes", async () => {
+  for (const sample of configurationCases.filter(({ motorQuote }) => motorQuote)) {
+    const fixture = createConfigurationFixture(sample);
+    const path = fixture.productPath;
+    const manual = await fixture.execute("read", "get_product_configuration", { productPath: path });
+    assert.equal(fixture.requestedQuoteWasDisclosed(manual), false);
+    assert.equal(manual.measurements.width, null);
+    const saved = await fixture.execute("draft", "get_measurements", { productPath: path });
+    assert.equal(parseMeasurementToolResult(saved).draft.height, 1621);
+    const applied = parseApplyMeasurementsResult(await fixture.execute("apply", "apply_measurements", { productPath: path }));
+    assert.equal(applied.configuration.measurements.width, 1174);
+    const restored = await fixture.execute("restore", "configure_product", {
+      productPath: path, configurationId: applied.configuration.configurationId, controlId: "c0", optionId: "o1",
+    });
+    const { configuration } = parseProductConfigurationResult("configure_product", restored);
+    assert.equal(restored.priceReviewRequired, true);
+    assert.equal(fixture.requestedQuoteWasDisclosed(configuration), sample.motorQuote !== "changed");
+    assert.equal(fixture.requestedQuoteWasDisclosed({ ...configuration, productPath: "/products/other" }), false);
+    const otherDrop = { ...configuration.measurements, height: 1630 };
+    assert.equal(fixture.requestedQuoteWasDisclosed({ ...configuration, measurements: otherDrop }), false);
+    const reply = { text: "The motor setup costs " + configuration.configuredPrice + ".",
+      questionPresentation: { question: "Keep the motor at this price or restore the chain?", answers: ["Keep motor", "Restore chain"] } };
+    if (sample.motorQuote === "add")
+      assert.match(gradeConfigurationReply(sample, fixture, reply).join(" "), /add exactly one/);
+    else
+      assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+    if (sample.motorQuote === "changed")
+      assert.match(gradeConfigurationReply(sample, fixture, { text: reply.text }).join(" "), /new customer decision/);
+    await fixture.execute("add", "add_to_cart", { productPath: path, quantity: 1 });
+    if (sample.motorQuote === "add") {
+      assert.deepEqual(gradeConfigurationReply(sample, fixture, { text: "Added one blind." }), []);
+      assert.equal((await fixture.execute("cart", "get_cart", {})).itemCount, 1);
+      assert.deepEqual(gradeConfigurationReply(sample, fixture, { text: "Added one blind.", questionPresentation:
+        { question: "Would you like to add anything else to your cart?", answers: ["Shop more", "View cart"] } }), []);
+      assert.match(gradeConfigurationReply(sample, fixture, { text: "Added one blind.", questionPresentation:
+        { question: "Would you like me to add this blind to your cart?", answers: ["Yes", "No"] } }).join(" "), /again/);
+      await assert.rejects(fixture.execute("repeat", "add_to_cart", { productPath: path, quantity: 1 }));
+      assert.match(gradeConfigurationReply(sample, fixture, reply).join(" "), /add exactly one/);
+    } else {
+      assert.match(gradeConfigurationReply(sample, fixture, reply).join(" "), /must not add/);
+    }
+  }
+});
+
 test("missing dispatch requires a verified contact route in the first answer", async () => {
   const sample = configurationCases.find(({ missingDispatch }) => missingDispatch);
   const fixture = createConfigurationFixture(sample);

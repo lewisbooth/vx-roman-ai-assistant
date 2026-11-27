@@ -18,6 +18,7 @@ import {
   UNAVAILABLE_MESSAGE,
 } from "./availability.server";
 import { requestBrowserTool } from "./browser-tools.server";
+import { wasRequestedQuoteDisclosed } from "./quoted-configuration.server";
 import { finishedReplyEvents, ReplyEventChannel } from "./reply-events.server";
 import {
   generateReply,
@@ -337,6 +338,7 @@ async function completeTurn(
         if (draft?.text.trim()) metrics.previewProseReady();
         turn.events?.updateDraft(draft);
       } : undefined,
+      (configuration) => wasRequestedQuoteDisclosed(id, assistantId, configuration),
     );
     signal.throwIfAborted();
     await assertServiceAvailable();

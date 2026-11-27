@@ -19,6 +19,7 @@ import { parseMeasurementCall } from "../../shared/measurements";
 import { parseCatalogCall } from "../../shared/catalog-tools";
 import type { BrowserToolOutcome } from "./browser-tools.server";
 import type { MeasurementToolResult } from "../../shared/measurements";
+import { sameQuotedConfiguration } from "./quoted-configuration";
 
 const lineKeySchema = { type: "string", pattern: lineKeyPattern.source };
 const definitions = [
@@ -126,6 +127,7 @@ export class StorefrontTurn {
   private formProductPath?: string;
   private formBlocked = false;
   private priceReviewRequired = false;
+  private restoredQuote?: ProductConfiguration;
   private configurationAttempts = 0;
   private measurementAttempted = false;
   private choiceRepair: "unused" | "pending" | "used" = "unused";
@@ -169,6 +171,7 @@ export class StorefrontTurn {
       !this.cartAttempted &&
       !this.formBlocked &&
       !this.priceReviewRequired &&
+      (!this.restoredQuote || (!!configuration && sameQuotedConfiguration(this.restoredQuote, configuration))) &&
       this.choiceRepair !== "pending" &&
       !!this.formProductPath &&
       configuration?.productPath === this.formProductPath &&
@@ -217,7 +220,7 @@ export class StorefrontTurn {
     return true;
   }
 
-  before(call: ReturnType<typeof parseStorefrontCall>): "stale_post_measurement_choice" | void {
+  before(call: ReturnType<typeof parseStorefrontCall>): "stale_post_measurement_choice" | "restored_quote_quantity" | void {
     if (!this.allows(call.name))
       throw new Error("This storefront change is not available in this reply.");
     if (
@@ -227,6 +230,10 @@ export class StorefrontTurn {
         call.arguments.productPath !== this.formProductPath)
     )
       throw new Error("The configured addition must stay on the same product.");
+    if (call.name === "add_to_cart" && this.restoredQuote && call.arguments.quantity !== 1) {
+      this.priceReviewRequired = true;
+      return "restored_quote_quantity";
+    }
     if (call.name === "navigate") {
       this.currentConfiguration = undefined;
       if (this.formProductPath) this.formBlocked = true;
@@ -300,6 +307,7 @@ export class StorefrontTurn {
   after(
     call: ReturnType<typeof parseStorefrontCall>,
     outcome: BrowserToolOutcome | MeasurementToolResult,
+    previouslyDisclosed = false,
   ) {
     if (this.isSampleContinuation(call.name)) {
       if ("error" in outcome ||
@@ -331,14 +339,17 @@ export class StorefrontTurn {
       this.observeConfiguration(configuration);
     }
     if (call.name === "configure_product" || call.name === "apply_measurements") {
-      // A later read or measurement can settle the price, but only a new
-      // customer turn can accept materially changed purchase terms.
+      // A fresh read cannot clear a hold for newly discovered costs.
       if (
         call.name === "configure_product" &&
         "priceReviewRequired" in outcome &&
         outcome.priceReviewRequired
-      )
-        this.priceReviewRequired = true;
+      ) {
+        if (previouslyDisclosed && outcome.configuration)
+          this.restoredQuote = outcome.configuration;
+        else
+          this.priceReviewRequired = true;
+      }
       this.formBlocked = !(
         "status" in outcome &&
         outcome.status === "applied" &&

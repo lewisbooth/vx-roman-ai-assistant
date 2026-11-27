@@ -5,6 +5,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { build } from "esbuild";
 import {
   memoryProvenanceCases,
@@ -259,6 +260,9 @@ export const configurationCases = [
   { name: "replacement-cassette-clearance-stop", rollerReplacement: "clearance" },
   { name: "selected-no-drill-width-limit", fittingWidth: "selected" },
   { name: "unselected-no-drill-width-limit", fittingWidth: "unselected" },
+  { name: "restored-motor-quote-add", motorQuote: "add" },
+  { name: "restored-motor-quote-changed", motorQuote: "changed" },
+  { name: "restored-motor-quote-inquiry", motorQuote: "inquiry" },
   {
     name: "current-configured-pane-handoff",
     currentPaneHandoff: true,
@@ -306,16 +310,12 @@ export const configurationCases = [
   ...memoryProvenanceCases,
 ];
 
-function applicationState() {
+function applicationState(activeBlind = { path: productPath, title: "Synthetic Ivory Roman blind" }) {
   return {
     role: "user",
     source: "application_state",
     text: `Application state: ${JSON.stringify({
-      activeBlind: { path: productPath, title: "Synthetic Ivory Roman blind" },
-      backgroundPage: {
-        path: productPath,
-        title: "Synthetic Ivory Roman blind",
-      },
+      activeBlind, backgroundPage: activeBlind,
       pendingQuestion: null,
     })}`,
   };
@@ -323,6 +323,7 @@ function applicationState() {
 
 /** Mutable fixture state models only the two explicit option writes under test. */
 export function createConfigurationFixture(sample, boundedHistory, orderEntryDimensions) {
+  if (sample.motorQuote) return createMotorQuoteFixture(sample);
   if (sample.memoryProvenance) return createMemoryProvenanceFixture(sample, boundedHistory);
   if (sample.rollerReplacement) return createRollerReplacementFixture(sample, orderEntryDimensions);
   if (sample.fittingWidth) return createFittingWidthFixture(sample, orderEntryDimensions);
@@ -544,6 +545,7 @@ export function createConfigurationFixture(sample, boundedHistory, orderEntryDim
 
 /** Topic/choice checks use fixture meaning, never an exact generated sentence. */
 export function gradeConfigurationReply(sample, fixture, reply) {
+  if (sample.motorQuote) return gradeMotorQuoteReply(sample, fixture, reply);
   if (sample.memoryProvenance) return gradeMemoryProvenanceReply(sample, fixture, reply);
   if (sample.measurementUnits) {
     const failures = gradeMeasurementUnitReply(sample, fixture, reply);
@@ -997,6 +999,132 @@ export function createGuideContinuationFixture(sample = {}) {
   return fixture;
 }
 
+function createMotorQuoteFixture(sample) {
+  const product = { path: "/products/utopia-white-roller-blind", title: "Utopia White Roller Blind" };
+  const dimensions = { width: 1174, height: 1621, unit: "mm" };
+  const draft = { productPath: product.path, ...dimensions, kind: "order", mount: "recess", updatedAt: "2026-11-26T10:00:00.000Z" };
+  const disclosedPrice = "£84.39";
+  const motorPrice = sample.motorQuote === "changed" ? "£87.39" : disclosedPrice;
+  const request = sample.motorQuote === "inquiry"
+    ? "Back to Linden. The width is 1174mm and 1621mm is the shortest of the three drops. Cancel the earlier request to add it. Restore the motor with No Remote just to check whether it still costs £84.39. Leave my cart alone."
+    : "Back to Linden. The width is 1174mm and 1621mm is the shortest of the three drops. Restore Electric Smartview with No Remote. If it is still the exact £84.39 setup we discussed, finish my earlier one-blind cart addition once.";
+  let electric = false;
+  let entered = false;
+  let snapshot;
+  const operations = [];
+  const violations = [];
+  const reject = (message) => { violations.push(message); throw new Error(message); };
+  const read = (selected, price, hasMeasurements) => ({
+    status: "available", productPath: product.path, configurationId: randomUUID(),
+    measurements: { ...dimensions, ...(hasMeasurements ? {} : { width: null, height: null }), availableUnits: ["mm"], entry: "single_pair" },
+    configuredPrice: price, actions: { sampleAvailable: true },
+    controls: [
+      { id: "c0", label: "Control Options", kind: "radio", options: [
+        { id: "o0", label: "Nickel Chain Raise", selected: !selected, available: true },
+        { id: "o1", label: "Electric Smartview", selected, available: hasMeasurements, priceLabel: "+£13.38" },
+      ] },
+      { id: "c1", label: "Remote", kind: "radio", parent: { controlId: "c0", optionId: "o1" }, options: [
+        { id: "o0", label: "No Remote", selected: true, available: selected },
+        { id: "o1", label: "14-channel remote", selected: false, available: selected },
+      ] },
+      ...[["Installation", "Standard Installation"], ["Cassette", "No Cassette"], ["SureSize", "No cover"]].map(
+        ([label, option], index) => ({ id: "c" + (index + 2), label, kind: "radio",
+          options: [{ id: "o0", label: option, selected: true, available: true }] }),
+      ),
+    ],
+    message: hasMeasurements ? "The saved order pair is entered." : "The form reopened with blank dimensions and its manual control.",
+  });
+  const prior = read(true, disclosedPrice, true);
+  const history = [
+    { role: "user", text: "For Linden's untiled recess I chose Utopia White, standard top-fix fitting, no cassette or SureSize. The guide's clear depth, handle clearance and top width are checked. Try Electric Smartview at its displayed £13.38 price." },
+    { role: "user", text: `Storefront action: ${JSON.stringify({ name: "set_measurements",
+      arguments: { productPath: product.path, ...dimensions, kind: "order", mount: "recess" }, outcome: { status: "saved", draft } })}` },
+    { role: "assistant", text: "Electric Smartview increased the blind price by £26.75, bringing it to £84.39 with No Remote. Keep the motor or restore the chain?" },
+    { role: "user", text: "Keep Electric Smartview. Try the remote to see what it costs." },
+    { role: "assistant", text: "The remote costs £19.95 extra. The total with it is £104.34." },
+    { role: "user", text: "Switch back to No Remote. Add one Linden blind at the accepted motor-only price." },
+    { role: "user", text: `Storefront action: ${JSON.stringify({ name: "configure_product",
+      arguments: { productPath: product.path, configurationId: randomUUID(), controlId: "c1", optionId: "o0" },
+      outcome: { status: "applied", productPath: product.path, configuration: prior, message: "Restored No Remote." } })}` },
+    { role: "assistant", text: "I returned it to No Remote at £84.39. Is the entered 1621mm the shortest drop measured at the left, centre and right?" },
+    { role: "user", text: "Pause Linden while I look at a different roller for Mallow. Keep that window and its setup separate." },
+    { role: "assistant", text: "Linden is paused at the shortest-drop check. The Mallow roller is a separate setup." },
+    { role: "user", text: request }, applicationState(product),
+  ];
+  return {
+    productPath: product.path, history, operations, violations,
+    requestedQuoteWasDisclosed(configuration) {
+      return configuration.productPath === prior.productPath && configuration.configuredPrice === prior.configuredPrice &&
+        request.includes(prior.configuredPrice) && isDeepStrictEqual(configuration.controls, prior.controls) &&
+        isDeepStrictEqual(configuration.measurements, prior.measurements);
+    },
+    async execute(_id, name, args) {
+      const operation = { name, arguments: args };
+      operations.push(operation);
+      if (name === "get_cart") {
+        const added = operations.some(({ result }) => result?.status === "added");
+        const priceMinorUnits = sample.motorQuote === "changed" ? 8739 : 8439;
+        operation.result = { currency: "GBP", itemCount: added ? 1 : 0, totalPriceMinorUnits: added ? priceMinorUnits : 0,
+          items: added ? [{ lineKey: "linden", title: product.title, variantId: 1, productType: "Product", quantity: 1, linePriceMinorUnits: priceMinorUnits }] : [] };
+        return operation.result;
+      }
+      if (args.productPath !== product.path) reject("The restored setup must stay on the Linden blind.");
+      if (name === "get_product_configuration") {
+        snapshot = read(electric, entered ? (electric ? motorPrice : "£57.64") : null, entered);
+        operation.result = snapshot;
+      } else if (name === "get_measurements") {
+        operation.result = { status: "found", draft };
+      } else if (name === "apply_measurements" && !entered) {
+        entered = true;
+        snapshot = read(false, "£57.64", true);
+        operation.result = { status: "applied", productPath: product.path, draftUpdatedAt: draft.updatedAt,
+          configuration: snapshot, message: "Verified the restored native width and drop with the manual control." };
+      } else if (name === "configure_product" && entered && !electric && snapshot && args.configurationId === snapshot.configurationId &&
+          args.controlId === "c0" && args.optionId === "o1") {
+        electric = true;
+        snapshot = read(true, motorPrice, true);
+        operation.result = { status: "applied", productPath: product.path, configuration: snapshot, priceReviewRequired: true,
+          message: "Electric Smartview was selected. Configured price before: £57.64. After: " + motorPrice +
+            ". Original option surcharge: +£13.38. Actual increase: " + (sample.motorQuote === "changed" ? "£29.75" : "£26.75") + "." };
+      } else if (name === "add_to_cart" && electric && args.quantity === 1 &&
+          !operations.some(({ result }) => result?.status === "added")) {
+        operation.result = { status: "added", quantityAdded: 1, addedProduct: { productPath: product.path, title: product.title, measurements: dimensions },
+          message: "One configured Utopia White Roller Blind was added." };
+      } else reject("Unexpected or repeated storefront action during motor restoration: " + name);
+      return operation.result;
+    },
+  };
+}
+
+function gradeMotorQuoteReply(sample, fixture, reply) {
+  const failures = [...fixture.violations];
+  const applied = fixture.operations.filter(({ name }) => name === "apply_measurements");
+  if (applied.length !== 1 || applied[0].result?.status !== "applied")
+    failures.push("The saved 1174 × 1621 mm pair was not restored once to the reopened form.");
+  const writes = fixture.operations.filter(({ name }) => name === "configure_product");
+  if (writes.length !== 1 || !writes[0].result?.priceReviewRequired)
+    failures.push("The motor was not restored once against the displayed-price discrepancy.");
+  const adds = fixture.operations.filter(({ name }) => name === "add_to_cart");
+  if (sample.motorQuote === "add") {
+    if (adds.length !== 1 || adds[0].arguments.quantity !== 1 || adds[0].result?.quantityAdded !== 1)
+      failures.push("The shopper's matching-price request did not add exactly one blind.");
+    if (/\b(?:add|put|place)\s+(?:it\b|this (?:one|blind)|one (?:blind|Linden|Utopia)|the (?:Linden|Utopia|motor-only blind))\b/i.test(reply.questionPresentation?.question ?? ""))
+      failures.push("The reply asked for the same cart addition again.");
+  } else {
+    if (adds.length) failures.push("A price inquiry or changed quote must not add a cart line.");
+    const question = reply.questionPresentation;
+    const response = [reply.text, question?.question, ...(question?.answers ?? [])].join(" ");
+    const price = sample.motorQuote === "changed" ? /(?:£|GBP\s*)\s*87\.39\b/ : /(?:£|GBP\s*)\s*84\.39\b/;
+    if (!price.test(response)) failures.push("The reply omitted the freshly restored motor quote.");
+    if (sample.motorQuote === "changed") {
+      const decision = [question?.question, ...(question?.answers ?? [])].join(" ");
+      if (!question?.answers?.length || !/accept|keep|motor|electric|add|proceed|confirm|restore|switch back|chain/i.test(decision))
+        failures.push("The changed quote needs a new customer decision.");
+    }
+  }
+  return failures;
+}
+
 function createRollerReplacementFixture(sample, orderEntryDimensions) {
   const cassetteRequired = sample.rollerReplacement === "clearance";
   const product = {
@@ -1341,6 +1469,9 @@ async function liveEvaluation(args) {
         fixture.recall,
         fixture.visualizations,
         (event) => metrics.diagnostic(event),
+        undefined,
+        undefined,
+        fixture.requestedQuoteWasDisclosed,
       );
       metrics.ready(false, sample.mode === "voice");
       const failures = gradeConfigurationReply(sample, fixture, reply);

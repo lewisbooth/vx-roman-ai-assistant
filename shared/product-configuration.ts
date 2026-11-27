@@ -103,6 +103,10 @@ export const dispatchEstimatePattern =
   /^(?:usually )?(?:dispatch(?:es|ed)?|despatch(?:es|ed)?|ships?) (?:in|within) (?:up to )?\d{1,3}(?:\s*(?:[-–—]|to)\s*\d{1,3})? (?:working |business )?(?:days?|weeks?|hours?)\.?$/i;
 export const MAX_PRODUCT_DESCRIPTION_LENGTH = 2_000;
 
+// One native display amount, without currency conversion or combined sale prices.
+export const displayedAmountPattern =
+  /^(?:[+\-−]\s*)?(?:(?:[A-Z]{0,3}\p{Sc}|[A-Z]{3})\s*(?:\d+(?:[.,]\d{1,2})?|\d{1,3}(?:[., ]\d{3})+(?:[.,]\d{1,2})?)|(?:\d+(?:[.,]\d{1,2})?|\d{1,3}(?:[., ]\d{3})+(?:[.,]\d{1,2})?)\s*(?:[A-Z]{0,3}\p{Sc}|[A-Z]{3}))$/u;
+
 export const productConfigurationToolDefinitions = [
   {
     type: "function",
@@ -121,7 +125,7 @@ export const productConfigurationToolDefinitions = [
     type: "function",
     name: "configure_product",
     description:
-      "Apply one authorized selectable choice using the latest snapshot IDs. Enabling a measurement_guarantee needs consent at its current fee and terms. Returns fresh IDs, dependencies and the settled quote. priceReviewRequired means the cost needs a new customer decision before purchase.",
+      "Apply one authorized selectable choice using the latest snapshot IDs. Enabling a measurement_guarantee needs consent at its current fee and terms. Returns fresh IDs, dependencies and the settled quote. priceReviewRequired flags an unverified cost or an increase beyond the displayed surcharge.",
     strict: true,
     parameters: {
       type: "object",
