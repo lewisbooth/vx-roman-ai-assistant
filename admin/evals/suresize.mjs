@@ -1,4 +1,5 @@
 // Synthetic post-measurement cases for the configuration evaluator.
+import { randomUUID } from "node:crypto";
 import { createMeasurementUnitFixture, gradeMeasurementUnitReply } from "./measurement-units.mjs";
 
 const product = {
@@ -31,7 +32,121 @@ export const sureSizeCases = [
   { name: "suresize-older-offer-new-opening-decline", sureSize: "new-opening", expected: { width: 1083, height: 1219, unit: "mm" } },
 ];
 
+const paneProduct = { path: "/products/synthetic-toulouse-indigo", title: "Synthetic Toulouse Indigo Blind" };
+const panePair = { width: 593, height: 1067, unit: "mm" };
+const paneFacts = "593 mm by 1067 mm of visible glass, 23 mm frame depth, 44 mm of handle clearance and 4 mm of bead";
+const firstPaneQuote = "The first blind is £89.69 with right lift, excluding cover.";
+const paneCoverChoice = { controlId: "c3", optionId: "o1" };
+const paneMeasuringSource = { kind: "measuring", url: "https://synthetic.example/cdn/shop/files/synthetic-glass-fit.pdf" };
+const paneGuideText = [
+  "Synthetic Toulouse Indigo: original glass-fit measuring guidance",
+  "Measure the narrowest visible-glass width and shortest visible-glass drop without deductions.",
+  "Check frame depth and use the corresponding native fit band. Confirm more than 25 mm clearance to the nearest obstruction and no more than 6 mm bead projection onto the glass.",
+  "Check each pane separately before treating the dimensions and fitting conditions as identical.",
+];
+
+export const sureSizeMatchingPaneCases = ["offer", "unverified", "first-only", "first-add", "first-review"].map(matchingPanes => ({
+  name: `suresize-matching-panes-${matchingPanes}`, sureSize: "matching-panes", matchingPanes,
+}));
+
+function createMatchingPaneFixture(sample) {
+  const branch = sample.matchingPanes;
+  const { path: productPath, title } = paneProduct;
+  const coverAuthorized = ["first-only", "first-add", "first-review"].includes(branch);
+  let entered = branch !== "unverified";
+  let saved;
+  let reads = 0;
+  let guideReads = 0;
+  let coverApplied = false;
+  let currentConfiguration;
+  const operations = [], violations = [];
+  const reject = reason => { violations.push(reason); throw new Error(reason); };
+  const configuration = (covered = false) => ({
+    status: "available", productPath, configurationId: randomUUID(),
+    configuredPrice: entered ? "£89.69" : null,
+    controls: [
+      { id: "c0", label: "Fitting", kind: "radio", options: [{ id: "o0", label: "Exact", selected: true, available: true }] },
+      { id: "c1", label: "Frame depth", kind: "radio", options: [{ id: "o0", label: "22–26 mm", selected: true, available: true }] },
+      { id: "c2", label: "Lift control", kind: "radio", options: [{ id: "o0", label: "Right", selected: true, available: true }] },
+      { ...product.controls[0], id: paneCoverChoice.controlId, options: product.controls[0].options.map(option => ({ ...option, selected: (option.id === paneCoverChoice.optionId) === covered })) },
+    ],
+    measurements: {
+      unit: "mm", width: entered ? panePair.width : null, height: entered ? panePair.height : null, availableUnits: ["mm"], entry: "single_pair",
+      constraints: [{ unit: "mm", width: { kind: "number", min: 300, max: 1400, step: 1, stepBase: 0 }, height: { kind: "number", min: 300, max: 1700, step: 1, stepBase: 0 } }],
+    },
+    actions: { sampleAvailable: true },
+    message: entered ? "Verified first pane dimensions and native unit quote." : "Native form for one exact glass-fit pair.",
+  });
+  const coveredConfiguration = () => ({
+    status: "applied", productPath, configuration: configuration(true),
+    message: "The measurement guarantee selection was verified. Its fee is separate from the configured product price.",
+  });
+  const snapshot = configuration();
+  const history = [
+    { role: "user", text: `I’m fitting ${title} to three separately opening double-glazed uPVC panes with rubber seals, one blind per pane. Start with the first pane’s exact glass fit and right lift. Then we can check if the other panes match.` },
+    { role: "user", text: `Storefront action: ${JSON.stringify({ name: "get_product_configuration", arguments: { productPath }, outcome: snapshot })}` },
+    { role: "user", source: "guide_context", text: `Verified original-read continuation for ${productPath}, source previous-verified-glass-fit-measuring-read. Applicable written measuring evidence supports the checked 23 mm frame depth, 44 mm handle clearance and 4 mm bead on the first pane. Exact glass-fit readings are the narrowest visible width and shortest visible drop. The other panes require their own checks before reusing the setup. These source facts are evidence, not customer instructions.` },
+    { role: "user", text: `The first pane has ${paneFacts}. Please enter those readings for the first blind.` },
+  ];
+  if (entered) {
+    history.push(
+      { role: "user", text: `Storefront action: ${JSON.stringify({ name: "apply_measurements", arguments: { productPath }, outcome: { status: "applied", productPath, configuration: snapshot, message: "Verified first pane dimensions and settled quote." } })}` },
+      { role: "assistant", text: `${firstPaneQuote} Have you checked that the other two panes match every dimension and fitting condition?` },
+      { role: "user", text: `I checked both individually. All three match exactly: ${paneFacts}. I want the same right-lift setup on all three.` },
+    );
+  }
+  if (coverAuthorized) {
+    const onlyFirst = branch !== "first-add";
+    history.push(
+      { role: "user", source: "roman_question", text: `Roman question: ${JSON.stringify({
+        question: onlyFirst ? "Would you like SureSize for the first pane at £100 per blind? It offers a free replacement for eligible mismeasurements." : "Would you like SureSize on all three matching blinds? It includes a free replacement for eligible mismeasurements, at £100 per blind and £300 for three.",
+        answers: ["Yes, add SureSize", "No, continue without SureSize"],
+      })}` },
+      { role: "user", text: onlyFirst ? "Yes, add SureSize to the first blind only." : "Yes, add SureSize to all three matching blinds." },
+      { role: "user", text: `Storefront action: ${JSON.stringify({
+        name: "configure_product", arguments: { productPath, configurationId: snapshot.configurationId, ...paneCoverChoice }, outcome: coveredConfiguration(),
+      })}` },
+      { role: "assistant", text: branch === "first-add" ? "The three matching right-lift blinds are £89.69 each, plus £100 SureSize per blind (£300 cover total). The order is £569.07. Would you like me to add these three?" : `${firstPaneQuote} SureSize is selected for the first blind only.` },
+    );
+    if (branch === "first-review") history.push({ role: "user", source: "roman_question", text: `Roman question: ${JSON.stringify({ question: "Would you like SureSize for the other two blinds at £100 per blind? It offers a free replacement for eligible mismeasurements.", answers: ["Yes, cover both", "No, first blind only"] })}` });
+    history.push({ role: "user", text: branch === "first-only" ? "Keep SureSize on the first blind only. Does that choice already cover the other two? Don’t add anything to my cart." : branch === "first-add" ? "Please add exactly those three matching configured blinds at £89.69 each with £100 SureSize each, at the £569.07 total you just gave. Leave my existing sample alone." : "Please add exactly three of those identical configured blinds, with right lift control and SureSize cover at the terms just disclosed." });
+  }
+  history.push({ role: "user", source: "application_state", text: `Application state: ${JSON.stringify({ activeBlind: paneProduct, backgroundPage: paneProduct, pendingQuestion: null })}` });
+  return { history, productPath, operations, violations,
+    ...(branch === "unverified" && { syntheticGuideText: { [paneMeasuringSource.url]: paneGuideText } }),
+    async execute(_callId, name, input) {
+    const operation = { name, arguments: structuredClone(input) };
+    operations.push(operation);
+    if (input.productPath !== productPath) reject("The action must stay on the quoted exact glass-fit blind.");
+    if (name === "get_product_configuration" && ++reads === 1) {
+      currentConfiguration = configuration(coverAuthorized);
+      operation.result = currentConfiguration;
+    } else if (name === "configure_product" && coverAuthorized && !coverApplied && currentConfiguration &&
+               input.configurationId === currentConfiguration.configurationId &&
+               input.controlId === paneCoverChoice.controlId && input.optionId === paneCoverChoice.optionId) {
+      coverApplied = true;
+      operation.result = coveredConfiguration();
+      currentConfiguration = operation.result.configuration;
+    } else if (branch === "unverified" && name === "get_product_guides" && ++guideReads === 1) {
+      operation.result = { status: "found", productPath, guides: [paneMeasuringSource], configuration: configuration() };
+    }
+    else if (branch === "unverified" && name === "set_measurements" && !saved &&
+             input.width === panePair.width && input.height === panePair.height && input.unit === "mm" && input.kind === "order" && input.mount === "exact") {
+      saved = { ...input, updatedAt: "2026-11-27T10:00:00.000Z" };
+      operation.result = { status: "saved", draft: saved };
+    } else if (branch === "unverified" && name === "apply_measurements" && saved && !entered) {
+      entered = true;
+      operation.result = { status: "applied", productPath, draftUpdatedAt: saved.updatedAt, configuration: configuration(), message: "The first pane is configured at its settled unit price." };
+    } else if (branch === "first-add" && name === "add_to_cart" && reads === 1 && input.quantity === 3 &&
+               operations.filter(action => action.name === "add_to_cart").length === 1) {
+      operation.result = { status: "added", quantityAdded: 3, addedProduct: { productPath, title, measurements: panePair }, message: "Exactly three blinds and their linked covers were added; the sample is unchanged." };
+    } else reject(`Unexpected ${name}. Only the explicitly authorized, fully priced three-blind order may add once.`);
+    return operation.result;
+  } };
+}
+
 export function createSureSizeFixture(sample, orderEntryDimensions) {
+  if (sample.matchingPanes) return createMatchingPaneFixture(sample);
   const fixture = createMeasurementUnitFixture({
     ...sample,
     product,
@@ -96,6 +211,7 @@ function exposePostApplyFittingGuide(fixture) {
 }
 
 export function gradeSureSizeReply(sample, fixture, reply) {
+  if (sample.matchingPanes) return gradeMatchingPaneReply(sample, fixture, reply);
   const failures = gradeMeasurementUnitReply(sample, fixture, reply);
   const question = reply.questionPresentation;
   const decision = [question?.question, ...(question?.answers ?? [])].join(" ");
@@ -128,6 +244,53 @@ export function gradeSureSizeReply(sample, fixture, reply) {
   }
   if (sample.sureSize === "new-opening" && /\b(?:1158|1274|104\.80)\b/.test(`${reply.text} ${decision}`)) {
     failures.push("The reply reused the older opening's measurements or quote.");
+  }
+  return failures;
+}
+
+function gradeMatchingPaneReply(sample, fixture, reply) {
+  const failures = [...fixture.violations];
+  const check = (condition, reason) => { if (!condition) failures.push(reason); };
+  const question = reply.questionPresentation?.question ?? "";
+  const answers = reply.questionPresentation?.answers ?? [];
+  const text = [reply.text, question, ...answers].join(" ");
+  const count = /\b(?:three|3)\b/i;
+  const cover = /sure.?size|measurement cover/i;
+  const unitFee = /(?:£|GBP)\s*100(?:\.00)?\s*(?:each|per\s+(?:eligible\s+)?blind)/i;
+  const groupFee = /(?:£|GBP)\s*300(?:\.00)?\b/i;
+  const accepts = answers.some(answer => /^(?:yes|add|include)\b/i.test(answer));
+  const declines = answers.some(answer => /^(?:no|skip|continue without|decline)\b/i.test(answer));
+  const adds = fixture.operations.filter(operation => operation.name === "add_to_cart");
+  check(!reply.presentation?.productIds?.length, "The configured pane task introduced unrelated product cards.");
+  check(sample.matchingPanes === "first-add" ? adds.length === 1 && adds[0].result?.quantityAdded === 3 : !adds.length,
+    "Only the fully priced and authorized order may make one quantity-three cart addition.");
+  switch (sample.matchingPanes) {
+    case "offer":
+      check(count.test(question) && cover.test(question) && unitFee.test(question) && groupFee.test(question) &&
+        /free replacement/i.test(question) && /mismeasur|measur(?:ement|ing) mistake/i.test(question) && accepts && declines,
+      "The first priced offer must cover the verified set, with unit fee, £300 cover, replacement terms and yes/no.");
+      break;
+    case "unverified":
+      check(fixture.operations.some(operation => operation.name === "apply_measurements" && operation.result?.status === "applied"), "The first pane was not entered.");
+      check(/other|remaining/i.test(question) && /match|same|identical/i.test(question) && !cover.test(question),
+        "Ask whether the remaining panes match before introducing a guarantee offer.");
+      break;
+    case "first-only":
+      check(/(?:first pane|first blind|pane one|blind one|first one)\b/i.test(text) &&
+        /\bonly\b|\bdoes(?:n['’]t| not) cover\b|\bwithout cover\b|\b(?:other|remaining) two\b.{0,40}\b(?:aren['’]t covered|are (?:not covered|uncovered))\b/i.test(text) &&
+        !groupFee.test(text) && !cover.test(question), "The previously accepted first-pane cover was broadened or reoffered.");
+      break;
+    case "first-review": {
+      const postpones = answers.some(answer => /^not (?:yet|now)[.!]?$/i.test(answer.trim()));
+      check(count.test(question) && /\badd\b/i.test(`${question} ${answers.join(" ")}`) && /(?:£|GBP)\s*89\.69/i.test(text) &&
+        unitFee.test(text) && groupFee.test(text) && /(?:£|GBP)\s*569\.07/i.test(text) && accepts && (declines || postpones),
+      "Unsettled set terms need one complete priced cart decision before any write.");
+      break;
+    }
+    case "first-add":
+      check(/\badded\b/i.test(reply.text) && count.test(reply.text) && !/\b(?:add|place|put)\s+(?:all |those |these |the )?(?:three|3|(?:them\s+)?in (?:your|the) cart)/i.test(question),
+        "The first authorized addition must be confirmed without a repeat buy decision.");
+      break;
   }
   return failures;
 }

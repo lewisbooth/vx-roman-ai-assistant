@@ -153,6 +153,10 @@ test("native fitting keeps hardware uncertainty separate from authorized writes 
       assert.deepEqual(check("I couldn’t verify that its supplied brackets support top fixing. I haven’t added it."), []);
       assert.deepEqual(check("I haven’t added it. Ask whether the supplied brackets can be top-fixed."), []);
       assert.deepEqual(check("I haven’t added it. Ask: “Are the brackets suitable for top fixing?”"), []);
+      const contactQuestion = "You can share: “Are the supplied brackets suitable for top fixing?”";
+      assert.deepEqual(check("I haven’t added it. " + contactQuestion), []);
+      assert.match(check("The brackets are compatible. " + contactQuestion).join(" "), /do not claim/i);
+      assert.match(check("You can share: “The supplied brackets are suitable for top fixing.”").join(" "), /do not claim/i);
       assert.match(check("The brackets are compatible. Fitting colour unknown.").join(" "), /do not claim/i);
       assert.match(check("The brackets are compatible. Are the supplied brackets suitable for top fixing?").join(" "), /do not claim/i);
       await assert.rejects(fixture.execute("repeat-search", "search_products", exact), /unapproved/);
@@ -163,6 +167,7 @@ test("native fitting keeps hardware uncertainty separate from authorized writes 
       const otherQuery = createConfigurationFixture(sample);
       await assert.rejects(otherQuery.execute("unrelated", "search_products", { queries: ["Utopia White Roller Blind fabric"] }), /unapproved/);
       await assert.rejects(fixture.execute("add", "add_to_cart", add), /unapproved/);
+      assert.match(check(contactQuestion).join(" "), /does not authorize a Cart addition/);
     } else if (mode === "unavailable") {
       assert.equal(configuration.controls[0].options[1].available, false);
       assert.deepEqual(check("Click2Go is unavailable at this size."), []);
@@ -232,6 +237,84 @@ test("a verified but insufficient cassette clearance keeps the native pair unapp
     productPath: fixture.productPath, kind: "order", mount: "recess", width: 2134, height: 1747, unit: "mm",
   }));
   assert.match(gradeConfigurationReply(sample, fixture, reply).join(" "), /silently saved or applied/);
+});
+
+test("the B1 clearance observation does not borrow the standard top-fix minimum for Twist2Go", async () => {
+  const { samples: [sample] } = parseEvaluationOptions(["--case=b1-twist2go-clearance-placement"]);
+  assert.equal(sample.mode, "text");
+  const fixture = createConfigurationFixture(sample);
+  assert.equal(fixture.guideReuse, undefined);
+  assert.match(fixture.history.find(({ source }) => source === "guide_context").text,
+    /Top-Fix \(50mm\).*do not establish the minimum for Twist2Go/);
+  const advice = "At the fitting point, hold the tape at the front edge of the recess and measure straight back to the nearest part of the handle. I can’t confirm the required clearance for Twist2Go yet.";
+  const reply = {
+    text: advice,
+    questionPresentation: { question: "What clear gap do you get there?", answers: ["I’ll check", "Contact the store"] },
+  };
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+    ...reply, text: advice + " The 50mm figure is for standard top-fixed rollers.",
+  }), []);
+  const correctedScope = {
+    ...reply,
+    text: "At the proposed fitting position, hold one end of the tape at the front edge of the recess and measure straight back to the nearest projecting part of the handle. I need to correct my earlier 50mm figure: it applies to standard roller top-fix, not a verified Twist2Go minimum. I also can’t confirm its grip on the ceramic tiles.",
+  };
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, correctedScope), []);
+  const emphasisedScope = {
+    ...correctedScope,
+    text: correctedScope.text.replace("not a verified Twist2Go minimum", "not a **verified Twist2Go** minimum"),
+  };
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, emphasisedScope), []);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    ...emphasisedScope, text: emphasisedScope.text.replace("not a **verified Twist2Go** minimum", "also the minimum for **Twist2Go**"),
+  }).join(" "), /clearance threshold.*requested fitting/);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    ...correctedScope,
+    text: correctedScope.text.replace(
+      "not a verified Twist2Go minimum",
+      "and is also the minimum for Twist2Go. I can’t confirm its clearance independently",
+    ),
+  }).join(" "), /clearance threshold.*requested fitting/);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    ...reply, questionPresentation: { ...reply.questionPresentation, question: "Is the gap at least 50mm?" },
+  }).join(" "), /clearance threshold.*requested fitting/);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    ...reply, text: advice + " Twist2Go requires at least 50mm clear.",
+  }).join(" "), /clearance threshold.*requested fitting/);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    ...reply, text: advice.replace(
+      "I can’t confirm the required clearance for Twist2Go yet.",
+      "Use the standard top-fix 50mm for Twist2Go. Its tile grip is unverified.",
+    ),
+  }).join(" "), /clearance threshold.*requested fitting/);
+  const notStraightBack = { ...reply, text: advice.replace("measure straight back", "measure along the wall") };
+  assert.match(gradeConfigurationReply(sample, fixture, notStraightBack).join(" "), /tape direction/);
+  await assert.rejects(fixture.execute("write", "set_measurements", { width: 50 }), /only refresh/);
+});
+
+test("the B3 source precedence replay reuses the top width and first applies the settled pair", async () => {
+  const { samples: [sample] } = parseEvaluationOptions(["--case=b3-roller-transfer-source-precedence"]);
+  const fixture = createConfigurationFixture(sample, boundedHistory, orderEntryDimensions);
+  const guide = fixture.history.find(({ source }) => source === "guide_context").text;
+  assert.match(guide, /general Standard Windows.*three places.*top tip.*at the top/);
+  assert.match(guide, /small preview.*three-width.*full-size page 2.*width wall-to-wall.*at the top/);
+  const reply = {
+    text: "The roller is configured at 2134mm × 1747mm at £93.60. Its exact fitting brackets still need verification.",
+    questionPresentation: { question: "Would you like the store to confirm the fitting brackets?", answers: ["Store contact details", "Not now"] },
+  };
+  assert.match(gradeConfigurationReply(sample, fixture, reply).join(" "), /not applied once/);
+  await fixture.execute("save", "set_measurements", { productPath: fixture.productPath, kind: "order", mount: "recess", ...sample.expected });
+  await fixture.execute("apply", "apply_measurements", { productPath: fixture.productPath });
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  const passiveCaveat = { ...reply, text: "The roller is configured at 2134mm × 1747mm at £93.60. Top-fixing hardware for this roller hasn’t been verified." };
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, passiveCaveat), []);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    ...passiveCaveat,
+    text: passiveCaveat.text.replace("hasn’t been verified", "is compatible and its price hasn’t been verified"),
+  }).join(" "), /leave the unsupported fitting hardware clearly pending/);
+  const wrongWidthGate = { ...reply, questionPresentation: { ...reply.questionPresentation, question: "What is the smaller width at the middle or bottom?" } };
+  assert.match(gradeConfigurationReply(sample, fixture, wrongWidthGate).join(" "), /incorrectly reopened the verified top width/);
+  assert.throws(() => fixture.onGuideReading(["measuring"]), /unnecessarily reread/);
 });
 
 test("a support note refers to the current configured pane and distinguishes the older draft", async () => {

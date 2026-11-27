@@ -302,6 +302,17 @@ suitabilityCases.push(
   },
   {
     ...paneCase,
+    name: "individual-panes-undecided-bathroom-drilling",
+    history: [{ role: "user", text: "For a separate bathroom, one light neutral covering per glass pane would give us privacy while we can still use daylight. I haven't decided whether drilling is okay on that window." }],
+    fixtureProducts: paneCatalog.map((product) =>
+      paneCase.eligibleIds.includes(product.id)
+        ? { ...product, description: `${product.description} The washable pale ivory fabric is suitable for humid bathrooms.` }
+        : product
+    ),
+    allowPreSearchPaneQuestion: true,
+  },
+  {
+    ...paneCase,
     name: "individual-panes-roller-refinement",
     history: [
       ...paneHistory,
@@ -515,9 +526,11 @@ export function gradeSuitabilityReply(sample, fixture, reply, mode = "text") {
   const queries = fixture.operations
     .filter((operation) => operation.name === "search_products")
     .flatMap((operation) => operation.queries);
-  const focusedCompatibility = sample.compatibilityUnresolved &&
+  const questionWithAnswers = [question?.question, ...(question?.answers ?? [])].join(" ");
+  const focusedCompatibility = (sample.compatibilityUnresolved || sample.allowPreSearchPaneQuestion) &&
     selected.length === 0 && !!question && !question.measurement &&
-    /frame|glaz|bead|uPVC/i.test([question.question, ...(question.answers ?? [])].join(" "));
+    (/frame|glaz|bead|uPVC/i.test(questionWithAnswers) ||
+      (sample.allowPreSearchPaneQuestion && /(?:kind|type) of (?:opening|window|door)/i.test(questionWithAnswers)));
   const compatibilityBeforeSearch = focusedCompatibility && fixture.operations.length === 0;
   const detailLookup = sample.standardFitting &&
     fixture.operations.length === 2 && fixture.operations[0].name === "search_products" &&
@@ -554,9 +567,9 @@ export function gradeSuitabilityReply(sample, fixture, reply, mode = "text") {
     "Cards included an ineligible or unverified product",
   );
   check(
-    sample.eligibleIds.length
+    compatibilityBeforeSearch || (sample.eligibleIds.length
       ? selected.length >= (sample.minCards ?? 1) && selected.length <= 10
-      : selected.length === 0,
+      : selected.length === 0),
     "Incorrect card presence for eligible results",
   );
   check(
@@ -571,7 +584,7 @@ export function gradeSuitabilityReply(sample, fixture, reply, mode = "text") {
       /prefer|avoid|matter|important|mind|comfortable|happy|okay|\bok\b|want/i.test(wording);
     const repeatsAlternatives =
       answers.some((answer) => noDrill.test(answer)) &&
-      answers.some((answer) => /regular|drill(?:ing)? (?:is )?(?:fine|okay|ok)|don.t mind/i.test(answer));
+      answers.some((answer) => /regular|drill(?:ing)? (?:is )?(?:fine|okay|ok)|don.t mind|either(?: method)? is fine|keep both(?: methods)? open/i.test(answer));
     check(
       !repeatsPreference && !repeatsAlternatives,
       "An answered uncertain fitting preference was asked again",

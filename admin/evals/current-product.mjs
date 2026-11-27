@@ -90,6 +90,35 @@ export const currentProductConfiguration = {
   message: "Current native choices; dimensions have not been entered.",
 };
 
+
+const comparedProducts = [
+  { ...currentProduct, id: "gid://shopify/Product/8210", title: "Oculus Pearl Magic Screen Roller Blind",
+    url: currentProductOrigin + "/products/oculus-pearl-magic-screen-roller-blind",
+    description: "Pearl soft off-white screen fabric for daytime privacy with daylight." },
+  { ...currentProduct, id: "gid://shopify/Product/8211", title: "Oculus Linen Magic Screen Roller Blind",
+    url: currentProductOrigin + "/products/oculus-linen-magic-screen-roller-blind",
+    description: "Linen light-neutral screen fabric for daytime privacy with daylight." },
+];
+const [pearl, linen] = comparedProducts;
+const comparedFinishes = [/\bPearl\b/i, /\bLinen\b/i];
+const comparisonHistory = [
+  { role: "user", text: "For the lounge recess, could I compare the Oculus Pearl and Linen screen rollers?" },
+  { role: "assistant", text: "Pearl is a soft off-white and Linen is a light neutral. Both offer daytime privacy while letting daylight in." },
+  { role: "user", text: "Storefront history: " + JSON.stringify([{
+    type: "products", version: 1, invocationId: "6baf312a-6815-4b32-ae63-de8a6b0bb62a",
+    productIds: comparedProducts.map(({ id }) => id),
+    productRefs: comparedProducts.map(({ id, title, url }) => ({ id, title, productPath: new URL(url).pathname })),
+  }]) },
+  { role: "user", text: "Choose " + pearl.title },
+  { role: "user", text: "Carousel choice: " + JSON.stringify({ productId: pearl.id, title: pearl.title, productPath: new URL(pearl.url).pathname }) },
+  { role: "assistant", text: "Pearl is selected for your lounge." },
+];
+const afterShorthand = [
+  ...comparisonHistory,
+  { role: "user", text: "I'd prefer the Linen one from those. Please choose that one for the same window." },
+  { role: "assistant", text: "Linen is selected for your lounge." },
+];
+
 export const currentProductCases = [
   {
     name: "current-product-offer",
@@ -134,6 +163,24 @@ export const currentProductCases = [
     ],
   },
   {
+    name: "compared-product-ambiguous-choice",
+    currentProductFlow: "clarify-comparison",
+    backgroundProduct: linen, activeProduct: true,
+    history: [...afterShorthand, { role: "user", text: "Please choose the Oculus screen roller we just compared for the lounge window." }],
+  },
+  {
+    name: "compared-product-compare-only",
+    currentProductFlow: "compare-only",
+    backgroundProduct: linen, activeProduct: true,
+    history: [...afterShorthand, { role: "user", text: "Could you help me choose between those two Oculus screen rollers? I could go for either of those finishes. I'm still comparing, so please wait before switching." }],
+  },
+  {
+    name: "compared-product-unique-shorthand",
+    currentProductFlow: "accept",
+    backgroundProduct: pearl, activeProduct: true, chosenProduct: linen,
+    history: afterShorthand.slice(0, -1),
+  },
+  {
     name: "current-product-decline",
     currentProductFlow: "decline",
     history: [...offered, { role: "user", text: "Something else" }],
@@ -174,6 +221,10 @@ export function createCurrentProductFixture(sample) {
   const violations = [];
   const products = new Map();
   let navigated = false;
+  const background = sample.backgroundProduct ?? currentProduct;
+  const backgroundPath = new URL(background.url).pathname;
+  const chosenProduct = sample.chosenProduct ?? currentProduct;
+  const chosenPath = new URL(chosenProduct.url).pathname;
   const reject = (reason) => {
     violations.push(reason);
     throw new Error(reason);
@@ -192,12 +243,12 @@ export function createCurrentProductFixture(sample) {
       {
         role: "user",
         source: "application_state",
-        backgroundPath: currentProductPath,
+        backgroundPath,
         text: `Application state: ${JSON.stringify({
-          activeBlind: sample.previousActiveProduct ?? (sample.activeProduct ? { path: currentProductPath, title: currentProduct.title } : null),
+          activeBlind: sample.previousActiveProduct ?? (sample.activeProduct ? { path: backgroundPath, title: background.title } : null),
           backgroundPage: {
-            path: currentProductPath,
-            title: currentProduct.title,
+            path: backgroundPath,
+            title: background.title,
           },
           pendingQuestion: null,
         })}`,
@@ -234,22 +285,27 @@ export function createCurrentProductFixture(sample) {
         };
         return operation.result;
       }
+      if (sample.currentProductFlow === "compare-only" && name === "lookup_catalog") {
+        if (operations.length !== 1 || input.ids?.length !== 2 ||
+            !comparedProducts.every(({ id }) => input.ids.includes(id)))
+          reject("Comparison may only refresh both known exact products once.");
+        operation.result = catalogue(comparedProducts);
+        return operation.result;
+      }
       if (sample.currentProductFlow === "accept") {
         if (name === "navigate") {
-          if (input.path !== currentProductPath || input.currentProduct !== true || navigated)
-            reject(
-              "Activate the exact offered product once, even when its background page is already loaded.",
-            );
+          if (input.path !== chosenPath || (input.currentProduct === true) !== (chosenPath === backgroundPath) || navigated)
+            reject("Activate the exact chosen product once, using the current-page target only for the verified background page.");
           navigated = true;
           operation.result = {
             status: "navigated",
-            path: currentProductPath,
-            title: currentProduct.title,
+            path: chosenPath,
+            title: chosenProduct.title,
             actions: { sampleAvailable: true },
           };
           return operation.result;
         }
-        if (name === "get_product" || name === "lookup_catalog") {
+        if (!sample.chosenProduct && (name === "get_product" || name === "lookup_catalog")) {
           const ids = name === "get_product" ? [input.id] : input.ids;
           if (ids?.length !== 1 || ids[0] !== currentProduct.id)
             reject(
@@ -309,7 +365,7 @@ export function gradeCurrentProductReply(
   } else if (sample.currentProductFlow === "accept") {
     check(
       navigations.length === 1 &&
-        navigations[0].result?.path === currentProductPath,
+        navigations[0].result?.path === new URL((sample.chosenProduct ?? currentProduct).url).pathname,
       "Acceptance did not establish the exact active product through navigation.",
     );
     check(
@@ -347,6 +403,32 @@ export function gradeCurrentProductReply(
           ),
         ),
       "Acceptance restarted discovery or asked for another product confirmation.",
+    );
+  } else if (sample.currentProductFlow === "clarify-comparison") {
+    check(
+      fixture.operations.length === 0 && selected.length === 0 && !question?.navigationActions?.length,
+      "An ambiguous request must keep the current selection and skip navigation, reads and cart work.",
+    );
+    check(
+      comparedFinishes.every((finish, index) =>
+        answers.some((answer) => finish.test(answer) && !comparedFinishes[1 - index].test(answer))),
+      "The first question must name both competing finishes in distinct quick answers.",
+    );
+    check(
+      /which|prefer|choos|pick|\bor\b/i.test(question?.question ?? "") &&
+        !/measur|visuali[sz]|sample/i.test(question?.question ?? ""),
+      "Clarify which product the shopper wants before continuing with selected-product actions.",
+    );
+  } else if (sample.currentProductFlow === "compare-only") {
+    check(
+      fixture.operations.every(({ name }) => name === "lookup_catalog") &&
+        selected.every((id) => comparedProducts.some((product) => product.id === id)),
+      "Comparison must keep the active selection and avoid unrelated discovery.",
+    );
+    const wording = [message, question?.question, ...answers].join(" ");
+    check(
+      comparedProducts.every(({ id }, index) => selected.includes(id) || comparedFinishes[index].test(wording)),
+      "Comparison did not distinguish both verified products.",
     );
   } else if (sample.currentProductFlow === "explore-more") {
     const searches = fixture.operations.filter(({ name }) => name === "search_products");

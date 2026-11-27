@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { build } from "esbuild";
 import { installSyntheticGuideTransport } from "../evals/synthetic-guide-transport.mjs";
-import { createSureSizeFixture, gradeSureSizeReply, sureSizeBeforeFittingReadCase, sureSizeCases } from "../evals/suresize.mjs";
+import { createSureSizeFixture, gradeSureSizeReply, sureSizeBeforeFittingReadCase, sureSizeCases, sureSizeMatchingPaneCases } from "../evals/suresize.mjs";
 
 async function applyFixture(sample) {
   const fixture = createSureSizeFixture(sample, dimensions => dimensions);
@@ -95,4 +96,111 @@ test("the final-drop replay exposes the panel fitting PDF after apply and requir
   assert.ok(gradeSureSizeReply(sample, fixture, {
     ...reply, text: `${reply.text} The panel track brackets will fit this recess.`,
   }).some(failure => failure.includes("unsupported assurance")));
+});
+
+test("matching-pane fixtures distinguish the first lawful add from a first priced review", async () => {
+  const bundle = await build({
+    stdin: { contents: `export { parseProductConfigurationResult } from './shared/product-configuration'; export { parseCartResult } from './shared/cart-tools'; export { parseProductGuidesResult } from './shared/product-guides';`, resolveDir: process.cwd() },
+    bundle: true, platform: "node", format: "esm", write: false,
+  });
+  const validators = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString("base64")}`);
+  const paneOffer = {
+    text: "All three panes match.",
+    questionPresentation: { ...pricedChoice, question: "Would you like SureSize for all three matching blinds? It provides a free replacement for eligible mismeasurements and costs £100 per blind, £300 for three." },
+  };
+  const cartReview = {
+    text: "£89.69 each, plus £100 per blind for SureSize (£300 cover), for £569.07 total.",
+    questionPresentation: { question: "Add those three?", answers: ["Yes, add three", "No, not yet"] },
+  };
+  for (const sample of sureSizeMatchingPaneCases) {
+    const fixture = createSureSizeFixture(sample);
+    const args = { productPath: fixture.productPath };
+    const configuration = await fixture.execute("read", "get_product_configuration", args);
+    validators.parseProductConfigurationResult("get_product_configuration", configuration);
+    const coverArgs = { ...args, configurationId: configuration.configurationId, controlId: "c3", optionId: "o1" };
+    let coverReceipt;
+    if (["first-only", "first-add", "first-review"].includes(sample.matchingPanes)) {
+      const prefix = "Storefront action: ";
+      const priorChange = fixture.history.filter(({ text }) => text.startsWith(prefix))
+        .map(({ text }) => JSON.parse(text.slice(prefix.length))).find(({ name }) => name === "configure_product");
+      validators.parseProductConfigurationResult("configure_product", priorChange.outcome);
+      assert.equal(priorChange.outcome.configuration.controls.at(-1).options[1].selected, true);
+      assert.notEqual(priorChange.outcome.configuration.configurationId, priorChange.arguments.configurationId);
+      coverReceipt = validators.parseProductConfigurationResult("configure_product",
+        await fixture.execute("cover", "configure_product", coverArgs));
+      assert.equal(coverReceipt.configuration.controls.at(-1).options[1].selected, true);
+      assert.equal(coverReceipt.configuration.configuredPrice, "£89.69");
+      assert.match(coverReceipt.message, /fee is separate/);
+      assert.notEqual(coverReceipt.configuration.configurationId, configuration.configurationId);
+    }
+    let response;
+    switch (sample.matchingPanes) {
+      case "offer":
+        response = paneOffer;
+        assert.notDeepEqual(gradeSureSizeReply(sample, fixture, { ...paneOffer, questionPresentation: pricedChoice }), []);
+        assert.notDeepEqual(gradeSureSizeReply(sample, fixture, {
+          ...paneOffer,
+          questionPresentation: { ...paneOffer.questionPresentation, answers: ["Yes, add SureSize", "Not yet"] },
+        }), []);
+        break;
+      case "unverified": {
+        const source = validators.parseProductGuidesResult(await fixture.execute("guide", "get_product_guides", args), "https://synthetic.example");
+        const [{ width, height }] = source.configuration.measurements.constraints;
+        assert.deepEqual([width.min, width.max, height.min, height.max], [300, 1400, 300, 1700]);
+        const restore = installSyntheticGuideTransport(fixture.syntheticGuideText);
+        try {
+          const response = await fetch(source.guides[0].url);
+          assert.equal(response.headers.get("content-type"), "application/pdf");
+          assert.match(await response.text(), /narrowest visible-glass width and shortest visible-glass drop/);
+        } finally {
+          restore();
+        }
+        await fixture.execute("save", "set_measurements", { ...args, width: 593, height: 1067, unit: "mm", kind: "order", mount: "exact" });
+        const applied = await fixture.execute("apply", "apply_measurements", args);
+        validators.parseProductConfigurationResult("get_product_configuration", applied.configuration);
+        response = { text: "The first pane is entered at £89.69.", questionPresentation: { question: "Have the other two been checked for the same dimensions and fitting conditions?", answers: ["Yes", "No", "Not sure"] } };
+        assert.notDeepEqual(gradeSureSizeReply(sample, fixture, paneOffer), []);
+        break;
+      }
+      case "first-only":
+        response = { text: "SureSize covers the first blind only. The other two are uncovered." };
+        assert.notDeepEqual(gradeSureSizeReply(sample, fixture, { text: "All three blinds are covered." }), []);
+        assert.notDeepEqual(gradeSureSizeReply(sample, fixture, { ...response, questionPresentation: paneOffer.questionPresentation }), []);
+        break;
+      case "first-review":
+        response = cartReview;
+        assert.notDeepEqual(gradeSureSizeReply(sample, fixture, { ...cartReview, text: "£89.69 each, plus £100 per blind for SureSize." }), []);
+        assert.deepEqual(gradeSureSizeReply(sample, fixture, {
+          ...cartReview,
+          questionPresentation: { ...cartReview.questionPresentation, answers: ["Yes, add all three", "Not yet"] },
+        }), []);
+        assert.notDeepEqual(gradeSureSizeReply(sample, fixture, {
+          ...cartReview,
+          questionPresentation: { ...cartReview.questionPresentation, answers: ["Yes, add all three"] },
+        }), []);
+        break;
+      case "first-add": {
+        assert.notDeepEqual(gradeSureSizeReply(sample, fixture, cartReview), []);
+        const added = await fixture.execute("once", "add_to_cart", { ...args, quantity: 3 });
+        validators.parseCartResult("add_to_cart", added);
+        response = { text: "I added three configured blinds and their matching cover. Your sample is unchanged." };
+        assert.notDeepEqual(gradeSureSizeReply(sample, fixture, { ...response, questionPresentation: cartReview.questionPresentation }), []);
+        break;
+      }
+    }
+    assert.deepEqual(gradeSureSizeReply(sample, fixture, response), [], sample.name);
+    if (sample.matchingPanes === "unverified") await assert.rejects(fixture.execute("repeat-guide", "get_product_guides", args), /Unexpected get_product_guides/);
+    const configurationId = coverReceipt?.configuration.configurationId ?? configuration.configurationId;
+    await assert.rejects(fixture.execute("unexpected-cover", "configure_product", { ...coverArgs, configurationId }), /Unexpected configure_product/);
+    await assert.rejects(fixture.execute("unexpected", "add_to_cart", { ...args, quantity: 3 }), /Unexpected add_to_cart/);
+  }
+
+  const firstOnly = createSureSizeFixture(sureSizeMatchingPaneCases.find(sample => sample.matchingPanes === "first-only"));
+  const productPath = firstOnly.productPath;
+  const { configurationId } = await firstOnly.execute("read", "get_product_configuration", { productPath });
+  const exactCover = { productPath, configurationId, controlId: "c3", optionId: "o1" };
+  await assert.rejects(firstOnly.execute("wrong-option", "configure_product", { ...exactCover, optionId: "o0" }), /Unexpected configure_product/);
+  await assert.rejects(firstOnly.execute("wrong-control", "configure_product", { ...exactCover, controlId: "c2" }), /Unexpected configure_product/);
+  await assert.rejects(firstOnly.execute("stale-id", "configure_product", { ...exactCover, configurationId: "stale" }), /Unexpected configure_product/);
+  assert.equal((await firstOnly.execute("exact-option", "configure_product", exactCover)).status, "applied");
 });

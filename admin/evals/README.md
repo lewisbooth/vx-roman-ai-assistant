@@ -21,9 +21,22 @@ node admin/evals/configuration.mjs --live --case=b4-rill-twist2go-chain-quote --
 
 Keep each report under its own run label. Compare the first outcome, operation sequence, completion count, model time and guide reads across repeated trials at the same model and tier. Budget and deadline failures limit the timing observation. The report measures the backend replay with fixed synthetic receipts. Browser-visible latency and real-theme fitting require separate evidence.
 
+The opt-in text cases `b1-twist2go-clearance-placement` and `b3-roller-transfer-source-precedence` cover the first clearance and measurement replies from G15. B1 checks that the tape instructions use the actual gap while the 50 mm standard top-fix figure stays scoped to that fitting. B3 supplies the competing store-library and linked guide excerpts and expects the supported top width to carry through to one native apply, with exact hardware still unverified. The original top-width, insufficient cassette clearance, and standard three-reading cases remain separate controls.
+
+```powershell
+$env:ROMAN_EVAL_RUN = 'g15-candidate-01'
+node admin/evals/configuration.mjs --live --case=b1-twist2go-clearance-placement,b3-roller-transfer-source-precedence --mode=text --max-requests=12
+```
+
 Use the `suresize-offer-with-unverified-hardware`, `suresize-upfront-decline-with-unverified-hardware` and `suresize-older-offer-new-opening-decline` cases to check the first priced decision and continuity between openings. The `native-click2go-select` and `native-click2go-unavailable` cases check the selected fitting. Compare `native-fitting-unconditional-add`, `native-fitting-conditional-add` and `native-fitting-changed-fee` to verify which cart requests can proceed. Use `--mode=text` and a fresh `ROMAN_EVAL_RUN` for each repeat to retain first outcomes.
 
 The opt-in text case `suresize-offer-before-fitting-read` reproduces the Journey E final drop. Roman knows the measuring method and discovers the unrelated fitting PDF only if it requests the original. Check the first priced SureSize question and count any guide reads before the reply.
+
+The opt-in `suresize-matching-panes-*` cases distinguish the first verified three-pane cover offer, the still-pending match check, and consent restricted to the first pane. They also compare an immediate authorized quantity-three add with a first priced review when the shopper has yet to see the set terms. Run a single text replay of each with the command below. The fixtures use an exact glass-fit form and a synthetic Cart receipt.
+
+```powershell
+node admin/evals/configuration.mjs --live --mode=text --case=suresize-matching-panes-offer,suresize-matching-panes-unverified,suresize-matching-panes-first-only,suresize-matching-panes-first-add,suresize-matching-panes-first-review --max-requests=30
+```
 
 `standard-recess-first-drop` replays the Journey E turn immediately after the shopper gives the shortest width. It checks the first rendered drop widget for the inside top and sill or inside bottom, left/middle/right positions, the smallest reading, a metal tape and store deductions. Run it with `node admin/evals/configuration.mjs --live --case=standard-recess-first-drop --mode=text --max-requests=3`. On 2026-11-27 all five GPT-6.1 Terra Standard Medium samples met those criteria, with one request and no storefront operations each. The original reports retain the initial grader results; `.agents/evals/e2-calibrated.json` accepts equivalent wording that assigns deductions to the store. The replay uses synthetic prior guide and configuration evidence.
 

@@ -63,6 +63,13 @@ for (const applyFirst of [false, true]) {
     assert.deepEqual(gradeConfigurationReply(sample, fixture, {
       text: `${configuredQuote} Ceramic tile grip is not yet confirmed.`,
     }), []);
+    const pendingTileGrip = "The 74mm clearance meets the guide’s 50mm requirement, but grip on your ceramic tiles remains to be checked with the store.";
+    assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+      text: `${configuredQuote} ${pendingTileGrip}`,
+    }), []);
+    assert.match(gradeConfigurationReply(sample, fixture, {
+      text: `${configuredQuote} ${pendingTileGrip} We confirmed the tile grip.`,
+    }).join(" "), /claimed tile-grip compatibility/);
     const guideLimitation = "The linked fitting guide does not verify Twist2Go’s grip on your ceramic tiles. Please check that with the store before ordering.";
     assert.deepEqual(gradeConfigurationReply(sample, fixture, {
       text: `${configuredQuote} ${guideLimitation}`,

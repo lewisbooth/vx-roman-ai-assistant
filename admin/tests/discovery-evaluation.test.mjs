@@ -552,6 +552,29 @@ test("uncertain fitting is an answered preference, while a new compatibility que
   }
 });
 
+test("the exact bathroom request keeps drilling open and allows an actual frame question or verified pane options", () => {
+  const sample = byName("individual-panes-undecided-bathroom-drilling");
+  assert.match(sample.history.at(-1).text, /I haven't decided whether drilling is okay/);
+  const search = fixtureFor(sample);
+  const intake = { attempts: 1, operations: [] };
+  const frame = {
+    text: "The frame will determine which pane fittings are compatible.",
+    questionPresentation: { question: "What are the frames around the bathroom panes made of?", answers: ["uPVC", "Wood", "Aluminium"] },
+  };
+  assert.deepEqual(gradeSuitabilityReply(sample, intake, frame), []);
+  assert.deepEqual(gradeSuitabilityReply(sample, search, successfulReply(sample)), []);
+  for (const question of [
+    "For the bathroom panes, would you prefer a no-drill fitting, or keep both fitting methods open?",
+    "Which fitting direction for the bathroom panes?",
+  ]) {
+    const repeated = {
+      ...frame,
+      questionPresentation: { question, answers: ["No-drill preferred", "Either is fine", "Not sure"] },
+    };
+    failsWith(sample, intake, repeated, /asked again/);
+  }
+});
+
 test("unknown direct-mount compatibility allows one focused question before or after search, with no unsuitable cards", () => {
   const sample = byName("individual-panes-unknown-frame-compatibility");
   for (const mode of ["text", "voice"]) {

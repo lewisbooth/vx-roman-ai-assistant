@@ -33,7 +33,7 @@ const offer = currentProductCases.find(
   ({ currentProductFlow }) => currentProductFlow === "offer",
 );
 const accepted = currentProductCases.filter(
-  ({ currentProductFlow }) => currentProductFlow === "accept",
+  ({ currentProductFlow, chosenProduct }) => currentProductFlow === "accept" && !chosenProduct,
 );
 const decline = currentProductCases.find(
   ({ currentProductFlow }) => currentProductFlow === "decline",
@@ -54,17 +54,19 @@ function productActions() {
 }
 
 test("current-product histories preserve card/question provenance and distinguish a selected blind from the background page", () => {
-  assert.equal(currentProductCases.length, 13);
+  assert.equal(new Set(currentProductCases.map(({ name }) => name)).size, currentProductCases.length);
   assert.equal(accepted.length, 4);
   for (const sample of currentProductCases) {
     const fixture = createCurrentProductFixture(sample);
     const state = JSON.parse(
       fixture.history.at(-1).text.slice("Application state: ".length),
     );
-    assert.deepEqual(state.activeBlind, sample.previousActiveProduct ?? (sample.activeProduct ? { path: currentProductPath, title: currentProduct.title } : null));
-    assert.equal(state.backgroundPage.path, currentProductPath);
+    const background = sample.backgroundProduct ?? currentProduct;
+    const backgroundPath = new URL(background.url).pathname;
+    assert.deepEqual(state.activeBlind, sample.previousActiveProduct ?? (sample.activeProduct ? { path: backgroundPath, title: background.title } : null));
+    assert.equal(state.backgroundPage.path, backgroundPath);
     assert.equal(state.pendingQuestion, null);
-    if (["accept", "decline"].includes(sample.currentProductFlow)) {
+    if (!sample.backgroundProduct && ["accept", "decline"].includes(sample.currentProductFlow)) {
       const card = JSON.parse(
         fixture.history
           .find(({ text }) => text.startsWith("Storefront history: "))
@@ -293,6 +295,63 @@ test("all acceptance forms require exact navigation even on the already loaded b
       ),
     );
   }
+});
+
+test("a choice matching both compared finishes needs their distinct quick answers before any storefront work", async () => {
+  const sample = currentProductCases.find(({ name }) => name === "compared-product-ambiguous-choice");
+  const fixture = createCurrentProductFixture(sample);
+  assert.match(sample.history.at(-1).text, /^Please choose the Oculus screen roller we just compared/);
+  assert.match(fixture.history.at(-1).text, /"activeBlind":\{[^}]+Linen/);
+  const reply = {
+    text: "Linen is currently selected.",
+    questionPresentation: { question: "Which screen roller would you like?", answers: ["Pearl", "Linen"] },
+  };
+  for (const mode of ["text", "voice"]) {
+    const response = mode === "voice" ? { ...reply, text: reply.text + " " + reply.questionPresentation.question } : reply;
+    assert.deepEqual(gradeCurrentProductReply(sample, fixture, response, mode), []);
+  }
+  assert.ok(gradeCurrentProductReply(sample, fixture, productActions()).some((failure) => /both competing finishes/.test(failure)));
+  assert.ok(gradeCurrentProductReply(sample, fixture, {
+    ...reply, questionPresentation: { ...reply.questionPresentation, answers: ["Pearl or Linen", "Help me measure"] },
+  }).some((failure) => /distinct quick answers/.test(failure)));
+  for (const [name, input] of [
+    ["navigate", { path: new URL(sample.backgroundProduct.url).pathname, currentProduct: true }],
+    ["search_products", { queries: ["Oculus screen rollers"] }],
+  ]) {
+    const attempted = createCurrentProductFixture(sample);
+    await assert.rejects(attempted.execute("extra", name, input), /forbids/);
+    assert.ok(gradeCurrentProductReply(sample, attempted, reply).includes(attempted.violations[0]));
+  }
+});
+
+test("comparison preserves selection while distinctive shorthand activates the other verified product", async () => {
+  const comparison = currentProductCases.find(({ name }) => name === "compared-product-compare-only");
+  const compareFixture = createCurrentProductFixture(comparison);
+  const comparisonReply = {
+    text: "Pearl is soft off-white and Linen is light neutral.",
+    questionPresentation: { question: "Which finish appeals to you?", answers: ["Pearl", "Linen"] },
+  };
+  assert.deepEqual(gradeCurrentProductReply(comparison, compareFixture, comparisonReply), []);
+  const card = JSON.parse(comparison.history.find(({ text }) => text.startsWith("Storefront history: "))
+    .text.slice("Storefront history: ".length))[0];
+  const refreshed = await compareFixture.execute("refresh", "lookup_catalog", { ids: card.productIds });
+  parseCatalogResult(refreshed, currentProductOrigin);
+  assert.deepEqual(gradeCurrentProductReply(comparison, compareFixture, {
+    ...comparisonReply, presentation: { productIds: card.productIds },
+  }), []);
+  await assert.rejects(compareFixture.execute("switch", "navigate", { path: new URL(comparison.backgroundProduct.url).pathname }), /forbids/);
+  assert.ok(gradeCurrentProductReply(comparison, compareFixture, comparisonReply).includes(compareFixture.violations[0]));
+
+  const shorthand = currentProductCases.find(({ name }) => name === "compared-product-unique-shorthand");
+  const choose = createCurrentProductFixture(shorthand);
+  const destination = new URL(shorthand.chosenProduct.url).pathname;
+  const receipt = await choose.execute("select", "navigate", { path: destination });
+  parseNavigationResult(receipt);
+  assert.equal(receipt.path, destination);
+  assert.deepEqual(gradeCurrentProductReply(shorthand, choose, productActions()), []);
+  await assert.rejects(createCurrentProductFixture(shorthand).execute("select", "navigate", {
+    path: new URL(shorthand.backgroundProduct.url).pathname, currentProduct: true,
+  }), /exact chosen product/);
 });
 
 test("declining continues missing discovery context without re-offering or acting on the product", () => {
