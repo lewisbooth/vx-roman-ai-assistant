@@ -3434,7 +3434,9 @@ test("a stale measuring source at publication withholds its widget and direction
   assert.match(recovered.result.text, /verify the measuring guide/);
   assert.equal(recovered.result.questionPresentation, undefined);
   assert.equal(recovered.result.memoryUpdate, undefined);
-  assert.equal(env.calls.metrics.at(-1)[1].outcome, "complete");
+  const [label, payload] = env.calls.metrics.at(-1);
+  assert.equal(label, "[Roman] Advisor turn metrics.");
+  assert.equal(JSON.parse(payload).outcome, "complete");
   assert.equal(env.logs.length, 1);
   assert.equal(env.logs[0][1].reason, "product_visit_changed");
   assert.doesNotMatch(JSON.stringify(env.logs), /Private guide source detail/);
