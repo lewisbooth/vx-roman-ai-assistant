@@ -452,7 +452,7 @@ function Assistant({
     onReady(welcomeTheme);
   }, [onReady, onError, state.restoring, state.error, welcomeTheme, hasCustomerReply, conversationId]);
 
-  const followConversation = useCallback(() => {
+  const followConversation = useCallback((viewportResized = false) => {
     const scroll = viewport.current;
     if (view === "chat" && hasCustomerReply && following.current && scroll) {
       manualScroll.current = undefined;
@@ -543,7 +543,9 @@ function Assistant({
             scroll.scrollHeight - scroll.clientHeight,
             scroll.scrollTop + delta,
           ));
-          if (messageId && streamedReplyId.current === messageId &&
+          // Resizing reflows the entire transcript. Keep the active controls in
+          // view on that paint; animate only the handoff during a normal reply.
+          if (!viewportResized && messageId && streamedReplyId.current === messageId &&
               !window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) {
             const current = controlScroll.current;
             if (current?.messageId === messageId && Math.abs(current.destination - destination) <= 1) return;
@@ -627,7 +629,9 @@ function Assistant({
 
   useLayoutEffect(() => {
     if (!viewport.current || !window.ResizeObserver) return;
-    const observer = new ResizeObserver(followConversation);
+    const observer = new ResizeObserver((entries) => {
+      followConversation(entries.some(entry => entry.target === viewport.current));
+    });
     observer.observe(viewport.current);
     const history = viewport.current.querySelector(".roman-chat-history");
     if (history) observer.observe(history);

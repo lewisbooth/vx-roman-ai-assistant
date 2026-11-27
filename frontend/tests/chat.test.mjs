@@ -1469,9 +1469,18 @@ test("a streamed opening keeps its viewport position when the complete reply and
     await t.test(reduced ? "reduced motion" : "animated reveal", async (t) => {
       const customer = message("customer", "user", "Help me choose");
       let panelTop = 900;
+      let resizeTranscript;
       const ctx = await setup(t, {
         state: { conversation: engagedConversation([customer]) },
         beforeImport(window) {
+          window.ResizeObserver = class {
+            constructor(callback) { this.callback = callback; }
+            observe(element) {
+              if (element.classList.contains("roman-chat-scroll"))
+                resizeTranscript = () => this.callback([{ target: element }]);
+            }
+            disconnect() {}
+          };
           window.matchMedia = query => ({
             matches: reduced && query.includes("prefers-reduced-motion"),
             addEventListener() {}, removeEventListener() {},
@@ -1537,6 +1546,21 @@ test("a streamed opening keeps its viewport position when the complete reply and
       ctx.update({ conversation: engagedConversation([...finalRows]) });
       await until(() => frames.size === 0, "The obsolete scroll survived a resize that made the panel visible");
       assert.equal(flow.scrollTop, partiallyScrolled);
+
+      // A long transcript can grow by thousands of pixels when its lines rewrap.
+      ctx.input().focus();
+      height = 22000;
+      panelTop = 21700;
+      resizeTranscript();
+      const panel = ctx.container.querySelector(".roman-question");
+      assert.equal(panel.getBoundingClientRect().bottom, flow.getBoundingClientRect().bottom - 16);
+      assert.equal(frames.size, 0, "Resizing a visible question must complete before paint");
+      assert.equal(ctx.input().getRootNode().activeElement, ctx.input());
+
+      height = 1200;
+      panelTop = 260;
+      resizeTranscript();
+      const restoredScroll = flow.scrollTop;
       panelTop = 900;
       ctx.update({ conversation: engagedConversation([...finalRows]) });
       await until(() => frames.size === 1, "The offscreen controls did not become reachable again");
@@ -1546,7 +1570,8 @@ test("a streamed opening keeps its viewport position when the complete reply and
       assert.equal(frames.size, 0);
       ctx.update({ conversation: engagedConversation([...finalRows]) });
       await delay(15);
-      assert.equal(flow.scrollTop, partiallyScrolled);
+      resizeTranscript();
+      assert.equal(flow.scrollTop, restoredScroll, "Viewport resize moved the history reader");
       assert.equal(frames.size, 0, "A later snapshot resumed an interrupted handoff");
       ctx.container.querySelector(".roman-return-current").click();
       await until(() => frames.size === 1, "Explicitly returning to the turn did not resume the handoff");
