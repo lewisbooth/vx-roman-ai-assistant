@@ -1131,6 +1131,24 @@ test("gallery bearer is scoped to installed shop, exact origin and revocation", 
   );
 });
 
+test("gallery bootstrap permits 100 new owners per shop per ten minutes", async (t) => {
+  const limitedShop = "hd-dev-multi.myshopify.com";
+  const limitedOrigin = `https://${limitedShop}`;
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+
+  for (let index = 0; index < 100; index++)
+    await api.createGalleryOwner(limitedShop, limitedOrigin);
+
+  await assert.rejects(api.createGalleryOwner(limitedShop, limitedOrigin), errorStatus(429));
+  await api.createGalleryOwner(shop, origin);
+  now += 10 * 60 * 1000 - 1;
+  await assert.rejects(api.createGalleryOwner(limitedShop, limitedOrigin), errorStatus(429));
+  now += 1;
+  await api.createGalleryOwner(limitedShop, limitedOrigin);
+  assert.equal(await database.galleryOwner.count({ where: { shop: limitedShop } }), 101);
+});
+
 test("invalid customer window names are validation errors before persistence", async () => {
   const f = await fixture();
   for (const title of ["", " ", "x".repeat(101), "name\nline", null, 5]) {

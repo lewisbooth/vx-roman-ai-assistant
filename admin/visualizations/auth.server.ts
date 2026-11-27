@@ -7,16 +7,18 @@ import { isConversationStorefrontForShop } from "../../shared/storefronts";
 
 export const galleryTokenHash = (token: string) => createHash("sha256").update(token).digest("hex");
 export type GalleryIdentity = { id: string; shop: string; origin: string };
+const MAX_NEW_GALLERIES_PER_WINDOW = 100;
+const NEW_GALLERY_WINDOW_MS = 10 * 60 * 1000;
 const creationWindows = new Map<string, { startedAt: number; count: number }>();
 export async function createGalleryOwner(shop: string, origin: string) {
   if (!isConversationStorefrontForShop(shop, origin)) throw new ConversationError(401, "Gallery authorization failed.");
   const now = Date.now();
   let window = creationWindows.get(shop);
-  if (!window || now - window.startedAt >= 10 * 60 * 1000) {
+  if (!window || now - window.startedAt >= NEW_GALLERY_WINDOW_MS) {
     window = { startedAt: now, count: 0 };
     creationWindows.set(shop, window);
   }
-  if (window.count >= 20) throw new ConversationError(429, "Too many new galleries. Please try again later.");
+  if (window.count >= MAX_NEW_GALLERIES_PER_WINDOW) throw new ConversationError(429, "Too many new galleries. Please try again later.");
   window.count++;
   const token = randomBytes(32).toString("base64url");
   const owner = await prisma.galleryOwner.create({ data: { id: randomUUID(), shop, origin, tokenHash: galleryTokenHash(token) } });
