@@ -107,7 +107,7 @@ test("chat volume fills a shop's 24-hour timeline with accurate ten-minute bucke
   counts[0] = 2;
   counts[1] = 1;
   counts[143] = 1;
-  assert.deepEqual(report, { limit: 20, windowMs: 600_000, start, counts });
+  assert.deepEqual(report, { limit: 50, windowMs: 600_000, start, counts });
 });
 
 async function conversation(overrides = {}) {

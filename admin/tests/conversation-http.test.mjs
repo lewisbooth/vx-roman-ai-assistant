@@ -694,13 +694,13 @@ test("bootstrap cannot resume another shop's conversation", async () => {
 
 test("new conversations have a bounded per-shop throttle but resumes remain possible", async () => {
   const env = setup();
-  for (let index = 0; index < 20; index++)
+  for (let index = 0; index < 50; index++)
     assert.equal(
       (await run(env.api.bootstrap, bootstrapRequest())).status,
       200,
     );
   assert.equal((await run(env.api.bootstrap, bootstrapRequest())).status, 429);
-  assert.equal(env.calls.create, 20);
+  assert.equal(env.calls.create, 50);
   assert.equal(
     (
       await run(
