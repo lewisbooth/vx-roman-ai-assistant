@@ -478,6 +478,8 @@ async function runAction(
         "That cart line no longer exists. Read get_cart for its current lineKey.",
       );
     if (action.kind === "quantity") {
+      if (item.product_type === "Sample" && action.quantity > 1)
+        return { status: "unsupported", message: "You can have one sample per product in your cart." };
       linkedTargets = linkedQuantityTargets(cart, item);
       if (item.quantity === action.quantity)
         return {

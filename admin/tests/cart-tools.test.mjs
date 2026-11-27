@@ -311,14 +311,17 @@ test("cart results contain only bounded public fields and preserve uncertainty",
   );
 });
 
-test("known removal preflight failures retain their no-submission outcome", () => {
+test("unsupported removals and quantities retain their no-submission outcome", () => {
   const result = {
     status: "unsupported",
     message: "A requested linked cover cannot be verified. No cart change was submitted.",
   };
   assert.deepEqual(parseCartResult("remove_from_cart", result), result);
   assert.throws(() => parseCartResult("remove_from_cart", { ...result, cart }));
-  for (const name of ["set_cart_quantity", "clear_cart", "add_to_cart"])
+  const sampleLimit = { status: "unsupported", message: "You can have one sample per product in your cart." };
+  assert.deepEqual(parseCartResult("set_cart_quantity", sampleLimit), sampleLimit);
+  assert.throws(() => parseCartResult("set_cart_quantity", { ...sampleLimit, cart }));
+  for (const name of ["clear_cart", "add_to_cart"])
     assert.throws(() => parseCartResult(name, result));
 });
 

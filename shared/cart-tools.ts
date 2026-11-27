@@ -431,7 +431,7 @@ export function parseCartResult(
             "unsupported",
             "handed_off",
           ]
-        : name === "remove_from_cart"
+        : name === "remove_from_cart" || name === "set_cart_quantity"
           ? ["updated", "unsupported", "needs_cart_page", "handed_off"]
           : ["updated", "needs_cart_page", "handed_off"];
   if (

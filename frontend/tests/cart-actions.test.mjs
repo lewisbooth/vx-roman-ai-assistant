@@ -1091,9 +1091,29 @@ test("linked controls validate range and require an available atomic theme metho
   }
 });
 
-test("notification fallback refuses samples, linked lines and non-Product lines", async (t) => {
+test("a sample cannot be multiplied through a native quantity control or cart preparation", async (t) => {
+  for (const hasQuantityControl of [true, false]) {
+    await t.test(hasQuantityControl ? "native input" : "no native input", async (t) => {
+      const sample = line("123:a", 1, { product_type: "Sample" });
+      const env = setup(t, {
+        items: [sample],
+        quantityKeys: hasQuantityControl ? [sample.key] : [],
+        notification: true,
+      });
+      const result = await env.actions.setCartQuantity(sample.key, 2, env.controller.signal);
+      assert.equal(result.status, "unsupported");
+      assert.match(result.message, /one sample per product/i);
+      const unchanged = await env.actions.setCartQuantity(sample.key, 1, env.controller.signal);
+      assert.equal(unchanged.status, "updated");
+      assert.equal(unchanged.cart.items[0].quantity, 1);
+      assert.equal(env.calls.length, 0);
+      assert.equal(env.hasDeadline(), false);
+    });
+  }
+});
+
+test("notification fallback refuses linked lines and non-Product lines", async (t) => {
   for (const [name, extra] of [
-    ["sample", { product_type: "Sample" }],
     ["insurance", { product_type: "Insurance" }],
     ["warranty", { product_type: "Warranty" }],
     ["linked product", { product_type: "Product", parent_relationship: { parent_key: "123:a" } }],
