@@ -1308,12 +1308,6 @@ export async function generateReply(
         call_id: call.call_id,
         output,
       });
-      if (call.name === "apply_measurements" && actions.settledMeasurementQuote) {
-        appendInput({
-          role: "developer",
-          content: "The apply receipt verifies the entered size and settled native price. Reuse applicable guidance. Check a missing fitting detail once against an applicable source. If the hardware remains unverified, give the quote and state the open fitting point.",
-        });
-      }
     }
   }
   throw new Error("Roman reached the tool limit for this reply.");

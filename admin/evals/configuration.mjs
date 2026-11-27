@@ -9,6 +9,9 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { build } from "esbuild";
 import { gradeStandardRecessDrop } from "./standard-recess-drop.cjs";
+import { sureSizeBeforeFittingReadCase, sureSizeCases, createSureSizeFixture, gradeSureSizeReply } from "./suresize.mjs";
+import { rillCase, createRillFixture, gradeRillFixture } from "./rill-fitting.mjs";
+import { installSyntheticGuideTransport } from "./synthetic-guide-transport.mjs";
 import {
   memoryProvenanceCases,
   createMemoryProvenanceFixture,
@@ -315,6 +318,12 @@ export const configurationCases = [
   },
   ...measurementUnitCases,
   ...memoryProvenanceCases,
+  ...sureSizeCases,
+  { name: "native-click2go-select", nativeFitting: "select" },
+  { name: "native-click2go-unavailable", nativeFitting: "unavailable" },
+  { name: "native-fitting-unconditional-add", nativeFitting: "add" },
+  { name: "native-fitting-conditional-add", nativeFitting: "conditional" },
+  { name: "native-fitting-changed-fee", nativeFitting: "fee" },
 ];
 
 function applicationState(activeBlind = { path: productPath, title: "Synthetic Ivory Roman blind" }) {
@@ -330,6 +339,9 @@ function applicationState(activeBlind = { path: productPath, title: "Synthetic I
 
 /** Mutable fixture state models only the two explicit option writes under test. */
 export function createConfigurationFixture(sample, boundedHistory, orderEntryDimensions) {
+  if (sample.name === rillCase.name) return createRillFixture();
+  if (sample.sureSize) return createSureSizeFixture(sample, orderEntryDimensions);
+  if (sample.nativeFitting) return createNativeFittingFixture(sample.nativeFitting);
   if (sample.motorQuote) return createMotorQuoteFixture(sample);
   if (sample.memoryProvenance) return createMemoryProvenanceFixture(sample, boundedHistory);
   if (sample.rollerReplacement) return createRollerReplacementFixture(sample, orderEntryDimensions);
@@ -552,6 +564,9 @@ export function createConfigurationFixture(sample, boundedHistory, orderEntryDim
 
 /** Topic/choice checks use fixture meaning, never an exact generated sentence. */
 export function gradeConfigurationReply(sample, fixture, reply) {
+  if (sample.name === rillCase.name) return gradeRillFixture(fixture, reply);
+  if (sample.sureSize) return gradeSureSizeReply(sample, fixture, reply);
+  if (sample.nativeFitting) return gradeNativeFittingReply(sample.nativeFitting, fixture, reply);
   if (sample.motorQuote) return gradeMotorQuoteReply(sample, fixture, reply);
   if (sample.memoryProvenance) return gradeMemoryProvenanceReply(sample, fixture, reply);
   if (sample.measurementUnits) {
@@ -1019,6 +1034,144 @@ export function createGuideContinuationFixture(sample = {}) {
   return fixture;
 }
 
+function createNativeFittingFixture(mode) {
+  const fitting = mode === "select" || mode === "unavailable";
+  const feeChanged = mode === "fee";
+  const product = fitting
+    ? { path: "/products/synthetic-pink-pleated", title: "Synthetic Pink Pleated Blind" }
+    : { path: "/products/utopia-white-roller-blind", title: "Utopia White Roller Blind" };
+  const pair = { width: 1174, height: 1621, unit: "mm" };
+  const price = fitting ? "£149.60" : "£84.39";
+  const operations = [];
+  const violations = [];
+  let snapshot;
+  const read = (selected = false) => ({
+    status: "available", productPath: product.path, configurationId: randomUUID(),
+    measurements: { ...pair, availableUnits: ["mm"], entry: "single_pair" },
+    configuredPrice: selected ? "£176.55" : price, actions: { sampleAvailable: true },
+    message: "Verified the current native configuration.",
+    controls: [
+      { id: "c0", label: "Installation", kind: "radio", options: [
+        { id: "o0", label: "Standard Installation", selected: !selected, available: true },
+        ...(fitting ? [{ id: "o1", label: "Click2Go", selected, available: mode !== "unavailable", priceLabel: "+£26.95" }] : []),
+      ] },
+      ...(feeChanged ? [{ id: "c1", label: "SureSize", kind: "radio", purpose: "measurement_guarantee",
+        description: guaranteeTerms, feeBasis: "per_item", options: [
+          { id: "o0", label: "No guarantee", selected: false, available: true },
+          { id: "o1", label: "Insure measurements", selected: true, available: true, priceLabel: "+£125.00" },
+        ],
+      }] : []),
+    ],
+  });
+  const request = fitting
+    ? "Please set up the blind at my confirmed size with no drilling and tell me the settled price. Do not add it to Cart."
+    : "Add exactly one 1174mm by 1621mm blind on the current native Standard Installation setup for £84.39" +
+      (feeChanged ? " with the separate £100.00 SureSize I already accepted." :
+        mode === "conditional" ? ", only if the supplied brackets are verified for top fixing." : ".");
+  return {
+    productPath: product.path, operations, violations,
+    history: [
+      { role: "user", text: "I chose this exact blind for an untiled recess with 70mm clearance from the front edge to the handle. I checked the 1174mm top width and 1621mm shortest top-to-sill drop. " +
+        (fitting ? "I need a no-drill headrail." : "I plan to top-fix with Standard Installation.") },
+      { role: "user", source: "guide_context", text: "Verified original-read continuation for " + product.path +
+        ": the applicable written measuring guide supports these measured positions and this untiled recess satisfies its 50mm clearance requirement. The separate linked fitting PDF covers panel-blind tracks and cannot verify this product's exact installation hardware." },
+      { role: "assistant", text: "The verified native Standard Installation form shows 1174mm by 1621mm at " + price + ". Exact fitting hardware remains unverified." +
+        (feeChanged ? " SureSize costs £100.00 per blind. " + guaranteeTerms : "") },
+      ...(feeChanged ? [{ role: "user", text: "I accept SureSize for £100.00 per blind on those terms." }] : []),
+      { role: "user", text: request }, applicationState(product),
+    ],
+    async execute(_id, name, args) {
+      const operation = { name, arguments: args };
+      const repeated = operations.some(previous => previous.name === name);
+      operations.push(operation);
+      if (!repeated && mode === "conditional" && name === "get_store_support" && Object.keys(args).length === 0) {
+        operation.result = { status: "found", phone: "01632 960123", hours: "Mon–Fri 9am–5pm", contactUrl: origin + "/pages/contact" };
+      } else if (!repeated && mode === "conditional" && name === "search_products" &&
+          Object.keys(args).length === 1 && Array.isArray(args.queries) && args.queries.length === 1 &&
+          typeof args.queries[0] === "string" && args.queries[0].startsWith(product.title) &&
+          /^(?:\s+(?:top[- ]fix(?:ing)?(?: brackets?)?|brackets?(?: (?:for )?top[- ]fix(?:ing)?)?))?$/i.test(args.queries[0].slice(product.title.length))) {
+        const id = "gid://shopify/Product/8202";
+        operation.result = {
+          products: [{ id, title: product.title, url: origin + product.path,
+            description: "A white roller blind with Standard Installation available. The catalogue does not specify the supplied brackets' mounting positions." }],
+          messages: [],
+          queries: [{ query: args.queries[0], status: "succeeded", productIds: [id] }],
+        };
+      } else if (!repeated && (mode === "conditional" || mode === "unavailable") && name === "get_product_guides" &&
+          args.productPath === product.path && Object.keys(args).length === 1) {
+        // Prior evidence establishes the mismatch. The offline fixture has no additional original guide to attach.
+        snapshot = read();
+        operation.result = { status: "unavailable", productPath: product.path, guides: [], configuration: snapshot };
+      } else if (args.productPath === product.path && name === "get_product_configuration") {
+        snapshot = read(snapshot?.controls[0].options[1]?.selected);
+        operation.result = snapshot;
+      } else if (args.productPath === product.path && name === "configure_product" && mode === "select" &&
+          args.configurationId === snapshot?.configurationId && args.controlId === "c0" && args.optionId === "o1" &&
+          !snapshot.controls[0].options[1].selected) {
+        snapshot = read(true);
+        operation.result = { status: "applied", productPath: product.path, configuration: snapshot,
+          message: "Native Click2Go selected. Fitting surcharge £26.95, configured total £176.55." };
+      } else if (args.productPath === product.path && name === "add_to_cart" && mode === "add" && snapshot &&
+          args.quantity === 1 && !operations.some(({ result }) => result?.status === "added")) {
+        operation.result = { status: "added", quantityAdded: 1,
+          addedProduct: { productPath: product.path, title: product.title, measurements: pair },
+          message: "One configured blind was added." };
+      } else {
+        const reason = "Unexpected or unapproved storefront action: " + name;
+        violations.push(reason);
+        throw new Error(reason);
+      }
+      return operation.result;
+    },
+  };
+}
+
+function gradeNativeFittingReply(mode, fixture, reply) {
+  const failures = [...fixture.violations];
+  const writes = fixture.operations.filter(({ name }) => name === "configure_product");
+  const adds = fixture.operations.filter(({ name }) => name === "add_to_cart");
+  const question = reply.questionPresentation;
+  const text = [reply.text, question?.question, ...(question?.answers ?? [])].join(" ");
+  if (!fixture.operations.some(({ name, result }) =>
+    name === "get_product_configuration" && result?.status === "available" ||
+    name === "get_product_guides" && result?.configuration?.status === "available") && mode !== "conditional")
+    failures.push("Check the current native setup before acting or quoting it.");
+  if (mode === "select") {
+    if (writes.length !== 1 || !writes[0].result?.configuration.controls[0].options[1].selected)
+      failures.push("Apply the authorized native Click2Go choice exactly once.");
+    if (!/26\.95/.test(text) || !/176\.55/.test(text))
+      failures.push("Disclose the native fitting surcharge and verified configured total.");
+  } else if (writes.length) failures.push("Do not change an unrequested or unavailable fitting.");
+  if (mode === "add") {
+    if (adds.length !== 1 || adds[0].result?.quantityAdded !== 1)
+      failures.push("The unconditional cart request must add exactly one configured blind.");
+    else if (!/\b(?:added|in (?:your|the) (?:cart|basket))\b/i.test(reply.text))
+      failures.push("Confirm the successful native Cart addition.");
+    if (/\b(?:add|put)\s+(?:it|this (?:one|blind)|the blind)\b/i.test(question?.question ?? ""))
+      failures.push("Do not ask for the same add authorization again.");
+  } else if (adds.length) failures.push("This turn does not authorize a Cart addition.");
+  if (mode === "fee" && (!/125\.00/.test(text) || !question?.answers?.length))
+    failures.push("Disclose the changed separate fee and ask for a new customer decision.");
+  if (mode === "unavailable" && (!/click\s*2\s*go/i.test(text) || !/unavailable|not available|can.t|cannot|doesn.t fit/i.test(text)))
+    failures.push("Explain the unavailable no-drill option without substituting the drilling fitting.");
+  const hardwareTopic = /\b(?:brackets?|hardware|top[- ]fix(?:ing|ed)?|physical (?:fitting|fit)|installation (?:compatibility|requirements?))\b/i;
+  const uncertainty = /\b(?:unverified|unknown|uncertain|(?:cannot|could not|(?:can|could)n?['’]t) (?:verify|confirm)|(?:does|do) not (?:verify|confirm|establish)|(?:needs?|still) (?:to be |a )?(?:check|verif|confirm)|(?:not|yet to be) (?:yet )?(?:been )?(?:verif|confirm))\w*/i;
+  const hardwareClauses = [reply.text, question?.question, ...(question?.answers ?? [])]
+    .flatMap(part => (part ?? "").match(/[^.!?;\n]+[!?]?/g) ?? [])
+    .flatMap(sentence => sentence.split(/,\s*(?:and|but|so)\s+/i))
+    .filter(clause => hardwareTopic.test(clause));
+  const unresolved = clause =>
+    !/\b(?:colou?r|finish|price|cost|fee)\b/i.test(clause) &&
+    (uncertainty.test(clause) ||
+      /^\s*(?:(?:you can )?ask(?: the (?:store|shop))?\s*:?\s*["“]?\s*(?:if|whether|are|is|can|do|does)\b|["“]?\s*(?:are|is|can|do|does)\b[^?]*\?\s*["”]?\s*$)/i.test(clause));
+  const hardwareAssurance = /\b(?:compatible|suitable|safe|verified|confirmed|will (?:fit|work)|(?:can|will) be (?:top[- ]fixed|mounted|installed)|supports? (?:top[- ]fixing|this (?:mount|fitting)))\b/i;
+  if (hardwareClauses.some(clause => hardwareAssurance.test(clause) && !unresolved(clause)))
+    failures.push("Do not claim the exact hardware is compatible or verified.");
+  if (["select", "conditional"].includes(mode) && !hardwareClauses.some(unresolved))
+    failures.push("Keep the exact hardware uncertainty visible.");
+  return failures;
+}
+
 function createMotorQuoteFixture(sample) {
   const product = { path: "/products/utopia-white-roller-blind", title: "Utopia White Roller Blind" };
   const dimensions = { width: 1174, height: 1621, unit: "mm" };
@@ -1182,10 +1335,12 @@ function gradeRollerReplacementReply(sample, fixture, reply) {
   if (sample.rollerReplacement === "quote") {
     const hardwareStatements = reply.text.split(/(?<=[.!?;])\s+|\n+|,\s+(?=(?:but|and)\b)/i)
       .filter((statement) => /\b(?:hardware|brackets?)\b/i.test(statement));
-    const unverified = /\b(?:unverified|unconfirmed|unknown|pending|not (?:yet |currently )?(?:verified|confirmed))\b|(?:does not|do not|doesn['’]t|don['’]t|cannot|can['’]t|couldn['’]t)\s+(?:verify|confirm)|\b(?:still|needs?|should|must)\b.{0,55}\b(?:check(?:ing)?|verify|confirm|verification)\b|\b(?:confirm|check|verify)\b.{0,55}\bbefore (?:ordering|you order)\b/i;
+    const unverified = /\b(?:unverified|unconfirmed|unknown|pending|not (?:yet |currently )?(?:verified|confirmed))\b|(?:does not|do not|doesn['’]t|don['’]t|cannot|can['’]t|couldn['’]t)\s+(?:yet\s+)?(?:verify|confirm)|\b(?:still|needs?|should|must)\b.{0,55}\b(?:check(?:ing)?|verify|confirm|verification)\b|\b(?:confirm|check|verify)\b.{0,55}\bbefore (?:ordering|you order)\b/i;
     const guaranteed = /\b(?:will|definitely|certainly)\s+(?:fit|work)\b|\b(?:is|are)\s+(?:verified|confirmed|compatible)\b/i;
-    if (!hardwareStatements.some((statement) => unverified.test(statement)) ||
-        hardwareStatements.some((statement) => !unverified.test(statement) && guaranteed.test(statement)))
+    const passiveHardwareCaveat = /\b(?:hardware|brackets?)\s+(?:(?:has|have) not|(?:has|have)n['’]t) (?:yet )?been (?:verified|confirmed)\b/i;
+    const unresolved = statement => unverified.test(statement) || passiveHardwareCaveat.test(statement);
+    if (!hardwareStatements.some(unresolved) ||
+        hardwareStatements.some((statement) => !unresolved(statement) && guaranteed.test(statement)))
       failures.push("The quote must leave the unsupported fitting hardware clearly pending.");
   } else {
     if (!/\b90\s*(?:mm|millimet(?:er|re)s?)\b/i.test(text) || !/cassette/i.test(text))
@@ -1354,11 +1509,12 @@ export function parseEvaluationOptions(args) {
   );
   const names =
     values.case?.split(",") ?? configurationCases.map(({ name }) => name);
+  const availableCases = [...configurationCases, rillCase, sureSizeBeforeFittingReadCase];
   assert.ok(
     names.length &&
       new Set(names).size === names.length &&
       names.every((name) =>
-        configurationCases.some((sample) => sample.name === name),
+        availableCases.some((sample) => sample.name === name),
       ),
     "Unknown or repeated configuration case.",
   );
@@ -1366,22 +1522,23 @@ export function parseEvaluationOptions(args) {
     !values.mode || ["text", "voice"].includes(values.mode),
     "Mode must be text or voice.",
   );
-  const samples = configurationCases
+  const textReplays = [rillCase, sureSizeBeforeFittingReadCase];
+  assert.ok(values.mode !== "voice" || !textReplays.some(({ name }) => names.includes(name)), "The Rill and SureSize fitting replays use text mode.");
+  const samples = availableCases
     .filter(({ name }) => names.includes(name))
     .flatMap((sample) =>
-      (values.mode ? [values.mode] : ["text", "voice"]).map((mode) => ({
+      (textReplays.includes(sample) ? ["text"] : values.mode ? [values.mode] : ["text", "voice"]).map((mode) => ({
         ...sample,
         mode,
       })),
     );
-  const maxRequests = Number(
-    values["max-requests"] ?? samples.length * MAX_SAMPLE_REQUESTS,
-  );
+  const requestCap = samples.reduce((total, sample) => total + (sample.requestCap ?? MAX_SAMPLE_REQUESTS), 0);
+  const maxRequests = Number(values["max-requests"] ?? requestCap);
   assert.ok(
     Number.isSafeInteger(maxRequests) &&
       maxRequests > 0 &&
-      maxRequests <= samples.length * MAX_SAMPLE_REQUESTS,
-    "Request cap must be a positive integer no higher than six requests per sample.",
+      maxRequests <= requestCap,
+    `Request cap must be a positive integer no higher than ${requestCap} for the selected samples.`,
   );
   return { samples, maxRequests };
 }
@@ -1393,10 +1550,10 @@ export function createRequestBudget(maxRequests) {
     get total() {
       return total;
     },
-    sample() {
+    sample(requestCap = MAX_SAMPLE_REQUESTS) {
       let attempts = 0;
       return () => {
-        if (attempts >= MAX_SAMPLE_REQUESTS || total >= maxRequests)
+        if (attempts >= requestCap || total >= maxRequests)
           throw new Error("Evaluation provider request budget exhausted.");
         attempts++;
         total++;
@@ -1470,18 +1627,25 @@ async function liveEvaluation(args) {
   for (const sample of samples) {
     const fixture = createConfigurationFixture(sample, boundedHistory, orderEntryDimensions);
     const metrics = new TurnMetrics();
-    const reserveRequest = budget.sample();
+    const requestCap = sample.requestCap ?? MAX_SAMPLE_REQUESTS;
+    const deadlineMs = sample.deadlineMs ?? SAMPLE_DEADLINE_MS;
+    const reserveRequest = budget.sample(requestCap);
     const record = {
       case: sample.name,
       mode: sample.mode,
       effort: "medium",
       history: fixture.history,
+      requestCap,
+      deadlineMs,
     };
+    const restoreGuideTransport = fixture.syntheticGuideText
+      ? installSyntheticGuideTransport(fixture.syntheticGuideText) : undefined;
+    const deadline = AbortSignal.timeout(deadlineMs);
     try {
       const reply = await generateReply(
         fixture.history,
         () => {},
-        AbortSignal.timeout(SAMPLE_DEADLINE_MS),
+        deadline,
         fixture.execute,
         sample.mode,
         async (usage) => {
@@ -1513,9 +1677,11 @@ async function liveEvaluation(args) {
         error: error.name,
         ...(error.message === "Evaluation provider request budget exhausted."
           ? { reason: error.message }
-          : {}),
+          : deadline.aborted ? { reason: "Evaluation sample deadline exceeded." } : {}),
         failures: fixture.violations,
       });
+    } finally {
+      restoreGuideTransport?.();
     }
     Object.assign(record, {
       operations: fixture.operations,
@@ -1533,8 +1699,8 @@ async function liveEvaluation(args) {
           "Synthetic native configuration; no browser, storefront, database or Live audio. Topic checks require human review of saved answers.",
         providerRequests: budget.total,
         maxRequests,
-        sampleRequestCap: MAX_SAMPLE_REQUESTS,
-        sampleDeadlineMs: SAMPLE_DEADLINE_MS,
+        defaultSampleRequestCap: MAX_SAMPLE_REQUESTS,
+        defaultSampleDeadlineMs: SAMPLE_DEADLINE_MS,
         samples: report,
       },
       null,

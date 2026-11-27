@@ -2408,8 +2408,59 @@ test("a complete apply receipt removes the redundant native read while leaving g
   const followup = env.calls.requests[1].input;
   assert.ok(!allowedToolNames(followup).includes("get_product_configuration"));
   assert.ok(allowedToolNames(followup).includes("get_product_guides"));
+  assert.equal(followup.input.at(-1).type, "function_call_output");
+  assert.equal(followup.input.at(-1).call_id, "apply-priced");
+  assert.match(followup.input.at(-1).output, /£216\.91/);
   assert.deepEqual(calls, ["apply_measurements"]);
   assert.match(reply.text, /£216\.91.*unverified/);
+});
+
+test("measurement-dependent choices supersede the earlier apply quote and allow fresh guides and native evidence", async () => {
+  const env = setup();
+  const productPath = guidePath;
+  const steps = [
+    catalogCall("initial-guide", "get_product_guides", { productPath, kinds: ["fitting"], readOriginals: false }),
+    catalogCall("apply-priced", "apply_measurements", { productPath }),
+    configWrite(2, productPath),
+    configWrite(3, productPath),
+    catalogCall("current-guide", "get_product_guides", { productPath, kinds: ["fitting"], refresh: true }),
+    configRead(6, productPath),
+  ];
+  env.streams.push(
+    ...steps.map((call) => events(completed("", { output: [call] }))),
+    events(completed("The new quote is £90.49. Tile grip still needs verification.")),
+  );
+  const prices = ["£72.75", "£112.54", "£77.54", "£90.49", "£90.49", "£90.49"];
+  const calls = [];
+  const reply = await env.api.generateReply(
+    [],
+    () => {},
+    new AbortController().signal,
+    async (id, name) => {
+      const index = calls.length;
+      calls.push([id, name]);
+      const snapshot = configuration(index + 1, productPath);
+      snapshot.configuredPrice = prices[index];
+      snapshot.controls[0].options.push({
+        id: "o1", label: "Current selection", selected: true, available: true,
+      });
+      if (name === "get_product_guides") return { ...guideResult(), configuration: snapshot };
+      if (name === "get_product_configuration") return snapshot;
+      return { status: "applied", productPath, configuration: snapshot, message: "Applied." };
+    },
+    "text",
+    undefined,
+    guideOrigin,
+  );
+  const afterApply = env.calls.requests[2].input;
+  assert.ok(!allowedToolNames(afterApply).includes("get_product_configuration"));
+  assert.ok(allowedToolNames(afterApply).includes("configure_product"));
+  assert.ok(allowedToolNames(afterApply).includes("get_product_guides"));
+  assert.equal(afterApply.input.at(-1).call_id, "apply-priced");
+  assert.ok(allowedToolNames(env.calls.requests[4].input).includes("get_product_guides"));
+  assert.ok(allowedToolNames(env.calls.requests[5].input).includes("get_product_configuration"));
+  assert.deepEqual(calls, steps.map(({ call_id, name }) => [call_id, name]));
+  assert.match(reply.text, /£90\.49.*Tile grip still needs verification/);
 });
 
 test("configuration cap allows three choices and one measurement application, then still permits final read and question", async () => {

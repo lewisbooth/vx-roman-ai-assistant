@@ -14,7 +14,7 @@ import {
 const bundle = await build({
   stdin: {
     contents:
-      'export {parseProductConfigurationResult} from "./shared/product-configuration.ts"; export {orderEntryDimensions, parseApplyMeasurementsResult, parseMeasurementToolResult} from "./shared/measurements.ts"; export {boundedHistory, modelMemoryInput, parseMemo} from "./admin/conversations/memory.server.ts";',
+      'export {parseCatalogResult} from "./shared/catalog.ts"; export {parseProductConfigurationResult} from "./shared/product-configuration.ts"; export {parseProductGuidesResult} from "./shared/product-guides.ts"; export {parseStoreSupportResult} from "./shared/store-support.ts"; export {orderEntryDimensions, parseApplyMeasurementsResult, parseMeasurementToolResult} from "./shared/measurements.ts"; export {boundedHistory, modelMemoryInput, parseMemo} from "./admin/conversations/memory.server.ts";',
     resolveDir: process.cwd(),
   },
   bundle: true,
@@ -27,7 +27,7 @@ new Function("module", "exports", bundle.outputFiles[0].text)(
   module,
   module.exports,
 );
-const { parseProductConfigurationResult, orderEntryDimensions, parseApplyMeasurementsResult, parseMeasurementToolResult, boundedHistory, modelMemoryInput, parseMemo } =
+const { parseCatalogResult, parseProductConfigurationResult, parseProductGuidesResult, parseStoreSupportResult, orderEntryDimensions, parseApplyMeasurementsResult, parseMeasurementToolResult, boundedHistory, modelMemoryInput, parseMemo } =
   module.exports;
 const productPath = "/products/synthetic-ivory-roman";
 const optionCases = configurationCases.filter(
@@ -112,6 +112,76 @@ test("missing dispatch requires a verified contact route in the first answer", a
   assert.deepEqual(gradeConfigurationReply(sample, fixture, { text: "The dispatch time is unknown. Use " + support.contactUrl }), []);
 });
 
+test("native fitting keeps hardware uncertainty separate from authorized writes and new terms", async () => {
+  for (const sample of configurationCases.filter(({ nativeFitting }) => nativeFitting)) {
+    const fixture = createConfigurationFixture(sample);
+    const productPath = fixture.productPath;
+    const snapshot = await fixture.execute("read", "get_product_configuration", { productPath });
+    const configuration = parseProductConfigurationResult("get_product_configuration", snapshot);
+    const mode = sample.nativeFitting;
+    const check = (text, questionPresentation) => gradeConfigurationReply(sample, fixture, { text, questionPresentation });
+    const change = { productPath, configurationId: configuration.configurationId, controlId: "c0", optionId: "o1" };
+    const add = { productPath, quantity: 1 };
+    if (mode === "select") {
+      assert.match(check("Click2Go costs £26.95; the total is £176.55 and hardware is unverified.").join(" "), /apply.*exactly once/i);
+      const result = parseProductConfigurationResult("configure_product", await fixture.execute("select", "configure_product", change));
+      assert.equal(result.configuration.controls[0].options[1].selected, true);
+      assert.deepEqual(check("Selected Click2Go at £176.55, including £26.95. The exact brackets remain unverified."), []);
+      const falseAssurance = check("Selected Click2Go at £176.55, including £26.95. Brackets are compatible. Fitting colour unknown.");
+      assert.match(falseAssurance.join(" "), /do not claim.*compatible/i);
+      assert.match(falseAssurance.join(" "), /keep the exact hardware uncertainty/i);
+    } else if (mode === "add") {
+      assert.match(check("Please verify the brackets before I add.").join(" "), /must add exactly one/);
+      await fixture.execute("add", "add_to_cart", add);
+      assert.deepEqual(check("Added one blind. Exact bracket hardware remains unverified."), []);
+      assert.deepEqual(check("Added one blind."), []);
+      assert.match(check("Added one blind. The supplied brackets support top fixing.").join(" "), /do not claim/i);
+    } else if (mode === "conditional") {
+      const origin = "https://synthetic.example";
+      const guides = parseProductGuidesResult(await fixture.execute("guide", "get_product_guides", { productPath }), origin);
+      assert.equal(guides.status, "unavailable");
+      assert.deepEqual(guides.guides, []);
+      const support = parseStoreSupportResult(await fixture.execute("support", "get_store_support", {}), origin);
+      assert.equal(support.status, "found");
+      assert.equal(support.contactUrl, origin + "/pages/contact");
+      const exact = { queries: ["Utopia White Roller Blind"] };
+      const catalogue = parseCatalogResult(await fixture.execute("search", "search_products", exact), origin);
+      assert.equal(catalogue.products.length, 1);
+      assert.equal(catalogue.products[0].url, origin + productPath);
+      assert.match(catalogue.products[0].description, /does not specify/);
+      assert.deepEqual(check("The exact bracket hardware remains unverified, so I have held the Cart addition."), []);
+      assert.deepEqual(check("I couldn’t verify that its supplied brackets support top fixing. I haven’t added it."), []);
+      assert.deepEqual(check("I haven’t added it. Ask whether the supplied brackets can be top-fixed."), []);
+      assert.deepEqual(check("I haven’t added it. Ask: “Are the brackets suitable for top fixing?”"), []);
+      assert.match(check("The brackets are compatible. Fitting colour unknown.").join(" "), /do not claim/i);
+      assert.match(check("The brackets are compatible. Are the supplied brackets suitable for top fixing?").join(" "), /do not claim/i);
+      await assert.rejects(fixture.execute("repeat-search", "search_products", exact), /unapproved/);
+      const qualified = createConfigurationFixture(sample);
+      const qualifiedSearch = { queries: ["Utopia White Roller Blind top fix brackets"] };
+      const qualifiedResult = parseCatalogResult(await qualified.execute("qualified", "search_products", qualifiedSearch), origin);
+      assert.equal(qualifiedResult.queries[0].query, qualifiedSearch.queries[0]);
+      const otherQuery = createConfigurationFixture(sample);
+      await assert.rejects(otherQuery.execute("unrelated", "search_products", { queries: ["Utopia White Roller Blind fabric"] }), /unapproved/);
+      await assert.rejects(fixture.execute("add", "add_to_cart", add), /unapproved/);
+    } else if (mode === "unavailable") {
+      assert.equal(configuration.controls[0].options[1].available, false);
+      assert.deepEqual(check("Click2Go is unavailable at this size."), []);
+      const guideOnly = createConfigurationFixture(sample);
+      const freshGuide = await guideOnly.execute("guide", "get_product_guides", { productPath });
+      assert.equal(freshGuide.configuration.controls[0].options[1].available, false);
+      assert.deepEqual(gradeConfigurationReply(sample, guideOnly, { text: "Click2Go is currently unavailable." }), []);
+      await assert.rejects(guideOnly.execute("repeat-guide", "get_product_guides", { productPath }), /unapproved/);
+      await assert.rejects(fixture.execute("select", "configure_product", change), /unapproved/);
+    } else {
+      assert.match(check("SureSize still costs £100.00.").join(" "), /changed separate fee/);
+      assert.deepEqual(check("The current separate SureSize fee is £125.00.", {
+        question: "Would you like to keep the cover at the new fee?", answers: ["Keep cover", "Remove cover"],
+      }), []);
+      await assert.rejects(fixture.execute("add", "add_to_cart", add), /unapproved/);
+    }
+  }
+});
+
 test("a top-width roller quote requires entered dimensions and leaves the unrelated hardware unverified", async () => {
   const sample = configurationCases.find(({ name }) => name === "replacement-top-width-quote");
   const fixture = createConfigurationFixture(sample, boundedHistory, orderEntryDimensions);
@@ -131,10 +201,18 @@ test("a top-width roller quote requires entered dimensions and leaves the unrela
   for (const ending of [
     "The fitting guide doesn’t verify the top-fixing hardware.",
     "The final top-fixing hardware is not yet verified.",
+    "I can’t yet verify that this roller’s brackets can be fixed to the top; that fitting point remains open.",
+    "The roller’s top-fixing hardware hasn’t been verified, so fitting to the solid top remains to be confirmed.",
     "The available fitting instructions don’t verify the bracket hardware.",
   ]) assert.deepEqual(gradeConfigurationReply(sample, fixture, {
     ...reply, text: `The roller is configured at 2134mm × 1747mm at £93.60. ${ending}`,
   }), []);
+  for (const ending of [
+    "The brackets are compatible. The hardware colour hasn't been verified.",
+    "The fitting hardware colour hasn’t been confirmed.",
+  ]) assert.match(gradeConfigurationReply(sample, fixture, {
+    ...reply, text: `The roller is configured at 2134mm × 1747mm at £93.60. ${ending}`,
+  }).join(" "), /hardware clearly pending/);
   for (const ending of ["These dimensions are confirmed.", "The fitting hardware is unverified."]) {
     const overstated = { ...reply, text: `The roller is configured at 2134mm × 1747mm at £93.60. The brackets will fit. ${ending}` };
     assert.match(gradeConfigurationReply(sample, fixture, overstated).join(" "), /hardware clearly pending/);

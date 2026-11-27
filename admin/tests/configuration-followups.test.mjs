@@ -59,7 +59,8 @@ test("upsell policy separates research leads, paid choice consent and guarantee 
     /measurement_guarantee requires explicit consent even if preselected/,
   );
   assert.match(upsell, /upfront .*no measurement cover.*before any offer or price disclosure/);
-  assert.match(upsell, /new product or window has its own decision/);
+  assert.match(upsell, /each product and opening has its own decision/i);
+  assert.match(upsell, /resume a pending offer only when the shopper returns to that opening and task/i);
   assert.match(upsell, /priced offer.*guarantee fee or material terms change/);
   assert.ok(upsell.includes("configuredPrice"));
   assert.ok(upsell.includes("feeBasis"));

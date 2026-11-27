@@ -10,7 +10,20 @@ node admin/evals/configuration.mjs --live --case=motorization-reveals-remote --m
 node admin/evals/configuration.mjs --live --case=accepted-guarantee-motor-update,accepted-guarantee-no-remote-update,guide-continuation-after-mount --max-requests=24
 ```
 
-These billable Medium-reasoning samples use the current backend model in text and voice briefing modes, with synthetic history and native configuration. There is no browser, storefront mutation or database write. Each sample has a six-request/60-second limit plus the run-wide request cap. Without `--live`, no provider requests are made. Fixture and grader tests run in `npm test`.
+These billable Medium-reasoning samples use the current backend model in text and voice briefing modes, with synthetic history and native configuration. There is no browser, storefront mutation or database write. Ordinary samples have a six-request and 60-second limit plus the run-wide request cap. Without `--live`, no provider requests are made. Fixture and grader tests run in `npm test`.
+
+The text-only `b4-rill-twist2go-chain-quote` case is opt-in. It replays the Rill measurement and two authorized option changes from Journey B4 with synthetic native snapshots and offline PDFs. Either valid ordering can reach the same manual-chain Twist2Go setup at 1736 × 1739 mm. The first answer must report £90.49 including the £12.95 fitting option and keep ceramic-tile grip pending. Cart mutations fail the fixture. The case allows at most 12 provider requests in 120 seconds so a run can observe the older 11-completion path.
+
+```powershell
+$env:ROMAN_EVAL_RUN = 'rill-candidate-01'
+node admin/evals/configuration.mjs --live --case=b4-rill-twist2go-chain-quote --max-requests=12
+```
+
+Keep each report under its own run label. Compare the first outcome, operation sequence, completion count, model time and guide reads across repeated trials at the same model and tier. Budget and deadline failures limit the timing observation. The report measures the backend replay with fixed synthetic receipts. Browser-visible latency and real-theme fitting require separate evidence.
+
+Use the `suresize-offer-with-unverified-hardware`, `suresize-upfront-decline-with-unverified-hardware` and `suresize-older-offer-new-opening-decline` cases to check the first priced decision and continuity between openings. The `native-click2go-select` and `native-click2go-unavailable` cases check the selected fitting. Compare `native-fitting-unconditional-add`, `native-fitting-conditional-add` and `native-fitting-changed-fee` to verify which cart requests can proceed. Use `--mode=text` and a fresh `ROMAN_EVAL_RUN` for each repeat to retain first outcomes.
+
+The opt-in text case `suresize-offer-before-fitting-read` reproduces the Journey E final drop. Roman knows the measuring method and discovers the unrelated fitting PDF only if it requests the original. Check the first priced SureSize question and count any guide reads before the reply.
 
 `standard-recess-first-drop` replays the Journey E turn immediately after the shopper gives the shortest width. It checks the first rendered drop widget for the inside top and sill or inside bottom, left/middle/right positions, the smallest reading, a metal tape and store deductions. Run it with `node admin/evals/configuration.mjs --live --case=standard-recess-first-drop --mode=text --max-requests=3`. On 2026-11-27 all five GPT-6.1 Terra Standard Medium samples met those criteria, with one request and no storefront operations each. The original reports retain the initial grader results; `.agents/evals/e2-calibrated.json` accepts equivalent wording that assigns deductions to the store. The replay uses synthetic prior guide and configuration evidence.
 
