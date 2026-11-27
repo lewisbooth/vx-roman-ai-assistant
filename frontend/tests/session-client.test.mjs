@@ -1251,6 +1251,12 @@ async function openReplyEvents(t, executor) {
 
 test("reply events stream provisional text and retract retries before committing the authoritative snapshot", async (t) => {
   const { ctx, stream, event, encoder } = await openReplyEvents(t);
+  const marks = [];
+  Object.assign(ctx.window.performance, {
+    getEntriesByName: (name, type) => name === "roman:measure-replies" && type === "mark" ? [{}] : [],
+    clearMarks: (name) => assert.equal(name, "roman:first-sse-prose"),
+    mark: (name, { detail }) => marks.push({ name, detail }),
+  });
   const notification = (text, attempt) => ({
     type: "draft", assistantId: pending.messages[1].id, attempt,
     draft: { text, productIds: [], question: "Which finish?", answers: ["Matte", "Gloss"] },
@@ -1265,6 +1271,7 @@ test("reply events stream provisional text and retract retries before committing
   await until(() => ctx.client.getSnapshot().replyDraft === null, "Retracted draft survived");
   event(notification("A corrected answer", 2));
   await until(() => ctx.client.getSnapshot().replyDraft?.text === "A corrected answer", "Next attempt was discarded");
+  assert.deepEqual(marks, [{ name: "roman:first-sse-prose", detail: pending.messages[1].id }]);
   event({ type: "refresh" });
   stream.close();
   await until(() => ctx.calls.length === 5, "Final refresh did not read the committed turn");

@@ -333,7 +333,9 @@ async function completeTurn(
       (event) => metrics.diagnostic(event),
       deadlineAtMonotonicMs,
       turn.events ? (draft) => {
-        if (active.get(id) === turn && !signal.aborted) turn.events?.updateDraft(draft);
+        if (active.get(id) !== turn || signal.aborted) return;
+        if (draft?.text.trim()) metrics.previewProseReady();
+        turn.events?.updateDraft(draft);
       } : undefined,
     );
     signal.throwIfAborted();
@@ -422,12 +424,12 @@ async function completeTurn(
     }
   } finally {
     if (signal.aborted && outcome !== "complete") outcome = "cancelled";
-    console.info("[Roman] Advisor turn metrics.", {
+    console.info("[Roman] Advisor turn metrics.", JSON.stringify({
       conversationId: id, assistantId, requestId: turn.requestId,
       mode: turn.voiceId ? "voice" : "text",
       outcome,
       ...metrics.snapshot(),
-    });
+    }));
     if (!libraryFinished && active.get(id) === turn)
       discardLibraryTurn(id, assistantId);
     clearGuideReading();

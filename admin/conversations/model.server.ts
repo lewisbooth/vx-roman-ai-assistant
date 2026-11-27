@@ -94,6 +94,7 @@ const isTerminalTool = (name: string) =>
 
 /** Bounded phase facts only; never provider bodies, arguments or customer text. */
 export type ModelTurnDiagnostic =
+  | { type: "first_output_delta"; ordinal: number }
   | { type: "request"; ordinal: number; model: string; inputItems: number; durableInputBytes: number; checkpoint: boolean; compactionEnabled: boolean; allowedTools: number; cacheMode: "implicit" }
   | {
       type: "provider_incomplete";
@@ -431,6 +432,7 @@ export async function generateReply(
     return ids;
   };
   let draftEligible = !!onDraft && mode === "text" && !resumeQuestion;
+  let sawProviderOutput = false;
   let draft: ReplyDraftContent | undefined;
   const discardDraft = () => {
     if (draft) onDraft?.(null);
@@ -672,6 +674,12 @@ export async function generateReply(
           { signal },
         );
         for await (const event of stream) {
+          if (!sawProviderOutput &&
+              (event.type === "response.function_call_arguments.delta" || event.type === "response.output_text.delta") &&
+              event.delta.length > 0) {
+            sawProviderOutput = true;
+            onDiagnostic?.({ type: "first_output_delta", ordinal });
+          }
           const nextDraft = streamedQuestion?.read(event);
           if (nextDraft === null) discardDraft();
           else if (nextDraft) {

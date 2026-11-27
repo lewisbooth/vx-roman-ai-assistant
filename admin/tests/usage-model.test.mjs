@@ -247,6 +247,7 @@ test("question streaming publishes a validated header and decoded prose before p
   const encoded = JSON.stringify(args).replace("🌞", "\\ud83c\\udf1e");
   const question = streamingQuestion("early", args, [...encoded]);
   const drafts = [];
+  const milestones = [];
   const app = setup([async function* () {
     yield question.added;
     yield { ...question.deltas[0], item_id: "other", delta: "private arguments on another item" };
@@ -259,7 +260,11 @@ test("question streaming publishes a validated header and decoded prose before p
     assert.deepEqual(Object.keys(drafts[0]).sort(), ["answers", "productIds", "question", "text"]);
     yield question.completed;
   }]);
-  const reply = await app.run(undefined, { onDraft: (draft) => drafts.push(plain(draft)) });
+  const reply = await app.run(undefined, {
+    onDraft: (draft) => drafts.push(plain(draft)),
+    onDiagnostic: (event) => { if (event.type === "first_output_delta") milestones.push(plain(event)); },
+  });
+  assert.deepEqual(milestones, [{ type: "first_output_delta", ordinal: 1 }]);
   assert.equal(reply.text, message);
   const definition = app.requests[0][0].tools.find(({ name }) => name === "ask_question");
   assert.deepEqual(Object.keys(definition.parameters.properties), ["productIds", "question", "answers", "navigationActions", "message"]);

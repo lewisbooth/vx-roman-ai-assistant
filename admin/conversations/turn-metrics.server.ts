@@ -4,16 +4,25 @@ import type { ModelTurnDiagnostic } from "./model.server";
 
 /** Bounded, content-free measurements of one advisor turn; no transcript or tool args. */
 export class TurnMetrics {
+  private readonly startedAt = Date.now();
   private readonly started = performance.now();
   private readonly attempts = new Map<string, { started: number; elapsed?: number; usage: ModelUsageUpdate }>();
   private readonly activeTools = new Map<string, number>();
   private readonly tools = new Map<string, { calls: number; durationMs: number }>();
   private cardsReadyMs?: number;
+  private firstOutputDeltaMs?: number;
+  private firstPreviewProseMs?: number;
   private briefingReadyMs?: number;
   private readonly phases: ModelTurnDiagnostic[] = [];
 
   diagnostic(event: ModelTurnDiagnostic) {
+    if (event.type === "first_output_delta")
+      this.firstOutputDeltaMs ??= Math.round(performance.now() - this.started);
     if (this.phases.length < 64) this.phases.push(event);
+  }
+
+  previewProseReady() {
+    this.firstPreviewProseMs ??= Math.round(performance.now() - this.started);
   }
 
   usage(value: ModelUsageUpdate) {
@@ -59,7 +68,10 @@ export class TurnMetrics {
       return values.every((value) => value !== null) ? values.reduce<number>((total, value) => total + (value ?? 0), 0) : null;
     };
     return {
+      startedAt: new Date(this.startedAt).toISOString(),
       durationMs: Math.round(now - this.started),
+      firstOutputDeltaMs: this.firstOutputDeltaMs ?? null,
+      firstPreviewProseMs: this.firstPreviewProseMs ?? null,
       completions: attempts.length,
       modelMs: Math.round(attempts.reduce((total, attempt) => total + (attempt.elapsed ?? now - attempt.started), 0)),
       inputTokens: sum("inputTokens"), cachedInputTokens: sum("cachedInputTokens"),

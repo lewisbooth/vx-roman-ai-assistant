@@ -528,6 +528,7 @@ export function createConversationClient(
     attempt: number;
     connections: number;
     healthy: boolean;
+    sawProse?: boolean;
     controller?: AbortController;
     retryTimer?: number;
   } | undefined;
@@ -1367,6 +1368,14 @@ export function createConversationClient(
       }
       if (event.assistantId !== stream.assistantId || event.attempt < stream.attempt) return;
       stream.attempt = event.attempt;
+      if (!stream.sawProse && event.draft?.text.trim()) {
+        stream.sawProse = true;
+        // A journey browser opts in before loading Roman. Retain one receipt without content.
+        if (window.performance?.getEntriesByName?.("roman:measure-replies", "mark").length) {
+          window.performance.clearMarks("roman:first-sse-prose");
+          window.performance.mark("roman:first-sse-prose", { detail: assistantId });
+        }
+      }
       update({ replyDraft: event.draft && { ...event.draft, assistantId, attempt: event.attempt } });
     }).catch(() => {
       // Network/protocol errors are recoverable through the existing versioned GET.

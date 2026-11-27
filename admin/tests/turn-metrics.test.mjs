@@ -32,6 +32,20 @@ const completed = (id, values = {}) => ({
   outputTokens: 25, reasoningTokens: 15, totalTokens: 125, ...values,
 });
 
+test("first provider output and validated preview prose have distinct, single-shot elapsed times", () => {
+  const { metrics, advance } = setup();
+  assert.equal(metrics.snapshot().firstOutputDeltaMs, null);
+  assert.equal(metrics.snapshot().firstPreviewProseMs, null);
+  advance(5);
+  metrics.diagnostic({ type: "first_output_delta", ordinal: 1 });
+  advance(18);
+  metrics.previewProseReady();
+  advance(12);
+  metrics.previewProseReady();
+  assert.equal(metrics.snapshot().firstOutputDeltaMs, 5);
+  assert.equal(metrics.snapshot().firstPreviewProseMs, 23);
+});
+
 test("turn metrics count each provider attempt once and preserve unknown tokens rather than treating them as zero", () => {
   const { metrics, advance } = setup();
   metrics.usage(pending("primary"));
