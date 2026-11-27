@@ -73,7 +73,7 @@ interface ActiveTurn {
 // survives disconnects; the bounded map owns cancellation and transient activity.
 const active = new Map<string, ActiveTurn>();
 const ending = new Set<string>();
-const MAX_CONCURRENT_TURNS = 20;
+const MAX_CONCURRENT_TURNS = 100;
 
 export function openReplyEvents(id: string, signal: AbortSignal) {
   return active.get(id)?.events?.subscribe(signal) ?? finishedReplyEvents();

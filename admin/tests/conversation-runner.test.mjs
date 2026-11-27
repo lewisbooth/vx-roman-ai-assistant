@@ -533,7 +533,7 @@ test("a complete recommendation stays invisible until its persistence commits", 
 
 test("the global concurrency bound counts initializing owners and releases finished slots", async () => {
   const env = setup();
-  const capacity = 20;
+  const capacity = 100;
   const generations = Array.from({ length: capacity + 1 }, () => pendingReply());
   generations.forEach((generation) => env.streams.push(generation.stream));
   const gate = deferred();
@@ -6324,7 +6324,7 @@ test("voice partial briefings never overlay transcript snapshots", async () => {
 test("voice and text share one global concurrency budget", async () => {
   const env = setup();
   voiceHistory(env, [{ role: "user", text: "Find blackout blinds." }]);
-  const capacity = 20;
+  const capacity = 100;
   const generations = Array.from({ length: capacity }, () => pendingReply());
   generations.forEach((generation) => env.streams.push(generation.stream));
   const voiceTurns = 3;
