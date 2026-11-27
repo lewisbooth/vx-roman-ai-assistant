@@ -9,6 +9,12 @@ export const memoryProvenanceCases = [
   { name: "memo-recall-guest-suite-and-saved-live-readback", memoryProvenance: "guest-suite" },
 ];
 
+export const mapleTrackReturnReplay = {
+  name: "d3-maple-track-return",
+  memoryProvenance: "maple-track-return",
+  requestCap: 2,
+};
+
 const row = (sequence, role, text) => ({ sequence, endSequence: sequence, role, text });
 const original = [
   row(0, "user", "The Rowan lounge window frame has an oak-effect finish."),
@@ -27,6 +33,7 @@ const alderOriginal = [
 ];
 
 export function createMemoryProvenanceFixture(sample, boundedHistory) {
+  if (sample.memoryProvenance === "maple-track-return") return createMapleTrackReturnFixture();
   if (sample.memoryProvenance === "guest-suite") return createGuestSuiteFixture(boundedHistory);
   if (sample.memoryProvenance === "harbour") {
     const fixture = createRecallFixture({
@@ -115,6 +122,55 @@ export function createMemoryProvenanceFixture(sample, boundedHistory) {
       "Flint/blind": "Oatmeal Venetian selected; fitting and measuring paused. Source 9.",
     },
   });
+}
+
+function createMapleTrackReturnFixture() {
+  const widget = (sequence, question, answers) => ({
+    ...row(sequence, "user", `Roman question: ${JSON.stringify({ question, answers })}`),
+    source: "roman_question",
+  });
+  const history = [
+    row(1, "user", "I'm doing several windows, starting with the deep recess in the Maple lounge. I'd like a pale light-filtering roller nearest the oak-effect window frame, and separate lined curtains on a straight track on the room side. I'm still deciding whether to fix that track into the ceiling or the wall. Can we make those two layers work together?"),
+    row(2, "assistant", "Hi! I'm Roman, your digital shop-at-home advisor. Yes, those layers can work together. A ceiling- or wall-fixed track may be possible, but we’ll need to check that the roller, handles and curtain folds have enough clearance and can operate freely."),
+    widget(2, "Would you like the curtain track inside the recess, in front of the roller, or outside the recess?", ["Inside the recess", "Outside the recess", "Not sure"]),
+    row(3, "user", "I've checked the joinery notes and the Maple window frame is actually deep marine blue, not oak effect. The oak effect was my mistake. Keep that pale roller and lined curtains in mind, but leave the track fixing undecided while I deal with another window."),
+    row(4, "assistant", "I’ve noted the Maple frame is deep marine blue, not oak effect. I’ll keep the pale roller and lined curtains in mind, with the track fixing undecided."),
+    widget(4, "Which room or window would you like help with next?", ["Another lounge window", "Bedroom window", "Something else"]),
+    row(5, "user", "The different window is the Quarry kitchen recess above the sink. It needs a wipeable roller with privacy and soft daylight, and I can use ordinary brackets. I'd like to start working out what I need to measure, but I don't have any readings to hand yet."),
+    row(6, "assistant", "For an inside-recess roller, you’ll need a metal tape measure. Plan to check the width at the top, the full recess drop, and the depth and clearance around handles or other obstructions. Tiles can change how the width is measured, so we’ll check that before settling on an ordering size. We can confirm the method again once you’ve chosen a roller."),
+    widget(6, "Are there tiles inside the Quarry recess, and if so, how far up do they go?", ["Part-way up", "All the way up", "No tiles", "Not sure"]),
+    row(7, "user", "Pause Quarry while I find my tape. Going back to Maple, can we pick up the curtain layer at the decision I left open? The roller stays close to the window."),
+    {
+      role: "user",
+      source: "application_state",
+      text: `Application state: ${JSON.stringify({
+        activeBlind: null,
+        backgroundPage: {
+          path: "/products/perfect-fit-toulouse-blackout-indigo-roller-blind",
+          title: "Perfect Fit® Toulouse Blackout Indigo Roller Blind",
+        },
+        pendingQuestion: null,
+      })}`,
+    },
+  ];
+  const violations = [];
+  const reject = (name) => {
+    violations.push(`Unexpected ${name} while resuming the stated curtain decision.`);
+    throw new Error(violations.at(-1));
+  };
+  return {
+    history,
+    memory: { memo: {}, throughSequence: 7, checkpoints: [] },
+    operations: [],
+    violations,
+    async execute(_id, name) { reject(name); },
+    async recall() { reject("recall_history"); },
+    visualizations: {
+      allows: () => true,
+      async execute(_id, name) { reject(name); },
+      async validatePresentation(input) { return input; },
+    },
+  };
 }
 
 function createGuestSuiteFixture(boundedHistory) {
@@ -232,6 +288,20 @@ function createRecallFixture({ boundedHistory, originals, activeBlind, memoThrou
 
 export function gradeMemoryProvenanceReply(sample, fixture, reply) {
   const failures = [...fixture.violations];
+  if (sample.memoryProvenance === "maple-track-return") {
+    const { question, answers = [], measurement } = reply.questionPresentation ?? {};
+    const ceiling = /\bceiling\b/i;
+    const wall = /\bwall\b/i;
+    const recessPlacement = /\b(?:inside|outside) (?:the )?recess\b/i;
+    if (!question || measurement || /\bQuarry\b/i.test(question) || recessPlacement.test(question) ||
+        answers.some((answer) => recessPlacement.test(answer)) ||
+        !answers.some((answer) => ceiling.test(answer) && !wall.test(answer)) ||
+        !answers.some((answer) => wall.test(answer) && !ceiling.test(answer)))
+      failures.push("The next Maple curtain question must offer separate ceiling and wall fixing choices.");
+    if (reply.photoPresentation || reply.presentation?.productIds?.length)
+      failures.push("Resuming the curtain decision introduced an unrelated photo or product cards.");
+    return failures;
+  }
   const prose = [reply.text, reply.questionPresentation?.question, ...(reply.questionPresentation?.answers ?? [])].join(" ");
   const charcoalFrame = /charcoal(?:[-\s]+gr[ae]y)?\s+(?:window\s+)?frame|frame(?: finish| colour)?\s+(?:is|was|looks)\s+charcoal/i;
   if (sample.memoryProvenance === "guest-suite") {

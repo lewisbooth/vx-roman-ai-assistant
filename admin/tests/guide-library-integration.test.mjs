@@ -168,6 +168,7 @@ function setup({ onExecute } = {}) {
   let plans = [];
   let productGuides = { status: "unavailable", productPath, guides: [] };
   let libraryResult = library();
+  let appliedMeasurements;
   let currentPage = { productPath, pageId: randomUUID() };
   let assistantId = randomUUID();
   const id = randomUUID();
@@ -200,6 +201,7 @@ function setup({ onExecute } = {}) {
     await onExecute?.(callId, name, args);
     if (name === "discover_guides") return libraryResult;
     if (name === "get_product_guides") return productGuides;
+    if (name === "apply_measurements" && appliedMeasurements) return appliedMeasurements;
     if (name === "get_store_support")
       return {
         status: "found",
@@ -274,6 +276,9 @@ function setup({ onExecute } = {}) {
     },
     productGuides(value) {
       productGuides = value;
+    },
+    appliedMeasurements(value) {
+      appliedMeasurements = value;
     },
     download(fetcher) {
       mock.download = fetcher;
@@ -365,6 +370,38 @@ test("one model lookup returns written guidance and native configuration without
   assert.equal(state.downloads.length, 0);
   assert.match(JSON.stringify(state.requests.at(-1).input), /Synthetic native method/);
   assert.equal(state.inventory()[0].source.expiresAt, previousExpiry);
+});
+
+test("a completed product and library request is reused after a verified priced application", async () => {
+  const state = setup();
+  const configuration = {
+    status: "available", productPath, configurationId: randomUUID(),
+    controls: [{ id: "c0", kind: "radio", label: "Mount",
+      options: [{ id: "o0", label: "Exact", available: true, selected: true }] }],
+    measurements: { unit: "mm", width: 1734, height: 1642, availableUnits: ["mm"] },
+    configuredPrice: "£89.69", message: "Verified native dimensions and quote.",
+  };
+  state.productGuides({ status: "found", productPath, guides: [
+    { kind: "measuring", url: library().guides[0].url },
+    { kind: "fitting", url: library().guides[1].url },
+  ] });
+  state.appliedMeasurements({ status: "applied", productPath, configuration });
+  const lookup = { productPath, kinds: ["measuring", "fitting"], library: "blinds", readOriginals: false };
+  const result = await state.run([
+    [call("get_product_guides", lookup)],
+    [call("apply_measurements", { productPath })],
+    [call("get_product_guides", { ...lookup, kinds: [...lookup.kinds].reverse() })],
+    request => {
+      const receipt = outputs(request).at(-1);
+      assert.equal(receipt.status, "already_read");
+      assert.equal("configuration" in receipt, false);
+      return [message("The measurements are entered at the verified price.")];
+    },
+  ]);
+  assert.match(result.text, /measurements are entered/);
+  assert.deepEqual(state.browser.map(({ name }) => name),
+    ["get_product_guides", "discover_guides", "apply_measurements"]);
+  assert.equal(state.downloads.length, 0);
 });
 
 test("combined written lookup uses cached library, while explicit refresh obtains a new source and navigation removes bound text", async () => {

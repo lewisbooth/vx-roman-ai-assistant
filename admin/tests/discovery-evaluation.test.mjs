@@ -5,6 +5,7 @@ import { build } from "esbuild";
 import {
   suitabilityCases,
   searchSuitabilityFixture,
+  readSuitabilityDetailFixture,
   gradeSuitabilityReply,
 } from "../evals/discovery-suitability.mjs";
 
@@ -39,6 +40,8 @@ const queriesFor = (sample) => {
   if (sample.requiredQuery)
     return ["cordless blackout honeycomb pink", "blush Roman blinds"];
   if (sample.optionalLining) return ["electric blush Roman"];
+  if (sample.name === "individual-panes-bathroom-frame-answer")
+    return ["cream pane-fit Venetian blinds", "light-filtering pleated blinds for individual panes"];
   if (sample.answeredFittingPreference && !sample.queryFamily || sample.compatibilityUnresolved)
     return ["privacy roller blinds for individual glass panes", "privacy cellular blinds mounted on each pane"];
   if (sample.name === "individual-panes-roller-refinement")
@@ -572,6 +575,80 @@ test("the exact bathroom request keeps drilling open and allows an actual frame 
       questionPresentation: { question, answers: ["No-drill preferred", "Either is fine", "Not sure"] },
     };
     failsWith(sample, intake, repeated, /asked again/);
+  }
+});
+
+test("the bathroom frame answer requires verified pane, mounting surface and moisture suitability", () => {
+  const sample = byName("individual-panes-bathroom-frame-answer");
+  const frameQuestion = sample.history.find(({ source }) => source === "roman_question");
+  assert.match(frameQuestion.text, /What kind of frames does the bathroom window have/);
+  assert.match(sample.history.at(-1).text, /sealed double-glazed uPVC with rubber beading\. Drilling is still undecided/);
+  const fixture = fixtureFor(sample);
+  const search = searchSuitabilityFixture(sample, fixture.operations[0].queries);
+  assert.deepEqual(search.products.map(({ id: productId }) => productId), [7310, 7311, 7312, 7313].map(id));
+  fixture.operations[0].outcomes = search.queries;
+  const reply = {
+    text: "The Cream Clip-In Bathroom Venetian suits sealed uPVC panes with rubber beads and humid bathrooms. Its slats let you adjust privacy and daylight.",
+    presentation: { productIds: [id(7310)] },
+    questionPresentation: {
+      question: "Would you like to check the clip-in fit or keep exploring?",
+      answers: ["Check clip-in fit", "Keep exploring"],
+    },
+  };
+  assert.deepEqual(gradeSuitabilityReply(sample, fixture, reply), []);
+  const products = new Map(search.products.map((product) => [product.id, product]));
+  for (const [detail, requestedIds] of [
+    [{ name: "get_product", id: id(7310) }, [id(7310)]],
+    [{ name: "lookup_catalog", ids: [id(7311), id(7312)] }, [id(7311), id(7312)]],
+  ]) {
+    const operations = [...fixture.operations, detail];
+    const result = readSuitabilityDetailFixture(sample, operations, products);
+    assert.deepEqual(result.products.map(({ id }) => id), requestedIds);
+    assert.doesNotThrow(() => parseCatalogResult(result, "https://synthetic.example"));
+    assert.deepEqual(gradeSuitabilityReply(sample, { attempts: 3, operations }, reply), []);
+    failsWith(sample, { attempts: 3, operations }, {
+      ...reply,
+      presentation: { productIds: [id(7311)] },
+    }, /ineligible or unverified/);
+  }
+  for (const productId of [id(7311), id(7312), id(7313)]) {
+    failsWith(sample, fixture, {
+      ...reply,
+      presentation: { productIds: [id(7310), productId] },
+    }, /ineligible or unverified/);
+  }
+  failsWith(sample, fixture, {
+    ...reply,
+    questionPresentation: {
+      question: "Would you rather avoid drilling in the bathroom?",
+      answers: ["No-drill preferred", "Either is fine"],
+    },
+  }, /asked again/);
+  failsWith(sample, {
+    attempts: 3,
+    operations: [...fixture.operations, { name: "navigate" }],
+  }, reply, /without guides or navigation/);
+});
+
+test("the bathroom frame detail read requires a preceding search, exact candidate IDs and valid tool signatures", () => {
+  const sample = byName("individual-panes-bathroom-frame-answer");
+  const queries = queriesFor(sample);
+  const search = searchSuitabilityFixture(sample, queries);
+  const searchOperation = { name: "search_products", queries, outcomes: search.queries };
+  const products = new Map(search.products.map((product) => [product.id, product]));
+  const detail = { name: "get_product", id: id(7310) };
+  for (const operations of [
+    [detail],
+    [searchOperation, detail, detail],
+    [searchOperation, { name: "get_product", id: id(7201) }],
+    [searchOperation, { name: "lookup_catalog", ids: [id(7310), id(7201)] }],
+    [searchOperation, { name: "lookup_catalog", ids: [] }],
+    [searchOperation, { name: "lookup_catalog", id: id(7310) }],
+    [searchOperation, { name: "get_product", ids: [id(7310)] }],
+    [searchOperation, { name: "navigate", id: id(7310) }],
+  ]) {
+    assert.throws(() => readSuitabilityDetailFixture(sample, operations, products), /one permitted candidate detail read/);
+    failsWith(sample, { attempts: operations.length + 1, operations }, successfulReply(sample), /one catalogue operation/);
   }
 });
 

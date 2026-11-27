@@ -448,6 +448,7 @@ export async function generateReply(
     onGuideReading,
     onConfiguration: (configuration) =>
       actions.observeConfiguration(configuration),
+    settledMeasurementProductPath: () => actions.settledMeasurementQuote?.productPath,
     guideReuse,
     libraryReuse,
     resumeQuestion,

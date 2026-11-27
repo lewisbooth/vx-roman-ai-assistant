@@ -102,6 +102,7 @@ interface GuideTurnOptions {
   resumeQuestion?: QuestionPart;
   trackTool: <T>(name: string, action: () => Promise<T>) => Promise<T>;
   beforeAdditionalBrowserRead?: () => boolean;
+  settledMeasurementProductPath?: () => string | undefined;
 }
 interface GuideCall {
   call_id: string;
@@ -126,6 +127,7 @@ export function createGuideTurn({
   resumeQuestion,
   trackTool,
   beforeAdditionalBrowserRead,
+  settledMeasurementProductPath,
 }: GuideTurnOptions) {
   const availableGuides = new Map<
     string,
@@ -150,6 +152,7 @@ export function createGuideTurn({
     productPath: string;
     guides: ProductGuide[];
   } | undefined;
+  let completedProductRead: { key: string; expiresAt: number } | undefined;
   let guideResponsePending = false;
   let writtenGuidanceReturned = false;
   const finishGuideReading = () => {
@@ -300,6 +303,7 @@ export function createGuideTurn({
   };
   const invalidateForNavigation = () => {
     productDiscovery = undefined;
+    completedProductRead = undefined;
     measurementProductPath = undefined;
     libraryBound = undefined;
     librarySource = undefined;
@@ -354,11 +358,16 @@ export function createGuideTurn({
         ? { sourceCallId: source.sourceCallId }
         : {};
   };
-  const read = async (call: GuideCall, refreshLibrary = false, libraryProductPath?: string): Promise<GuideReadOutcome> => {
+  const readSource = async (
+    call: GuideCall,
+    requestedGuides?: ReturnType<typeof parseProductGuideRead>,
+    refreshLibrary = false,
+    libraryProductPath?: string,
+  ): Promise<GuideReadOutcome> => {
     if (
       resumeQuestion?.measurement &&
-      call.name === "get_product_guides" &&
-      parseProductGuideRead(JSON.parse(call.arguments)).productPath !==
+      requestedGuides &&
+      requestedGuides.productPath !==
         resumeQuestion.measurement.productPath
     )
       throw new Error("The saved measurement belongs to another product.");
@@ -421,34 +430,29 @@ export function createGuideTurn({
       return { output };
     }
     if (!execute) throw new Error("Guide reading is unavailable.");
-    if (call.name === "get_product_guides") {
-      const selection = parseProductGuideRead(JSON.parse(call.arguments));
-      if (selection.library !== null && libraryReuse) {
-        // One model lookup, serial browser reads under its single-operation owner.
-        // Each source keeps the actual persisted browser invocation's identity.
-        const product = await read({ ...call,
-          arguments: JSON.stringify({ ...selection, library: null }),
-        });
-        signal.throwIfAborted();
-        const library = await read({
-          call_id: randomUUID(), name: "discover_guides",
-          arguments: JSON.stringify({ library: selection.library }),
-        }, selection.refresh, selection.productPath);
-        signal.throwIfAborted();
-        return {
-          ...product,
-          stopBatch: false,
-          output: { ...product.output as Record<string, unknown>,
-            libraryGuidance: library.output,
-            ...(library.output && typeof library.output === "object" && !("error" in library.output) &&
-              libraryBound?.productPath === selection.productPath && libraryBound.source.library === selection.library
-              ? { librarySource: libraryBound } : {}),
-          },
-        };
-      }
+    if (requestedGuides?.library && libraryReuse) {
+      const selection = requestedGuides;
+      // One model lookup, serial browser reads under its single-operation owner.
+      // Each source keeps the actual persisted browser invocation's identity.
+      const product = await readSource(call, { ...selection, library: null });
+      signal.throwIfAborted();
+      const library = await readSource({
+        call_id: randomUUID(), name: "discover_guides",
+        arguments: JSON.stringify({ library: selection.library }),
+      }, undefined, selection.refresh, selection.productPath);
+      signal.throwIfAborted();
+      return {
+        ...product,
+        stopBatch: false,
+        output: { ...product.output as Record<string, unknown>,
+          libraryGuidance: library.output,
+          ...(library.output && typeof library.output === "object" && !("error" in library.output) &&
+            libraryBound?.productPath === selection.productPath && libraryBound.source.library === selection.library
+            ? { librarySource: libraryBound } : {}),
+        },
+      };
     }
     let outcome: GuideToolOutcome;
-    let requestedGuides: ReturnType<typeof parseProductGuideRead> | undefined;
     let cachedRead: GuideSession | undefined;
     let reusedDiscovery: typeof productDiscovery;
     let recalledLibrary: ReturnType<LibraryReuse["recall"]>;
@@ -456,16 +460,14 @@ export function createGuideTurn({
     let unavailableGuides:
       { kind: ProductGuideKind; reason: string }[] | undefined;
     try {
-      const value: unknown = JSON.parse(call.arguments);
       let argumentsValue: unknown;
-      if (call.name === "get_product_guides") {
-        requestedGuides = parseProductGuideRead(value);
+      if (requestedGuides) {
         argumentsValue = { productPath: requestedGuides.productPath };
         if (requestedGuides.refresh || requestedGuides.readOriginals)
           availableGuides.delete(requestedGuides.productPath);
         if (requestedGuides.refresh) productDiscovery = undefined;
       } else if (call.name === "discover_guides") {
-        const selection = parseGuideLibraryCall(value);
+        const selection = parseGuideLibraryCall(JSON.parse(call.arguments));
         argumentsValue = selection;
         if (refreshLibrary) {
           libraryReuse?.recall(selection.library, true);
@@ -789,6 +791,39 @@ export function createGuideTurn({
             }
           : outcome,
     };
+  };
+  const read = async (call: GuideCall): Promise<GuideReadOutcome> => {
+    if (call.name !== "get_product_guides") {
+      completedProductRead = undefined;
+      return readSource(call);
+    }
+    const selection = parseProductGuideRead(JSON.parse(call.arguments));
+    const key = JSON.stringify([
+      selection.productPath, [...selection.kinds].sort(), selection.library, selection.readOriginals,
+    ]);
+    signal.throwIfAborted();
+    if (!selection.refresh && settledMeasurementProductPath?.() === selection.productPath &&
+        completedProductRead?.key === key && completedProductRead.expiresAt > Date.now()) {
+      clearReading();
+      return { output: {
+        status: "already_read",
+        message: "Use the source evidence already returned for this request and the verified applied configuration.",
+      } };
+    }
+    completedProductRead = undefined;
+    const result = await readSource(call, selection);
+    const output = result.output as { status?: string; documentStatus?: string; guides?: ProductGuide[]; librarySource?: BoundLibrarySource };
+    if (output.status === "found" &&
+        (output.documentStatus === "ready" || output.documentStatus === "not_requested") &&
+        selection.kinds.every((kind) => output.guides?.some((guide) => guide.kind === kind)) &&
+        (!selection.library || output.librarySource)) {
+      const originalExpiry = selection.readOriginals && cached?.productPath === selection.productPath
+        ? cached.expiresAt : Infinity;
+      completedProductRead = {
+        key, expiresAt: Math.min(originalExpiry, output.librarySource?.source.expiresAt ?? Infinity),
+      };
+    }
+    return result;
   };
   return {
     context,

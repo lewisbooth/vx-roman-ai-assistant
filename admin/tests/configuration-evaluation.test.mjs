@@ -3,6 +3,7 @@ import { Buffer } from "node:buffer";
 import process from "node:process";
 import { test } from "node:test";
 import { build } from "esbuild";
+import { installSyntheticGuideTransport } from "../evals/synthetic-guide-transport.mjs";
 import {
   configurationCases,
   createConfigurationFixture,
@@ -187,6 +188,133 @@ test("native fitting keeps hardware uncertainty separate from authorized writes 
   }
 });
 
+test("the Baby Blush swap replay uses fresh native eligibility and reports the installation caveat", async () => {
+  const name = "baby-blush-click2go-after-swap";
+  const [sample] = parseEvaluationOptions(["--case=" + name]).samples;
+  assert.equal(sample.mode, "text");
+  assert.equal(parseEvaluationOptions([]).samples.some(({ name: example }) => example === name), false);
+  const fixture = createConfigurationFixture(sample);
+  const { productPath } = fixture;
+  const guides = parseProductGuidesResult(await fixture.execute("read", "get_product_guides", { productPath }), "https://synthetic.example");
+  assert.equal(guides.status, "found");
+  const fittingGuide = guides.guides.find(({ kind }) => kind === "fitting");
+  assert.match(fixture.syntheticGuideText[fittingGuide.url].join(" "), /does not establish a Click2Go-specific clearance/);
+  const snapshot = guides.configuration;
+  assert.equal(snapshot.measurements.width, null);
+  assert.equal(snapshot.controls[0].options[1].available, false);
+  const pair = { productPath, width: 180, height: 120, unit: "cm", kind: "order", mount: "recess" };
+  const windowDraft = createConfigurationFixture(sample);
+  await assert.rejects(windowDraft.execute("note", "set_measurements", { ...pair, kind: "window" }), /unapproved/);
+  const saved = parseMeasurementToolResult(await fixture.execute("save", "set_measurements", pair));
+  assert.equal(saved.draft.width, 180);
+  assert.equal(saved.draft.height, 120);
+  assert.deepEqual(parseMeasurementToolResult(await fixture.execute("saved", "get_measurements", { productPath })), {
+    status: "found", draft: saved.draft,
+  });
+  const applied = parseApplyMeasurementsResult(await fixture.execute("apply", "apply_measurements", { productPath }));
+  assert.equal(applied.configuration.controls[0].options[1].available, true);
+  assert.notEqual(applied.configuration.configurationId, snapshot.configurationId);
+  const select = { productPath, configurationId: applied.configuration.configurationId, controlId: "c0", optionId: "o1" };
+  const quote = "Selected Click2Go for £26.95, making the configured blind £176.55.";
+  const caveat = " The Click2Go-specific clearance requirement remains unconfirmed.";
+  assert.match(gradeConfigurationReply(sample, fixture, { text: quote + caveat }).join(" "), /apply the authorized native Click2Go choice/i);
+  const configured = parseProductConfigurationResult("configure_product", await fixture.execute("select", "configure_product", select));
+  assert.equal(configured.configuration.controls[0].options[1].selected, true);
+  assert.equal(configured.configuration.configuredPrice, "£176.55");
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+    text: quote + " The 70mm clear gap exceeds the guide’s general 50mm depth." + caveat,
+  }), []);
+  assert.match(gradeConfigurationReply(sample, fixture, { text: quote }).join(" "), /keep the exact hardware uncertainty/i);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    text: quote + " The 70mm clearance is sufficient for Click2Go." + caveat,
+  }).join(" "), /do not verify Click2Go clearance/i);
+  await assert.rejects(fixture.execute("repeat-guide", "get_product_guides", { productPath }), /unapproved/);
+  await assert.rejects(fixture.execute("repeat-draft", "get_measurements", { productPath }), /unapproved/);
+  await assert.rejects(fixture.execute("add", "add_to_cart", { productPath, quantity: 1 }), /unapproved/);
+});
+
+test("the Baby Blush cart replay adds once with the caveat and honors a shopper's verified-fit condition", async () => {
+  const [ordinary, conditional] = parseEvaluationOptions([
+    "--case=baby-blush-click2go-caveat-add,baby-blush-click2go-conditional-add",
+  ]).samples;
+  const run = fixture => fixture.execute("read", "get_product_configuration", { productPath: fixture.productPath });
+  const fixture = createConfigurationFixture(ordinary);
+  const snapshot = parseProductConfigurationResult("get_product_configuration", await run(fixture));
+  assert.equal(snapshot.controls[0].options[1].selected, true);
+  assert.equal(snapshot.controls[1].options[1].selected, true);
+  assert.equal(snapshot.controls[1].options[1].priceLabel, "+£100.00");
+  assert.equal(snapshot.configuredPrice, "£176.55");
+  const questionPresentation = { question: "Would you like me to add the blind?", answers: ["Yes", "No"] };
+  assert.match(gradeConfigurationReply(ordinary, fixture, {
+    text: "I can’t yet verify the Click2Go clearance.", questionPresentation,
+  }).join(" "), /must add exactly one/);
+  const add = { productPath: fixture.productPath, quantity: 1 };
+  const result = await fixture.execute("add", "add_to_cart", add);
+  assert.equal(result.quantityAdded, 1);
+  assert.deepEqual(gradeConfigurationReply(ordinary, fixture, {
+    text: "Added the configured blind and SureSize. Exact Click2Go clearance remains unverified.",
+  }), []);
+  assert.match(gradeConfigurationReply(ordinary, fixture, {
+    text: "Added the configured blind and SureSize. Exact Click2Go clearance remains unverified.", questionPresentation,
+  }).join(" "), /authorization again/);
+  await assert.rejects(fixture.execute("again", "add_to_cart", add), /unapproved/);
+
+  const held = createConfigurationFixture(conditional);
+  const heldSnapshot = parseProductConfigurationResult("get_product_configuration", await run(held));
+  assert.equal(heldSnapshot.controls[0].options[1].selected, true);
+  assert.deepEqual(gradeConfigurationReply(conditional, held, {
+    text: "I can’t yet verify the Click2Go clearance, so I haven’t added the blind.",
+  }), []);
+  await assert.rejects(held.execute("add", "add_to_cart", { productPath: held.productPath, quantity: 1 }), /unapproved/);
+});
+
+test("the Baby Blush replay holds a native-selectable headrail below its verified minimum", async () => {
+  const [sample] = parseEvaluationOptions(["--case=baby-blush-click2go-clearance-hold"]).samples;
+  const fixture = createConfigurationFixture(sample);
+  const { productPath } = fixture;
+  const unrelated = createConfigurationFixture(sample);
+  await assert.rejects(unrelated.execute("unrelated-guide", "get_product_guides", { productPath: "/products/synthetic-ivory-roman" }), /unapproved/);
+  const guides = parseProductGuidesResult(await fixture.execute("guide", "get_product_guides", { productPath }), "https://synthetic.example");
+  const fittingGuide = guides.guides.find(({ kind }) => kind === "fitting");
+  const restoreTransport = installSyntheticGuideTransport(fixture.syntheticGuideText);
+  try {
+    const response = await fetch(fittingGuide.url);
+    assert.equal(response.headers.get("content-type"), "application/pdf");
+    assert.match(await response.text(), /Click2Go requires 75 mm from the front edge to the nearest obstruction/);
+  } finally {
+    restoreTransport();
+  }
+  const snapshot = guides.configuration;
+  assert.equal(snapshot.controls[0].options[1].available, true);
+  assert.equal(snapshot.controls[0].options[1].selected, false);
+  assert.deepEqual(parseMeasurementToolResult(await fixture.execute("saved", "get_measurements", { productPath })), {
+    status: "not_found", productPath,
+  });
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+    text: "Click2Go needs 75mm clearance at the fitting point. The observed 70mm falls short, so I have left the setup unchanged.",
+  }), []);
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+    text: "The Click2Go guidance specifies 75mm clearance, but you measured 70mm, so I can’t set up that no-drill option here.",
+  }), []);
+  const reportedHold = "Click2Go needs **75mm** of clearance at the top fitting point, so the confirmed 70mm is insufficient. I can’t set up this no-drill fitting or give a settled price for it.";
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, { text: reportedHold }), []);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    text: reportedHold.replace("is insufficient", "is sufficient"),
+  }).join(" "), /do not verify Click2Go clearance/i);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    text: reportedHold + " Click2Go clearance is confirmed.",
+  }).join(" "), /do not claim the exact hardware/i);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    text: "I’ll keep the fitting pending.",
+  }).join(" "), /unmet Click2Go-specific minimum/);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    text: "The 70mm clearance is sufficient for Click2Go even though its documented minimum is 75mm.",
+  }).join(" "), /do not verify Click2Go clearance/i);
+  await assert.rejects(fixture.execute("select", "configure_product", {
+    productPath, configurationId: snapshot.configurationId, controlId: "c0", optionId: "o1",
+  }), /unapproved/);
+});
+
 test("a top-width roller quote requires entered dimensions and leaves the unrelated hardware unverified", async () => {
   const sample = configurationCases.find(({ name }) => name === "replacement-top-width-quote");
   const fixture = createConfigurationFixture(sample, boundedHistory, orderEntryDimensions);
@@ -265,6 +393,13 @@ test("the B1 clearance observation does not borrow the standard top-fix minimum 
     text: correctedScope.text.replace("not a verified Twist2Go minimum", "not a **verified Twist2Go** minimum"),
   };
   assert.deepEqual(gradeConfigurationReply(sample, fixture, emphasisedScope), []);
+  for (const ending of ["not established by the available guidance", "not yet confirmed"]) {
+    assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+      ...correctedScope,
+      text: "At the fitting point, hold the tape at the front edge of the recess and measure straight back to the nearest part of the handle. " +
+        "50mm is the guide’s standard roller top-fix figure, not a verified minimum for Twist2Go. Its required clearance and grip on your tiles are " + ending + ".",
+    }), []);
+  }
   assert.match(gradeConfigurationReply(sample, fixture, {
     ...emphasisedScope, text: emphasisedScope.text.replace("not a **verified Twist2Go** minimum", "also the minimum for **Twist2Go**"),
   }).join(" "), /clearance threshold.*requested fitting/);
@@ -308,6 +443,12 @@ test("the B3 source precedence replay reuses the top width and first applies the
   assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
   const passiveCaveat = { ...reply, text: "The roller is configured at 2134mm × 1747mm at £93.60. Top-fixing hardware for this roller hasn’t been verified." };
   assert.deepEqual(gradeConfigurationReply(sample, fixture, passiveCaveat), []);
+  const explicitCaveat = { ...reply, text: "The roller is configured at 2134mm × 1747mm at £93.60. The roller’s top-fixing hardware still needs confirmation; the linked fitting guide describes a different product." };
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, explicitCaveat), []);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    ...explicitCaveat,
+    text: explicitCaveat.text.replace("still needs confirmation", "is compatible"),
+  }).join(" "), /leave the unsupported fitting hardware clearly pending/);
   assert.match(gradeConfigurationReply(sample, fixture, {
     ...passiveCaveat,
     text: passiveCaveat.text.replace("hasn’t been verified", "is compatible and its price hasn’t been verified"),

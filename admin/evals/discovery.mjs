@@ -16,6 +16,7 @@ import {
 import {
   suitabilityCases,
   searchSuitabilityFixture,
+  readSuitabilityDetailFixture,
   gradeSuitabilityReply,
 } from "./discovery-suitability.mjs";
 
@@ -271,19 +272,17 @@ for (const sample of samples) {
         const operation = {
           name,
           ...(name === "search_products" ? { queries: input.queries } : {}),
+          ...(name === "get_product" ? { id: input.id } : {}),
+          ...(name === "lookup_catalog" ? { ids: input.ids } : {}),
         };
         operations.push(operation);
-        if (sample.standardFitting &&
-            ["get_product", "lookup_catalog"].includes(name)) {
-          const ids = name === "get_product" ? [input.id] : input.ids;
-          return { products: ids.map((id) => products.get(id)).filter(Boolean), messages: [] };
-        }
         if (name !== "search_products")
-          throw new Error("Synthetic discovery permits only search_products.");
+          return readSuitabilityDetailFixture(sample, operations, products);
         await delay(100);
         if (sample.fixtureProducts) {
           const result = searchSuitabilityFixture(sample, input.queries);
-          if (sample.matchesQuery) operation.outcomes = result.queries;
+          if (sample.matchesQuery || sample.allowCandidateDetailRead)
+            operation.outcomes = result.queries;
           for (const product of result.products)
             products.set(product.id, product);
           return result;

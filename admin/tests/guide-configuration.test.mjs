@@ -52,6 +52,7 @@ function setup({ failed = false, cached, result = browserResult, libraryReuse, o
     signal: controller.signal, storefrontOrigin: origin,
     trackTool: (_, action) => action(),
     onConfiguration: (value) => { observed.push(value); actions.observeConfiguration(value); },
+    settledMeasurementProductPath: () => actions.settledMeasurementQuote?.productPath,
     guideReuse: { cached, read: (value) => saved.push(value), clear() { cleared.push(true); } },
     libraryReuse,
   });
@@ -166,6 +167,58 @@ const priorGuide = () => ({
 });
 const writtenCall = (refresh = false) => ({ ...call,
   arguments: JSON.stringify({ productPath, kinds: ["measuring"], refresh, library: null, readOriginals: false }),
+});
+
+function applyNativeMeasurements(ctx, configuredPrice = "\u00a389.69") {
+  const apply = { name: "apply_measurements", arguments: { productPath } };
+  ctx.actions.before(apply);
+  ctx.turn.beforeOperation();
+  ctx.actions.after(apply, {
+    status: "applied", productPath, configuration: {
+      ...configuration, configuredPrice,
+      measurements: { ...configuration.measurements, width: 1734, height: 1642 },
+    },
+  });
+}
+
+test("an identical completed guide lookup after priced measurement application dispatches no read or stale capability", async () => {
+  const ctx = setup();
+  await ctx.turn.read(writtenCall());
+  applyNativeMeasurements(ctx);
+  const quote = ctx.actions.settledMeasurementQuote;
+  assert.equal(quote?.configuredPrice, "\u00a389.69");
+  for (const callId of ["redundant-guide-1", "redundant-guide-2"]) {
+    const result = await ctx.turn.read({ ...writtenCall(), call_id: callId });
+    assert.equal(result.output.status, "already_read");
+    assert.equal("configuration" in result.output, false);
+  }
+  assert.equal(ctx.calls.length, 1);
+  assert.equal(ctx.observed.length, 1);
+  assert.equal(ctx.actions.settledMeasurementQuote, quote);
+  assert.equal(ctx.actions.isConfigurationCompletion("add_to_cart"), true);
+});
+
+test("after applying dimensions a refresh, original request or unresolved source can still be read", async (t) => {
+  const missing = { ...browserResult, status: "unavailable", guides: [] };
+  const cases = [
+    { name: "explicit refresh", next: writtenCall(true) },
+    { name: "original request", next: call },
+    { name: "changed kind", next: { ...writtenCall(), arguments: JSON.stringify({
+      ...JSON.parse(writtenCall().arguments), kinds: ["fitting"],
+    }) } },
+    { name: "previous missing source", next: writtenCall(), result: missing },
+    { name: "application has no price", next: writtenCall(), configuredPrice: null },
+    { name: "navigation", next: writtenCall(), navigated: true },
+  ];
+  for (const sample of cases) await t.test(sample.name, async () => {
+    const ctx = setup({ result: sample.result });
+    await ctx.turn.read(writtenCall());
+    applyNativeMeasurements(ctx, sample.configuredPrice);
+    if (sample.navigated) ctx.turn.invalidateForNavigation();
+    const result = await ctx.turn.read({ ...sample.next, call_id: "desired-read" });
+    assert.notEqual(result.output.status, "already_read");
+    assert.equal(ctx.calls.length, 2);
+  });
 });
 
 test("originals reuse this turn's verified links and source receipt without renewing configuration authority", async () => {

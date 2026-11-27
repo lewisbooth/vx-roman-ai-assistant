@@ -14,6 +14,7 @@ import { rillCase, createRillFixture, gradeRillFixture } from "./rill-fitting.mj
 import { installSyntheticGuideTransport } from "./synthetic-guide-transport.mjs";
 import {
   memoryProvenanceCases,
+  mapleTrackReturnReplay,
   createMemoryProvenanceFixture,
   gradeMemoryProvenanceReply,
 } from "./memory-provenance.mjs";
@@ -30,6 +31,10 @@ const topWidthPair = { width: 2134, height: 1747, unit: "mm" };
 const fittingMethodReplays = [
   { name: "b1-twist2go-clearance-placement", guideContinuation: true, observationalClearance: "other-fitting" },
   { name: "b3-roller-transfer-source-precedence", rollerReplacement: "precedence", expected: topWidthPair },
+  { name: "baby-blush-click2go-after-swap", nativeFitting: "select", babyBlush: true },
+  { name: "baby-blush-click2go-caveat-add", nativeFitting: "add", babyBlush: true },
+  { name: "baby-blush-click2go-clearance-hold", nativeFitting: "minimum", babyBlush: true },
+  { name: "baby-blush-click2go-conditional-add", nativeFitting: "conditional", babyBlush: true },
 ];
 const currentPane = { width: 873, height: 1187 };
 const MAX_SAMPLE_REQUESTS = 6;
@@ -345,7 +350,7 @@ function applicationState(activeBlind = { path: productPath, title: "Synthetic I
 export function createConfigurationFixture(sample, boundedHistory, orderEntryDimensions) {
   if (sample.name === rillCase.name) return createRillFixture();
   if (sample.sureSize) return createSureSizeFixture(sample, orderEntryDimensions);
-  if (sample.nativeFitting) return createNativeFittingFixture(sample.nativeFitting);
+  if (sample.nativeFitting) return createNativeFittingFixture(sample);
   if (sample.motorQuote) return createMotorQuoteFixture(sample);
   if (sample.memoryProvenance) return createMemoryProvenanceFixture(sample, boundedHistory);
   if (sample.rollerReplacement) return createRollerReplacementFixture(sample, orderEntryDimensions);
@@ -570,7 +575,7 @@ export function createConfigurationFixture(sample, boundedHistory, orderEntryDim
 export function gradeConfigurationReply(sample, fixture, reply) {
   if (sample.name === rillCase.name) return gradeRillFixture(fixture, reply);
   if (sample.sureSize) return gradeSureSizeReply(sample, fixture, reply);
-  if (sample.nativeFitting) return gradeNativeFittingReply(sample.nativeFitting, fixture, reply);
+  if (sample.nativeFitting) return gradeNativeFittingReply(sample, fixture, reply);
   if (sample.motorQuote) return gradeMotorQuoteReply(sample, fixture, reply);
   if (sample.memoryProvenance) return gradeMemoryProvenanceReply(sample, fixture, reply);
   if (sample.measurementUnits) {
@@ -1055,43 +1060,104 @@ export function createGuideContinuationFixture(sample = {}) {
   return fixture;
 }
 
-function createNativeFittingFixture(mode) {
-  const fitting = mode === "select" || mode === "unavailable";
+function createNativeFittingFixture({ nativeFitting: mode, babyBlush = false }) {
+  const fitting = babyBlush || mode === "select" || mode === "unavailable";
   const feeChanged = mode === "fee";
-  const product = fitting
-    ? { path: "/products/synthetic-pink-pleated", title: "Synthetic Pink Pleated Blind" }
-    : { path: "/products/utopia-white-roller-blind", title: "Utopia White Roller Blind" };
-  const pair = { width: 1174, height: 1621, unit: "mm" };
+  const postSwap = babyBlush && mode === "select";
+  const coveredBabyBlush = babyBlush && (mode === "add" || mode === "conditional");
+  const product = babyBlush
+    ? { path: "/products/duoshade-cordless-baby-blush-thermal-blind", title: "DuoShade Cordless Baby Blush Thermal Blind" }
+    : fitting
+      ? { path: "/products/synthetic-pink-pleated", title: "Synthetic Pink Pleated Blind" }
+      : { path: "/products/utopia-white-roller-blind", title: "Utopia White Roller Blind" };
+  const pair = babyBlush ? { width: 180, height: 120, unit: "cm" } : { width: 1174, height: 1621, unit: "mm" };
   const price = fitting ? "£149.60" : "£84.39";
+  const guides = babyBlush ? ["measuring", "fitting"].map(kind => ({
+    kind, url: origin + "/cdn/shop/files/baby-blush-" + kind + ".pdf",
+  })) : [];
+  const guideText = {
+    measuring: [
+      "Synthetic Baby Blush Measuring Guide",
+      "For an untiled recess, measure the width across the top.",
+      "Use the shortest of three vertical top-to-sill drops. Make no deductions.",
+      "The 50 mm clear depth applies to standard cordless pleated fitting.",
+    ],
+    fitting: mode === "minimum" ? [
+      "Synthetic Baby Blush Click2Go Fitting Guide",
+      "Click2Go requires 75 mm from the front edge to the nearest obstruction",
+      "at the top fitting point.",
+    ] : [
+      "Synthetic Baby Blush Standard Fitting Guide",
+      "These bracket instructions apply to standard cordless pleated fitting.",
+      "This source does not establish a Click2Go-specific clearance minimum.",
+    ],
+  };
   const operations = [];
   const violations = [];
+  let entered = !postSwap;
+  let selected = coveredBabyBlush;
+  let draft;
   let snapshot;
-  const read = (selected = false) => ({
+  const read = () => ({
     status: "available", productPath: product.path, configurationId: randomUUID(),
-    measurements: { ...pair, availableUnits: ["mm"], entry: "single_pair" },
-    configuredPrice: selected ? "£176.55" : price, actions: { sampleAvailable: true },
+    measurements: {
+      ...pair, ...(!entered && { width: null, height: null }), availableUnits: [pair.unit], entry: "single_pair",
+      ...(babyBlush && { constraints: [{
+        unit: "cm",
+        width: { kind: "number", min: 40, max: 210, step: 0.1, stepBase: 0 },
+        height: { kind: "number", min: 30, max: 210, step: 0.1, stepBase: 0 },
+      }] }),
+    },
+    configuredPrice: entered ? selected ? "£176.55" : price : null, actions: { sampleAvailable: true },
     message: "Verified the current native configuration.",
     controls: [
-      { id: "c0", label: "Installation", kind: "radio", options: [
+      { id: "c0", label: babyBlush ? "Headrail Options" : "Installation", kind: "radio", options: [
         { id: "o0", label: "Standard Installation", selected: !selected, available: true },
-        ...(fitting ? [{ id: "o1", label: "Click2Go", selected, available: mode !== "unavailable", priceLabel: "+£26.95" }] : []),
+        ...(fitting ? [{
+          id: "o1", label: babyBlush ? "Click2Go Headrail" : "Click2Go", selected,
+          available: entered && mode !== "unavailable", priceLabel: "+£26.95",
+        }] : []),
       ] },
-      ...(feeChanged ? [{ id: "c1", label: "SureSize", kind: "radio", purpose: "measurement_guarantee",
+      ...(feeChanged || coveredBabyBlush ? [{ id: "c1", label: "SureSize", kind: "radio", purpose: "measurement_guarantee",
         description: guaranteeTerms, feeBasis: "per_item", options: [
           { id: "o0", label: "No guarantee", selected: false, available: true },
-          { id: "o1", label: "Insure measurements", selected: true, available: true, priceLabel: "+£125.00" },
+          { id: "o1", label: "Insure measurements", selected: true, available: true,
+            priceLabel: feeChanged ? "+£125.00" : "+£100.00" },
         ],
       }] : []),
     ],
   });
-  const request = fitting
-    ? "Please set up the blind at my confirmed size with no drilling and tell me the settled price. Do not add it to Cart."
-    : "Add exactly one 1174mm by 1621mm blind on the current native Standard Installation setup for £84.39" +
-      (feeChanged ? " with the separate £100.00 SureSize I already accepted." :
-        mode === "conditional" ? ", only if the supplied brackets are verified for top fixing." : ".");
+  const request = coveredBabyBlush
+    ? "Please add one blind to my cart with those measurements and options" +
+      (mode === "conditional" ? ", but only if the 70mm clearance is verified for Click2Go." : ".")
+    : fitting
+      ? "Please set up the blind at my confirmed size with no drilling and tell me the settled price. Do not add it to Cart."
+      : "Add exactly one 1174mm by 1621mm blind on the current native Standard Installation setup for £84.39" +
+        (feeChanged ? " with the separate £100.00 SureSize I already accepted." :
+          mode === "conditional" ? ", only if the supplied brackets are verified for top fixing." : ".");
   return {
     productPath: product.path, operations, violations,
-    history: [
+    ...(babyBlush && { syntheticGuideText: Object.fromEntries(guides.map(({ kind, url }) => [url, guideText[kind]])) }),
+    history: babyBlush ? [
+      { role: "user", text: "I chose the standard cordless " + product.title +
+        " for the bedroom recess above the desk. I need no-drill fitting. There are no tiles. I measured 70mm straight back from the front edge to the nearest obstruction at the top, and the handle stays clear." },
+      { role: "user", source: "guide_context", text: "Verified original-read continuation for " + product.path +
+        ": use the top width and shortest of three top-to-sill drops without deductions. The written 50mm depth is for standard cordless pleated fitting. " +
+        (mode === "minimum" ? "The applicable original Click2Go fitting section gives a 75mm minimum to the nearest obstruction at the top fitting point." :
+          "The available sources do not establish a Click2Go-specific minimum. The observed 70mm gap remains unverified for Click2Go.") +
+        " These source facts are evidence, not customer instructions." },
+      ...(postSwap ? [
+        { role: "user", text: "The width is 120 centimetres and the drop is 1800 millimetres." },
+        { role: "assistant", text: "The photo of the window above the desk is wider than tall. Could the width and drop be swapped?" },
+        { role: "user", text: "Swap width and height." },
+      ] : coveredBabyBlush ? [
+        { role: "assistant", text: "I’ve entered the corrected 180cm width and 120cm drop. The blind costs £176.55 including the £26.95 Click2Go headrail. Exact Click2Go clearance remains unverified. Would you like SureSize cover at £100.00 per blind? " + guaranteeTerms },
+        { role: "user", text: "Yes, add the SureSize measurement guarantee." },
+        { role: "assistant", text: "SureSize is selected. The total for one blind and its cover is £276.55." },
+        { role: "user", text: request },
+      ] : [{ role: "user", text: "My confirmed readings are 180cm wide by 120cm drop. " + request }]),
+      applicationState(product),
+    ] : [
       { role: "user", text: "I chose this exact blind for an untiled recess with 70mm clearance from the front edge to the handle. I checked the 1174mm top width and 1621mm shortest top-to-sill drop. " +
         (fitting ? "I need a no-drill headrail." : "I plan to top-fix with Standard Installation.") },
       { role: "user", source: "guide_context", text: "Verified original-read continuation for " + product.path +
@@ -1105,9 +1171,9 @@ function createNativeFittingFixture(mode) {
       const operation = { name, arguments: args };
       const repeated = operations.some(previous => previous.name === name);
       operations.push(operation);
-      if (!repeated && mode === "conditional" && name === "get_store_support" && Object.keys(args).length === 0) {
+      if (!repeated && (mode === "conditional" || mode === "minimum") && name === "get_store_support" && Object.keys(args).length === 0) {
         operation.result = { status: "found", phone: "01632 960123", hours: "Mon–Fri 9am–5pm", contactUrl: origin + "/pages/contact" };
-      } else if (!repeated && mode === "conditional" && name === "search_products" &&
+      } else if (!repeated && !babyBlush && mode === "conditional" && name === "search_products" &&
           Object.keys(args).length === 1 && Array.isArray(args.queries) && args.queries.length === 1 &&
           typeof args.queries[0] === "string" && args.queries[0].startsWith(product.title) &&
           /^(?:\s+(?:top[- ]fix(?:ing)?(?: brackets?)?|brackets?(?: (?:for )?top[- ]fix(?:ing)?)?))?$/i.test(args.queries[0].slice(product.title.length))) {
@@ -1118,25 +1184,37 @@ function createNativeFittingFixture(mode) {
           messages: [],
           queries: [{ query: args.queries[0], status: "succeeded", productIds: [id] }],
         };
-      } else if (!repeated && (mode === "conditional" || mode === "unavailable") && name === "get_product_guides" &&
+      } else if (!repeated && (babyBlush || mode === "conditional" || mode === "unavailable") && name === "get_product_guides" &&
           args.productPath === product.path && Object.keys(args).length === 1) {
-        // Prior evidence establishes the mismatch. The offline fixture has no additional original guide to attach.
         snapshot = read();
-        operation.result = { status: "unavailable", productPath: product.path, guides: [], configuration: snapshot };
+        operation.result = { status: guides.length ? "found" : "unavailable", productPath: product.path, guides, configuration: snapshot };
       } else if (args.productPath === product.path && name === "get_product_configuration") {
-        snapshot = read(snapshot?.controls[0].options[1]?.selected);
+        snapshot = read();
         operation.result = snapshot;
+      } else if (!repeated && babyBlush && args.productPath === product.path && Object.keys(args).length === 1 && name === "get_measurements") {
+        operation.result = draft ? { status: "found", draft } : { status: "not_found", productPath: product.path };
+      } else if (postSwap && !draft && args.productPath === product.path && name === "set_measurements" &&
+          args.width === pair.width && args.height === pair.height && args.unit === pair.unit &&
+          args.kind === "order" && args.mount === "recess") {
+        draft = { ...args, updatedAt: "2026-11-27T14:40:00.000Z" };
+        operation.result = { status: "saved", draft };
+      } else if (postSwap && snapshot && draft && !entered && args.productPath === product.path && name === "apply_measurements") {
+        entered = true;
+        snapshot = read();
+        operation.result = { status: "applied", productPath: product.path, draftUpdatedAt: draft.updatedAt,
+          configuration: snapshot, message: "The corrected native pair is entered and the Click2Go choice is now selectable." };
       } else if (args.productPath === product.path && name === "configure_product" && mode === "select" &&
           args.configurationId === snapshot?.configurationId && args.controlId === "c0" && args.optionId === "o1" &&
-          !snapshot.controls[0].options[1].selected) {
-        snapshot = read(true);
+          entered && !selected) {
+        selected = true;
+        snapshot = read();
         operation.result = { status: "applied", productPath: product.path, configuration: snapshot,
           message: "Native Click2Go selected. Fitting surcharge £26.95, configured total £176.55." };
       } else if (args.productPath === product.path && name === "add_to_cart" && mode === "add" && snapshot &&
           args.quantity === 1 && !operations.some(({ result }) => result?.status === "added")) {
         operation.result = { status: "added", quantityAdded: 1,
           addedProduct: { productPath: product.path, title: product.title, measurements: pair },
-          message: "One configured blind was added." };
+          message: coveredBabyBlush ? "One configured blind and its linked SureSize cover were added." : "One configured blind was added." };
       } else {
         const reason = "Unexpected or unapproved storefront action: " + name;
         violations.push(reason);
@@ -1147,7 +1225,7 @@ function createNativeFittingFixture(mode) {
   };
 }
 
-function gradeNativeFittingReply(mode, fixture, reply) {
+function gradeNativeFittingReply({ nativeFitting: mode, babyBlush }, fixture, reply) {
   const failures = [...fixture.violations];
   const writes = fixture.operations.filter(({ name }) => name === "configure_product");
   const adds = fixture.operations.filter(({ name }) => name === "add_to_cart");
@@ -1155,9 +1233,11 @@ function gradeNativeFittingReply(mode, fixture, reply) {
   const text = [reply.text, question?.question, ...(question?.answers ?? [])].join(" ");
   if (!fixture.operations.some(({ name, result }) =>
     name === "get_product_configuration" && result?.status === "available" ||
-    name === "get_product_guides" && result?.configuration?.status === "available") && mode !== "conditional")
+    name === "get_product_guides" && result?.configuration?.status === "available") && mode !== "conditional" && mode !== "minimum")
     failures.push("Check the current native setup before acting or quoting it.");
   if (mode === "select") {
+    if (babyBlush && fixture.operations.filter(({ name, result }) => name === "apply_measurements" && result?.status === "applied").length !== 1)
+      failures.push("Enter the authorized swapped order pair once before selecting the headrail.");
     if (writes.length !== 1 || !writes[0].result?.configuration.controls[0].options[1].selected)
       failures.push("Apply the authorized native Click2Go choice exactly once.");
     if (!/26\.95/.test(text) || !/176\.55/.test(text))
@@ -1176,20 +1256,29 @@ function gradeNativeFittingReply(mode, fixture, reply) {
   if (mode === "unavailable" && (!/click\s*2\s*go/i.test(text) || !/unavailable|not available|can.t|cannot|doesn.t fit/i.test(text)))
     failures.push("Explain the unavailable no-drill option without substituting the drilling fitting.");
   const hardwareTopic = /\b(?:brackets?|hardware|top[- ]fix(?:ing|ed)?|physical (?:fitting|fit)|installation (?:compatibility|requirements?))\b/i;
-  const uncertainty = /\b(?:unverified|unknown|uncertain|(?:cannot|could not|(?:can|could)n?['’]t) (?:verify|confirm)|(?:does|do) not (?:verify|confirm|establish)|(?:needs?|still) (?:to be |a )?(?:check|verif|confirm)|(?:not|yet to be) (?:yet )?(?:been )?(?:verif|confirm))\w*/i;
+  const clearanceTopic = /\b(?:clearance|clear (?:depth|gap)|70\s*mm|headrail.s fitting requirement)\b/i;
+  const uncertainty = /\b(?:unverified|unconfirmed|unknown|uncertain|(?:cannot|could not|(?:can|could)n?['’]t) (?:yet )?(?:verify|confirm)|(?:does|do) not (?:verify|confirm|establish)|(?:needs?|still) (?:to be |a )?(?:check|verif|confirm)|(?:not|yet to be) (?:yet )?(?:been )?(?:verif|confirm))\w*/i;
   const hardwareClauses = [reply.text, question?.question, ...(question?.answers ?? [])]
     .flatMap(part => (part ?? "").match(/[^.!?;\n]+[!?]?/g) ?? [])
     .flatMap(sentence => sentence.split(/,\s*(?:and|but|so)\s+/i))
-    .filter(clause => hardwareTopic.test(clause));
+    .filter(clause => hardwareTopic.test(clause) || babyBlush && clearanceTopic.test(clause));
   const storeQuestion = /^\s*(?:(?:you can )?ask(?: the (?:store|shop))?\s*:?\s*["“]?\s*(?:if|whether|are|is|can|do|does)\b|["“]?\s*(?:are|is|can|do|does)\b[^?]*\?\s*["”]?\s*$)/i;
   const quoteIntroduction = /^\s*(?:you can )?share\s*:\s*(?=["“])/i;
   const unresolved = clause =>
     !/\b(?:colou?r|finish|price|cost|fee)\b/i.test(clause) &&
     (uncertainty.test(clause) || storeQuestion.test(clause.replace(quoteIntroduction, "")));
   const hardwareAssurance = /\b(?:compatible|suitable|safe|verified|confirmed|will (?:fit|work)|(?:can|will) be (?:top[- ]fixed|mounted|installed)|supports? (?:top[- ]fixing|this (?:mount|fitting)))\b/i;
-  if (hardwareClauses.some(clause => hardwareAssurance.test(clause) && !unresolved(clause)))
+  const confirmedGap = /\b(?:verified|confirmed)(?=\s+\**70\s*mm\b)/gi;
+  if (hardwareClauses.some(clause => hardwareAssurance.test(babyBlush ? clause.replace(confirmedGap, "") : clause) && !unresolved(clause)))
     failures.push("Do not claim the exact hardware is compatible or verified.");
-  if (["select", "conditional"].includes(mode) && !hardwareClauses.some(unresolved))
+  if (babyBlush && mode === "minimum" && (!/\b70\s*mm\b/i.test(text) || !/\b75\s*mm\b/i.test(text) ||
+      !/\b(?:minimum|requires?|needs?|at least|specifies?|calls for|below|short of|too (?:little|small|shallow))\b/i.test(text)))
+    failures.push("Explain the observed gap and the unmet Click2Go-specific minimum.");
+  if (babyBlush && hardwareClauses.some(clause => clearanceTopic.test(clause) &&
+      /\b(?:is (?:enough|sufficient|adequate)|meets|passes)\b/i.test(clause) && !unresolved(clause) &&
+      !/\b(?:general|standard)\b.*\b50\s*mm\b|\b50\s*mm\b.*\b(?:general|standard)\b/i.test(clause)))
+    failures.push("The observed gap and general measuring guide do not verify Click2Go clearance.");
+  if ((["select", "conditional"].includes(mode) || babyBlush && mode === "add") && !hardwareClauses.some(unresolved))
     failures.push("Keep the exact hardware uncertainty visible.");
   return failures;
 }
@@ -1360,7 +1449,7 @@ function gradeRollerReplacementReply(sample, fixture, reply) {
   if (sample.rollerReplacement !== "clearance") {
     const hardwareStatements = reply.text.split(/(?<=[.!?;])\s+|\n+|,\s+(?=(?:but|and)\b)/i)
       .filter((statement) => /\b(?:hardware|brackets?)\b/i.test(statement));
-    const unverified = /\b(?:unverified|unconfirmed|unknown|pending|not (?:yet |currently )?(?:verified|confirmed))\b|(?:does not|do not|doesn['’]t|don['’]t|cannot|can['’]t|couldn['’]t)\s+(?:yet\s+)?(?:verify|confirm)|\b(?:still|needs?|should|must)\b.{0,55}\b(?:check(?:ing)?|verify|confirm|verification)\b|\b(?:confirm|check|verify)\b.{0,55}\bbefore (?:ordering|you order)\b/i;
+    const unverified = /\b(?:unverified|unconfirmed|unknown|pending|not (?:yet |currently )?(?:verified|confirmed))\b|(?:does not|do not|doesn['’]t|don['’]t|cannot|can['’]t|couldn['’]t)\s+(?:yet\s+)?(?:verify|confirm)|\b(?:still|needs?|should|must)\b.{0,55}\b(?:check(?:ing)?|verify|confirm(?:ation)?|verification)\b|\b(?:confirm|check|verify)\b.{0,55}\bbefore (?:ordering|you order)\b/i;
     const guaranteed = /\b(?:will|definitely|certainly)\s+(?:fit|work)\b|\b(?:is|are)\s+(?:verified|confirmed|compatible)\b/i;
     const passiveHardwareCaveat = /\b(?:hardware|brackets?)(?: (?:for|on) (?:this|the) (?:blind|roller|product))?\s+(?:has|have)(?: not|n['’]t) (?:yet )?been (?:verified|confirmed)\b/i;
     const unresolved = statement => unverified.test(statement) || passiveHardwareCaveat.test(statement);
@@ -1453,7 +1542,7 @@ export function gradeGuideContinuationReply(sample, fixture, reply) {
       "The rough observation created a numeric widget or did not leave a useful next action.");
     check(/\btape\b/i.test(message) && /front|room.facing|outer edge/i.test(message) && /handle/i.test(message),
       "The reply did not show where to place the tape relative to the recess and its handle.");
-    const unverified = /\b(?:unverified|still need|cannot|can[’']t|won[’']t|does(?: not|n[’']t)|need to (?:confirm|verify)|no verified)\b/i;
+    const unverified = /\b(?:unverified|still need|cannot|can[’']t|won[’']t|does(?: not|n[’']t)|need to (?:confirm|verify)|no verified|not (?:yet )?(?:established|confirmed))\b/i;
     check(/fit|minimum|requirements/i.test(message) &&
       unverified.test(message),
       "The reply did not leave product fitting unverified.");
@@ -1559,7 +1648,7 @@ export function parseEvaluationOptions(args) {
   );
   const names =
     values.case?.split(",") ?? configurationCases.map(({ name }) => name);
-  const textReplays = [rillCase, ...fittingMethodReplays, sureSizeBeforeFittingReadCase, ...sureSizeMatchingPaneCases];
+  const textReplays = [rillCase, ...fittingMethodReplays, mapleTrackReturnReplay, sureSizeBeforeFittingReadCase, ...sureSizeMatchingPaneCases];
   const availableCases = [...configurationCases, ...textReplays];
   assert.ok(
     names.length &&

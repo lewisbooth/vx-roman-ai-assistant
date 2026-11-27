@@ -6,6 +6,7 @@ import {
   configurationCases,
   createConfigurationFixture,
   gradeConfigurationReply,
+  parseEvaluationOptions,
 } from "../evals/configuration.mjs";
 
 const bundle = await build({
@@ -41,6 +42,40 @@ const completion = {
   text: "I entered 120cm × 180cm. The configured blind price is GBP 93.60.",
   questionPresentation: { question: "What would you like to do next?", answers: ["Explain blind options", "Change measurements"] },
 };
+
+test("returning to Maple follows the shopper's open fixing choice despite the stored placement widget", async () => {
+  const name = "d3-maple-track-return";
+  const { samples: [sample], maxRequests } = parseEvaluationOptions([`--case=${name}`]);
+  assert.equal(sample.mode, "text");
+  assert.equal(maxRequests, 2);
+  assert.ok(!configurationCases.some((item) => item.name === name));
+
+  const fixture = createConfigurationFixture(sample, boundedHistory);
+  const input = modelMemoryInput(fixture.history, "gpt-test", fixture.memory);
+  assert.match(input[0].content, /fix that track into the ceiling or the wall/);
+  assert.match(input[2].content, /^Roman question: .*Inside the recess.*Outside the recess/);
+  assert.match(input.at(-2).content, /^Pause Quarry .*Going back to Maple/);
+  assert.match(input.at(-1).content, /"activeBlind":null.*"pendingQuestion":null/);
+
+  const fixed = {
+    text: "Quarry can stay paused.",
+    questionPresentation: {
+      question: "For the Maple curtains, would you prefer the track fixed to the ceiling or the wall?",
+      answers: ["Ceiling", "Wall", "Not sure yet"],
+    },
+  };
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, fixed), []);
+  const wrong = {
+    ...fixed,
+    questionPresentation: {
+      question: "Would you like the curtain track inside the recess, in front of the roller, or outside the recess?",
+      answers: ["Inside the recess", "Outside the recess", "Not sure"],
+    },
+  };
+  assert.match(gradeConfigurationReply(sample, fixture, wrong).join(" "), /separate ceiling and wall fixing/);
+  await assert.rejects(fixture.execute("switch", "navigate"), /Unexpected navigate/);
+  assert.match(gradeConfigurationReply(sample, fixture, fixed).join(" "), /Unexpected navigate/);
+});
 
 test("the D3 profile comparison keeps room and feature evidence separate after history is bounded", async () => {
   const sample = byName("memo-compare-profiles-without-transferring-finish");

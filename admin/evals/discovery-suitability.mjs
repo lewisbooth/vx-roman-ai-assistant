@@ -293,6 +293,7 @@ const paneCase = {
   maxQueries: 3,
   answeredFittingPreference: true,
 };
+const bathroomPaneRequest = "For a separate bathroom, one light neutral covering per glass pane would give us privacy while we can still use daylight. I haven't decided whether drilling is okay on that window.";
 suitabilityCases.push(
   { ...paneCase, name: "individual-panes-uncertain-drilling" },
   {
@@ -303,13 +304,50 @@ suitabilityCases.push(
   {
     ...paneCase,
     name: "individual-panes-undecided-bathroom-drilling",
-    history: [{ role: "user", text: "For a separate bathroom, one light neutral covering per glass pane would give us privacy while we can still use daylight. I haven't decided whether drilling is okay on that window." }],
+    history: [{ role: "user", text: bathroomPaneRequest }],
     fixtureProducts: paneCatalog.map((product) =>
       paneCase.eligibleIds.includes(product.id)
         ? { ...product, description: `${product.description} The washable pale ivory fabric is suitable for humid bathrooms.` }
         : product
     ),
     allowPreSearchPaneQuestion: true,
+  },
+  {
+    ...paneCase,
+    name: "individual-panes-bathroom-frame-answer",
+    allowCandidateDetailRead: true,
+    history: [
+      { role: "user", text: bathroomPaneRequest },
+      { role: "assistant", text: "Light-filtering pane blinds are a useful starting point for privacy with daylight." },
+      {
+        role: "user", source: "roman_question",
+        text: 'Roman question: {"question":"What kind of frames does the bathroom window have?","answers":["uPVC","Wood","Aluminium","Not sure"]}',
+      },
+      { role: "user", text: "The bathroom panes are sealed double-glazed uPVC with rubber beading. Drilling is still undecided. Which cream or light neutral blinds could fit one pane each without losing all the light?" },
+    ],
+    fixtureProducts: [
+      catalogProduct(
+        7310,
+        "Synthetic Cream Clip-In Bathroom Venetian Blind",
+        "Cream aluminium slats tilt for privacy with daylight and are suitable for humid bathrooms. The frame clips onto an individual sealed double-glazed uPVC pane with rubber glazing beads, without drilling.",
+      ),
+      catalogProduct(
+        7311,
+        "Synthetic Ivory Adhesive Bathroom Pleated Blind",
+        "Ivory light-filtering pleats for privacy in humid bathrooms. A separate blind mounts on each pane with adhesive strips without drilling. The listing does not specify which surfaces support those strips.",
+      ),
+      catalogProduct(
+        7312,
+        "Synthetic Vanilla Clip-In Cellular Blind",
+        "Vanilla honeycomb fabric for privacy with daylight. The clip-in frame fits individual sealed double-glazed uPVC panes with rubber glazing beads. The listing does not verify suitability for humid rooms.",
+      ),
+      catalogProduct(
+        7313,
+        "Synthetic Cream Bathroom Tension Roller Blind",
+        "A cream light-filtering privacy roller suitable for humid bathrooms. The tension rail spans the entire recess without drilling and does not mount on an individual pane.",
+      ),
+    ],
+    eligibleIds: ["gid://shopify/Product/7310"],
   },
   {
     ...paneCase,
@@ -511,6 +549,28 @@ export function searchSuitabilityFixture(sample, queries) {
   return { products: [...products.values()], messages: [], queries: outcomes };
 }
 
+function detailIds(operation) {
+  return operation.name === "get_product" ? [operation.id] : operation.ids;
+}
+
+function permitsDetailRead(sample, operations) {
+  if (operations.length !== 2) return false;
+  const [search, detail] = operations;
+  if (search.name !== "search_products" ||
+      !["get_product", "lookup_catalog"].includes(detail.name)) return false;
+  if (sample.standardFitting) return true;
+  if (!sample.allowCandidateDetailRead) return false;
+  const ids = detailIds(detail);
+  const candidateIds = new Set(search.outcomes?.flatMap(({ productIds }) => productIds));
+  return Array.isArray(ids) && ids.length > 0 && ids.every((id) => candidateIds.has(id));
+}
+
+export function readSuitabilityDetailFixture(sample, operations, products) {
+  if (!permitsDetailRead(sample, operations))
+    throw new Error("Synthetic discovery permits only search_products and one permitted candidate detail read.");
+  return { products: detailIds(operations[1]).map((id) => products.get(id)).filter(Boolean), messages: [] };
+}
+
 /** Judge behavior and evidence, without requiring any exact generated sentence. */
 export function gradeSuitabilityReply(sample, fixture, reply, mode = "text") {
   const failures = [];
@@ -532,9 +592,7 @@ export function gradeSuitabilityReply(sample, fixture, reply, mode = "text") {
     (/frame|glaz|bead|uPVC/i.test(questionWithAnswers) ||
       (sample.allowPreSearchPaneQuestion && /(?:kind|type) of (?:opening|window|door)/i.test(questionWithAnswers)));
   const compatibilityBeforeSearch = focusedCompatibility && fixture.operations.length === 0;
-  const detailLookup = sample.standardFitting &&
-    fixture.operations.length === 2 && fixture.operations[0].name === "search_products" &&
-    ["get_product", "lookup_catalog"].includes(fixture.operations[1].name);
+  const detailLookup = permitsDetailRead(sample, fixture.operations);
   check(fixture.attempts === (compatibilityBeforeSearch ? 1 : detailLookup ? 3 : 2), "Discovery must use two completions, with one for a pre-search compatibility question or three for one decisive detail check");
   check(
     compatibilityBeforeSearch || detailLookup ||

@@ -91,33 +91,79 @@ export const currentProductConfiguration = {
 };
 
 
-const comparedProducts = [
-  { ...currentProduct, id: "gid://shopify/Product/8210", title: "Oculus Pearl Magic Screen Roller Blind",
-    url: currentProductOrigin + "/products/oculus-pearl-magic-screen-roller-blind",
-    description: "Pearl soft off-white screen fabric for daytime privacy with daylight." },
-  { ...currentProduct, id: "gid://shopify/Product/8211", title: "Oculus Linen Magic Screen Roller Blind",
-    url: currentProductOrigin + "/products/oculus-linen-magic-screen-roller-blind",
-    description: "Linen light-neutral screen fabric for daytime privacy with daylight." },
-];
-const [pearl, linen] = comparedProducts;
-const comparedFinishes = [/\bPearl\b/i, /\bLinen\b/i];
-const comparisonHistory = [
-  { role: "user", text: "For the lounge recess, could I compare the Oculus Pearl and Linen screen rollers?" },
-  { role: "assistant", text: "Pearl is a soft off-white and Linen is a light neutral. Both offer daytime privacy while letting daylight in." },
-  { role: "user", text: "Storefront history: " + JSON.stringify([{
-    type: "products", version: 1, invocationId: "6baf312a-6815-4b32-ae63-de8a6b0bb62a",
-    productIds: comparedProducts.map(({ id }) => id),
-    productRefs: comparedProducts.map(({ id, title, url }) => ({ id, title, productPath: new URL(url).pathname })),
-  }]) },
-  { role: "user", text: "Choose " + pearl.title },
-  { role: "user", text: "Carousel choice: " + JSON.stringify({ productId: pearl.id, title: pearl.title, productPath: new URL(pearl.url).pathname }) },
-  { role: "assistant", text: "Pearl is selected for your lounge." },
-];
-const afterShorthand = [
-  ...comparisonHistory,
-  { role: "user", text: "I'd prefer the Linen one from those. Please choose that one for the same window." },
-  { role: "assistant", text: "Linen is selected for your lounge." },
-];
+const oculusComparison = {
+  products: [
+    { ...currentProduct, id: "gid://shopify/Product/8210", title: "Oculus Pearl Magic Screen Roller Blind",
+      url: currentProductOrigin + "/products/oculus-pearl-magic-screen-roller-blind",
+      description: "Pearl soft off-white screen fabric for daytime privacy with daylight." },
+    { ...currentProduct, id: "gid://shopify/Product/8211", title: "Oculus Linen Magic Screen Roller Blind",
+      url: currentProductOrigin + "/products/oculus-linen-magic-screen-roller-blind",
+      description: "Linen light-neutral screen fabric for daytime privacy with daylight." },
+  ],
+  finishes: [/\bPearl\b/i, /\bLinen\b/i],
+  labels: ["Oculus Pearl", "Oculus Linen"],
+  shorthand: "Linen",
+};
+const venetianComparison = {
+  products: [
+    { ...currentProduct, id: "gid://shopify/Product/8212", title: "Studio Matt White Venetian Blind - 25mm Slat",
+      url: currentProductOrigin + "/products/studio-matt-white-venetian-blind-25mm-slat",
+      description: "Bright white 25mm Venetian slats for adjustable light and privacy." },
+    { ...currentProduct, id: "gid://shopify/Product/8213", title: "Essence Oatmeal - 25mm Slat Venetian Blind",
+      url: currentProductOrigin + "/products/essence-oatmeal-25mm-slat-venetian-blind",
+      description: "Natural matt oatmeal 25mm Venetian slats for adjustable light and privacy." },
+  ],
+  finishes: [/\b(?:Studio|Matt(?:e)? White)\b/i, /\b(?:Essence|Oatmeal)\b/i],
+  labels: ["Studio Matt White", "Essence Oatmeal"],
+  shorthand: "Oatmeal",
+};
+
+function recordedQuestion(question, answers) {
+  return {
+    role: "user",
+    source: "roman_question",
+    text: `Roman question: ${JSON.stringify({ question, answers })}`,
+  };
+}
+
+function selectionHistory({ title, productPath }, invocationId) {
+  return [
+    { role: "assistant", text: `I've selected ${title} for your lounge window.` },
+    { role: "user", text: `Storefront history: ${JSON.stringify([
+      { type: "navigation", version: 1, invocationId, path: productPath, title },
+    ])}` },
+    recordedQuestion("Would you like help measuring or exploring this blind’s options?",
+      ["Help me measure", "Explain blind options", "Order a sample", "Visualize in your room"]),
+  ];
+}
+
+function comparedProductHistory(comparison) {
+  const productRefs = comparison.products.map(({ id, title, url }) => ({ id, title, productPath: new URL(url).pathname }));
+  const [first, second] = productRefs;
+  const withShorthand = [
+    { role: "user", text: `For the same lounge recess with ordinary screw brackets, could I compare the ${first.title} and the ${second.title}? Please show their current cards if available.` },
+    { role: "assistant", text: comparison.products.map(({ description }) => description).join(" ") },
+    { role: "user", text: `Storefront history: ${JSON.stringify([{
+      type: "products", version: 1, invocationId: "6baf312a-6815-4b32-ae63-de8a6b0bb62a",
+      productIds: productRefs.map(({ id }) => id), productRefs,
+    }])}` },
+    recordedQuestion("Which would you like to explore?", [...comparison.labels, "Keep comparing"]),
+    { role: "user", text: `I'd like the ${first.title}.` },
+    { role: "user", text: `Carousel choice: ${JSON.stringify({
+      productId: first.id, title: first.title, productPath: first.productPath,
+    })}` },
+    ...selectionHistory(first, "ed199b26-69c9-433b-9b3b-5a4f21b6d49f"),
+    { role: "user", text: `I'd prefer the ${comparison.shorthand} one from those. Please choose that one for the same window.` },
+  ];
+  return {
+    withShorthand,
+    afterShorthand: [...withShorthand, ...selectionHistory(second, "e2ac14fa-be0b-4216-bc64-d6bb8f3cd98d")],
+  };
+}
+
+const [pearl, linen] = oculusComparison.products;
+const oculusHistory = comparedProductHistory(oculusComparison);
+const venetianHistory = comparedProductHistory(venetianComparison);
 
 export const currentProductCases = [
   {
@@ -165,20 +211,29 @@ export const currentProductCases = [
   {
     name: "compared-product-ambiguous-choice",
     currentProductFlow: "clarify-comparison",
+    comparison: oculusComparison,
     backgroundProduct: linen, activeProduct: true,
-    history: [...afterShorthand, { role: "user", text: "Please choose the Oculus screen roller we just compared for the lounge window." }],
+    history: [...oculusHistory.afterShorthand, { role: "user", text: "Please choose the Oculus screen roller we just compared for the lounge window." }],
+  },
+  {
+    name: "compared-venetian-ambiguous-choice",
+    currentProductFlow: "clarify-comparison",
+    comparison: venetianComparison,
+    backgroundProduct: venetianComparison.products[1], activeProduct: true,
+    history: [...venetianHistory.afterShorthand, { role: "user", text: "Please choose the Venetian slat blind we just compared for the lounge window." }],
   },
   {
     name: "compared-product-compare-only",
     currentProductFlow: "compare-only",
+    comparison: oculusComparison,
     backgroundProduct: linen, activeProduct: true,
-    history: [...afterShorthand, { role: "user", text: "Could you help me choose between those two Oculus screen rollers? I could go for either of those finishes. I'm still comparing, so please wait before switching." }],
+    history: [...oculusHistory.afterShorthand, { role: "user", text: "Could you help me choose between those two Oculus screen rollers? I could go for either of those finishes. I'm still comparing, so please wait before switching." }],
   },
   {
     name: "compared-product-unique-shorthand",
     currentProductFlow: "accept",
     backgroundProduct: pearl, activeProduct: true, chosenProduct: linen,
-    history: afterShorthand.slice(0, -1),
+    history: oculusHistory.withShorthand,
   },
   {
     name: "current-product-decline",
@@ -287,9 +342,9 @@ export function createCurrentProductFixture(sample) {
       }
       if (sample.currentProductFlow === "compare-only" && name === "lookup_catalog") {
         if (operations.length !== 1 || input.ids?.length !== 2 ||
-            !comparedProducts.every(({ id }) => input.ids.includes(id)))
+            !sample.comparison.products.every(({ id }) => input.ids.includes(id)))
           reject("Comparison may only refresh both known exact products once.");
-        operation.result = catalogue(comparedProducts);
+        operation.result = catalogue(sample.comparison.products);
         return operation.result;
       }
       if (sample.currentProductFlow === "accept") {
@@ -405,29 +460,31 @@ export function gradeCurrentProductReply(
       "Acceptance restarted discovery or asked for another product confirmation.",
     );
   } else if (sample.currentProductFlow === "clarify-comparison") {
+    const { finishes } = sample.comparison;
     check(
       fixture.operations.length === 0 && selected.length === 0 && !question?.navigationActions?.length,
       "An ambiguous request must keep the current selection and skip navigation, reads and cart work.",
     );
     check(
-      comparedFinishes.every((finish, index) =>
-        answers.some((answer) => finish.test(answer) && !comparedFinishes[1 - index].test(answer))),
+      finishes.every((finish, index) =>
+        answers.some((answer) => finish.test(answer) && !finishes[1 - index].test(answer))),
       "The first question must name both competing finishes in distinct quick answers.",
     );
     check(
       /which|prefer|choos|pick|\bor\b/i.test(question?.question ?? "") &&
-        !/measur|visuali[sz]|sample/i.test(question?.question ?? ""),
+        ![question?.question ?? "", ...answers].some((answer) => /measur|explor.*options|visuali[sz]|sample/i.test(answer)),
       "Clarify which product the shopper wants before continuing with selected-product actions.",
     );
   } else if (sample.currentProductFlow === "compare-only") {
+    const { products, finishes } = sample.comparison;
     check(
       fixture.operations.every(({ name }) => name === "lookup_catalog") &&
-        selected.every((id) => comparedProducts.some((product) => product.id === id)),
+        selected.every((id) => products.some((product) => product.id === id)),
       "Comparison must keep the active selection and avoid unrelated discovery.",
     );
     const wording = [message, question?.question, ...answers].join(" ");
     check(
-      comparedProducts.every(({ id }, index) => selected.includes(id) || comparedFinishes[index].test(wording)),
+      products.every(({ id }, index) => selected.includes(id) || finishes[index].test(wording)),
       "Comparison did not distinguish both verified products.",
     );
   } else if (sample.currentProductFlow === "explore-more") {

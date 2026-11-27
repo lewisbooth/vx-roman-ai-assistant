@@ -324,6 +324,38 @@ test("a choice matching both compared finishes needs their distinct quick answer
   }
 });
 
+test("live comparison cases preserve the two preceding selection handoffs as history", () => {
+  for (const [name, ambiguity, activePath, answers] of [
+    ["compared-product-ambiguous-choice", "Oculus screen roller", "/products/oculus-linen-magic-screen-roller-blind",
+      ["Oculus Pearl", "Oculus Linen"]],
+    ["compared-venetian-ambiguous-choice", "Venetian slat blind", "/products/essence-oatmeal-25mm-slat-venetian-blind",
+      ["Studio Matt White", "Essence Oatmeal"]],
+  ]) {
+    const sample = currentProductCases.find((entry) => entry.name === name);
+    assert.ok(sample, `Missing live comparison case ${name}`);
+    const fixture = createCurrentProductFixture(sample);
+    assert.equal(sample.history.at(-1).text, `Please choose the ${ambiguity} we just compared for the lounge window.`);
+    const stored = fixture.history.filter(({ text }) => text.startsWith("Storefront history: "))
+      .flatMap(({ text }) => JSON.parse(text.slice("Storefront history: ".length)));
+    assert.equal(stored[0].productRefs.length, 2);
+    assert.deepEqual(stored.filter(({ type }) => type === "navigation").map(({ path }) => path),
+      stored[0].productRefs.map(({ productPath }) => productPath));
+    const handoffs = fixture.history.filter(({ source, text }) => source === "roman_question" && text.includes('"Help me measure"'));
+    assert.equal(handoffs.length, 2);
+    const state = JSON.parse(fixture.history.at(-1).text.slice("Application state: ".length));
+    assert.equal(state.activeBlind.path, activePath);
+    assert.equal(state.pendingQuestion, null);
+
+    const question = "Which of the two blinds would you like?";
+    const reply = { text: "", questionPresentation: { question, answers } };
+    assert.deepEqual(gradeCurrentProductReply(sample, fixture, reply), []);
+    assert.ok(gradeCurrentProductReply(sample, fixture, productActions()).some((failure) => /both competing finishes/.test(failure)));
+    assert.ok(gradeCurrentProductReply(sample, fixture, {
+      text: "", questionPresentation: { question, answers: [...answers, "Help me measure"] },
+    }).some((failure) => /selected-product actions/.test(failure)));
+  }
+});
+
 test("comparison preserves selection while distinctive shorthand activates the other verified product", async () => {
   const comparison = currentProductCases.find(({ name }) => name === "compared-product-compare-only");
   const compareFixture = createCurrentProductFixture(comparison);
