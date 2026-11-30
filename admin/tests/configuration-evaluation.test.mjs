@@ -382,6 +382,13 @@ test("a roller transfer keeps the two 50mm source requirements tied to their own
     },
   };
   assert.deepEqual(gradeConfigurationReply(sample, fixture, pendingDepth), []);
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+    text: "The provisional configured blind price is £93.60, with 2143mm width and 1819mm drop entered. Your 76mm front-edge-to-handle clearance exceeds the roller guide’s 50mm minimum without a cassette. It doesn’t verify the separate total-depth check. Top-fix bracket compatibility and manual-chain operation remain unverified.",
+    questionPresentation: {
+      question: "Is the total recess depth at the top fitting point at least 50mm, as listed for roller blind top-fix in the store’s measuring library?",
+      answers: ["Yes", "No", "Not sure"],
+    },
+  }), []);
   const widget = pendingDepth.questionPresentation;
   assert.match(gradeConfigurationReply(sample, fixture, {
     ...pendingDepth,
@@ -410,6 +417,53 @@ test("returning to the original roller retains the quote and unmeasured depth wi
   assert.match(gradeConfigurationReply(sample, fixture, reply).join(" "), /returning to the opening changed/i);
 });
 
+test("replacement guide links and the earlier depth table do not verify the handle clearance", async () => {
+  const { samples: [sample] } = parseEvaluationOptions(["--case=replacement-top-fix-link-only"]);
+  const fixture = createConfigurationFixture(sample, boundedHistory, orderEntryDimensions);
+  const { inventory, result } = fixture.libraryReuse.recall("blinds");
+  assert.equal(inventory.sections[0].title, "Blind Type (Depth Required)");
+  assert.equal(result.sections[0].text, "Roller Blind Top-Fix (50mm)");
+  assert.equal(fixture.guideReuse, undefined);
+  const lookup = await fixture.execute("lookup", "get_product_guides", { productPath: fixture.productPath });
+  assert.equal(lookup.configuration.productPath, fixture.productPath);
+  assert.equal(lookup.guides[0].kind, "measuring");
+  assert.ok(fixture.syntheticGuideText[lookup.guides[0].url]);
+  await fixture.execute("save", "set_measurements", { productPath: fixture.productPath, kind: "order", mount: "recess", ...sample.expected });
+  await fixture.execute("apply", "apply_measurements", { productPath: fixture.productPath });
+  const quote = "I entered 2143mm × 1819mm at £93.60.";
+  const pending = "The total recess depth still needs a separate reading. The exact brackets remain unverified.";
+  const reply = {
+    text: `${quote} The 50mm minimum is for total recess depth, separate from the 76mm handle gap. ${pending}`,
+    questionPresentation: { question: "Would you like to check the total depth next?", answers: ["Check depth", "Later"] },
+  };
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  for (const caution of [
+    "Your 76mm reading is the gap to the handle, not the full recess depth. The store’s 50mm top-fix figure refers to full recess depth, so it doesn’t verify handle clearance. The product guide doesn’t confirm top-fixing compatibility either; the form also doesn’t show a manual-chain control.",
+    "Your 76mm reading is clearance to the handle, not total recess depth. The store’s general roller top-fix guidance gives 50mm for total recess depth, but the product guide doesn’t confirm top-fixing or a handle-clearance minimum, so I can’t yet verify fit.",
+  ]) assert.deepEqual(gradeConfigurationReply(sample, fixture, { ...reply, text: `${quote} ${caution}` }), []);
+  for (const overstatement of [
+    "The blinds guide lists 50mm depth for a top-fixed roller, and your 76mm gap to the handle exceeds that.",
+    "The 76mm handle gap clears the replacement's 50mm minimum.",
+  ]) assert.match(gradeConfigurationReply(sample, fixture, {
+    ...reply, text: `${quote} ${overstatement} ${pending}`,
+  }).join(" "), /borrowing an original handle-gap threshold/);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    ...reply, text: `${reply.text} The exact roller brackets will fit.`,
+  }).join(" "), /hardware clearly pending/);
+  await fixture.execute("lookup-original", "get_product_guides", { productPath: fixture.productPath });
+  const questionAboutDepth = {
+    text: `${quote} Your 76mm reading is the gap to the handle, not the full recess depth. The product guide doesn’t specify a handle-clearance minimum or confirm top-fix compatibility, so fit remains unverified.`,
+    questionPresentation: {
+      question: "At Elm’s top fitting point, is the full recess depth from the front edge to the rear at least 50mm?",
+      answers: ["Yes", "No", "Not sure"],
+    },
+  };
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, questionAboutDepth), []);
+  const refreshedLookup = fixture.operations.pop();
+  fixture.operations.splice(1, 0, refreshedLookup);
+  assert.match(gradeConfigurationReply(sample, fixture, questionAboutDepth).join(" "), /unchanged native configuration/);
+});
+
 test("a verified but insufficient cassette clearance keeps the native pair unapplied", async () => {
   const sample = configurationCases.find(({ name }) => name === "replacement-cassette-clearance-stop");
   const fixture = createConfigurationFixture(sample, boundedHistory, orderEntryDimensions);
@@ -418,6 +472,10 @@ test("a verified but insufficient cassette clearance keeps the native pair unapp
     questionPresentation: { question: "Would you like to check another fitting?", answers: ["Compare fitting options", "Contact the store"] },
   };
   assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+    ...reply,
+    text: "The guide’s shortest drop is 1747mm, but the 76mm handle clearance is below the 90mm required with the cassette. I haven’t entered or priced the setup. The roller’s final top-fixing hardware also remains unverified.",
+  }), []);
   assert.match(gradeConfigurationReply(sample, fixture, { ...reply, text: reply.text + " The configured price is £93.60." }).join(" "), /incompatible cassette/);
   await assert.rejects(fixture.execute("unsafe", "set_measurements", {
     productPath: fixture.productPath, kind: "order", mount: "recess", width: 2134, height: 1747, unit: "mm",

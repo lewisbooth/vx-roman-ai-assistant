@@ -170,6 +170,7 @@ export async function startTurn(
       started.snapshot,
       started.guidePage,
       started.memory,
+      started.chosenProductPath,
     );
     return started.snapshot;
   } catch (error) {
@@ -189,6 +190,7 @@ async function completeTurn(
   initial: ConversationSnapshot,
   initialPage: Awaited<ReturnType<typeof getGuideProductPage>>,
   memory?: ModelMemory,
+  chosenProductPath?: string,
 ): Promise<ModelReply | undefined> {
   const metrics = new TurnMetrics();
   let outcome: "complete" | "failed" | "cancelled" = "failed";
@@ -339,6 +341,7 @@ async function completeTurn(
         turn.events?.updateDraft(draft);
       } : undefined,
       (configuration) => wasRequestedQuoteDisclosed(id, assistantId, configuration),
+      chosenProductPath,
     );
     signal.throwIfAborted();
     await assertServiceAvailable();
@@ -519,6 +522,7 @@ export async function runVoiceDelegation(
       started.snapshot,
       started.guidePage,
       started.memory,
+      started.chosenProductPath,
     );
   } finally {
     initialized();

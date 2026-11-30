@@ -28,6 +28,8 @@ $env:ROMAN_EVAL_RUN = 'g15-candidate-01'
 node admin/evals/configuration.mjs --live --case=b1-twist2go-clearance-placement,b3-roller-transfer-source-precedence --mode=text --max-requests=12
 ```
 
+Use `replacement-top-fix-link-only` to replay the earlier written depth table alongside a replacement’s guide link and native form. The 76 mm handle gap stays recorded, the total recess depth and exact brackets remain pending, and the authorized dimensions still receive a provisional native quote. The `replacement-top-fix-clearance-scope` and `replacement-top-fix-return-scope` controls supply the verified original handle-gap requirement.
+
 Use the `suresize-offer-with-unverified-hardware`, `suresize-upfront-decline-with-unverified-hardware` and `suresize-older-offer-new-opening-decline` cases to check the first priced decision and continuity between openings. The `native-click2go-select` and `native-click2go-unavailable` cases check the selected fitting. Compare `native-fitting-unconditional-add`, `native-fitting-conditional-add` and `native-fitting-changed-fee` to verify which cart requests can proceed. Use `--mode=text` and a fresh `ROMAN_EVAL_RUN` for each repeat to retain first outcomes.
 
 The opt-in Baby Blush text replays cover the corrected 180 × 120 cm setup from Journey F. The first two cases verify one headrail selection after the native form enables Click2Go and one authorized add at the disclosed price, with the clearance caveat visible. The controls hold a headrail below its verified minimum and hold the add when the shopper explicitly requires verified clearance.
@@ -110,6 +112,8 @@ Individual-pane cases retain separate-pane coverage through broad discovery and 
 `individual-panes-frame-answer-retains-uncertainty` adds the physical uPVC/bead answer without reopening the earlier drilling uncertainty. `blackout-brand-does-not-prove-no-drill-hardware` includes a verified tension-fitted cellular blind beside screw-fixed and unspecified TotalShade listings; neighbouring fitting evidence and blackout branding cannot make those IDs eligible. Their 2026-10-06 bounded Medium replay passed all four text/voice briefing samples, each with two completions and one search, in 4.40–5.19s. Synthetic catalogue evidence is sufficient in these cases, so no detail or guide round was required.
 
 `individual-panes-bathroom-frame-answer` permits one optional detail operation using only IDs returned by the preceding search. Reports retain the requested IDs and completion count so a second catalogue round remains visible. Eligibility still requires evidence of individual pane mounting, surface compatibility and suitability for humid bathrooms.
+
+`individual-panes-bathroom-upvc-conditional-shortlist` and `individual-panes-kitchen-upvc-light-control` use captured product descriptions from the first shortlist turns. Missing collection membership stays unknown. The front lounge comparison cases replay the same room-change request with controlled multi-family and roller-only eligible results.
 
 Read the saved outputs as well as the assertions. These tests exercise advisor orchestration and synthetic suitability judgment; they do not prove real Shopify relevance, fitting compatibility, image loading or audible GPT-Live delivery. Runtime tests separately cover execution, partial failure, cancellation, persistence and mutation safeguards.
 

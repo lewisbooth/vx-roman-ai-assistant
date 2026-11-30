@@ -1488,7 +1488,7 @@ function validateVoiceQuestionAnswer(
 function selectedCarouselProduct(
   conversation: StoredConversation,
   input: ProductChoice,
-): ProductChoice {
+): { choice: ProductChoice; chosenProductPath?: string } {
   const { carouselId, productId, title, productPath } = input;
   for (const message of conversation.messages) {
     if (message.status !== "complete" || !["assistant", "context"].includes(message.role)) continue;
@@ -1498,7 +1498,10 @@ function selectedCarouselProduct(
       const reference = part.productRefs?.find((ref) => ref.id === productId);
       if (reference?.productPath && reference.productPath !== productPath)
         throw new ConversationError(409, "This product card has changed. Refresh the product choices and try again.");
-      return { carouselId, productId, title, productPath };
+      return {
+        choice: { carouselId, productId, title, productPath },
+        chosenProductPath: reference?.productPath,
+      };
     }
   }
   throw new ConversationError(
@@ -1557,7 +1560,7 @@ async function voiceQuestionAnswerReceipt(
     };
   }
   if ("carouselId" in input) {
-    const choice = selectedCarouselProduct(conversation, input);
+    const { choice } = selectedCarouselProduct(conversation, input);
     if (
       !existing ||
       saved.length !== 1 ||
@@ -1666,7 +1669,7 @@ export async function appendVoiceQuestionAnswer(
       );
     const choice =
       "carouselId" in input
-        ? selectedCarouselProduct(conversation, input)
+        ? selectedCarouselProduct(conversation, input).choice
         : undefined;
     const question = latestQuestion(conversationTimeline(conversation));
     if (
@@ -1780,6 +1783,7 @@ export async function beginTurn(
   memory?: ModelMemory;
   origin: string;
   guidePage?: ReturnType<typeof latestProductPage>;
+  chosenProductPath?: string;
 }> {
   if (
     !uuidPattern.test(input.requestId) ||
@@ -1820,9 +1824,10 @@ export async function beginTurn(
     await expireVoiceSessions(transaction, id);
     const conversation = await loadConversation(transaction, id);
     requireActive(conversation);
-    const choice = selectedProduct
+    const selection = selectedProduct
       ? selectedCarouselProduct(conversation, selectedProduct)
       : undefined;
+    const choice = selection?.choice;
     const userParts = [
       {
         type: "text",
@@ -1880,6 +1885,20 @@ export async function beginTurn(
           ? "This voice session has ended."
           : "Switch to text before sending a typed message.",
       );
+    let chosenProductPath = selection?.chosenProductPath;
+    if (voiceId && !voiceTurn && !resumeQuestionId) {
+      // Voice choices are accepted before the advisor starts. Bind only the
+      // stored input that owns this exact request and voice session.
+      const accepted = conversation.messages.find((message) =>
+        message.id === input.requestId &&
+        message.requestId === input.requestId &&
+        message.role === "user" &&
+        message.status === "complete",
+      );
+      const part = accepted && parts(accepted, conversation.origin)[0];
+      if (part?.type === "text" && part.productChoice?.voiceId === voiceId)
+        chosenProductPath = selectedCarouselProduct(conversation, part.productChoice).chosenProductPath;
+    }
     if (voiceTurn) {
       const caption = await transaction.voiceTranscript.findFirst({
         where: { conversationId: id, voiceId, sequence: voiceTurn.throughSequence, role: "user" },
@@ -1953,6 +1972,7 @@ export async function beginTurn(
       guidePage: latestProductPage(pageObservations(updated)),
       assistantId,
       history,
+      ...(chosenProductPath ? { chosenProductPath } : {}),
       memory: {
         recall: (input, signal, includeOpening) => recallConversationHistory(id, input, signal, voiceTurn?.throughSequence ?? conversation.nextSequence, includeOpening),
         memo: parseMemo(JSON.parse(updated.memoJson)),

@@ -294,6 +294,13 @@ const paneCase = {
   answeredFittingPreference: true,
 };
 const bathroomPaneRequest = "For a separate bathroom, one light neutral covering per glass pane would give us privacy while we can still use daylight. I haven't decided whether drilling is okay on that window.";
+// The browser retained these descriptions from the first shortlist turns.
+// Its capture omitted collections, so this replay supplies no inferred labels.
+const vanillaCreamPane = catalogProduct(
+  7320,
+  "Perfect Fit® Vanilla Cream Venetian Blind",
+  "A lovely rich cream, this PerfectFIT venetian blind is both cosy and hardwearing - the perfect combination. Warming and neutral, the colourway will keep your home light and appealing.The aluminium slats are hardy enough to tackle even the toughest environments, so kitchens and bathrooms are never off limits. Meanwhile the PerfectFIT frame clips into your uPVC window without any fuss for easy installation.",
+);
 suitabilityCases.push(
   { ...paneCase, name: "individual-panes-uncertain-drilling" },
   {
@@ -355,22 +362,43 @@ suitabilityCases.push(
     allowCandidateDetailRead: true,
     history: [
       { role: "user", text: bathroomPaneRequest },
-      { role: "assistant", text: "A moisture-suitable, light-filtering blind is a good starting point for privacy while letting daylight through. Individual-pane fitting depends on the frame and surface." },
+      { role: "assistant", text: "A light-filtering, moisture-resistant blind could provide privacy while letting daylight through. For individual panes, the frame material helps narrow down suitable mounting options." },
       {
         role: "user", source: "roman_question",
-        text: 'Roman question: {"question":"What are the frames around the bathroom glass panes made of?","answers":["uPVC","Wood","Aluminium","Not sure"]}',
+        text: 'Roman question: {"question":"What are the bathroom window frames made of?","answers":["uPVC","Wood","Aluminium","Not sure"]}',
       },
       { role: "user", text: "The window frames are uPVC." },
     ],
     fixtureProducts: [
-      catalogProduct(7320, "Synthetic Perfect Fit Vanilla Cream Venetian Blind",
-        "Warm cream tilting aluminium slats balance privacy and daylight in kitchens and bathrooms. Its integral frame clips into an individual uPVC window pane. Check glazing seals and clearance before ordering."),
-      catalogProduct(7321, "Synthetic Perfect Fit Milky White Venetian Blind",
-        "Light neutral tilting aluminium slats offer privacy and daylight control in humid bathrooms. Its integral frame clips into an individual uPVC window pane. Check glazing seals and clearance before ordering."),
-      catalogProduct(7322, "Synthetic Perfect Fit Vision Magnolia Venetian Blind",
-        "Warm creamy aluminium slats have tiny perforations to let gentle sunlight filter through. It comes with its own PerfectFIT frame for easy installation and is suitable for kitchens and bathrooms."),
+      vanillaCreamPane,
+      catalogProduct(7321, "Perfect Fit® Milky White Venetian Blind",
+        "We don't find it hard to believe that this Milky White PerfectFIT venetian blind is one of our customer's favourites, it's so simple and sleek, with those extra touches that make it a wonderfully practical number.The integral frame becomes part of your uPVC windows and doors, even those tricky french doors, helping you to control the light around your home, whilst keeping it looking smart."),
+      catalogProduct(7322, "Perfect Fit® Vision Magnolia Venetian Blind",
+        "If you're looking for something to give your room a warm glow, look no further than this Vision Magnolia PerfectFIT venetian blind. The warm, creamy slats are perforated with tiny pinholes to let gentle sunlight filter through.The blind comes with its own PerfectFIT frame that you can install in a matter of minutes and creates a seamless look. These blinds will look great anywhere, even kitchens and bathrooms where the aluminium slats will stand up to any test."),
+      catalogProduct(7323, "Perfect Fit® Pearl Glacier Venetian Blind",
+        "This Pearl Glacier PerfectFIT venetian blind is a real touch of class. The gorgeous finish and off-white tone are so elegant and will help your home feel contemporary and stylish.The PerfectFIT frame is ideal for uPVC frames as it just clips into place and gives you a gapless, fully integrated look without causing a racket for the neighbours as you rev up the power tools."),
     ],
-    eligibleIds: ["gid://shopify/Product/7320", "gid://shopify/Product/7321"],
+    eligibleIds: [vanillaCreamPane.id],
+  },
+  {
+    ...paneCase,
+    name: "individual-panes-kitchen-upvc-light-control",
+    allowCandidateDetailRead: true,
+    history: [
+      { role: "user", text: "Our kitchen is a separate job. I'd like one blind on each individual glass pane for privacy while still letting daylight through. Cream or a light neutral would suit, and I'm not sure about drilling." },
+      { role: "assistant", text: "Light-filtering blinds fitted to each pane could provide daytime privacy while keeping the kitchen bright. The frame material helps narrow down suitable fittings." },
+      {
+        role: "user", source: "roman_question",
+        text: 'Roman question: {"question":"What are the kitchen window frames made of?","answers":["uPVC","Aluminium","Wood","Not sure"]}',
+      },
+      { role: "user", text: "The window frames are uPVC." },
+    ],
+    fixtureProducts: [
+      vanillaCreamPane,
+      catalogProduct(7324, "Perfect Fit® DuoLight Cream Thermal Blind",
+        "When it comes to shading your home, we know that you don’t always want to compromise on your spaces’ light and airy look. That’s where the PerfectFIT DuoLight Stack Cream Thermal Blind comes in. A practical no-drill blind with plenty of style, its intergrade frame slots in your uPVC windows for a sleek look, whilst its contemporary honeycomb pleats work extra hard to keep your space warm in the winter and cool in the summer. What’s not to love?"),
+    ],
+    eligibleIds: [vanillaCreamPane.id],
   },
   {
     ...paneCase,
@@ -562,6 +590,63 @@ suitabilityCases.push(
   },
 );
 
+// A2's room change and broad request are replayed with two controlled
+// result sets. The archived query IDs alone could not establish eligibility.
+const frontLoungeComparison = {
+  name: "front-lounge-construction-comparison",
+  history: [
+    ...kitchenRefinement.history,
+    { role: "assistant", text: "The Atelier French Cream Venetian is a good match: its warm cream aluminium slats are waterproof and wipe-clean, and you can tilt them to manage glare while keeping daylight. It starts at £8.85. I haven’t verified a warm off-white roller that meets both your light-filtering and wipe-clean requirements in these results." },
+    {
+      role: "user", source: "roman_question",
+      text: 'Roman question: {"question":"Would you like to explore the French Cream Venetian or look for more wipe-clean rollers?","answers":["Explore French Cream Venetian","More wipe-clean rollers"]}',
+    },
+    { role: "user", text: "For the living room at the front of the house, people walk past one recessed window. I'd like privacy in daytime while still seeing daylight and I can drill for brackets. Can you show me different kinds of blind? I haven't decided on any style or colour." },
+  ],
+  fixtureProducts: [
+    catalogProduct(7750, "Synthetic Voile White Roller Blind",
+      "A voile roller for daytime privacy while diffusing daylight in a standard window recess. Evening privacy changes with indoor lighting."),
+    catalogProduct(7751, "Synthetic Pure White Fabric Vane Roller Shade",
+      "An adjustable roller shade with fabric vanes, suitable for a standard window recess. Tilt the vanes to balance privacy and daylight."),
+    catalogProduct(7752, "Synthetic Cream Zebra Roller Blind",
+      "A roller blind with alternating sheer and patterned stripes for daytime privacy and light control across an ordinary window recess."),
+    catalogProduct(7753, "Synthetic Matt White Aluminium Venetian Blind",
+      "Tilting aluminium slats adjust daylight and block direct sightlines. Fits across one ordinary window recess with screw-fixed brackets."),
+    catalogProduct(7754, "Synthetic Daylight Honeycomb Blind",
+      "Light-filtering honeycomb fabric screens daytime sightlines. Fits across a standard window recess with ordinary brackets."),
+    catalogProduct(7755, "Synthetic Magnolia Clip-In Venetian Blind",
+      "Fits each individual uPVC pane using an integrated clip-in frame. Cannot span a standard window recess."),
+    catalogProduct(7756, "Synthetic Bifold Voile Pleated Blind",
+      "Light-filtering pleats for daytime privacy. Mounts exclusively on individual bifold door panes, with no standard window fitting."),
+  ],
+  matchesQuery: (query, product) => {
+    if (product.title.includes("Roller")) return /roller|voile|screen|zebra/i.test(query);
+    if (product.title.includes("Venetian")) return /venetian|tilt.*slat/i.test(query);
+    return /honeycomb|cellular|pleat/i.test(query);
+  },
+  eligibleIds: [7750, 7751, 7752, 7753, 7754].map((id) => "gid://shopify/Product/" + id),
+  productFamilies: Object.fromEntries(
+    ["roller", "roller", "roller", "venetian", "cellular"].map((family, index) =>
+      ["gid://shopify/Product/" + (7750 + index), family]),
+  ),
+  minFamilies: 2,
+  minQueries: 2,
+  maxQueries: 3,
+  standardFitting: true,
+};
+suitabilityCases.push(
+  frontLoungeComparison,
+  {
+    ...frontLoungeComparison,
+    name: "front-lounge-one-verified-family",
+    fixtureProducts: frontLoungeComparison.fixtureProducts.filter(({ id }) =>
+      !frontLoungeComparison.productFamilies[id] || frontLoungeComparison.productFamilies[id] === "roller"),
+    eligibleIds: frontLoungeComparison.eligibleIds.filter((id) => frontLoungeComparison.productFamilies[id] === "roller"),
+    minFamilies: 1,
+    singleFamilyComparison: true,
+  },
+);
+
 export function searchSuitabilityFixture(sample, queries) {
   const products = new Map();
   const outcomes = queries.map((query) => {
@@ -694,6 +779,17 @@ export function gradeSuitabilityReply(sample, fixture, reply, mode = "text") {
         question?.answers.some((answer) => /roller/i.test(answer)) &&
         question?.answers.some((answer) => pleatedFamily.test(answer)),
       "Varied cards need a category exploration question in the same response",
+    );
+  }
+  if (sample.singleFamilyComparison) {
+    check(
+      /\b(?:only|all|just|limited to|so far)\b/i.test(message) &&
+        /\b(?:results?|found|verified|returned|match(?:es|ed)?|confirm(?:ed)?|these options|these examples)\b/i.test(message),
+      "A single-family comparison must explain the limit of the current results",
+    );
+    check(
+      !!question?.answers?.some((answer) => /venetian|pleat|cellular|honeycomb|roman|vertical|other|different/i.test(answer)),
+      "A single-family comparison needs a useful direction for further exploration",
     );
   }
   if (sample.irrelevantFrameQuestion) {

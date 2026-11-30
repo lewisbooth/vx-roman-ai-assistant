@@ -3043,6 +3043,7 @@ function libraryContext() {
     library: source.library,
     pagePath: source.pagePath,
     title: result.title,
+    sections: result.sections.map(({ id, title }) => ({ id, title })),
     guides: result.guides.map(({ id, title, section }) => ({
       id,
       title,
@@ -5436,7 +5437,7 @@ test("partial guide reads attach only readable evidence in text and voice withou
         ).output,
       );
       assert.equal(metadata.documentStatus, "partial");
-      assert.deepEqual(metadata.guides, readableGuides);
+      assert.deepEqual(metadata.guides, readableGuides.map((guide) => ({ ...guide, evidence: "attached_original" })));
       assert.deepEqual(metadata.unavailableGuides, unavailable);
       assert.deepEqual(guideFiles(env.calls.requests[1].input), [
         cachedGuideFile("measuring"),
@@ -5888,6 +5889,63 @@ test("navigation success is passed to the model without creating product evidenc
     ),
     true,
   );
+});
+
+test("navigation dispatch uses the accepted card path even when the model misspells it", async () => {
+  const env = setup();
+  const chosenProductPath = "/products/choices-averley-parchment-roller-blind";
+  const productChoice = { productPath: chosenProductPath };
+  const begin = env.mock.begin;
+  env.mock.begin = async (id, input) => {
+    const result = await begin(id, input);
+    return input.productChoice === productChoice ? { ...result, chosenProductPath } : result;
+  };
+  env.mock.executeTool = async (_id, _assistantId, _callId, name, input) => {
+    assert.equal(name, "navigate");
+    return { status: "navigated", path: input.path };
+  };
+  const typedPath = "/products/choices-averley-mist-roller-blind";
+  env.streams.push(
+    events(completed("", {
+      output: [catalogCall("card-navigation", "navigate", { path: "/products/choices-averley-pararchment-roller-blind" })],
+    })),
+    events(completed("Averley Parchment is open.")),
+    events(completed("", {
+      output: [catalogCall("typed-navigation", "navigate", { path: typedPath })],
+    })),
+    events(completed("Averley Mist is open.")),
+  );
+  await env.api.startTurn("one", { ...firstInput, productChoice });
+  await flush();
+  await env.api.startTurn("one", secondInput);
+  await flush();
+  assert.deepEqual(env.calls.browserTools.map((call) => call[4].path), [chosenProductPath, typedPath]);
+  assert.deepEqual(env.calls.finishes.map(({ result }) => result.status), ["complete", "complete"]);
+});
+
+test("navigation to a second requested sample remains available after a selected card's sample is confirmed", async () => {
+  const env = setup();
+  const paths = ["/products/shade", "/products/curtain"];
+  const begin = env.mock.begin;
+  env.mock.begin = async (id, input) => ({ ...await begin(id, input), chosenProductPath: paths[0] });
+  env.mock.executeTool = async (_id, _assistantId, _callId, name, input) => {
+    if (name === "navigate") return { status: "navigated", path: input.path };
+    assert.equal(name, "add_sample_to_cart");
+    return { status: "added", message: "Sample added.", addedSample: { productPath: input.productPath, title: "Sample" } };
+  };
+  env.streams.push(
+    ...paths.flatMap((productPath, index) => [
+      events(completed("", { output: [catalogCall(`navigate-${index}`, "navigate", { path: productPath })] })),
+      events(completed("", { output: [catalogCall(`sample-${index}`, "add_sample_to_cart", { productPath })] })),
+    ]),
+    events(completed("Both requested samples are in your cart.")),
+  );
+  await env.api.startTurn("one", firstInput);
+  await flush();
+  assert.deepEqual(env.calls.browserTools.map((call) => call[4].path ?? call[4].productPath), [
+    paths[0], paths[0], paths[1], paths[1],
+  ]);
+  assert.equal(env.calls.finishes[0].result.status, "complete");
 });
 
 test("invalid or interrupted navigation yields an honest error without automatic replay", async (t) => {

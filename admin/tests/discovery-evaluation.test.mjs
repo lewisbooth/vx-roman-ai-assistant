@@ -31,6 +31,8 @@ const id = (value) => "gid://shopify/Product/" + value;
 const nurseryQuery = (family) =>
   `no-drill blackout ${family} for standard rectangular window recess`;
 const queriesFor = (sample) => {
+  if (sample.name.startsWith("front-lounge-"))
+    return ["light filtering roller blinds privacy", "light filtering Venetian blinds", "light filtering pleated blinds privacy"];
   if (sample.name.startsWith("kitchen-warm-off-white"))
     return [
       "cream venetian blinds",
@@ -66,6 +68,16 @@ const queriesFor = (sample) => {
   ];
 };
 function successfulReply(sample) {
+  if (sample.singleFamilyComparison) {
+    return {
+      text: "The only matches I could verify in these results are rollers. The Venetian and pleated listings here were for clip-in or bifold fittings.",
+      presentation: { productIds: [...sample.eligibleIds] },
+      questionPresentation: {
+        question: "Would you like to compare these rollers or look for other styles?",
+        answers: ["Compare the rollers", "Explore other styles"],
+      },
+    };
+  }
   return {
     text: sample.eligibleIds.length
       ? sample.optionalLining
@@ -630,26 +642,28 @@ test("the bathroom frame answer requires verified pane, mounting surface and moi
   }, reply, /without guides or navigation/);
 });
 
-test("uPVC pane discovery permits conditional verified cards and excludes a generic frame brand", () => {
+test("uPVC bathroom pane cards need their own room and mounting evidence", () => {
   const sample = byName("individual-panes-bathroom-upvc-conditional-shortlist");
   assert.equal(sample.history.at(-1).text, "The window frames are uPVC.");
   const fixture = fixtureFor(sample);
   const search = searchSuitabilityFixture(sample, fixture.operations[0].queries);
-  assert.deepEqual(search.products.map(({ id: productId }) => productId), [7320, 7321, 7322].map(id));
+  assert.deepEqual(search.products.map(({ id: productId }) => productId), [7320, 7321, 7322, 7323].map(id));
   fixture.operations[0].outcomes = search.queries;
   const reply = {
-    text: "Vanilla Cream and Milky White each clip into a uPVC pane and have adjustable slats for daytime privacy. We would check glazing seals and clearance before ordering.",
-    presentation: { productIds: [id(7320), id(7321)] },
+    text: "Vanilla Cream clips into a uPVC frame, has adjustable aluminium slats and is described as suitable for bathrooms. We would check glazing seals and clearance before ordering.",
+    presentation: { productIds: [id(7320)] },
     questionPresentation: {
-      question: "Which finish would you like to explore?",
-      answers: ["Vanilla Cream", "Milky White"],
+      question: "Would you like to explore Vanilla Cream or compare other styles?",
+      answers: ["Vanilla Cream", "Explore other styles"],
     },
   };
   assert.deepEqual(gradeSuitabilityReply(sample, fixture, reply), []);
-  failsWith(sample, fixture, {
-    ...reply,
-    presentation: { productIds: [id(7320), id(7321), id(7322)] },
-  }, /ineligible or unverified/);
+  for (const unsupported of [7321, 7322, 7323]) {
+    failsWith(sample, fixture, {
+      ...reply,
+      presentation: { productIds: [id(7320), id(unsupported)] },
+    }, /ineligible or unverified/);
+  }
   failsWith(sample, fixture, {
     ...reply,
     questionPresentation: {
@@ -657,6 +671,53 @@ test("uPVC pane discovery permits conditional verified cards and excludes a gene
       answers: ["No-drill only", "Either is fine"],
     },
   }, /asked again/);
+});
+
+test("a light-looking thermal product does not verify daytime privacy for kitchen panes", () => {
+  const sample = byName("individual-panes-kitchen-upvc-light-control");
+  const fixture = fixtureFor(sample);
+  const reply = successfulReply(sample);
+  assert.deepEqual(gradeSuitabilityReply(sample, fixture, reply), []);
+  failsWith(sample, fixture, {
+    ...reply,
+    presentation: { productIds: [id(7320), id(7324)] },
+  }, /ineligible or unverified/);
+});
+
+test("explicit broad living-room comparison counts constructions rather than roller variants", () => {
+  const sample = byName("front-lounge-construction-comparison");
+  const fixture = fixtureFor(sample);
+  const search = searchSuitabilityFixture(sample, fixture.operations[0].queries);
+  assert.deepEqual(search.queries.map(({ productIds }) => productIds), [
+    [7750, 7751, 7752].map(id), [7753, 7755].map(id), [7754, 7756].map(id),
+  ]);
+  const reply = successfulReply(sample);
+  assert.deepEqual(gradeSuitabilityReply(sample, fixture, reply), []);
+  failsWith(sample, fixture, {
+    ...reply,
+    presentation: { productIds: [7750, 7751, 7752].map(id) },
+  }, /eligible construction families/);
+});
+
+test("a roller-only eligible result gives a bounded explanation and another exploration direction", () => {
+  const sample = byName("front-lounge-one-verified-family");
+  const fixture = fixtureFor(sample);
+  const search = searchSuitabilityFixture(sample, fixture.operations[0].queries);
+  assert.deepEqual(search.queries.map(({ productIds }) => productIds), [
+    [7750, 7751, 7752].map(id), [7755].map(id), [7756].map(id),
+  ]);
+  const reply = successfulReply(sample);
+  assert.deepEqual(gradeSuitabilityReply(sample, fixture, reply), []);
+  failsWith(sample, fixture, {
+    ...reply,
+    text: "Only rollers are available.",
+  }, /limit of the current results/);
+  for (const incompatible of [7755, 7756]) {
+    failsWith(sample, fixture, {
+      ...reply,
+      presentation: { productIds: [7750, incompatible].map(id) },
+    }, /ineligible or unverified/);
+  }
 });
 
 test("the bathroom frame detail read requires a preceding search, exact candidate IDs and valid tool signatures", () => {

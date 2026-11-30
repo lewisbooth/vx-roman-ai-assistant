@@ -115,6 +115,24 @@ interface GuideReadOutcome {
   resumeFailure?: string;
 }
 
+function writtenSections<Section extends { title: string }>(
+  library: GuideLibrary,
+  sections: Section[],
+) {
+  return sections.map((section) =>
+    library === "blinds" && section.title === "Blind Type (Depth Required)"
+      ? {
+          ...section,
+          measurementScope: {
+            kind: "recess_depth",
+            from: "front edge of the recess",
+            to: "rear of the recess",
+          },
+        }
+      : section,
+  );
+}
+
 /** One model turn's guide originals, cached receipts and measurement authority. */
 export function createGuideTurn({
   execute,
@@ -281,7 +299,7 @@ export function createGuideTurn({
                       library,
                       pagePath,
                       title,
-                      sections,
+                      sections: writtenSections(library, sections),
                       guides,
                     }),
                   ),
@@ -296,7 +314,7 @@ export function createGuideTurn({
           JSON.stringify({
             source: libraryBound,
             pagePath: boundWritten.pagePath,
-            sections: boundWritten.sections,
+            sections: writtenSections(boundWritten.library, boundWritten.sections),
           }),
       }] : []),
     ];
@@ -577,6 +595,7 @@ export function createGuideTurn({
       return {
         output: {
           ...result,
+          sections: writtenSections(result.library, result.sections),
           discoveryId: inventory.discoveryId,
           originalsAttached: false,
         },
@@ -615,7 +634,14 @@ export function createGuideTurn({
           availableGuides.delete(guides.productPath);
           measurementProductPath = undefined;
         } else if (priorRead?.productPath === guides.productPath) cached = priorRead;
-        return { output: { ...guides, documentStatus: "not_requested", originalsAttached: false } };
+        return {
+          output: {
+            ...guides,
+            guides: guides.guides.map((guide) => ({ ...guide, evidence: "link_only" })),
+            documentStatus: "not_requested",
+            originalsAttached: false,
+          },
+        };
       }
       const selected =
         guides?.guides.filter((guide) =>
@@ -739,7 +765,10 @@ export function createGuideTurn({
           storefrontOrigin,
           guides.productPath,
         );
-        outcome = { ...guides, guides: read.sources };
+        outcome = {
+          ...guides,
+          guides: read.sources.map((guide) => ({ ...guide, evidence: "attached_original" })),
+        };
         measurementProductPath = guides.productPath;
         // Attachment is demand-driven; preserve other prior originals in the
         // server cache only when this discovery confirms their exact binding.

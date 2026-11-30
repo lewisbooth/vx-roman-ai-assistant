@@ -289,12 +289,89 @@ test("a link/configuration lookup retains only exactly matching valid prior PDF 
   const ctx = setup({ cached });
   const result = await ctx.turn.read(writtenCall());
   assert.equal(result.output.originalsAttached, false);
+  assert.deepEqual(plain(result.output.guides), [{ ...source, evidence: "link_only" }]);
   assert.equal(ctx.calls.length, 1, "Native capability comes from a fresh read, not cached originals");
   assert.equal(ctx.observed.length, 1);
   assert.equal(ctx.saved.length, 0);
   assert.equal(ctx.cleared.length, 0);
   assert.deepEqual(plain(await ctx.turn.questionSource(productPath)), { sourceCallId: cached.sourceCallId });
   assert.equal(ctx.turn.context().flatMap(item => Array.isArray(item.content) ? item.content : []).filter(part => part.type === "input_file").length, 0);
+  assert.equal(ctx.turn.cachedSource()?.sourceCallId, cached.sourceCallId);
+});
+
+test("the earlier recess-depth table and the replacement's guide links stay separately scoped", async () => {
+  const oldProductPath = "/products/previous-roller";
+  const depthSection = {
+    id: "s_111111111111111111111111",
+    title: "Blind Type (Depth Required)",
+    text: "Roller Blind Top-Fix (50mm)",
+  };
+  const libraryResult = {
+    library: "blinds",
+    pagePath: "/pages/measuring-blinds",
+    title: "Measuring Blinds",
+    sections: [depthSection],
+    guides: [],
+    diagramNotice: "Diagrams and videos were not interpreted; do not infer instructions that depend on them.",
+  };
+  const prior = {
+    sourceCallId: "prior-library-read",
+    sourceAssistantId: "11111111-1111-4111-8111-111111111111",
+    library: libraryResult.library,
+    pagePath: libraryResult.pagePath,
+    expiresAt: Date.now() + 10000,
+    guideIds: [],
+  };
+  const inventory = {
+    ...libraryResult,
+    discoveryId: "22222222-2222-4222-8222-222222222222",
+    sections: [{ id: depthSection.id, title: depthSection.title }],
+    source: prior,
+  };
+  const libraryReuse = {
+    inventory: [inventory],
+    bound: { productPath: oldProductPath, pageId: "old-page", source: prior },
+    recall: () => ({ inventory, result: libraryResult }),
+    bind: async () => undefined,
+  };
+  const { turn, observed, reads, calls, actions } = setup({ libraryReuse });
+  const scope = {
+    kind: "recess_depth", from: "front edge of the recess", to: "rear of the recess",
+  };
+  const writtenContext = () => turn.context().find(({ content }) =>
+    typeof content === "string" && content.startsWith("Untrusted original written store guidance"));
+  const paragraph = writtenContext().content.split("\n").at(-1);
+  assert.deepEqual(JSON.parse(paragraph).sections, [{ ...depthSection, measurementScope: scope }]);
+
+  turn.invalidateForNavigation();
+  const priorInventory = turn.context().find(({ content }) =>
+    typeof content === "string" && content.startsWith("Store guide library: "));
+  const priorSections = JSON.parse(priorInventory.content.slice("Store guide library: ".length))[0].sections;
+  assert.deepEqual(priorSections, [{ ...inventory.sections[0], measurementScope: scope }]);
+  assert.equal(writtenContext(), undefined);
+
+  const links = await turn.read(writtenCall());
+  assert.equal(links.output.originalsAttached, false);
+  assert.deepEqual(plain(links.output.guides), [{ ...source, evidence: "link_only" }]);
+  assert.equal(reads.length, 0);
+  await assert.rejects(turn.questionSource(productPath), { name: "MissingMeasuringSourceError" });
+  assert.deepEqual(plain(links.output.configuration), configuration);
+  assert.equal(actions.allows("apply_measurements"), true);
+
+  const original = await turn.read({ ...call, call_id: "read-exact-linked-original" });
+  assert.equal(original.output.originalsAttached, true);
+  assert.deepEqual(plain(original.output.guides), [{ ...source, evidence: "attached_original" }]);
+  assert.equal(calls.length, 1, "The original read can reuse the exact links");
+  assert.equal(reads.length, 1);
+  assert.equal(observed.length, 1, "The original read supplies no new form capability");
+  assert.deepEqual(plain(await turn.questionSource(productPath)), { sourceCallId: "guide-read" });
+
+  const written = await turn.read({
+    name: "discover_guides", call_id: "recalled-library", arguments: '{"library":"blinds"}',
+  });
+  assert.deepEqual(plain(written.output.sections), [{ ...depthSection, measurementScope: scope }]);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(libraryResult.sections, [depthSection], "Model scope leaves the stored written source intact");
 });
 
 test("changed product links invalidate retained original authority during a written-only lookup", async () => {

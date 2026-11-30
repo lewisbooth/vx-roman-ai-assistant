@@ -84,7 +84,12 @@ export const cartToolDefinitions = definitions.map(
 );
 
 /** Domain parsing stays beside its execution preconditions, outside the model loop. */
-export function parseStorefrontCall(name: string, input: unknown, backgroundPath?: string) {
+export function parseStorefrontCall(
+  name: string,
+  input: unknown,
+  backgroundPath?: string,
+  chosenProductPath?: string,
+) {
   switch (name) {
     case "open_checkout":
       return { name, arguments: parseCheckoutCall(input) };
@@ -93,7 +98,7 @@ export function parseStorefrontCall(name: string, input: unknown, backgroundPath
     case "get_store_support":
       return { name, arguments: parseStoreSupportCall(input) };
     case "navigate":
-      return { name, arguments: resolveModelNavigationCall(input, backgroundPath) };
+      return { name, arguments: resolveModelNavigationCall(input, backgroundPath, chosenProductPath) };
     case "apply_measurements":
       return {
         name,

@@ -1,4 +1,4 @@
-import { productPagePath } from "./product-path";
+import { parseProductPath, productPagePath } from "./product-path";
 
 export interface NavigationResult {
   status: "navigated";
@@ -105,17 +105,26 @@ export const navigationToolDefinition = {
   },
 } as const;
 
-export function resolveModelNavigationCall(input: unknown, backgroundPath?: string) {
-  if (
+export function resolveModelNavigationCall(
+  input: unknown,
+  backgroundPath?: string,
+  chosenProductPath?: string,
+) {
+  const currentProduct =
     input && typeof input === "object" && !Array.isArray(input) &&
     Object.keys(input).length === 1 && "path" in input &&
-    input.path === "current_product"
-  ) {
-    if (!backgroundPath)
-      throw new Error("The current product page was not observed. Use a verified product choice.");
-    return parseNavigationCommand({ path: backgroundPath, currentProduct: true });
+    input.path === "current_product";
+  const requested = currentProduct ? undefined : parsePublicNavigation(input);
+  if (chosenProductPath && (!requested || requested.isProduct)) {
+    const path = parseProductPath(chosenProductPath);
+    if (backgroundPath && productPagePath(backgroundPath) === path)
+      return parseNavigationCommand({ path: backgroundPath, currentProduct: true });
+    return { path };
   }
-  return parseNavigationCall(input);
+  if (requested) return { path: requested.path };
+  if (!backgroundPath)
+    throw new Error("The current product page was not observed. Use a verified product choice.");
+  return parseNavigationCommand({ path: backgroundPath, currentProduct: true });
 }
 
 /** A resolved current-product command carries its expected browser location. */
@@ -132,6 +141,11 @@ export function parseNavigationCommand(input: unknown): { path: string; currentP
 }
 
 export function parseNavigationCall(input: unknown): { path: string } {
+  const { path } = parsePublicNavigation(input);
+  return { path };
+}
+
+function parsePublicNavigation(input: unknown) {
   if (!input || typeof input !== "object" || Array.isArray(input))
     throw new Error("Navigation arguments must be an object.");
   const args = input as Record<string, unknown>;
@@ -199,8 +213,8 @@ export function parseNavigationCall(input: unknown): { path: string } {
       "Roman can navigate public storefront pages and the cart view only.",
     );
   const queryKeys = new Set<string>();
+  const isProduct = product || (collection && count === 4);
   for (const [key, value] of url.searchParams) {
-    const isProduct = product || (collection && count === 4);
     const valid =
       (key === "variant" && isProduct && /^\d{1,20}$/.test(value)) ||
       (key === "page" &&
@@ -232,5 +246,5 @@ export function parseNavigationCall(input: unknown): { path: string } {
       );
     queryKeys.add(key);
   }
-  return { path: `${url.pathname}${url.search}${url.hash}` };
+  return { path: `${url.pathname}${url.search}${url.hash}`, isProduct };
 }

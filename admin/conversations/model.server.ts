@@ -354,6 +354,7 @@ export async function generateReply(
   deadlineAtMonotonicMs?: number,
   onDraft?: (draft: ReplyDraftContent | null) => void,
   requestedQuoteWasDisclosed?: (configuration: ProductConfiguration) => Promise<boolean>,
+  chosenProductPath?: string,
 ): Promise<ModelReply> {
   const trackTool = async <T>(name: string, action: () => Promise<T>) => {
     onToolActivity?.(name, true);
@@ -1233,6 +1234,8 @@ export async function generateReply(
           call.name,
           JSON.parse(call.arguments),
           backgroundPath,
+          // A confirmed first sample can continue to the other requested layer.
+          actions.isSampleContinuation(call.name) ? undefined : chosenProductPath,
         );
         const repair = actions.before(parsed);
         if (repair) {

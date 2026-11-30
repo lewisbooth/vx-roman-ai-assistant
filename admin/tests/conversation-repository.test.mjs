@@ -3915,7 +3915,7 @@ test("Roman view switches persist independently of background navigation and rej
   assert.equal((await repository.getSnapshot(id)).messages.some(row => row.parts.some(part => part.type === "navigation")), false);
 });
 
-async function savedProductChoice() {
+async function savedProductChoice(canonicalPath) {
   const { conversationId: id } = await repository.createConversation(
     shop,
     origin,
@@ -3927,7 +3927,7 @@ async function savedProductChoice() {
   const productIds = ["gid://shopify/Product/123", "gid://shopify/Product/456"];
   await completedCatalog(id, turn.assistantId, productIds);
   const refs = [
-    { id: productIds[0], title: "Green roller blind" },
+    { id: productIds[0], title: "Green roller blind", ...(canonicalPath ? { productPath: canonicalPath } : {}) },
     { id: productIds[1], title: "Blue roller blind" },
   ];
   await repository.finishTurn(id, turn.assistantId, terminalResponse({
@@ -3960,6 +3960,7 @@ test("text carousel selections persist exact reference data separately from thei
   };
   const toolsBefore = await database.toolInvocation.count();
   const turn = await repository.beginTurn(id, input);
+  assert.equal(turn.chosenProductPath, undefined, "legacy cards have no stored path to bind");
   const selected = turn.snapshot.messages.find(
     (row) => row.requestId === input.requestId,
   );
@@ -4013,6 +4014,32 @@ test("text carousel selections persist exact reference data separately from thei
     }),
     1,
   );
+});
+
+test("only the current card request can bind its stored canonical path", async () => {
+  const canonicalPath = "/products/green-roller";
+  const { id, choice } = await savedProductChoice(canonicalPath);
+  const input = {
+    requestId: randomUUID(),
+    text: "I'd like the Green roller blind.",
+    productChoice: choice,
+  };
+  await assert.rejects(repository.beginTurn(id, {
+    ...input,
+    productChoice: { ...choice, productPath: "/products/different" },
+  }), { status: 409 });
+  const turn = await repository.beginTurn(id, input);
+  assert.equal(turn.chosenProductPath, canonicalPath);
+  const duplicate = await repository.beginTurn(id, input);
+  assert.equal(duplicate.assistantId, null);
+  assert.equal(duplicate.chosenProductPath, undefined);
+  await repository.finishTurn(id, turn.assistantId, { status: "complete", text: "Ready to explore it." });
+
+  const typed = await repository.beginTurn(id, {
+    requestId: randomUUID(),
+    text: input.text,
+  });
+  assert.equal(typed.chosenProductPath, undefined);
 });
 
 test("text product choices reject unoffered products and forged metadata before creating a customer turn", async () => {

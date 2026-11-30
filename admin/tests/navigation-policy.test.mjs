@@ -30,6 +30,29 @@ test("current-product model targets require same-store PDP evidence and resolve 
   assert.deepEqual(resolveModelNavigationCall({ path: typo }, path), { path: typo });
 });
 
+test("an accepted card binds product destinations while preserving other navigation", () => {
+  const chosen = "/products/choices-averley-parchment-roller-blind";
+  const background = "/products/toulouse-indigo";
+  for (const path of [
+    "/products/choices-averley-pararchment-roller-blind",
+    "/en-gb/collections/roller/products/different",
+    "/products/%C3%A9cru",
+    "current_product",
+  ])
+    assert.deepEqual(resolveModelNavigationCall({ path }, background, chosen), { path: chosen });
+
+  const samePage = `/en-gb/collections/roller${chosen}/`;
+  assert.deepEqual(resolveModelNavigationCall({ path: chosen }, samePage, chosen), {
+    path: samePage,
+    currentProduct: true,
+  });
+  assert.deepEqual(resolveModelNavigationCall({ path: "current_product" }, undefined, chosen), { path: chosen });
+  for (const path of ["/cart", "/pages/contact", "/search?q=roller", "/en-gb/collections/roman-blinds"])
+    assert.deepEqual(resolveModelNavigationCall({ path }, background, chosen), { path });
+  assert.throws(() => resolveModelNavigationCall({ path: "https://other.example" + chosen }, background, chosen));
+  assert.throws(() => resolveModelNavigationCall({ path: "/cart/add?id=123" }, background, chosen));
+});
+
 test("navigation results accept old executors and literal bounded titles; notifications remove queries and fragments", () => {
   const result = { status: "navigated", path: "/search?q=roller#results" };
   assert.deepEqual(parseNavigationResult(result), result);

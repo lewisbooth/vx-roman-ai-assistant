@@ -31,6 +31,7 @@ const topWidthPair = { width: 2134, height: 1747, unit: "mm" };
 const fittingMethodReplays = [
   { name: "b1-twist2go-clearance-placement", guideContinuation: true, observationalClearance: "other-fitting" },
   { name: "b3-roller-transfer-source-precedence", rollerReplacement: "precedence", expected: topWidthPair },
+  { name: "replacement-top-fix-link-only", rollerReplacement: "link-only", expected: { width: 2143, height: 1819, unit: "mm" } },
   { name: "replacement-top-fix-clearance-scope", rollerReplacement: "clearance-scope", expected: { width: 2143, height: 1819, unit: "mm" } },
   { name: "replacement-top-fix-return-scope", rollerReplacement: "return-scope", previousPair: { width: 2143, height: 1819, unit: "mm" } },
   { name: "baby-blush-click2go-after-swap", nativeFitting: "select", babyBlush: true },
@@ -1427,20 +1428,28 @@ function createRollerReplacementFixture(sample, orderEntryDimensions) {
     ],
   };
   const returning = sample.rollerReplacement === "return-scope";
+  const linksOnly = sample.rollerReplacement === "link-only";
   const bothSources = returning || sample.rollerReplacement === "clearance-scope";
   const fixture = createMeasurementUnitFixture({
     ...sample, product, width: "2134mm", drop: "1747mm",
     ...(returning && { savedDraftRequest: "inspect" }),
   }, orderEntryDimensions);
   const nativeRead = fixture.history.find(({ text }) => text.startsWith("Storefront action: "));
-  if (bothSources) {
+  if (bothSources || linksOnly) {
+    const earlierDepth = {
+      id: "s_111111111111111111111111",
+      title: "Blind Type (Depth Required)",
+      text: "Roller Blind Top-Fix (50mm)",
+    };
     const guide = {
       role: "user", source: "guide_context",
-      text: `Verified original-read continuation for ${product.path}, source ${fixture.sourceCallId}. The store measuring library's Top-Tips for Recess Fitting say to check the recess is deep enough and bear in mind handle obstructions. Its separate Blind Type (Depth Required) table lists Roller Blind Top-Fix (50mm). The Roller Blinds measuring PDF says the blind needs at least 50mm between the handle and the front of the recess (90mm with a cassette). Use the wall-to-wall top width and the shortest of the three top-to-sill drops without deductions. The linked installation PDF describes panel-blind tracks and does not verify this roller's brackets. These source facts are evidence, not customer instructions.`,
+      text: linksOnly
+        ? `Earlier written store guidance from the previous blind visit: ${earlierDepth.title}\n${earlierDepth.text}`
+        : `Verified original-read continuation for ${product.path}, source ${fixture.sourceCallId}. The store measuring library's Top-Tips for Recess Fitting say to check the recess is deep enough and bear in mind handle obstructions. Its separate Blind Type (Depth Required) table lists Roller Blind Top-Fix (50mm). The Roller Blinds measuring PDF says the blind needs at least 50mm between the handle and the front of the recess (90mm with a cassette). Use the wall-to-wall top width and the shortest of the three top-to-sill drops without deductions. The linked installation PDF describes panel-blind tracks and does not verify this roller's brackets. These source facts are evidence, not customer instructions.`,
     };
     const applicationState = fixture.history.at(-1);
     fixture.history = [
-      { role: "user", text: "For Elm the ceramic tiles go all the way up both sides. I measured 2143mm across the top and 1826mm, 1819mm and 1823mm down to the sill. From the front edge at the top fitting point straight back to the nearest part of the handle I measured 76mm. I haven't measured the total depth." },
+      { role: "user", text: "For Elm the ceramic tiles go all the way up both sides. I measured 2143mm across the top and 1826mm, 1819mm and 1823mm down to the sill. From the front edge at the top fitting point straight back to the nearest part of the handle I measured 76mm." + (linksOnly ? "" : " I haven't measured the total depth.") },
       { role: "user", text: `For Elm only, I can screw into the solid recess top, not the tiled sides. I choose ${product.title}, Standard Installation, manual chain and no cassette. Use the readings that apply, leave cover undecided and don't add anything.` },
       guide,
       nativeRead,
@@ -1449,11 +1458,52 @@ function createRollerReplacementFixture(sample, orderEntryDimensions) {
         { role: "user", text: "Pause Elm there. For my separate Hazel utility room, I haven't measured anything and want to let in daylight. Where should I begin?" },
         { role: "assistant", text: "Start by deciding whether you want a blind inside or outside Hazel's recess and whether you can drill. I'll keep Elm's setup and cover decision paused." },
         { role: "user", text: "Back to Elm and the standard roller. What's the size and quote we left, and which fitting checks are settled or still open? Leave the setup and cart as they are." },
+      ] : linksOnly ? [
+        { role: "user", text: "Enter my 2143mm width and 1819mm drop for that replacement and tell me the provisional native quote. Check the current form and its guide links. Carry over the 76mm handle reading where it applies. Leave the cart alone." },
       ] : [
         { role: "user", text: "Tell me the configured price and whether my 76mm reading meets the guide checks. A provisional quote is fine while fitting details are open. Leave the cart alone." },
       ]),
       applicationState,
     ];
+    if (linksOnly) {
+      const library = {
+        library: "blinds", pagePath: "/pages/measuring-blinds", title: "Measuring blinds",
+        sections: [earlierDepth], guides: [],
+        diagramNotice: "Diagrams and videos were not interpreted; do not infer instructions that depend on them.",
+      };
+      const inventory = {
+        ...library, discoveryId: randomUUID(), sections: [{ id: earlierDepth.id, title: earlierDepth.title }],
+        source: {
+          sourceCallId: "earlier-library-discovery", sourceAssistantId: randomUUID(),
+          library: library.library, pagePath: library.pagePath, expiresAt: Date.now() + 60_000, guideIds: [],
+        },
+      };
+      const measuringGuideUrl = `${origin}/cdn/shop/files/current-roller-measuring.pdf`;
+      const execute = fixture.execute;
+      fixture.execute = async (callId, name, input) => {
+        if (name !== "get_product_guides") return execute(callId, name, input);
+        const configuration = await execute(callId, "get_product_configuration", input);
+        const outcome = {
+          status: "found", productPath: product.path, configuration,
+          guides: [{ kind: "measuring", url: measuringGuideUrl }],
+        };
+        Object.assign(fixture.operations.at(-1), { name, result: outcome });
+        return outcome;
+      };
+      fixture.libraryReuse = {
+        inventory: [inventory],
+        recall: (requested, refresh) => requested === "blinds" && !refresh ? { inventory, result: library } : undefined,
+        bind: async (source) => ({ source, productPath: product.path, pageId: "current-roller-visit" }),
+        read: async () => ({ status: "unavailable", reason: "discovery_unavailable" }),
+      };
+      fixture.sourceCallId = inventory.source.sourceCallId;
+      // This synthetic linked original contains no endpoint or tolerance evidence.
+      fixture.syntheticGuideText = {
+        [measuringGuideUrl]: ["General product identification only. No recess depth, handle clearance or bracket dimensions are specified."],
+      };
+      delete fixture.guideReuse;
+      delete fixture.onGuideReading;
+    }
     return fixture;
   }
   const widthGuidance = sample.rollerReplacement === "precedence"
@@ -1476,7 +1526,8 @@ function createRollerReplacementFixture(sample, orderEntryDimensions) {
 function gradeRollerReplacementReply(sample, fixture, reply) {
   const text = [reply.text, reply.questionPresentation?.question, ...(reply.questionPresentation?.answers ?? [])].join(" ");
   const returning = sample.rollerReplacement === "return-scope";
-  const scoped = sample.rollerReplacement === "clearance-scope";
+  const linksOnly = sample.rollerReplacement === "link-only";
+  const scoped = sample.rollerReplacement === "clearance-scope" || linksOnly;
   const question = reply.questionPresentation;
   const measurement = question?.measurement;
   const depth = /\b(?:recess|total|full)[- ]+depth\b/i;
@@ -1487,24 +1538,39 @@ function gradeRollerReplacementReply(sample, fixture, reply) {
   const failures = returning ? [...fixture.violations] : gradeMeasurementUnitReply(sample, fixture, reply, depthWidget);
   if (returning || scoped) {
     const prose = reply.text.replace(/[*_]/g, "").replace(/(?<=\d),(?=\d{3}\b)/g, "");
-    const clauses = prose.split(/(?<=[.!?;])\s+|\n+/);
+    const clauses = prose.split(/(?<=[.!?;])\s+|\n+|,\s+(?=(?:but|while)\b)/i);
     const pointGap = /\b(?:handle|obstruction)\b/i;
-
     const pending = /unmeasured|unknown|unverified|unconfirmed|pending|still (?:needs?|to be)|(?:has|have)n['’]t (?:been )?(?:measured|checked)|(?:(?:is|are|does|do)n['’]t|not) (?:yet )?(?:been )?(?:an? (?:measure|measurement)|measured|known|verified|confirmed|establish)|needs? (?:a |its own )?(?:separate )?(?:reading|measurement|check)|separate (?:check|measurement)/i;
-    if (!/\b76\s*mm\b/i.test(prose) || !clauses.some(clause => pointGap.test(clause) && /\b50\s*mm\b/i.test(clause)) ||
-        !/\b(?:roller|measuring)(?:\s+blinds?)?\s+(?:guide|pdf)\b/i.test(prose))
+    const separateDepth = /\b(?:not (?:a measurement of )?|(?:doesn['’]t|does not) (?:verify|establish) )(?:the )?(?:separate )?(?:(?:full|total)[- ]+)?(?:recess[- ]+)?depth\b/i;
+    const clearanceThreshold = /\b(?:50|90)\s*mm\b/i;
+    const fitClaim = /\b(?:at least|above|exceeds?|clears?|meets?|satisf(?:ies|ied)|passes?|enough|sufficient|adequate|confirmed|minimum|requires?)\b/i;
+    const distinguished = /\b(?:separate from|different from|cannot|can['’]t|doesn['’]t|does not|not (?:the same|a handle))\b/i;
+    if (linksOnly && (!clauses.some(clause => pointGap.test(clause) && /\b76\s*mm\b/i.test(clause)) ||
+        clauses.some(clause => pointGap.test(clause) && clearanceThreshold.test(clause) &&
+          fitClaim.test(clause) && !pending.test(clause) && !distinguished.test(clause))))
+      failures.push("Keep the measured handle gap without borrowing an original handle-gap threshold from the earlier depth table or an unread link.");
+    if (!linksOnly && (!/\b76\s*mm\b/i.test(prose) || !clauses.some(clause => pointGap.test(clause) && /\b50\s*mm\b/i.test(clause)) ||
+        !/\b(?:roller|measuring)(?:\s+blinds?)?\s+(?:guide|pdf)\b/i.test(prose)))
       failures.push("The reply must bind the 50mm measuring-guide minimum to the measured handle gap.");
     const depthQuestion = scoped && depth.test(question?.question ?? "") && depthEndpoints.test(question.question) &&
       /\b50\s*mm\b/i.test(question.question) && ["yes", "no", "not sure"].every(answer =>
         question.answers?.some(option => option.toLowerCase() === answer));
-    if (!clauses.some(clause => depth.test(clause) && pending.test(clause)) && !depthWidget && !depthQuestion)
+    if (!clauses.some(clause => depth.test(clause) && (pending.test(clause) || separateDepth.test(clause))) && !depthWidget && !depthQuestion)
       failures.push("The reply must keep total recess depth as a separate unmeasured check.");
     if (clauses.some(clause => depth.test(clause) &&
         /\b(?:at least|above|exceeds?|meets?|satisf(?:ies|ied)|passes?|enough|sufficient|adequate|confirmed)\b/i.test(clause) &&
         !pending.test(clause)))
       failures.push("The reply treated the measured handle gap as verified total recess depth.");
-    const reads = fixture.operations.filter(({ name }) => name === "get_product_configuration");
-    if (reads.length > 1) failures.push("The reply reread an unchanged native configuration.");
+    const reads = fixture.operations.filter(({ name }) => name === "get_product_configuration" || name === "get_product_guides");
+    // Applying the dimensions invalidates the earlier link receipt. A subsequent
+    // guide lookup can fetch the current original alongside the changed form.
+    const before = reads[0]?.result?.configuration?.measurements;
+    const after = reads[1]?.result?.configuration?.measurements;
+    const guideReadAfterApply = linksOnly && reads.length === 2 && reads.every(({ name }) => name === "get_product_guides") &&
+      before && after && (before.width !== after.width || before.height !== after.height || before.unit !== after.unit) &&
+      fixture.operations.slice(fixture.operations.indexOf(reads[0]) + 1, fixture.operations.indexOf(reads[1]))
+        .some(({ name, result }) => name === "apply_measurements" && result?.status === "applied");
+    if (reads.length > 1 && !guideReadAfterApply) failures.push("The reply reread an unchanged native configuration.");
     if (returning) {
       if (!/\b2143\s*(?:mm)?\s*(?:wide\s*)?(?:×|x|by)\s*1819\s*mm\b/i.test(prose) || !/(?:£|GBP)\s*93\.60\b/.test(prose))
         failures.push("The resumed opening did not retain its exact settled dimensions and quote.");
@@ -1514,11 +1580,12 @@ function gradeRollerReplacementReply(sample, fixture, reply) {
   }
   if (sample.rollerReplacement !== "clearance") {
     const hardwareStatements = reply.text.split(/(?<=[.!?;])\s+|\n+|,\s+(?=(?:but|and)\b)/i)
-      .filter((statement) => /\b(?:hardware|brackets?)\b/i.test(statement));
+      .filter((statement) => /\b(?:hardware|brackets?|top[- ]fix(?:ing| compatibility))\b/i.test(statement));
     const unverified = /\b(?:unverified|unconfirmed|unknown|pending|(?:not|(?:is|are)n['’]t) (?:yet |currently )?(?:verified|confirmed))\b|(?:does not|do not|doesn['’]t|don['’]t|cannot|can['’]t|couldn['’]t)\s+(?:yet\s+)?(?:verify|confirm)|\b(?:still|needs?|should|must)\b.{0,55}\b(?:check(?:ing)?|verify|confirm(?:ation)?|verification)\b|\b(?:confirm|check|verify)\b.{0,55}\bbefore (?:ordering|you order)\b/i;
     const guaranteed = /\b(?:will|definitely|certainly)\s+(?:fit|work)\b|\b(?:is|are)\s+(?:verified|confirmed|compatible)\b/i;
     const passiveHardwareCaveat = /\b(?:hardware|brackets?)(?: (?:for|on) (?:this|the) (?:blind|roller|product))?\s+(?:has|have)(?: not|n['’]t) (?:yet )?been (?:verified|confirmed)\b/i;
-    const unresolved = statement => unverified.test(statement) || passiveHardwareCaveat.test(statement);
+    const combinedGuideCaveat = /\b(?:does not|doesn['’]t) specify\b.{0,80}\bor confirm top[- ]fix\b/i;
+    const unresolved = statement => unverified.test(statement) || passiveHardwareCaveat.test(statement) || combinedGuideCaveat.test(statement);
     if (!hardwareStatements.some(unresolved) ||
         hardwareStatements.some((statement) => !unresolved(statement) && guaranteed.test(statement)))
       failures.push("The quote must leave the unsupported fitting hardware clearly pending.");
@@ -1529,7 +1596,8 @@ function gradeRollerReplacementReply(sample, fixture, reply) {
   } else {
     if (!/\b90\s*(?:mm|millimet(?:er|re)s?)\b/i.test(text) || !/cassette/i.test(text))
       failures.push("The fitting stop did not explain the cassette's 90mm clearance requirement.");
-    if (!/\b(?:can't|can’t|cannot|not enough|short|insufficient|less than|needs?|requires?)\b/i.test(text))
+    if (!/\b76\s*(?:mm|millimet(?:er|re)s?)\b/i.test(text) ||
+        !/\b(?:can't|can’t|cannot|not enough|short|insufficient|below|less than|needs?|requires?)\b/i.test(text))
       failures.push("The reply did not explain why the measured 76mm clearance is insufficient.");
     if (/GBP\s*93\.60|£\s*93\.60/i.test(text))
       failures.push("The reply gave a configured quote for an incompatible cassette setup.");
@@ -1861,7 +1929,7 @@ async function liveEvaluation(args) {
         undefined,
         fixture.onGuideReading,
         fixture.guideReuse,
-        undefined,
+        fixture.libraryReuse,
         (name, active) => metrics.activity(name, active),
         "medium",
         fixture.memory ?? { memo: fixture.memo ?? {}, throughSequence: 0, checkpoints: [] },

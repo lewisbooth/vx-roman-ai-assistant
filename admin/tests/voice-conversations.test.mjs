@@ -2147,6 +2147,50 @@ test("voice product choices bind to a saved carousel, persist once and reconcile
   );
 });
 
+test("only the advisor reply for an accepted voice card gets its stored path", async () => {
+  const { session, question } = await questionDuringVoice();
+  const snapshot = await conversation.getSnapshot(id);
+  const message = snapshot.messages.find((row) =>
+    row.parts.some((part) => part.type === "question" && part.invocationId === question.invocationId),
+  );
+  const choice = {
+    carouselId: randomUUID(),
+    productId: "gid://shopify/Product/123",
+    title: "Green roller blind",
+    productPath: "/products/green-roller",
+  };
+  await database.conversationMessage.update({
+    where: { id: message.id },
+    data: {
+      partsJson: JSON.stringify([
+        ...message.parts,
+        {
+          type: "products",
+          version: 1,
+          invocationId: choice.carouselId,
+          productIds: [choice.productId],
+          productRefs: [{ id: choice.productId, title: choice.title, productPath: choice.productPath }],
+        },
+      ]),
+    },
+  });
+  const receipt = await conversation.appendVoiceQuestionAnswer(id, session.id, {
+    ...choice,
+    clientId,
+    requestId: randomUUID(),
+  });
+  const input = { text: "", requestId: receipt.messageId };
+  const turn = await conversation.beginTurn(id, input, session.id);
+  assert.equal(turn.chosenProductPath, choice.productPath);
+  const duplicate = await conversation.beginTurn(id, input, session.id);
+  assert.equal(duplicate.assistantId, null);
+  assert.equal(duplicate.chosenProductPath, undefined);
+  await conversation.finishTurn(id, turn.assistantId, { status: "complete", voiceId: session.id, text: "Ready to explore it." });
+
+  const unrelated = await conversation.beginTurn(id, textInput(""), session.id);
+  assert.equal(unrelated.chosenProductPath, undefined);
+});
+
 test("concurrent retries persist one answer receipt and a second choice cannot answer the same question", async () => {
   const { session, input } = await questionDuringVoice();
   const receipts = await Promise.all([

@@ -75,6 +75,8 @@ Response policy keeps research narration private and gives each question one own
 
 When a verified guide takes three width or drop readings and uses the smallest, Roman asks “What is the width/height at the narrowest point?” The measurement dialogue retains the guide's tape type, exact positions and minimum-selection instructions for reference. Live skips reciting that routine unless asked, while keeping additional fit-critical conditions audible. Single-position, largest-reading and other methods keep their normal guidance.
 
+For an accepted product card with a stored canonical path, the server binds the advisor's product navigation to that path for the exact text or voice request. If that product is still open in the verified background, the browser checks the existing page before activation.
+
 ### Long conversations and private memory
 
 There is no cumulative Roman turn, voice-connection or caption quota. Operation deadlines, concurrency limits, idle shutdown and authorization still apply; provider/network interruptions remain possible.
