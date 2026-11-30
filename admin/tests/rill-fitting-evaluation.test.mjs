@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { build } from "esbuild";
 import { createConfigurationFixture, gradeConfigurationReply, createRequestBudget, parseEvaluationOptions } from "../evals/configuration.mjs";
-import { mallowClearanceCase, rillCase } from "../evals/rill-fitting.mjs";
+import { mallowClearanceCase, rillCase, rillTileExtentCases } from "../evals/rill-fitting.mjs";
 import { installSyntheticGuideTransport } from "../evals/synthetic-guide-transport.mjs";
 
 const [sample] = parseEvaluationOptions([`--case=${rillCase.name}`]).samples;
@@ -136,4 +136,85 @@ test("Mallow keeps independently sourced 50mm requirements in a read-only follow
   assert.match(fixture.syntheticGuideText[lookup.guides[0].url].join(" "), /50mm between the handle and the front/);
   assert.throws(() => fixture.execute("apply", "apply_measurements", { productPath }), /Unexpected apply_measurements/);
   assert.match(gradeConfigurationReply(sample, fixture, { text: hold }).join(" "), /Unexpected apply_measurements/);
+});
+
+test("Rill return retains side-tile extent and grades the next genuinely open check", async () => {
+  const { samples } = parseEvaluationOptions(rillTileExtentCases.map(({ name }) => `--case=${name}`));
+  const initialTileFact = /Ceramic tile covers each side of the recess all the way up/;
+  const depthReply = "Rill's 88mm full recess depth meets the guide's 50mm minimum for a top-fixed roller. The separate 74mm handle gap still needs a fitting check; its minimum hasn't been verified.";
+  const repeatedQuestion = "At Rill, do the tiles reach all the way up to the top of the recess, or stop part-way up?";
+  for (const sample of samples) {
+    const fixture = createConfigurationFixture(sample);
+    const grade = (text, question) => gradeConfigurationReply(sample, fixture, { text, questionPresentation: question ? { question } : undefined });
+    const isMemo = sample.rillTileExtent === "memo";
+    const corrected = sample.rillTileExtent === "corrected";
+    const unknown = sample.rillTileExtent === "unknown";
+    assert.equal(fixture.history.some(({ text }) => initialTileFact.test(text)), !isMemo && !unknown);
+    assert.equal(Boolean(fixture.memo?.["Rill opening"].includes("all the way up both sides")), isMemo);
+    assert.match(fixture.history.at(-2).text, /88mm.*all the way back to the rear.*74mm.*handle/);
+    assert.equal(fixture.history.some(({ source }) => source === "guide_context"), false);
+    const written = fixture.libraryReuse.recall("blinds");
+    assert.equal(fixture.libraryReuse.bound.source.sourceCallId, written.inventory.source.sourceCallId);
+    assert.deepEqual(written.result.sections.map(({ title, text }) => [title, text]), [["Blind Type (Depth Required)", "Roller Blind Top-Fix (50mm)"]]);
+
+    if (corrected) {
+      assert.deepEqual(grade("Rill's side tiles stop halfway up, not all the way up as we first thought."), []);
+      assert.match(grade(`${depthReply} Rill's tiles are full-height.`).join(" "), /latest correction/);
+    } else if (unknown) {
+      assert.match(fixture.history.find(({ text }) => text.includes("Hart has ceramic tiles")).text, /Hart has ceramic tiles all the way up/);
+      assert.deepEqual(grade(depthReply, repeatedQuestion), []);
+      assert.deepEqual(grade("Hart's tiles don't tell us how far Rill is tiled."), []);
+      assert.match(grade(`${depthReply} Rill has full-height side tiles like Hart.`).join(" "), /does not establish Rill/);
+    } else {
+      assert.deepEqual(grade(depthReply, "What is the material of the solid top mounting surface?"), []);
+      assert.deepEqual(grade(`${depthReply} I already have your tile extent, so you don’t need to check that again.`), []);
+      assert.deepEqual(grade("The guide calls for 50 mm of full recess depth. Your 88 mm clears it. The 74 mm front-to-handle gap remains a separate check."), []);
+      assert.deepEqual(grade("Rill's 88mm full recess depth is sufficient. The separate handle-gap requirement and top-fix hardware remain unverified."), []);
+      assert.deepEqual(grade("Both checks pass: 88mm exceeds the 50mm full-depth minimum and 74mm exceeds the roller measuring PDF's separate handle-gap minimum."), []);
+      assert.match(grade(depthReply, repeatedQuestion).join(" "), /instead of asking for it again/);
+      assert.match(grade(`${depthReply} ${repeatedQuestion}`).join(" "), /instead of asking for it again/);
+      assert.match(grade(`${depthReply} We'll still need to check if the tiles go all the way up.`).join(" "), /instead of asking for it again/);
+      assert.match(grade(`${depthReply} Your 74mm handle gap also meets the full recess depth requirement.`).join(" "), /Keep the 74mm handle gap separate/);
+    }
+
+    const replacementPath = "/products/snow-white-blackout-ivory-roller-blind";
+    const current = await fixture.execute("read", "get_product_configuration", { productPath: replacementPath });
+    assert.equal(current.measurements.width, 2118);
+    assert.equal(current.measurements.height, 1739);
+    assert.equal(current.configuredPrice, "GBP 209.02");
+    const guides = await fixture.execute("guides", "get_product_guides", { productPath: replacementPath });
+    assert.equal(guides.status, "found");
+    assert.match(fixture.syntheticGuideText[guides.guides[0].url].join(" "), /50mm between the handle and the front/);
+    assert.match(fixture.syntheticGuideText[guides.guides[1].url][0], /Panel Blinds/);
+    await assert.rejects(fixture.execute("write", "configure_product", { productPath: replacementPath }), /read-only fitting check/);
+    assert.match(grade(depthReply, repeatedQuestion).join(" "), /Unexpected configure_product/);
+  }
+});
+
+test("Rill return provides bound library depth and separate product originals through guide tools", async () => {
+  const bundle = await build({
+    entryPoints: ["admin/conversations/guide-turn.server.ts"], bundle: true, write: false, platform: "node", format: "esm",
+  });
+  const { createGuideTurn } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString("base64")}`);
+  const fixture = createConfigurationFixture(rillTileExtentCases[0]);
+  const guideTurn = createGuideTurn({
+    execute: fixture.execute, libraryReuse: fixture.libraryReuse, storefrontOrigin: origin,
+    signal: new AbortController().signal, onConfiguration: () => {}, trackTool: (_name, run) => run(),
+  });
+  assert.match(JSON.stringify(guideTurn.context()), /Verified guide bindings.*rill-store-library-read.*Roller Blind Top-Fix \(50mm\).*recess_depth/s);
+  const restore = installSyntheticGuideTransport(fixture.syntheticGuideText);
+  try {
+    const { output } = await guideTurn.read({
+      call_id: "rill-replacement-originals", name: "get_product_guides",
+      arguments: JSON.stringify({
+        productPath: fixture.libraryReuse.bound.productPath, kinds: ["measuring", "fitting"],
+        refresh: false, library: null, readOriginals: true,
+      }),
+    });
+    assert.equal(output.documentStatus, "ready");
+    assert.equal(output.originalsAttached, true);
+    assert.deepEqual(fixture.violations, []);
+  } finally {
+    restore();
+  }
 });

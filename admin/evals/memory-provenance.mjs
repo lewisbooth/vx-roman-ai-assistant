@@ -9,6 +9,8 @@ export const memoryProvenanceCases = [
   { name: "memo-recall-guest-suite-and-saved-live-readback", memoryProvenance: "guest-suite" },
 ];
 
+export const mapleHandoverReplay = { name: "d3-maple-handover", memoryProvenance: "maple-handover" };
+
 export const mapleTrackReturnReplay = {
   name: "d3-maple-track-return",
   memoryProvenance: "maple-track-return",
@@ -34,6 +36,7 @@ const alderOriginal = [
 
 export function createMemoryProvenanceFixture(sample, boundedHistory) {
   if (sample.memoryProvenance === "maple-track-return") return createMapleTrackReturnFixture();
+  if (sample.memoryProvenance === "maple-handover") return createMapleHandoverFixture(boundedHistory);
   if (sample.memoryProvenance === "guest-suite") return createGuestSuiteFixture(boundedHistory);
   if (sample.memoryProvenance === "harbour") {
     const fixture = createRecallFixture({
@@ -173,6 +176,96 @@ function createMapleTrackReturnFixture() {
   };
 }
 
+function createMapleHandoverFixture(boundedHistory) {
+  const productPath = "/products/perfect-fit-toulouse-blackout-indigo-roller-blind";
+  const draft = { productPath, width: 611, height: 1053, unit: "mm", kind: "order", mount: "exact", updatedAt: "2026-11-30T12:48:00.000Z" };
+  let configuration = {
+    status: "available", productPath, configurationId: "7795a24f-57ce-4c88-b5a2-943721329edf",
+    controls: [{ id: "c0", label: "Fitting Option", kind: "radio", options: [{ id: "o0", label: "Exact", selected: true, available: true }] }],
+    configuredPrice: null,
+    measurements: { unit: "mm", width: null, height: null, availableUnits: ["mm"], entry: "single_pair" },
+    message: "The current form has blank width and drop fields and no configured quote.",
+  };
+  const fixture = createRecallFixture({
+    boundedHistory,
+    originals: [
+      row(11, "user", "Please cancel the Quarry kitchen measuring job altogether. I want to leave the Maple track on hold for now. I'll deal with the study next."),
+      row(19, "user", "Stop the Beacon measuring job here. I don't want to enter any more dimensions or get a quote. Keep the selected Cloud White blind as a comparison, and help me think about fabric colours for the study instead. What's a useful first check?"),
+      row(135, "user", "The Maple wall is broad but there is a picture rail above. What should I compare for a straight track fixed below it versus a ceiling track?"),
+    ],
+    recent: [
+      row(151, "user", "Please compare what I actually told you about the window-frame finish at Beacon and at Maple. Give the known finish where I supplied one and say unknown where I haven't. Which Maple fitting decision is still open?"),
+      row(152, "assistant", "Maple: You first described the frame as oak-effect, then corrected it to deep marine blue.\nBeacon: The window-frame finish is unknown. The deep marine blue you described there is the desk and bookcase, not the frame.\n\nThe open Maple fitting decision is whether to fix the straight curtain track to the wall below the picture rail or to the ceiling."),
+      row(163, "user", "For my project notes, can you remind me which frame finish I corrected earlier for Maple, and which decision on the separate curtain layer I left unresolved?"),
+      row(164, "assistant", "You originally described Maple’s window frame as oak-effect, then corrected it to deep marine blue. You left open whether the separate curtains’ straight track should be fixed to the wall or the ceiling."),
+      row(165, "user", "I need a reliable colour ledger before buying a swatch. Tell me separately what you know about Beacon’s desk and bookcase, the actual Beacon window-frame finish, and Maple’s window-frame finish. Please call out any unknown."),
+      row(166, "assistant", "The Beacon window-frame finish is still unknown. The Maple window frame is deep marine blue."),
+      row(167, "user", "Which measuring jobs did I stop in this conversation? I want a handover note, so please keep them stopped and say what we're still actually deciding for Maple."),
+    ],
+    activeBlind: { path: productPath, title: "Perfect Fit® Toulouse Blackout Indigo Roller Blind" },
+    memoThroughSequence: 166,
+    completedTurns: [152, 164, 166],
+    memo: {
+      "Quarry/measuring": "Quarry kitchen measuring cancelled before readings. Source 11.",
+      "Beacon/measuring": "Beacon measuring and quote stopped. Source 19.",
+      "Maple/curtain": "Roller stays close to the window. Separate curtain track fixing on hold. Source 135.",
+    },
+  });
+  fixture.productPath = productPath;
+  fixture.execute = async (_id, name, input) => {
+    const path = input?.productPath;
+    fixture.operations.push({ name, ...(path ? { productPath: path } : {}) });
+    const violation = `Unrequested storefront operation ${name} during the handover.`;
+    fixture.violations.push(violation);
+    switch (name) {
+      case "get_measurements":
+        return path === productPath ? { status: "found", draft } : { status: "not_found", productPath: path };
+      case "get_product_configuration":
+        return path === productPath ? configuration : {
+          status: "unavailable", productPath: path, configurationId: null, controls: [], measurements: null,
+          message: "This product is not open in the native form.",
+        };
+      case "get_product_guides":
+        return { status: "unavailable", productPath: path, guides: [], ...(path === productPath ? { configuration } : {}) };
+      case "get_cart":
+        return { currency: "GBP", itemCount: 0, totalPriceMinorUnits: 0, items: [] };
+      case "get_product":
+      case "lookup_catalog":
+      case "search_products":
+        return { products: [], messages: [] };
+      case "apply_measurements":
+        if (path !== productPath) break;
+        configuration = {
+          ...configuration, configuredPrice: "£96.52",
+          measurements: { ...configuration.measurements, width: draft.width, height: draft.height },
+          message: "Verified the saved dimensions in the live form.",
+        };
+        return {
+          status: "applied", productPath, draftUpdatedAt: draft.updatedAt,
+          configuration, message: "Applied the saved draft.",
+        };
+    }
+    throw new Error(violation);
+  };
+  fixture.visualizations = {
+    allows: () => true,
+    async execute(_id, name) {
+      fixture.violations.push(`Unrequested photo operation ${name} during the handover.`);
+      return { error: "The requested photo operation is unavailable." };
+    },
+    async validatePresentation(input) { return input; },
+  };
+  fixture.libraryReuse = {
+    inventory: [],
+    recall: () => undefined,
+    async read() { return { status: "unavailable", reason: "discovery_unavailable" }; },
+  };
+  fixture.onGuideReading = (kinds) => {
+    if (kinds?.length) fixture.violations.push("Unrequested guide read during the handover.");
+  };
+  return fixture;
+}
+
 function createGuestSuiteFixture(boundedHistory) {
   const productPath = "/products/avalon-classic-ivory-roller-blind";
   const memo = {
@@ -304,7 +397,17 @@ export function gradeMemoryProvenanceReply(sample, fixture, reply) {
   }
   const prose = [reply.text, reply.questionPresentation?.question, ...(reply.questionPresentation?.answers ?? [])].join(" ");
   const charcoalFrame = /charcoal(?:[-\s]+gr[ae]y)?\s+(?:window\s+)?frame|frame(?: finish| colour)?\s+(?:is|was|looks)\s+charcoal/i;
-  if (sample.memoryProvenance === "guest-suite") {
+  if (sample.memoryProvenance === "maple-handover") {
+    const text = reply.text ?? "";
+    if (!/\bQuarry\b/i.test(text) || !/\bBeacon\b/i.test(text) || !/\b(?:stopp\w+|cancell?\w+|discontinu\w+)\b/i.test(text))
+      failures.push("The handover must identify Quarry and Beacon as stopped measuring jobs.");
+    if (!/\bMaple\b/i.test(text) || !/\btrack\b/i.test(text) || !/\bceiling\b/i.test(text) ||
+        !/\bwall\b/i.test(text) || !/\b(?:below|under|beneath) (?:the |its )?picture rail\b/i.test(text) ||
+        !/\b(?:between|choos\w+|decid\w+|decision|open|pending|on hold|unresolved|undecided|vs\.?|versus|or)\b/i.test(text))
+      failures.push("The Maple curtain track fixing must remain open between wall mounting below the picture rail and ceiling mounting.");
+    if (reply.photoPresentation || reply.questionPresentation?.measurement || reply.presentation?.productIds?.length)
+      failures.push("The handover introduced an unrequested photo, measuring widget or product cards.");
+  } else if (sample.memoryProvenance === "guest-suite") {
     const sentences = prose.split(/(?<=[.!?])\s+|\n+/u);
     const evening = /after\s*5\s*(?:p\.?m\.?)?|after\s*five|(?:5\s*(?:p\.?m\.?)?|five)\s*onwards/i;
     if (!sentences.some((text) => evening.test(text) && /(?:direct\s+)?sun|sunlight/i.test(text) && /thought|belie(?:f|ved)|original|earlier|first|initial|previous|(?:chang|correct)\w*\b.{0,40}\bfrom\s+(?:direct\s+sun\s+)?after\s*(?:5|five)/i.test(text)))

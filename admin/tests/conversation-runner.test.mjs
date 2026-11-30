@@ -7569,7 +7569,10 @@ test("two historical reads leave all four ordinary storefront calls available", 
     env.streams.push(events(completed("", { output: [catalogCall(`cart-${index}`, "get_cart", {})] })));
   env.streams.push(events(completed("", { output: [questionCall({ ...questionSelection, memoryUpdate: null })] })));
   await memoryReply(env, {
-    recall: async (input) => { recalls.push(input); return { referenceOnly: true, entries: [{ source: "message:8", sequence: 8, text: "Kitchen curtain pending." }] }; },
+    recall: async (input) => {
+      recalls.push(input);
+      return { referenceOnly: true, entries: [{ source: "message:8", sequence: 8, text: "Kitchen curtain pending." }], nextBeforeSequence: 8 };
+    },
     execute: async (...args) => { executions.push(args); return { status: "ready", itemCount: 0 }; },
   });
   assert.equal(recalls.length, 2);
@@ -7579,7 +7582,14 @@ test("two historical reads leave all four ordinary storefront calls available", 
   assert.ok(!allowedToolNames(env.calls.requests[2].input).includes("recall_history"));
   assert.ok(allowedToolNames(env.calls.requests[5].input).includes("get_cart"));
   assert.ok(!allowedToolNames(env.calls.requests[6].input).includes("get_cart"));
-  assert.match(env.calls.requests[1].input.input.find((item) => item.type === "function_call_output" && item.call_id === "history-0").output, /message:8/);
+  const recallOutput = (request, callId) => JSON.parse(request.input.input.find((item) =>
+    item.type === "function_call_output" && item.call_id === callId).output);
+  const firstPage = recallOutput(env.calls.requests[1], "history-0");
+  assert.equal(firstPage.nextBeforeSequence, 8);
+  const finalPage = recallOutput(env.calls.requests[2], "history-1");
+  assert.equal(finalPage.nextBeforeSequence, null);
+  assert.deepEqual(finalPage.entries, firstPage.entries);
+  assert.match(finalPage.note, /Final history lookup/);
 });
 
 test("an unsolicited third historical read is rejected before retrieval", async () => {

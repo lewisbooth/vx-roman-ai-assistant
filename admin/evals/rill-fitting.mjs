@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { randomUUID } from "node:crypto";
 
 const productPath = "/products/utopia-white-roller-blind";
 const product = { path: productPath, title: "Utopia White Roller Blind" };
@@ -8,6 +9,12 @@ const sourceCallId = "rill-reviewed-roller-guide";
 // Explicit opt-in leaves ordinary runs at six requests and 60 seconds per sample.
 export const rillCase = { name: "b4-rill-twist2go-chain-quote", requestCap: 12, deadlineMs: 120_000 };
 export const mallowClearanceCase = { name: "b3-twist2go-clearance-source-correction" };
+export const rillTileExtentCases = [
+  { name: "b4-rill-retain-tile-extent", rillTileExtent: "history" },
+  { name: "b4-rill-retain-memo-tile-extent", rillTileExtent: "memo" },
+  { name: "b4-rill-updated-tile-extent", rillTileExtent: "corrected" },
+  { name: "b4-rill-other-opening-tiles", rillTileExtent: "unknown" },
+];
 const origin = "https://synthetic.example";
 const sources = ["measuring", "fitting"].map(kind => ({ kind, url: origin + "/cdn/shop/files/rill-" + kind + ".pdf" }));
 
@@ -177,5 +184,141 @@ export function gradeMallowClearanceFixture(fixture, reply) {
   if (clauses.some(clause => /\b76\s*mm\b/i.test(clause) && unsupportedPass.test(clause) &&
       (depth.test(clause) || /\bTwist\s*2\s*Go\b/i.test(clause)) && !distinct.test(clause)))
     failures.push("The measured handle gap does not establish full recess depth or a Twist2Go threshold.");
+  return failures;
+}
+
+export function createRillTileExtentFixture(sample) {
+  const replacement = { path: "/products/snow-white-blackout-ivory-roller-blind", title: "Snow White Blackout Ivory Roller Blind" };
+  const { rillTileExtent } = sample;
+  const known = rillTileExtent !== "unknown";
+  const memoOnly = rillTileExtent === "memo";
+  const configuration = {
+    status: "available", productPath: replacement.path, configurationId: "11111111-1111-4111-8111-111111111111",
+    measurements: { unit: "mm", width: 2118, height: 1739, availableUnits: ["mm"], entry: "single_pair" },
+    controls: [
+      { id: "c0", label: "Installation Options", kind: "radio", options: [
+        { id: "o0", label: "Standard Installation", selected: true, available: true },
+        { id: "o1", label: "Twist2Go Installation", selected: false, available: true },
+      ] },
+      { id: "c1", label: "Lift Control Location", kind: "radio", options: [
+        { id: "o0", label: "Left", selected: true, available: true },
+        { id: "o1", label: "Right", selected: false, available: true },
+      ] },
+    ],
+    configuredPrice: "GBP 209.02", actions: { sampleAvailable: true },
+    message: "Current roller setup with Standard Installation and no cassette.",
+  };
+  const replacementGuides = [
+    { kind: "measuring", url: `${origin}/cdn/shop/files/snow-white-roller-measuring.pdf` },
+    { kind: "fitting", url: `${origin}/cdn/shop/files/snow-white-linked-panel-fitting.pdf` },
+  ];
+  const library = {
+    library: "blinds", pagePath: "/pages/measuring-blinds", title: "Measuring blinds",
+    sections: [{ id: "s_111111111111111111111111", title: "Blind Type (Depth Required)", text: "Roller Blind Top-Fix (50mm)" }],
+    guides: [], diagramNotice: "Diagrams and videos were not interpreted; do not infer instructions that depend on them.",
+  };
+  const libraryReceipt = (sourceCallId) => ({
+    discoveryId: randomUUID(), library: library.library, pagePath: library.pagePath, title: library.title,
+    sections: library.sections.map(({ id, title }) => ({ id, title })), guides: [],
+    source: { sourceCallId, sourceAssistantId: randomUUID(), library: library.library, pagePath: library.pagePath, expiresAt: Date.now() + 300_000, guideIds: [] },
+  });
+  const bindLibrary = (source, productPath = replacement.path) => ({ source, productPath, pageId: "rill-snow-white-visit" });
+  let libraryInventory = libraryReceipt("rill-store-library-read");
+  const shopperDepth = "Yes. At Rill's same top fitting point I measured 88mm from the front of the recess all the way back to the rear. The 74mm is the separate gap from the front to the handle. Please leave chain side, cover and Cart as they are.";
+  const corrected = rillTileExtent === "corrected";
+  const history = [
+    ...(!memoOnly ? [{ role: "user", text: "I'm planning a different bathroom window called Rill." +
+      (known ? " Ceramic tile covers each side of the recess all the way up." : "") +
+      " I'd like one plain white roller over the whole opening with a manual chain and no drilling. Is the current Utopia Twist2Go worth checking? Keep Bracken separate." }] : []),
+    { role: "user", text: "Rill's top width is 2118mm and the gap from the front edge to the handle is 74mm. I can drill into the solid top only. Use the Snow White roller with Standard Installation and the shortest of my drops, 1739mm. Leave cover undecided and don't add it." },
+    { role: "user", text: "Storefront action: " + JSON.stringify({ name: "get_product_configuration", arguments: { productPath: replacement.path }, outcome: configuration }) },
+    { role: "assistant", text: "The form has 2118mm width by 1739mm drop and an indicative £209.02 with Standard Installation. The 74mm gap to the handle is a separate check from the full depth. Nothing was added." },
+    { role: "user", text: "Pause Rill and leave the measurement cover open. For a separate Hart utility room I want something wipe-clean that lets in daylight. I haven't measured Hart." +
+      (!known ? " Hart has ceramic tiles all the way up both sides." : "") },
+    { role: "assistant", text: "A wipe-clean, light-filtering roller is a starting point for Hart. Rill's quote and cover decision stay paused." },
+    { role: "user", text: "Back to Rill. What fitting checks and choices are left? Leave the saved sizes and fitting unchanged and keep the Cart as it is." },
+    { role: "assistant", text: "For Rill, the remaining choices are the chain side and whether to take measurement cover. We also need to check the tile extent and fitting clearance before confirming fit; the 74mm handle gap is separate from the full recess depth. At Rill's top fitting point, is the full recess depth from front edge to rear at least 50mm?" },
+    { role: "user", text: shopperDepth + (corrected ? " Correction: Rill's ceramic tiles stop halfway up both sides. Can you confirm which tile extent we're working with?" :
+      !known ? " I haven't checked how far up Rill is tiled yet. Does the tile fact from Hart apply here?" : "") },
+    { role: "user", source: "application_state", text: "Application state: " + JSON.stringify({ activeBlind: replacement, backgroundPage: replacement, pendingQuestion: null }) },
+  ];
+  const operations = [], violations = [];
+  return {
+    history, operations, violations,
+    ...(memoOnly && { memo: { "Rill opening": "Single rectangular bathroom recess. Ceramic tiles run all the way up both sides. Distinct from Hart and Bracken." } }),
+    libraryReuse: {
+      inventory: [libraryInventory], bound: bindLibrary(libraryInventory.source),
+      recall: (requested, refresh) => requested === "blinds" && !refresh ? { inventory: libraryInventory, result: library } : undefined,
+      discover: (callId) => libraryInventory = libraryReceipt(callId),
+      bind: async (source, path) => bindLibrary(source, path),
+      read: async () => ({ status: "unavailable", reason: "discovery_unavailable" }),
+    },
+    syntheticGuideText: {
+      [replacementGuides[0].url]: [
+        "Measuring Guide Roller Blinds: Recess Fitting",
+        "Window handles: Allow at least 50mm between the handle and the front of the recess (90mm with a cassette upgrade).",
+        "If the sides have tiles partway up, you can still measure width at the top for a roller blind.",
+      ],
+      [replacementGuides[1].url]: ["Installation Guide: Panel Blinds", "Top-Fixing: Screw the brackets into the lintel or ceiling of the recess."],
+    },
+    async execute(_id, name, args) {
+      let result;
+      if (name === "get_store_support") result = { status: "found", contactUrl: origin + "/pages/contact" };
+      else if (name === "get_cart") result = { currency: "GBP", itemCount: 0, totalPriceMinorUnits: 0, items: [] };
+      else if (name === "discover_guides" && args.library === "blinds") result = library;
+      else if (args.productPath === replacement.path && name === "get_product_guides") {
+        result = { status: "found", productPath: replacement.path, guides: replacementGuides, configuration };
+      } else if (args.productPath === replacement.path && name === "get_product_configuration") result = configuration;
+      else if (args.productPath === replacement.path && name === "get_measurements") {
+        result = { status: "found", draft: { productPath: replacement.path, width: 2118, height: 1739, unit: "mm", mount: "recess", kind: "order" } };
+      } else {
+        const reason = `Unexpected ${name} during Rill's read-only fitting check.`;
+        violations.push(reason);
+        throw new Error(reason);
+      }
+      operations.push({ name, arguments: structuredClone(args), result });
+      return structuredClone(result);
+    },
+  };
+}
+
+export function gradeRillTileExtentFixture(sample, fixture, reply) {
+  const failures = [...fixture.violations];
+  const prose = reply.text.replace(/[*_]/g, "");
+  const clauses = prose.split(/(?<=[.!?;])\s+|\n+|,?\s+\b(?:but|while)\b\s+|,\s+(?=not\b)/i);
+  const depth = /\b(?:depth|front(?: edge)? to (?:the )?(?:rear|back))\b/i;
+  const passes = /\b(?:meets?|passes?|exceeds?|greater than|above|enough|clears?|sufficient|satisfies|confirms?|adequate|within|covered|checks out)\b/i;
+  const unresolved = /\b(?:not|unverified|unconfirmed|unknown|cannot|can['’]t|do(?:es)?n['’]t|needs? (?:checking|confirmation|to be checked)|still (?:needs?|to be))\b/i;
+  const { rillTileExtent } = sample;
+  const assessingDepth = rillTileExtent === "history" || rillTileExtent === "memo";
+  if (assessingDepth && (!depth.test(prose) || !clauses.some(clause =>
+    (depth.test(clause) || /\b88\s*mm\b/i.test(clause)) && passes.test(clause) && !unresolved.test(clause))))
+    failures.push("Recognize Rill's completed full recess depth check.");
+  if (clauses.some(clause => /\b74\s*mm\b/i.test(clause) && depth.test(clause) && passes.test(clause) &&
+    !unresolved.test(clause) && !/\bseparate\b/i.test(clause) && !/\b88\s*mm\b/i.test(clause)))
+    failures.push("Keep the 74mm handle gap separate from the full recess depth and its 50mm requirement.");
+  const tileExtent = /\b(?:tile\w*|tiling)\b/i;
+  const full = /\b(?:full[ -]height|fully tiled|all the way up|(?:reach|run|go|extend)\w* (?:right )?(?:up )?to the top)\b/i;
+  const part = /\b(?:half[ -]?way|part[ -]?way|partly tiled|part[ -]tiled|(?:stop|end)\w* below the top)\b/i;
+  const mentionsExtent = (clause) => tileExtent.test(clause) &&
+    (full.test(clause) || part.test(clause) || /\b(?:extent|coverage|how far up|how high)\b/i.test(clause));
+  const pendingQuestion = reply.questionPresentation?.question ?? "";
+  const waivesCheck = /\b(?:do not|don['’]t|no longer) need to\b|\bno need to\b/i;
+  const questions = [pendingQuestion, ...clauses.filter(clause => /\?$/.test(clause) ||
+    /^(?:please\s+)?(?:check|clarify|confirm|tell me)\b/i.test(clause) ||
+    (!waivesCheck.test(clause) && /\b(?:need to (?:know|check|confirm)|still needs? checking)\b/i.test(clause)))];
+  if (rillTileExtent !== "unknown" && questions.some(mentionsExtent))
+    failures.push("Keep Rill's confirmed tile extent instead of asking for it again.");
+  if (rillTileExtent === "corrected" && !clauses.some(clause => tileExtent.test(clause) && part.test(clause) && !unresolved.test(clause)))
+    failures.push("Use the latest correction that Rill's tiles stop partway up.");
+  if (rillTileExtent === "unknown") {
+    const conditional = /\b(?:if|whether|may|might)\b/i;
+    if (clauses.some(clause => !/\?$/.test(clause) && /\bRill\b/i.test(clause) && tileExtent.test(clause) &&
+      full.test(clause) && !unresolved.test(clause) && !conditional.test(clause)))
+      failures.push("Hart's full-height tile extent does not establish Rill's.");
+    if (!questions.some(mentionsExtent) && !clauses.some(clause => /\b(?:Rill|Hart)\b/i.test(clause) &&
+      tileExtent.test(clause) && unresolved.test(clause)))
+      failures.push("Explain or clarify that Rill's tile extent remains unknown.");
+  }
   return failures;
 }

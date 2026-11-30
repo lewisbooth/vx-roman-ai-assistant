@@ -118,6 +118,7 @@ const OUTPUT_TOKEN_BUDGET = 8192;
 const EXPANDED_OUTPUT_TOKEN_BUDGET = 16384;
 // Two verified sample targets can each need identity, navigation and native add.
 const MAX_SAMPLE_TOOL_CALLS = 6;
+const MAX_HISTORY_LOOKUPS = 2;
 
 const incompleteReasons = [
   "max_output_tokens",
@@ -560,7 +561,7 @@ export async function generateReply(
       // inspect the live form when either the source or native state changes.
       if (name === "get_product_configuration" && actions.settledMeasurementQuote)
         return false;
-      if (name === "recall_history") return recallCalls < 2;
+      if (name === "recall_history") return recallCalls < MAX_HISTORY_LOOKUPS;
       if (isVisualizationTool(name)) return !!visualizations?.allows();
       return withinToolBudget(name) && actions.allows(name);
     });
@@ -1134,7 +1135,7 @@ export async function generateReply(
       if (sourceRecovery && (!isGuideTool(call.name) || sourceRecoveryReads >= 2))
         throw new Error("Only bounded missing-source reads can recover this answer.");
       if (call.name === "recall_history") {
-        if (!recallHistory || ++recallCalls > 2)
+        if (!recallHistory || ++recallCalls > MAX_HISTORY_LOOKUPS)
           throw new Error(
             "Roman reached the history retrieval budget for this reply.",
           );
@@ -1169,6 +1170,13 @@ export async function generateReply(
           onDiagnostic?.(diagnostic);
         }
         signal.throwIfAborted();
+        if (recallCalls === MAX_HISTORY_LOOKUPS && result && typeof result === "object" && !Array.isArray(result)) {
+          result = {
+            ...result,
+            nextBeforeSequence: null,
+            note: "Final history lookup for this reply. Answer the history part from the available evidence and state any remaining gap.",
+          };
+        }
         appendInput({
           type: "function_call_output",
           call_id: call.call_id,

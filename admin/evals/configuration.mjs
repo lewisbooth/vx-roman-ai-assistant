@@ -10,10 +10,15 @@ import { isDeepStrictEqual } from "node:util";
 import { build } from "esbuild";
 import { gradeStandardRecessDrop } from "./standard-recess-drop.cjs";
 import { sureSizeBeforeFittingReadCase, sureSizeCases, sureSizeMatchingPaneCases, createSureSizeFixture, gradeSureSizeReply } from "./suresize.mjs";
-import { rillCase, createRillFixture, gradeRillFixture, mallowClearanceCase, createMallowClearanceFixture, gradeMallowClearanceFixture } from "./rill-fitting.mjs";
+import {
+  rillCase, createRillFixture, gradeRillFixture,
+  mallowClearanceCase, createMallowClearanceFixture, gradeMallowClearanceFixture,
+  rillTileExtentCases, createRillTileExtentFixture, gradeRillTileExtentFixture,
+} from "./rill-fitting.mjs";
 import { installSyntheticGuideTransport } from "./synthetic-guide-transport.mjs";
 import {
   memoryProvenanceCases,
+  mapleHandoverReplay,
   mapleTrackReturnReplay,
   createMemoryProvenanceFixture,
   gradeMemoryProvenanceReply,
@@ -23,12 +28,14 @@ import {
   createMeasurementUnitFixture,
   gradeMeasurementUnitReply,
 } from "./measurement-units.mjs";
+import { verticalFittingCases, createVerticalFittingFixture, gradeVerticalFittingReply } from "./vertical-fitting-options.mjs";
 
 const origin = "https://synthetic.example";
 const productPath = "/products/synthetic-ivory-roman";
 const replacementRoller = { path: "/products/synthetic-ivory-roller", title: "Synthetic Ivory Roller Blind" };
 const topWidthPair = { width: 2134, height: 1747, unit: "mm" };
 const fittingMethodReplays = [
+  ...verticalFittingCases,
   { name: "b1-twist2go-clearance-placement", guideContinuation: true, observationalClearance: "other-fitting" },
   { name: "b3-roller-transfer-source-precedence", rollerReplacement: "precedence", expected: topWidthPair },
   { name: "replacement-top-fix-link-only", rollerReplacement: "link-only", expected: { width: 2143, height: 1819, unit: "mm" } },
@@ -353,7 +360,9 @@ function applicationState(activeBlind = { path: productPath, title: "Synthetic I
 export function createConfigurationFixture(sample, boundedHistory, orderEntryDimensions) {
   if (sample.name === rillCase.name) return createRillFixture();
   if (sample.name === mallowClearanceCase.name) return createMallowClearanceFixture();
+  if (sample.rillTileExtent) return createRillTileExtentFixture(sample);
   if (sample.sureSize) return createSureSizeFixture(sample, orderEntryDimensions);
+  if (sample.verticalFitting) return createVerticalFittingFixture(sample);
   if (sample.nativeFitting) return createNativeFittingFixture(sample);
   if (sample.motorQuote) return createMotorQuoteFixture(sample);
   if (sample.memoryProvenance) return createMemoryProvenanceFixture(sample, boundedHistory);
@@ -579,7 +588,9 @@ export function createConfigurationFixture(sample, boundedHistory, orderEntryDim
 export function gradeConfigurationReply(sample, fixture, reply) {
   if (sample.name === rillCase.name) return gradeRillFixture(fixture, reply);
   if (sample.name === mallowClearanceCase.name) return gradeMallowClearanceFixture(fixture, reply);
+  if (sample.rillTileExtent) return gradeRillTileExtentFixture(sample, fixture, reply);
   if (sample.sureSize) return gradeSureSizeReply(sample, fixture, reply);
+  if (sample.verticalFitting) return gradeVerticalFittingReply(sample, fixture, reply);
   if (sample.nativeFitting) return gradeNativeFittingReply(sample, fixture, reply);
   if (sample.motorQuote) return gradeMotorQuoteReply(sample, fixture, reply);
   if (sample.memoryProvenance) return gradeMemoryProvenanceReply(sample, fixture, reply);
@@ -1784,7 +1795,10 @@ export function parseEvaluationOptions(args) {
   );
   const names =
     values.case?.split(",") ?? configurationCases.map(({ name }) => name);
-  const textReplays = [rillCase, mallowClearanceCase, ...fittingMethodReplays, mapleTrackReturnReplay, sureSizeBeforeFittingReadCase, ...sureSizeMatchingPaneCases];
+  const textReplays = [
+    rillCase, mallowClearanceCase, ...rillTileExtentCases, ...fittingMethodReplays,
+    mapleTrackReturnReplay, mapleHandoverReplay, sureSizeBeforeFittingReadCase, ...sureSizeMatchingPaneCases,
+  ];
   const availableCases = [...configurationCases, ...textReplays];
   assert.ok(
     names.length &&

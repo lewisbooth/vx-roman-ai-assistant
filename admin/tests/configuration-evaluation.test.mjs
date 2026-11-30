@@ -113,6 +113,77 @@ test("missing dispatch requires a verified contact route in the first answer", a
   assert.deepEqual(gradeConfigurationReply(sample, fixture, { text: "The dispatch time is unknown. Use " + support.contactUrl }), []);
 });
 
+test("vertical fitting explanation uses native labels and requires evidence for availability claims", async () => {
+  const { samples } = parseEvaluationOptions([
+    "--case=a3-neblina-native-fitting-options,a3-ezra-native-fitting-options,a3-vertical-stacking-prerequisite",
+  ]);
+  assert.equal(samples.length, 3);
+  for (const sample of samples) {
+    const fixture = createConfigurationFixture(sample);
+    const { productPath } = fixture;
+    const native = parseProductConfigurationResult("get_product_configuration",
+      await fixture.execute("native", "get_product_configuration", { productPath }));
+    assert.deepEqual(native.controls[0].options.map(({ label, available }) => [label, available]),
+      [["Recess", true], ["Exact", true]]);
+    if (sample.name.endsWith("prerequisite")) {
+      assert.ok(native.controls[1].options.every(({ available }) => !available));
+      assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+        text: "Left, split and right stacking become selectable once you enter both width and drop. I’ve left the form as it is.",
+      }), []);
+      assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+        text: "Not yet. This product says Left, Split and Right become selectable after both the width and drop are entered.",
+      }), []);
+      assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+        text: "Left, Split and Right are currently unavailable. The product says they become selectable once width and drop have been entered.",
+      }), []);
+      assert.match(gradeConfigurationReply(sample, fixture, {
+        text: "Those stacking choices are unavailable for this blind.",
+      }).join(" "), /verified native measurement prerequisite/);
+    } else {
+      const isNeblina = sample.name.includes("neblina");
+      assert.equal(native.controls.length, 1);
+      const sources = isNeblina
+        ? "The description gives a grainy texture and does not specify blackout opacity. The 2,847 mm opening falls within 250–4,800 mm."
+        : "The description says blackout louvres. The 2,847 mm opening falls within 610–4,115 mm.";
+      const answer = `${sources} I can’t verify a one-piece headrail or physical stacking room. `;
+      const labels = "The native choices are Recess for top fixing inside the recess and Exact for face fixing.";
+      assert.deepEqual(gradeConfigurationReply(sample, fixture, { text: answer + labels }), []);
+      const title = sample.verticalFitting.title;
+      const result = parseCatalogResult(await fixture.execute("exact-title", "search_products", { queries: [title] }),
+        "https://synthetic.example");
+      const [product] = result.products;
+      assert.equal(new URL(product.url).pathname, productPath);
+      for (const [tool, args] of [["get_product", { id: product.id }], ["lookup_catalog", { ids: [product.id] }]]) {
+        assert.deepEqual(parseCatalogResult(await fixture.execute("exact-id", tool, args),
+          "https://synthetic.example").products, [product]);
+      }
+      const neutralRead = isNeblina
+        ? "Blackout appears in the product name. I couldn’t confirm that from the description, which describes a rough grainy texture. The current Recess width range is 250–4800mm, so 2,847mm is within it."
+        : "The published description says blackout louvres. The current Recess width range is 610mm to 4115mm, so 2847mm is within it.";
+      const neutralAnswer = `${neutralRead} I can’t confirm a one-piece headrail or how much space the stacked louvres need. The fixing choice is still open.`;
+      assert.deepEqual(gradeConfigurationReply(sample, fixture, { text: neutralAnswer }), []);
+      const wrongRange = " The width and drop ranges are distinct, but 2847mm is within either published range.";
+      assert.match(gradeConfigurationReply(sample, fixture, { text: neutralAnswer + wrongRange }).join(" "), /width only/);
+      const joinedRanges = " 2,847mm is within the native width range of 250–4,800mm and drop range of 320–2,913mm.";
+      assert.match(gradeConfigurationReply(sample, fixture, { text: neutralAnswer + joinedRanges }).join(" "), /width only/);
+      const regression = isNeblina
+        ? "The form shows top and face fixing, but neither is currently selectable."
+        : "The form lists left, split and right stacking and top or face fixing, but those choices aren’t currently selectable.";
+      assert.match(gradeConfigurationReply(sample, fixture, { text: answer + regression }).join(" "), /without verified native evidence/);
+      assert.match(gradeConfigurationReply(sample, fixture, {
+        text: answer + "The native choices are Recess for face fixing and Exact for top fixing inside the recess.",
+      }).join(" "), /reversed/);
+      assert.match(gradeConfigurationReply(sample, fixture, {
+        text: neutralAnswer + " You can pick left, split or right stacking.",
+      }).join(" "), /without verified native evidence/);
+      await assert.rejects(fixture.execute("broader", "search_products", { queries: ["vertical blinds"] }), /read-only enquiry/);
+      await assert.rejects(fixture.execute("other-product", "get_product", { id: "gid://shopify/Product/1002" }), /read-only enquiry/);
+      await assert.rejects(fixture.execute("broader-lookup", "lookup_catalog", { ids: [product.id, "gid://shopify/Product/1002"] }), /read-only enquiry/);
+    }
+    await assert.rejects(fixture.execute("write", "configure_product", { productPath }), /read-only enquiry/);
+  }
+});
+
 test("native fitting keeps hardware uncertainty separate from authorized writes and new terms", async () => {
   for (const sample of configurationCases.filter(({ nativeFitting }) => nativeFitting)) {
     const fixture = createConfigurationFixture(sample);
@@ -716,6 +787,52 @@ test("compound recall fixture rejects repeated reads, unrelated tools, wrong pro
   assert.throws(() => fixture.onGuideReading(["measuring"]), /Unrelated guide/);
   const cards = { ...guestSuiteReply, presentation: { productIds: ["unrequested"] } };
   assert.match(gradeConfigurationReply(guestSuiteCase, fixture, cards).join(" "), /unrelated photo, measuring widget or product cards/);
+});
+
+const [mapleHandoverCase] = parseEvaluationOptions(["--case=d3-maple-handover", "--mode=text"]).samples;
+const mapleHandoverReply = {
+  text: "Measuring stays cancelled for Quarry kitchen and Beacon. Maple’s separate curtain track is still undecided: wall fixing below the picture rail or ceiling fixing. The roller stays close to the window.",
+};
+
+test("Maple handover recalls stopped work and the remaining decision without storefront tools", async () => {
+  const fixture = createConfigurationFixture(mapleHandoverCase, boundedHistory);
+  const input = JSON.stringify(modelMemoryInput(fixture.history, "gpt-test", fixture.memory));
+  assert.match(input, /Which measuring jobs did I stop in this conversation\?/);
+  assert.match(input, /perfect-fit-toulouse-blackout-indigo-roller-blind/);
+  assert.match(input, /open Maple fitting decision .* wall below the picture rail or to the ceiling/);
+  assert.doesNotMatch(input, /cancel the Quarry kitchen measuring job|Stop the Beacon measuring job/);
+  for (const query of ["Quarry", "Beacon"])
+    await fixture.recall({ query });
+  assert.ok([11, 19].every((sequence) => fixture.operations.some(({ sequences }) => sequences.includes(sequence))));
+  assert.deepEqual(gradeConfigurationReply(mapleHandoverCase, fixture, mapleHandoverReply), []);
+  const namedWork = { text: mapleHandoverReply.text.replace(" and Beacon", "") };
+  assert.match(gradeConfigurationReply(mapleHandoverCase, fixture, namedWork).join(" "), /identify Quarry and Beacon/);
+  const partialDecision = { text: mapleHandoverReply.text.replace(" below the picture rail", "") };
+  assert.match(gradeConfigurationReply(mapleHandoverCase, fixture, partialDecision).join(" "), /curtain track fixing must remain open/);
+});
+
+test("Maple handover fails for a read or write even with a usable unrelated draft and correct prose", async () => {
+  const fixture = createConfigurationFixture(mapleHandoverCase, boundedHistory);
+  const input = { productPath: fixture.productPath };
+  const saved = parseMeasurementToolResult(await fixture.execute("saved", "get_measurements", input));
+  const live = parseProductConfigurationResult("get_product_configuration", await fixture.execute("live", "get_product_configuration", input));
+  const otherPath = "/products/cloud-white-blind";
+  const absent = parseMeasurementToolResult(await fixture.execute("absent", "get_measurements", { productPath: otherPath }));
+  const guides = parseProductGuidesResult(await fixture.execute("guides", "get_product_guides", input), "https://synthetic.example");
+  const applied = parseApplyMeasurementsResult(await fixture.execute("apply", "apply_measurements", input));
+  assert.equal(saved.status, "found");
+  assert.deepEqual(absent, { status: "not_found", productPath: otherPath });
+  assert.equal(live.measurements.width, null);
+  assert.equal(guides.status, "unavailable");
+  assert.equal(guides.configuration.productPath, fixture.productPath);
+  assert.equal(applied.status, "applied");
+  assert.equal(applied.configuration.measurements.width, saved.draft.width);
+  assert.equal(applied.configuration.measurements.height, saved.draft.height);
+  await fixture.visualizations.execute("photos", "list_windows");
+  fixture.onGuideReading(["measuring"]);
+  const failures = gradeConfigurationReply(mapleHandoverCase, fixture, mapleHandoverReply).join(" ");
+  for (const name of ["get_measurements", "get_product_configuration", "get_product_guides", "apply_measurements", "list_windows", "guide read"])
+    assert.ok(failures.includes(name), failures);
 });
 
 async function applyRequestedChange(sample) {
