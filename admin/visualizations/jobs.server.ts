@@ -13,6 +13,7 @@ import {
 import { galleryTokenHash, type GalleryIdentity } from "./auth.server";
 import {
   ACTIVE_JOB_STATUSES,
+  MAX_ACTIVE_VISUALIZATION_JOBS,
   JOB_DEADLINE_MS,
   PRIMARY_RESPONSE_HEADERS_MS,
   FALLBACK_ATTEMPT_MS,
@@ -203,7 +204,7 @@ export async function startVisualization(
         where: { ownerId: owner.id, deletedAt: null },
       }),
     ]);
-    if (activeOwner || activeGlobal >= 4)
+    if (activeOwner || activeGlobal >= MAX_ACTIVE_VISUALIZATION_JOBS)
       throw new ConversationError(
         429,
         "A preview is already being prepared. Please try again when it finishes.",

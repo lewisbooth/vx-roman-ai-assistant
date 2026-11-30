@@ -330,6 +330,35 @@ after(async () => {
   }
 });
 
+test("preview admission allows 50 active jobs across Galleries and one per Gallery", async () => {
+  const first = await fixture();
+  const firstJob = await api.startVisualization(first.owner, first.conversation.id, first.input);
+  assert.equal(firstJob.status, "awaiting_product");
+  await assert.rejects(
+    api.startVisualization(first.owner, first.conversation.id, {
+      ...first.input,
+      requestId: randomUUID(),
+    }),
+    errorStatus(429),
+  );
+
+  for (let index = 1; index < 49; index++) {
+    const next = await fixture();
+    await api.startVisualization(next.owner, next.conversation.id, next.input);
+  }
+  const contenders = [await fixture(), await fixture()];
+  const outcomes = await Promise.allSettled(
+    contenders.map(({ owner, conversation, input }) =>
+      api.startVisualization(owner, conversation.id, input),
+    ),
+  );
+  assert.equal(outcomes.filter((outcome) => outcome.status === "fulfilled").length, 1);
+  const [rejection] = outcomes.filter((outcome) => outcome.status === "rejected");
+  assert.equal(rejection.reason.status, 429);
+  assert.equal(await database.visualizationJob.count({ where: { status: "awaiting_product" } }), 50);
+  assert.equal(calls.length, 0);
+});
+
 test("window consent, owner isolation, idempotency, rename revisions and End Chat durability", async () => {
   const f = await fixture();
   const other = await fixture();
