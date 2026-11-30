@@ -71,12 +71,11 @@ function label(value: string) {
     throw new ConfigurationReadError("invalid_native_label");
   return result;
 }
-function available(control: NativeControl) {
+function controlEnabled(control: NativeControl) {
   return (
     !control.matches(":disabled") &&
     !control.hasAttribute("data-screen-disabled") &&
-    !control.closest('[aria-disabled="true"]') &&
-    controlVisible(control)
+    !control.closest('[aria-disabled="true"]')
   );
 }
 
@@ -227,6 +226,7 @@ function inspect(productPath: string): Inspection {
       title: string,
       choice: Choice,
       selected: boolean,
+      visible: boolean,
       enabled: boolean,
     ) => {
       const list = controls[index].options;
@@ -240,7 +240,8 @@ function inspect(productPath: string): Inspection {
         id: `o${list.length}`,
         label: title,
         selected,
-        available: enabled,
+        available: visible && enabled,
+        visible,
       });
       choices[index].push(choice);
     };
@@ -262,13 +263,15 @@ function inspect(productPath: string): Inspection {
       )
         continue;
       index = addControl("select", parts[0]);
+      const enabled = controlEnabled(element);
       for (const { option, title } of options)
         addChoice(
           index,
           title!,
           { control: element, value: option.value },
           option.selected,
-          available(element) &&
+          controlVisible(option),
+          enabled &&
             !option.disabled &&
             !option.closest("optgroup[disabled]"),
         );
@@ -278,6 +281,8 @@ function inspect(productPath: string): Inspection {
         element.getAttribute("data-feature-option"),
       );
       if (!title) continue;
+      const visible = controlVisible(element);
+      const enabled = controlEnabled(element);
       if (element.type === "checkbox") {
         index = addControl("checkbox", `${parts[0]}: ${title}`);
         for (const checked of [false, true])
@@ -286,7 +291,8 @@ function inspect(productPath: string): Inspection {
             checked ? "Selected" : "Not selected",
             { control: element, value: element.value, checked },
             element.checked === checked,
-            available(element),
+            visible,
+            enabled,
           );
       } else {
         index = radioGroups.get(element.name) ?? addControl("radio", parts[0]);
@@ -296,7 +302,8 @@ function inspect(productPath: string): Inspection {
           title,
           { control: element, value: element.value, checked: true },
           element.checked,
-          available(element),
+          visible,
+          enabled,
         );
       }
     }
@@ -369,6 +376,7 @@ function inspect(productPath: string): Inspection {
         label: option.label,
         selected: option.selected,
         available: true,
+        visible: true,
         ...(option.priceLabel ? { priceLabel: option.priceLabel } : {}),
       })),
     });
@@ -414,6 +422,8 @@ function inspect(productPath: string): Inspection {
       if (priceLabel) option.priceLabel = priceLabel;
     }),
   );
+  // Availability and dependencies already cover mutation authority. A display
+  // change to an unavailable choice does not invalidate other choices.
   const fingerprint = JSON.stringify([
     controls,
     measurements,
@@ -433,7 +443,7 @@ function inspect(productPath: string): Inspection {
         control.getAttribute("step"),
       ];
     }),
-  ]);
+  ], (key, value: unknown) => key === "visible" ? undefined : value);
   return {
     form,
     controls,

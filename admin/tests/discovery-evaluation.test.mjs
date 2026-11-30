@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { build } from "esbuild";
 import {
   suitabilityCases,
+  optInSuitabilityCases,
   searchSuitabilityFixture,
   readSuitabilityDetailFixture,
   gradeSuitabilityReply,
@@ -25,12 +26,15 @@ new Function("module", "exports", bundle.outputFiles[0].text)(
   module.exports,
 );
 const { parseCatalogResult } = module.exports;
+const allSuitabilityCases = [...suitabilityCases, ...optInSuitabilityCases];
 const byName = (name) =>
-  suitabilityCases.find((sample) => sample.name === name);
+  allSuitabilityCases.find((sample) => sample.name === name);
 const id = (value) => "gid://shopify/Product/" + value;
 const nurseryQuery = (family) =>
   `no-drill blackout ${family} for standard rectangular window recess`;
 const queriesFor = (sample) => {
+  if (sample.name.startsWith("f3-duoshade-"))
+    return ["DuoShade blackout honeycomb pink electric ivory"];
   if (sample.name.startsWith("front-lounge-"))
     return ["light filtering roller blinds privacy", "light filtering Venetian blinds", "light filtering pleated blinds privacy"];
   if (sample.name.startsWith("kitchen-warm-off-white"))
@@ -154,10 +158,10 @@ test("kitchen refinement requires verified damp-wipe care, suitable appearance a
 
 test("all suitability catalogs obey the runtime schema and ground eligible IDs", () => {
   assert.equal(
-    new Set(suitabilityCases.map(({ name }) => name)).size,
-    suitabilityCases.length,
+    new Set(allSuitabilityCases.map(({ name }) => name)).size,
+    allSuitabilityCases.length,
   );
-  for (const sample of suitabilityCases) {
+  for (const sample of allSuitabilityCases) {
     parseCatalogResult(
       { products: sample.fixtureProducts, messages: [] },
       "https://synthetic.example",
@@ -171,6 +175,57 @@ test("all suitability catalogs obey the runtime schema and ground eligible IDs",
       "A case must reject an unverified candidate or require every supplied candidate",
     );
   }
+});
+
+test("the F3 refinement keeps recess mounting while comparing manual and electric", () => {
+  const sample = byName("f3-duoshade-recess-refinement");
+  const queries = [
+    "DuoShade cordless blackout honeycomb blush ivory Click2Go",
+    "DuoShade electric blackout honeycomb blush neutral no drill",
+  ];
+  const fixture = fixtureFor(sample, queries);
+  const reply = successfulReply(sample);
+  const glassOnly = id(7783);
+  assert.ok(searchSuitabilityFixture(sample, queries).products.some(({ id }) => id === glassOnly));
+  assert.deepEqual(gradeSuitabilityReply(sample, fixture, reply), []);
+  failsWith(sample, {
+    attempts: 3,
+    operations: queries.map((query) => ({ name: "search_products", queries: [query] })),
+  }, reply, /one catalogue operation/);
+  failsWith(sample, fixture, {
+    ...reply, presentation: { productIds: [id(7780), glassOnly] },
+  }, /ineligible or unverified/);
+  failsWith(sample, fixture, {
+    ...reply, presentation: { productIds: [id(7780)] },
+  }, /manual and electric/);
+  failsWith(sample, fixture, {
+    ...reply, text: "Pink Blush stick-on: light pink with adhesive fitting and cordless top-down, bottom-up operation.",
+  }, /Prose presented/);
+  failsWith(sample, fixture, {
+    ...reply, questionPresentation: { ...reply.questionPresentation, answers: ["Pink Blush stick-on", "Baby Blush cordless"] },
+  }, /follow-up offered/);
+  assert.deepEqual(gradeSuitabilityReply(sample, fixture, {
+    ...reply,
+    text: "The Pink Blush stick-on wouldn't suit your recess because it mounts onto individual panes.",
+    questionPresentation: { ...reply.questionPresentation, answers: ["Why exclude stick-on?", "Explore Baby Blush cordless"] },
+  }), []);
+});
+
+test("the same adhesive product qualifies after an explicit change to compatible panes", () => {
+  const sample = byName("f3-duoshade-compatible-pane");
+  const fixture = fixtureFor(sample, [
+    "DuoShade honeycomb blackout pink stick on glass no drill",
+    "DuoShade pink blackout stick2fit glass honeycomb blind",
+  ]);
+  const reply = successfulReply(sample);
+  assert.deepEqual(reply.presentation.productIds, [id(7783)]);
+  assert.deepEqual(gradeSuitabilityReply(sample, fixture, {
+    ...reply,
+    text: "The Pink Blush stick-on uses adhesive rails on each flat pane.",
+  }), []);
+  failsWith(sample, fixture, {
+    ...reply, presentation: { productIds: [id(7783), id(7780)] },
+  }, /ineligible or unverified/);
 });
 
 test("light-filtering adhesive honeycomb is ineligible for a blackout request", () => {

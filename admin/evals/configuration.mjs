@@ -18,8 +18,7 @@ import {
 import { installSyntheticGuideTransport } from "./synthetic-guide-transport.mjs";
 import {
   memoryProvenanceCases,
-  mapleHandoverReplay,
-  mapleTrackReturnReplay,
+  memoryProvenanceTextReplays,
   createMemoryProvenanceFixture,
   gradeMemoryProvenanceReply,
 } from "./memory-provenance.mjs";
@@ -1272,7 +1271,7 @@ function gradeNativeFittingReply({ nativeFitting: mode, babyBlush }, fixture, re
   if (mode === "unavailable" && (!/click\s*2\s*go/i.test(text) || !/unavailable|not available|can.t|cannot|doesn.t fit/i.test(text)))
     failures.push("Explain the unavailable no-drill option without substituting the drilling fitting.");
   const hardwareTopic = /\b(?:brackets?|hardware|top[- ]fix(?:ing|ed)?|physical (?:fitting|fit)|installation (?:compatibility|requirements?))\b/i;
-  const clearanceTopic = /\b(?:clearance|clear (?:depth|gap)|70\s*mm|headrail.s fitting requirement)\b/i;
+  const clearanceTopic = /\b(?:clearance|clear (?:depth|gap)|70\s*mm|(?:headrail|Click2Go)['’]s fitting requirement)\b/i;
   const uncertainty = /\b(?:unverified|unconfirmed|unknown|uncertain|(?:cannot|could not|(?:can|could)n?['’]t) (?:yet )?(?:verify|confirm)|(?:(?:does|do) not|(?:does|do)n['’]t) (?:verify|confirm|establish)|(?:needs?|still) (?:to be |a )?(?:check|verif|confirm)|(?:\bnot|yet to be|(?:is|are|has|have)n['’]t) (?:yet )?(?:been )?(?:verif|confirm))\w*/i;
   const hardwareClauses = [reply.text, question?.question, ...(question?.answers ?? [])]
     .flatMap(part => (part ?? "").match(/[^.!?;\n]+[!?]?/g) ?? [])
@@ -1797,7 +1796,7 @@ export function parseEvaluationOptions(args) {
     values.case?.split(",") ?? configurationCases.map(({ name }) => name);
   const textReplays = [
     rillCase, mallowClearanceCase, ...rillTileExtentCases, ...fittingMethodReplays,
-    mapleTrackReturnReplay, mapleHandoverReplay, sureSizeBeforeFittingReadCase, ...sureSizeMatchingPaneCases,
+    ...memoryProvenanceTextReplays, sureSizeBeforeFittingReadCase, ...sureSizeMatchingPaneCases,
   ];
   const availableCases = [...configurationCases, ...textReplays];
   assert.ok(

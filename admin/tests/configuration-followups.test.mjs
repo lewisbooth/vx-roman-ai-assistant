@@ -68,10 +68,11 @@ test("upsell policy separates research leads, paid choice consent and guarantee 
 });
 
 test("continuity distinguishes customer pauses and retained declines from positive consent", () => {
-  assert.match(memory, /Follow their latest intent, corrections and cancellations/);
+  assert.match(memory, /Record cancellation for the named task and clear its pending step/);
+  assert.match(memory, /until the shopper explicitly starts it anew/);
   assert.match(memory, /declined option.*customer constraint/);
   assert.match(memory, /positive paid-option consent/);
-  assert.match(response, /explicit stop or pause/i);
+  assert.match(response, /When asked to resume, continue the paused task/i);
   assert.doesNotMatch(response, /Never offer Finish for now\/goodbye\/pause/);
 });
 

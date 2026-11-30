@@ -464,8 +464,10 @@ test("unconfirmed theme guarantee changes are uncertain and never replayed", asy
 });
 
 test("discovery projects native feature choices only, with truthful hidden and disabled availability", (t) => {
-  const ctx = setup(t),
-    result = ctx.read();
+  const ctx = setup(t);
+  ctx.form.querySelector("select").insertAdjacentHTML("beforeend",
+    '<optgroup label="Hidden treatments" hidden><option value="Hidden lining##23" data-feature-option="2##23">Hidden lining</option></optgroup>');
+  const result = ctx.read();
   assert.equal(result.status, "available");
   assert.deepEqual(JSON.parse(JSON.stringify(result.actions)), {
     sampleAvailable: false,
@@ -475,11 +477,27 @@ test("discovery projects native feature choices only, with truthful hidden and d
     ["Fitting", "Lining", "Trim: Trim", "Hidden", "Locked"],
   );
   assert.equal(result.controls[0].options[0].selected, true);
+  assert.equal(result.controls[0].options[0].visible, true);
+  assert.equal(result.controls[1].options[1].visible, true);
+  assert.equal(result.controls[1].options[2].visible, true);
   assert.equal(result.controls[1].options[2].available, false);
+  assert.equal(result.controls[1].options[3].visible, false);
+  assert.equal(result.controls[1].options[3].available, false);
+  assert.equal(result.controls[2].options[0].visible, true);
+  assert.equal(result.controls[3].options[0].visible, false);
   assert.equal(result.controls[3].options[0].available, false);
+  assert.equal(result.controls[4].options[0].visible, true);
   assert.equal(result.controls[4].options[0].available, false);
   assert.equal(JSON.stringify(result).includes("private"), false);
   assert.deepEqual(ctx.events, []);
+});
+
+test("a display change to an unavailable branch preserves a valid unrelated choice", async (t) => {
+  const ctx = setup(t);
+  const locked = ctx.form.querySelector('[value="Locked##50"]');
+  const read = ctx.read();
+  locked.hidden = true;
+  assert.equal((await ctx.configure(selection(read))).status, "applied");
 });
 
 test("one requested radio choice updates native state and events without a purchase, then cannot replay", async (t) => {
@@ -1017,6 +1035,7 @@ test("native multi-level dependencies retain hidden defaults but authorize only 
     "A theme default remains distinguishable from availability",
   );
   assert.ok(remote.options.every((o) => !o.available));
+  assert.ok(remote.options.every((o) => o.visible === false));
   assert.ok(detail.options.every((o) => !o.available));
   assert.equal(
     (
@@ -1041,7 +1060,7 @@ test("native multi-level dependencies retain hidden defaults but authorize only 
   assert.ok(
     expanded.controls
       .find((c) => c.label === "14 Channel Remote Control")
-      .options.every((o) => o.available),
+      .options.every((o) => o.available && o.visible),
   );
   assert.ok(
     expanded.controls

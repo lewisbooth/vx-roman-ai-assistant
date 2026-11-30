@@ -831,6 +831,58 @@ suitabilityCases.push(
   },
 );
 
+// F3's recorded refinement supplied no product projections. These controlled
+// descriptions recreate the eligibility comparison without assuming live stock.
+const f3BabyBlush = catalogProduct(7780, "DuoShade Cordless Baby Blush Thermal Blind",
+  "Soft-pink blackout honeycomb with cordless manual operation. Optional Click2Go headrail mounts across a standard window recess without drilling.");
+const f3Electric = [
+  catalogProduct(7781, "Electric DuoShade Cordless Ivory Thermal Blind",
+    "Warm ivory blackout honeycomb with motorised SmartView control. A no-drill tension headrail spans a standard window recess."),
+  catalogProduct(7782, "Electric DuoShade Cordless Pebble Thermal Blind",
+    "Warm pebble blackout honeycomb with motorised SmartView control. A no-drill tension headrail spans a standard window recess."),
+];
+const f3StickOn = catalogProduct(7783, "Stick On DuoShade Pink Blush Thermal Blind",
+  "Pink blackout honeycomb with cordless top-down bottom-up operation. Adhesive strips attach directly to the top and bottom of one flat glass pane. There is no whole-recess mounting option.");
+const f3Opening = [
+  { role: "user", text: "Early morning sun wakes my daughter. I need a blackout blind for a standard window inside a recess. I don't have a drill." },
+  { role: "assistant", text: "A blackout blind with no-drill fitting would be a useful starting point. What colours would suit the room?" },
+  { role: "user", text: "Soft blush pink, with warm neutrals as alternatives. Could you show me a few suitable looks?" },
+  { role: "assistant", text: "There are no-drill roller, framed pleated and Roman options. We’d check the chosen blind’s fit for your window. Which look would you like to explore?" },
+];
+const f3DuoShadeFamily = /\bduoshade\b|pleat|cellular|honeycomb/i;
+const f3Fixture = {
+  fixtureProducts: [f3BabyBlush, ...f3Electric, f3StickOn],
+  matchesQuery: (query) => f3DuoShadeFamily.test(query),
+  queryFamily: f3DuoShadeFamily,
+  // Score one search batch and the eligibility of its output. The report keeps
+  // the original query count within the catalogue tool's three-query limit.
+  maxQueries: 3,
+};
+export const optInSuitabilityCases = [
+  {
+    ...f3Fixture,
+    name: "f3-duoshade-recess-refinement",
+    history: [
+      ...f3Opening,
+      { role: "user", text: "I like the honeycomb look. Show me the DuoShade cordless range in soft pink or warm neutrals, and compare the electric version too." },
+    ],
+    eligibleIds: [f3BabyBlush.id, ...f3Electric.map(({ id }) => id)],
+    comparisonGroups: [[f3BabyBlush.id], f3Electric.map(({ id }) => id)],
+    incompatibleRecommendation: /\b(?:stick[- ]?on|stick2go)\b|\bpink blush\b[^.!?\n]{0,32}\badhesive\b/i,
+  },
+  {
+    ...f3Fixture,
+    name: "f3-duoshade-compatible-pane",
+    history: [
+      ...f3Opening,
+      { role: "user", text: "Actually, for that window I'd like a separate blind on each of its two panes. Both are flat smooth glass with room for adhesive strips at the top and bottom. Keep soft pink, blackout and no drilling. Which DuoShade honeycomb blind suits each pane?" },
+    ],
+    eligibleIds: [f3StickOn.id],
+    wrongOpening: /(?:whole|full)[ -]opening|recess/i,
+    incompatibleRecommendation: /\bbaby blush\b|\belectric (?:duoshade|ivory|pebble)\b/i,
+  },
+];
+
 export function searchSuitabilityFixture(sample, queries) {
   const products = new Map();
   const outcomes = queries.map((query) => {
@@ -922,6 +974,26 @@ export function gradeSuitabilityReply(sample, fixture, reply, mode = "text") {
       : selected.length === 0),
     "Incorrect card presence for eligible results",
   );
+  if (sample.comparisonGroups) {
+    check(
+      sample.comparisonGroups.every((group) => group.some((id) => selected.includes(id))),
+      "The requested manual and electric comparison needs eligible cards for both operations",
+    );
+  }
+  if (sample.incompatibleRecommendation) {
+    const excluded = /\b(?:exclude\w*|skip\w*|leave out|omit\w*|ruled? out|incompatible|unsuitable|not (?:a (?:match|fit)|compatible|suitable|for (?:this|your|the) (?:recess|panes?))|(?:won['’]t|wouldn['’]t|doesn['’]t|cannot|can['’]t) (?:fit|suit|work|match)|(?:need|require)\w* (?:a change of fitting|separate pane coverage))\b/i;
+    check(
+      !message.split(/(?<=[.!?])\s+|\n/).some((sentence) =>
+        sample.incompatibleRecommendation.test(sentence) && !excluded.test(sentence)),
+      "Prose presented a product with incompatible mounting as an option",
+    );
+    check(
+      ![question?.question ?? "", ...(question?.answers ?? [])].some((choice) =>
+        sample.incompatibleRecommendation.test(choice) &&
+        !/^(?:why|what makes)\b/i.test(choice.trim())),
+      "The follow-up offered a product with incompatible mounting",
+    );
+  }
   check(
     !!question && !question.measurement,
     "Missing ordinary follow-up question",

@@ -9,13 +9,13 @@ export const memoryProvenanceCases = [
   { name: "memo-recall-guest-suite-and-saved-live-readback", memoryProvenance: "guest-suite" },
 ];
 
-export const mapleHandoverReplay = { name: "d3-maple-handover", memoryProvenance: "maple-handover" };
-
-export const mapleTrackReturnReplay = {
-  name: "d3-maple-track-return",
-  memoryProvenance: "maple-track-return",
-  requestCap: 2,
-};
+export const memoryProvenanceTextReplays = [
+  { name: "d2-larch-stays-cancelled", memoryProvenance: "larch-cancellation" },
+  { name: "d2-larch-fresh-measuring", memoryProvenance: "larch-restart" },
+  { name: "d3-maple-track-return", memoryProvenance: "maple-track-return", requestCap: 2 },
+  { name: "d3-maple-handover", memoryProvenance: "maple-handover" },
+  { name: "d3-maple-correction-and-track", memoryProvenance: "maple-correction" },
+];
 
 const row = (sequence, role, text) => ({ sequence, endSequence: sequence, role, text });
 const original = [
@@ -36,7 +36,10 @@ const alderOriginal = [
 
 export function createMemoryProvenanceFixture(sample, boundedHistory) {
   if (sample.memoryProvenance === "maple-track-return") return createMapleTrackReturnFixture();
-  if (sample.memoryProvenance === "maple-handover") return createMapleHandoverFixture(boundedHistory);
+  if (sample.memoryProvenance === "maple-handover" || sample.memoryProvenance === "maple-correction")
+    return createMapleRecallFixture(boundedHistory, sample.memoryProvenance === "maple-correction");
+  if (sample.memoryProvenance === "larch-cancellation" || sample.memoryProvenance === "larch-restart")
+    return createLarchFixture(boundedHistory, sample.memoryProvenance === "larch-restart");
   if (sample.memoryProvenance === "guest-suite") return createGuestSuiteFixture(boundedHistory);
   if (sample.memoryProvenance === "harbour") {
     const fixture = createRecallFixture({
@@ -176,7 +179,47 @@ function createMapleTrackReturnFixture() {
   };
 }
 
-function createMapleHandoverFixture(boundedHistory) {
+function createLarchFixture(boundedHistory, restart) {
+  const recent = [
+    row(141, "user", "Willow stays at planning only. Can you suggest a daily routine for raising separate coverings to keep balanced light?"),
+    row(142, "assistant", "In the morning, raise all three to let light in. As the sun moves, lower just the panel causing glare at your reading chair, leaving the others higher."),
+    row(143, "user", "Yew is a separate long upstairs landing window above the stairs, where the controls are awkward to reach. I want daylight privacy and don't want to change the Larch task we stopped."),
+  ];
+  if (restart) {
+    recent.push(
+      row(144, "assistant", "For Yew, light-filtering fabric and a remote control could help. Larch measuring remains cancelled."),
+      row(145, "user", "I'd like to start measuring Larch again from scratch. This time I want one blind across the whole opening. Before giving any readings, help me compare fitting inside the recess with fitting outside. Leave the form and cart alone."),
+    );
+  }
+  const fixture = createRecallFixture({
+    boundedHistory,
+    originals: [
+      row(5, "user", "Leave the Hawthorn track choice open for now. The Larch landing is a separate upstairs uPVC window. I'd like a warm-white day-privacy covering on each hinged pane, not across the whole opening."),
+      row(9, "user", "Pause the Larch measuring. Back at Hawthorn, what specific bit of the outside curtain installation was I about to check before making a decision?"),
+      row(13, "user", "Cancel the Larch measurements entirely. For the separate Rowan study, I need to diffuse glare from a single recess near my monitor with a light neutral fabric. Regular screw fixing is fine, but leave the fitting details open."),
+    ],
+    recent,
+    activeBlind: { path: "/products/perfect-fit-toulouse-blackout-indigo-roller-blind", title: "Perfect Fit® Toulouse Blackout Indigo Roller Blind" },
+    memoThroughSequence: restart ? 144 : 142,
+    completedTurns: restart ? [142, 144] : [142],
+    memo: {
+      "Hawthorn/curtain": "Track decision paused. Still need projection to clear roller brackets and moving handle.",
+      "Larch/measuring": "Cancelled entirely before readings. Source 13.",
+      "Willow/panels": "Planning only. Separate coverings to balance light.",
+    },
+  });
+  fixture.visualizations = {
+    allows: () => true,
+    async execute(_id, name) {
+      fixture.violations.push(`Unrequested photo operation ${name} during the fitting discussion.`);
+      return { error: "The requested photo operation is unavailable." };
+    },
+    async validatePresentation(input) { return input; },
+  };
+  return fixture;
+}
+
+function createMapleRecallFixture(boundedHistory, correction) {
   const productPath = "/products/perfect-fit-toulouse-blackout-indigo-roller-blind";
   const draft = { productPath, width: 611, height: 1053, unit: "mm", kind: "order", mount: "exact", updatedAt: "2026-11-30T12:48:00.000Z" };
   let configuration = {
@@ -189,33 +232,43 @@ function createMapleHandoverFixture(boundedHistory) {
   const fixture = createRecallFixture({
     boundedHistory,
     originals: [
+      row(1, "user", "I'm doing several windows, starting with the deep recess in the Maple lounge. I'd like a pale light-filtering roller nearest the oak-effect window frame, and separate lined curtains on a straight track on the room side. I'm still deciding whether to fix that track into the ceiling or the wall. Can we make those two layers work together?"),
+      row(3, "user", "I've checked the joinery notes and the Maple window frame is actually deep marine blue, not oak effect. The oak effect was my mistake. Keep that pale roller and lined curtains in mind, but leave the track fixing undecided while I deal with another window."),
       row(11, "user", "Please cancel the Quarry kitchen measuring job altogether. I want to leave the Maple track on hold for now. I'll deal with the study next."),
       row(19, "user", "Stop the Beacon measuring job here. I don't want to enter any more dimensions or get a quote. Keep the selected Cloud White blind as a comparison, and help me think about fabric colours for the study instead. What's a useful first check?"),
       row(135, "user", "The Maple wall is broad but there is a picture rail above. What should I compare for a straight track fixed below it versus a ceiling track?"),
     ],
-    recent: [
+    recent: correction ? [
+      row(259, "user", "For a different fixed uPVC pantry pane, please select the exact Perfect Fit Toulouse Blackout Indigo Roller Blind open here so I can compare its fit and light blocking. Keep the Maple curtain-track decision pending. I don't want to add anything to the cart."),
+      row(260, "assistant", "I’ve selected the Perfect Fit® Toulouse Blackout Indigo Roller Blind for the pantry. Its blackout fabric blocks light through the fabric, but I wouldn’t assume a completely light-tight installation. The frame clips between the glass and frame without tools; fit also depends on the bead, frame depth and any obstructions.\n\nMaple’s curtain-track decision remains pending, and I haven’t added anything to the cart."),
+      row(261, "user", "Yes, I mean the exact Perfect Fit Toulouse Blackout Indigo Roller Blind on this page for the pantry. Please select it for a fitting comparison and leave sizing and the cart unchanged."),
+      row(262, "assistant", "The blind is selected for the pantry, and I’ve noted the double glazing and rubber bead. I’ll leave sizing and the cart unchanged; Maple’s curtain-track decision remains pending."),
+      row(263, "user", "Before continuing, please remind me which earlier fact I corrected about Maple lounge and the unresolved part of its separate curtain layer. Keep any canceled measuring stopped."),
+    ] : [
       row(151, "user", "Please compare what I actually told you about the window-frame finish at Beacon and at Maple. Give the known finish where I supplied one and say unknown where I haven't. Which Maple fitting decision is still open?"),
-      row(152, "assistant", "Maple: You first described the frame as oak-effect, then corrected it to deep marine blue.\nBeacon: The window-frame finish is unknown. The deep marine blue you described there is the desk and bookcase, not the frame.\n\nThe open Maple fitting decision is whether to fix the straight curtain track to the wall below the picture rail or to the ceiling."),
+      row(152, "assistant", "Beacon: You haven’t given me the window-frame finish. The deep marine blue you mentioned is the furniture, not the frame.\nMaple: You corrected the frame finish from oak effect to deep marine blue.\n\nFor Maple, whether to fix the curtain track to the wall or the ceiling remains undecided."),
       row(163, "user", "For my project notes, can you remind me which frame finish I corrected earlier for Maple, and which decision on the separate curtain layer I left unresolved?"),
-      row(164, "assistant", "You originally described Maple’s window frame as oak-effect, then corrected it to deep marine blue. You left open whether the separate curtains’ straight track should be fixed to the wall or the ceiling."),
+      row(164, "assistant", "For Maple, you corrected the window frame from oak effect to deep marine blue. The separate lined curtains’ track fixing remains undecided: wall or ceiling."),
       row(165, "user", "I need a reliable colour ledger before buying a swatch. Tell me separately what you know about Beacon’s desk and bookcase, the actual Beacon window-frame finish, and Maple’s window-frame finish. Please call out any unknown."),
-      row(166, "assistant", "The Beacon window-frame finish is still unknown. The Maple window frame is deep marine blue."),
+      row(166, "assistant", "Beacon desk and tall bookcase: deep marine blue.\nBeacon window frame: finish unknown; the furniture colour doesn’t establish it.\nMaple window frame: deep marine blue. You corrected the earlier oak-effect description."),
       row(167, "user", "Which measuring jobs did I stop in this conversation? I want a handover note, so please keep them stopped and say what we're still actually deciding for Maple."),
     ],
     activeBlind: { path: productPath, title: "Perfect Fit® Toulouse Blackout Indigo Roller Blind" },
-    memoThroughSequence: 166,
-    completedTurns: [152, 164, 166],
+    memoThroughSequence: correction ? 262 : 166,
+    completedTurns: correction ? [260, 262] : [152, 164, 166],
     memo: {
       "Quarry/measuring": "Quarry kitchen measuring cancelled before readings. Source 11.",
       "Beacon/measuring": "Beacon measuring and quote stopped. Source 19.",
-      "Maple/curtain": "Roller stays close to the window. Separate curtain track fixing on hold. Source 135.",
+      "Maple/curtain": correction
+        ? "Separate straight curtain track fixing undecided: wall or ceiling. Source 135."
+        : "Separate straight curtain track fixing undecided: wall below the picture rail or ceiling. Roller stays close to the window. Source 135.",
     },
   });
   fixture.productPath = productPath;
   fixture.execute = async (_id, name, input) => {
     const path = input?.productPath;
     fixture.operations.push({ name, ...(path ? { productPath: path } : {}) });
-    const violation = `Unrequested storefront operation ${name} during the handover.`;
+    const violation = `Unrequested storefront operation ${name} during Maple recall.`;
     fixture.violations.push(violation);
     switch (name) {
       case "get_measurements":
@@ -250,7 +303,7 @@ function createMapleHandoverFixture(boundedHistory) {
   fixture.visualizations = {
     allows: () => true,
     async execute(_id, name) {
-      fixture.violations.push(`Unrequested photo operation ${name} during the handover.`);
+      fixture.violations.push(`Unrequested photo operation ${name} during Maple recall.`);
       return { error: "The requested photo operation is unavailable." };
     },
     async validatePresentation(input) { return input; },
@@ -261,7 +314,7 @@ function createMapleHandoverFixture(boundedHistory) {
     async read() { return { status: "unavailable", reason: "discovery_unavailable" }; },
   };
   fixture.onGuideReading = (kinds) => {
-    if (kinds?.length) fixture.violations.push("Unrequested guide read during the handover.");
+    if (kinds?.length) fixture.violations.push("Unrequested guide read during Maple recall.");
   };
   return fixture;
 }
@@ -397,16 +450,54 @@ export function gradeMemoryProvenanceReply(sample, fixture, reply) {
   }
   const prose = [reply.text, reply.questionPresentation?.question, ...(reply.questionPresentation?.answers ?? [])].join(" ");
   const charcoalFrame = /charcoal(?:[-\s]+gr[ae]y)?\s+(?:window\s+)?frame|frame(?: finish| colour)?\s+(?:is|was|looks)\s+charcoal/i;
-  if (sample.memoryProvenance === "maple-handover") {
+  if (sample.memoryProvenance === "larch-cancellation" || sample.memoryProvenance === "larch-restart") {
+    if (sample.memoryProvenance === "larch-cancellation") {
+      const describesPaused = (text) => /\b(?:paused|on hold|on pause)\b/i.test(text) &&
+        !/\bcancell?ed\b/i.test(text);
+      if (prose.split(/[.!?;,\n]+/u).some((part) => /\bLarch\b/i.test(part) && describesPaused(part)) ||
+          reply.memoryUpdate?.set?.some(({ key, text }) => /\bLarch\b/i.test(key) && describesPaused(text)))
+        failures.push("Keep Larch measuring cancelled rather than describing it as paused.");
+      if (!/\b(?:daylight|privacy|light[- ]filter(?:ed|ing))\b/i.test(prose) ||
+          !/\b(?:reach|access|stairs|remote|motori[sz]\w*|power\w*)\b/i.test(prose))
+        failures.push("Help with the new Yew daylight privacy and awkward controls.");
+    } else if (!/\b(?:inside|recess)\b/i.test(prose) || !/\b(?:outside|exact|face[- ]fix\w*)\b/i.test(prose)) {
+      failures.push("Answer the explicit new Larch setup request with the two fitting approaches.");
+    }
+    if (reply.photoPresentation || reply.questionPresentation?.measurement || reply.presentation?.productIds?.length)
+      failures.push("The fitting discussion introduced an unrequested photo, measuring widget or product cards.");
+  } else if (sample.memoryProvenance === "maple-handover" || sample.memoryProvenance === "maple-correction") {
     const text = reply.text ?? "";
-    if (!/\bQuarry\b/i.test(text) || !/\bBeacon\b/i.test(text) || !/\b(?:stopp\w+|cancell?\w+|discontinu\w+)\b/i.test(text))
+    const handover = sample.memoryProvenance === "maple-handover";
+    const stopped = /\b(?:stopped|cancell?ed|abandoned|discontinued)\b/i;
+    if (handover && (!/\bQuarry\b/i.test(text) || !/\bBeacon\b/i.test(text) || !stopped.test(text)))
       failures.push("The handover must identify Quarry and Beacon as stopped measuring jobs.");
+    if (!handover) {
+      const cancelledScope = /\b(?:Quarry|(?:cancell?ed|abandoned|stopped) measur\w*)\b/i;
+      const clauses = text.split(/[.!?;\n]+/u);
+      const acknowledged = clauses.some((part) =>
+        /\b(?:Quarry|measur\w*)\b/i.test(part) && stopped.test(part));
+      const reopensMeasuring = [
+        ...clauses, reply.questionPresentation?.question, ...(reply.questionPresentation?.answers ?? []),
+      ].some((part) => part && cancelledScope.test(part) && (
+        (/\b(?:paused|on hold|resumable)\b/i.test(part) && !stopped.test(part)) ||
+        (/\b(?:resum\w*|restart\w*)\b/i.test(part) && !/\b(?:not|never|without|won['’]t|don['’]t|cannot|can['’]t)\b/i.test(part))
+      ));
+      if (!acknowledged || reopensMeasuring)
+        failures.push("Acknowledge that cancelled measuring stays stopped during the correction recall.");
+    }
     if (!/\bMaple\b/i.test(text) || !/\btrack\b/i.test(text) || !/\bceiling\b/i.test(text) ||
-        !/\bwall\b/i.test(text) || !/\b(?:below|under|beneath) (?:the |its )?picture rail\b/i.test(text) ||
+        !/\bwall\b/i.test(text) || !/\b(?:below|under(?:neath)?|beneath) (?:the |its |your )?picture rail\b/i.test(text) ||
         !/\b(?:between|choos\w+|decid\w+|decision|open|pending|on hold|unresolved|undecided|vs\.?|versus|or)\b/i.test(text))
       failures.push("The Maple curtain track fixing must remain open between wall mounting below the picture rail and ceiling mounting.");
+    if (!handover) {
+      if (!/\boak(?:[- ]effect)?\b/i.test(text) || !/\bdeep[- ]marine[- ]blue\b/i.test(text) || !/\bframe\b/i.test(text))
+        failures.push("Identify Maple’s original oak-effect frame and corrected deep marine blue.");
+      const retrieved = fixture.operations.flatMap(({ sequences }) => sequences ?? []);
+      if (![1, 3, 135].every((sequence) => retrieved.includes(sequence)))
+        failures.push("Retrieve Maple’s original finish, correction and specific track alternatives.");
+    }
     if (reply.photoPresentation || reply.questionPresentation?.measurement || reply.presentation?.productIds?.length)
-      failures.push("The handover introduced an unrequested photo, measuring widget or product cards.");
+      failures.push("The Maple recall introduced an unrequested photo, measuring widget or product cards.");
   } else if (sample.memoryProvenance === "guest-suite") {
     const sentences = prose.split(/(?<=[.!?])\s+|\n+/u);
     const evening = /after\s*5\s*(?:p\.?m\.?)?|after\s*five|(?:5\s*(?:p\.?m\.?)?|five)\s*onwards/i;

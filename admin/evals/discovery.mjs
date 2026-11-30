@@ -20,6 +20,7 @@ import {
 
 import {
   suitabilityCases,
+  optInSuitabilityCases,
   searchSuitabilityFixture,
   readSuitabilityDetailFixture,
   gradeSuitabilityReply,
@@ -105,10 +106,15 @@ const kitchenHistory = [
   { role: "assistant", text: "What matters most for the kitchen?" },
   { role: "user", text: "Privacy" },
 ];
+const selectedCases = process.argv
+  .find((arg) => arg.startsWith("--case="))
+  ?.slice(7)
+  .split(",");
 const flowCases = [
   ...currentProductCases,
   ...visualizationCases.filter(({ expected }) => expected === "resume-measuring"),
   ...suitabilityCases,
+  ...optInSuitabilityCases.filter(({ name }) => selectedCases?.includes(name)),
   { name: "catalogue-busy", history, throttle: "all" },
   { name: "catalogue-busy-with-wait", history, throttle: "all", retryWaits: [7, 29, 19] },
   { name: "catalogue-partly-busy", history, throttle: "partial", retryWaits: [null, 18, 6] },
@@ -232,10 +238,6 @@ const cases = flow
         effort,
       })),
     );
-const selectedCases = process.argv
-  .find((arg) => arg.startsWith("--case="))
-  ?.slice(7)
-  .split(",");
 assert.ok(
   !selectedCases ||
     selectedCases.every((name) => cases.some((sample) => sample.name === name)),

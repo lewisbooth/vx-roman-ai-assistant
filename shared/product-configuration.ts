@@ -8,6 +8,8 @@ export interface ProductConfigurationChoice {
   selected: boolean;
   /** Whether this native choice is selectable now, never a stock/fit claim. */
   available: boolean;
+  /** Whether the current native form displays the choice. Older snapshots omit this. */
+  visible?: boolean;
   /** Native displayed surcharge. An absent label leaves the cost unverified. */
   priceLabel?: string;
 }
@@ -112,7 +114,7 @@ export const productConfigurationToolDefinitions = [
     type: "function",
     name: "get_product_configuration",
     description:
-      "Read native options, dependencies, dimensions, limits, settled configuredPrice, dispatchEstimate and productDescription from the verified loaded productPath. Use productDescription as product evidence. IDs are single-use. available means selectable now. parent IDs identify prerequisites. priceLabel is the displayed option surcharge. A missing label leaves its cost unknown. configuredPrice excludes separate measurement guarantees. Null means the total is unknown.",
+      "Read native options, dependencies, dimensions, limits, settled configuredPrice, dispatchEstimate and productDescription from the verified loaded productPath. Use productDescription as product evidence. IDs are single-use. available means selectable now. visible records current display state when supplied. parent IDs identify prerequisites. priceLabel is the displayed option surcharge. A missing label leaves its cost unknown. configuredPrice excludes separate measurement guarantees. Null means the total is unknown.",
     strict: true,
     parameters: {
       type: "object",
@@ -439,12 +441,15 @@ export function parseProductConfigurationResult(
             "label",
             "selected",
             "available",
+            ...(option.visible !== undefined ? ["visible"] : []),
             ...(option.priceLabel !== undefined ? ["priceLabel"] : []),
           ]);
           if (
             option.id !== `o${index}` ||
             typeof option.selected !== "boolean" ||
-            typeof option.available !== "boolean"
+            typeof option.available !== "boolean" ||
+            (option.visible !== undefined && typeof option.visible !== "boolean") ||
+            (option.visible === false && option.available)
           )
             throw new Error("Invalid product configuration choice.");
           return {
@@ -452,6 +457,7 @@ export function parseProductConfigurationResult(
             label: text(option.label, 160),
             selected: option.selected,
             available: option.available,
+            ...(option.visible !== undefined ? { visible: option.visible } : {}),
             ...(option.priceLabel !== undefined
               ? { priceLabel: text(option.priceLabel, 120) }
               : {}),

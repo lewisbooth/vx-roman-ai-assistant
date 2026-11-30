@@ -90,6 +90,23 @@ test("historical snapshots preserve absent hierarchy and unknown quote fields", 
   assert.deepEqual(parse("get_product_configuration", missing), missing);
 });
 
+test("native display state is distinct from availability and optional on historical receipts", () => {
+  const input = snapshot();
+  const [root, remote, mount] = input.controls;
+  root.options[0].visible = true;
+  remote.options[1].available = false;
+  remote.options[1].visible = true;
+  mount.options[0].visible = false;
+  assert.deepEqual(parse("get_product_configuration", input), input);
+
+  for (const visibility of [false, "true", null]) {
+    root.options[0].visible = visibility;
+    assert.throws(() => parse("get_product_configuration", input), /Invalid product configuration choice/);
+  }
+  delete root.options[0].visible;
+  assert.equal(parse("get_product_configuration", input).controls[0].options[0].visible, undefined);
+});
+
 test("price review is preserved only on a verified applied option receipt", () => {
   const configuration = snapshot();
   const result = { status: "applied", productPath: configuration.productPath, message: "Selected.", configuration };

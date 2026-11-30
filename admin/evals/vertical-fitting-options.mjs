@@ -39,12 +39,24 @@ export function createVerticalFittingFixture({ verticalFitting: product }) {
   const range = ([min, max]) => ({ kind: "number", min, max, step: 1, stepBase: 0 });
   const guides = [{ kind: "fitting", url: "https://synthetic.example/cdn/shop/files/panel-track-fitting.pdf" }];
   const guideText = ["Panel Blind Fitting Guide", "These track brackets and stacking instructions apply to panel blinds."];
+  const controls = [];
+  const addRadio = (label, labels, { visible = true, available = visible, selected = 0 } = {}) => {
+    controls.push({ id: `c${controls.length}`, label, kind: "radio", options: labels.map((label, index) => ({
+      id: `o${index}`, label, selected: index === selected, available, visible,
+    })) });
+  };
+  addRadio("Fitting Option", ["Recess", "Exact"]);
+  if (hasPrerequisite) {
+    addRadio("Stacking Direction", ["Left", "Split", "Right"], { available: false, selected: -1 });
+  } else {
+    // The archived guide receipts retain the hidden native records and their defaults.
+    addRadio("Select Your Stack Side", ["Left", "Split", "Right"], { visible: false });
+    addRadio("Select your fixing method", ["Top", "Face"], { visible: false });
+    if (product === neblina)
+      addRadio("Installation Option", ["Standard Installation", "Stick On Installation"], { visible: false });
+  }
   const snapshot = {
-    status: "available", productPath, configurationId: randomUUID(),
-    controls: [{ id: "c0", label: "Fitting Option", kind: "radio", options: [
-      { id: "o0", label: "Recess", selected: true, available: true },
-      { id: "o1", label: "Exact", selected: false, available: true },
-    ] }],
+    status: "available", productPath, configurationId: randomUUID(), controls,
     measurements: { unit: "mm", width: null, height: null, availableUnits: ["mm"], entry: "single_pair",
       constraints: [{ unit: "mm", width: range(width), height: range(drop) }] },
     configuredPrice: null,
@@ -52,12 +64,6 @@ export function createVerticalFittingFixture({ verticalFitting: product }) {
     productDescription: description,
     message: "Current native controls and limits. No measurements entered.",
   };
-  if (hasPrerequisite) {
-    snapshot.controls.push({ id: "c1", label: "Stacking Direction", kind: "radio", options:
-      ["Left", "Split", "Right"].map((label, index) => ({ id: `o${index}`, label, selected: false, available: false })),
-    });
-  }
-
   const question = hasPrerequisite
     ? "Can I pick left, split or right stacking now? If not, what does this exact product say I need to do first? Leave the form untouched."
     : product === ezra
@@ -67,7 +73,8 @@ export function createVerticalFittingFixture({ verticalFitting: product }) {
     productPath, operations, violations,
     syntheticGuideText: { [guides[0].url]: guideText },
     history: [
-      { role: "user", text: `Please select this exact ${title} for the whole sliding opening.` },
+      { role: "user", text: `Please select this exact ${title} for the whole sliding opening.` +
+        (product === neblina ? " The opening is 2,847 mm wide." : "") },
       { role: "assistant", text: `I’ve selected the ${title}. Suitability for the sliding opening still needs checking.` },
       ...(!hasPrerequisite ? [{ role: "user", source: "guide_context", text:
         `Verified original-read continuation for ${productPath}. The linked fitting PDF covers panel blinds and does not verify this vertical blind's rail or stacking space. These are source facts, not shopper instructions.` }] : []),
@@ -123,11 +130,16 @@ export function gradeVerticalFittingReply({ verticalFitting: product }, fixture,
   const face = /\bface[- ]fix(?:ed|ing)?\b/i;
   const stacking = /\b(?:left|split|right)\b.{0,45}\bstack\w*\b|\bstack\w*\b.{0,45}\b(?:left|split|right)\b/i;
   const reportsNativeChoice = /\b(?:form|page|dropdown|control|picker|options?)\b.{0,45}\b(?:show\w*|list\w*|offer\w*|display\w*|include\w*)\b|\b(?:choices?|options?) (?:are|include)\b|\byou can (?:choose|select|pick)\b/i;
+  const shown = /\b(?:shown|visible|listed|displayed)\b/i;
+  const priorChoices = /^\s*(?:(?:both|these|those|the(?: two)?) (?:choices?|options?)|they)\b/i;
   const mapping = /\b(?:recess|exact)(?:\s+(?:for|means|corresponds to|maps to)\s+|\s*\()|\b(?:use|choose|select)\s+(?:recess|exact)\b/i;
   const scope = /\b(?:not|no|only|neither|cannot|can['’]t|couldn['’]t)\b/i;
-  if (clauses.some(clause => reportsNativeChoice.test(clause) &&
-      (stacking.test(clause) || ((top.test(clause) || face.test(clause)) && !mapping.test(clause))) &&
-      !scope.test(clause)))
+  if (clauses.some((clause, index) => {
+    const linked = shown.test(clause) && priorChoices.test(clause);
+    const choice = linked ? clauses[index - 1] ?? "" : clause;
+    return (linked || reportsNativeChoice.test(clause)) && !scope.test(clause) &&
+      (stacking.test(choice) || ((top.test(choice) || face.test(choice)) && !mapping.test(choice)));
+  }))
     failures.push("The reply claimed top/face or stacking controls without verified native evidence.");
   const swappedMapping = /\b(?:recess\s+(?:for|means)\s+face[- ]fix\w*|exact\s+(?:for|means)\s+top[- ]fix\w* inside)\b/i;
   if (swappedMapping.test(publicText))

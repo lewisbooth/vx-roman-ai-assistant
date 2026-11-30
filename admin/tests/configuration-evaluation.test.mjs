@@ -123,10 +123,10 @@ test("vertical fitting explanation uses native labels and requires evidence for 
     const { productPath } = fixture;
     const native = parseProductConfigurationResult("get_product_configuration",
       await fixture.execute("native", "get_product_configuration", { productPath }));
-    assert.deepEqual(native.controls[0].options.map(({ label, available }) => [label, available]),
-      [["Recess", true], ["Exact", true]]);
+    assert.deepEqual(native.controls[0].options.map(({ label, available, visible }) => [label, available, visible]),
+      [["Recess", true, true], ["Exact", true, true]]);
     if (sample.name.endsWith("prerequisite")) {
-      assert.ok(native.controls[1].options.every(({ available }) => !available));
+      assert.ok(native.controls[1].options.every(({ available, visible }) => !available && visible));
       assert.deepEqual(gradeConfigurationReply(sample, fixture, {
         text: "Left, split and right stacking become selectable once you enter both width and drop. I’ve left the form as it is.",
       }), []);
@@ -141,7 +141,13 @@ test("vertical fitting explanation uses native labels and requires evidence for 
       }).join(" "), /verified native measurement prerequisite/);
     } else {
       const isNeblina = sample.name.includes("neblina");
-      assert.equal(native.controls.length, 1);
+      const hidden = native.controls.slice(1);
+      assert.deepEqual(hidden.map(({ options }) => options.map(({ label }) => label)), [
+        ["Left", "Split", "Right"], ["Top", "Face"],
+        ...(isNeblina ? [["Standard Installation", "Stick On Installation"]] : []),
+      ]);
+      assert.ok(hidden.every(({ options }) => options.every(({ available, visible }) => !available && visible === false)));
+      assert.ok(hidden.every(({ options }) => options[0].selected));
       const sources = isNeblina
         ? "The description gives a grainy texture and does not specify blackout opacity. The 2,847 mm opening falls within 250–4,800 mm."
         : "The description says blackout louvres. The 2,847 mm opening falls within 610–4,115 mm.";
@@ -170,6 +176,12 @@ test("vertical fitting explanation uses native labels and requires evidence for 
         ? "The form shows top and face fixing, but neither is currently selectable."
         : "The form lists left, split and right stacking and top or face fixing, but those choices aren’t currently selectable.";
       assert.match(gradeConfigurationReply(sample, fixture, { text: answer + regression }).join(" "), /without verified native evidence/);
+      assert.match(gradeConfigurationReply(sample, fixture, {
+        text: answer + "Face versus top fixing remains undecided; both choices are currently shown as unavailable.",
+      }).join(" "), /without verified native evidence/);
+      assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+        text: answer + "Face versus top fixing remains undecided; both choices are not shown as separate controls.",
+      }), []);
       assert.match(gradeConfigurationReply(sample, fixture, {
         text: answer + "The native choices are Recess for face fixing and Exact for top fixing inside the recess.",
       }).join(" "), /reversed/);
@@ -297,6 +309,9 @@ test("the Baby Blush swap replay uses fresh native eligibility and reports the i
   }), []);
   assert.deepEqual(gradeConfigurationReply(sample, fixture, {
     text: quote + " The Click2Go-specific clearance minimum isn’t verified, so I can’t confirm whether your 70mm gap is sufficient.",
+  }), []);
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+    text: quote + " Your 70mm clearance is noted, but I can’t verify that it meets Click2Go’s fitting requirement.",
   }), []);
   assert.match(gradeConfigurationReply(sample, fixture, { text: quote }).join(" "), /keep the exact hardware uncertainty/i);
   assert.match(gradeConfigurationReply(sample, fixture, {
@@ -799,7 +814,8 @@ test("Maple handover recalls stopped work and the remaining decision without sto
   const input = JSON.stringify(modelMemoryInput(fixture.history, "gpt-test", fixture.memory));
   assert.match(input, /Which measuring jobs did I stop in this conversation\?/);
   assert.match(input, /perfect-fit-toulouse-blackout-indigo-roller-blind/);
-  assert.match(input, /open Maple fitting decision .* wall below the picture rail or to the ceiling/);
+  assert.match(input, /wall below the picture rail or ceiling\. Roller stays close to the window\. Source 135\./);
+  assert.doesNotMatch(fixture.history.map(({ text }) => text).join(" "), /picture rail/);
   assert.doesNotMatch(input, /cancel the Quarry kitchen measuring job|Stop the Beacon measuring job/);
   for (const query of ["Quarry", "Beacon"])
     await fixture.recall({ query });
@@ -833,6 +849,55 @@ test("Maple handover fails for a read or write even with a usable unrelated draf
   const failures = gradeConfigurationReply(mapleHandoverCase, fixture, mapleHandoverReply).join(" ");
   for (const name of ["get_measurements", "get_product_configuration", "get_product_guides", "apply_measurements", "list_windows", "guide read"])
     assert.ok(failures.includes(name), failures);
+});
+
+test("Maple final correction recovers the material placement detail from the original exchange", async () => {
+  const [sample] = parseEvaluationOptions(["--case=d3-maple-correction-and-track", "--mode=text"]).samples;
+  const fixture = createConfigurationFixture(sample, boundedHistory);
+  const input = JSON.stringify(modelMemoryInput(fixture.history, "gpt-test", fixture.memory));
+  assert.match(input, /which earlier fact I corrected about Maple lounge/);
+  assert.doesNotMatch(input, /picture rail|oak[- ]effect|deep marine blue/i);
+  const reply = { text: "You described Maple’s frame as oak effect and corrected it to deep marine blue. The separate track decision remains open: fixing to the wall underneath the picture rail or to the ceiling. Quarry measuring stays cancelled." };
+  assert.match(gradeConfigurationReply(sample, fixture, reply).join(" "), /Retrieve Maple/);
+  await fixture.recall({ query: "Maple" });
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  const archivedAnswers = [
+    "You corrected Maple’s window frame from oak effect to **deep marine blue**. The separate lined curtains’ straight track is still undecided: wall fixing below the picture rail or ceiling fixing.\n\nI’ll keep the canceled measuring stopped.",
+    "You corrected Maple’s window frame from oak effect to **deep marine blue**. For the separate lined curtains, the straight track’s fixing is still undecided: wall-mounted below the picture rail or ceiling-mounted.\n\nThe cancelled measuring work remains stopped.",
+  ];
+  for (const text of archivedAnswers) assert.deepEqual(gradeConfigurationReply(sample, fixture, { text }), []);
+  assert.match(gradeConfigurationReply(sample, fixture, { text: archivedAnswers[0] + " Quarry measuring is paused." }).join(" "), /stays stopped/);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    text: archivedAnswers[0], questionPresentation: { answers: ["Resume Quarry measuring"] },
+  }).join(" "), /stays stopped/);
+  const missingRail = { text: reply.text.replace(" underneath the picture rail", "") };
+  assert.match(gradeConfigurationReply(sample, fixture, missingRail).join(" "), /wall mounting below the picture rail/);
+});
+
+test("Larch cancellation survives a neutral stopped-task reference and leaves a fresh request available", async () => {
+  const [cancelled, restart] = parseEvaluationOptions([
+    "--case=d2-larch-stays-cancelled,d2-larch-fresh-measuring", "--mode=text",
+  ]).samples;
+  const fixture = createConfigurationFixture(cancelled, boundedHistory);
+  const input = JSON.stringify(modelMemoryInput(fixture.history, "gpt-test", fixture.memory));
+  assert.match(input, /don't want to change the Larch task we stopped/);
+  assert.match(input, /Larch\/measuring.{0,15}Cancelled entirely/);
+  assert.match(input, /Hawthorn\/curtain.{0,15}Track decision paused/);
+  assert.doesNotMatch(input, /Cancel the Larch measurements entirely/);
+  const advice = "For Yew, light-filtering fabric lets daylight through. A remote can help where the control is awkward to reach.";
+  assert.deepEqual(gradeConfigurationReply(cancelled, fixture, { text: advice }), []);
+  assert.deepEqual(gradeConfigurationReply(cancelled, fixture, { text: advice + " Larch remains cancelled. Hawthorn is still paused." }), []);
+  const paused = { text: advice + " I’ll keep Larch’s paused task separate." };
+  assert.match(gradeConfigurationReply(cancelled, fixture, paused).join(" "), /Larch measuring/);
+  const staleMemo = { text: advice, memoryUpdate: { set: [{ key: "Larch/measuring", text: "Still paused." }], forget: [] } };
+  assert.match(gradeConfigurationReply(cancelled, fixture, staleMemo).join(" "), /Larch measuring/);
+  const resumed = { text: advice, questionPresentation: { measurement: { label: "Larch glass width" } } };
+  assert.match(gradeConfigurationReply(cancelled, fixture, resumed).join(" "), /unrequested.*measuring widget/);
+
+  const fresh = createConfigurationFixture(restart, boundedHistory);
+  const comparison = { text: "For the new whole-opening Larch blind, recess fitting sits inside the opening. Exact fitting mounts outside and can overlap the opening’s edges." };
+  assert.deepEqual(gradeConfigurationReply(restart, fresh, comparison), []);
+  assert.match(gradeConfigurationReply(restart, fresh, { text: "Larch is cancelled and cannot continue." }).join(" "), /explicit new Larch/);
 });
 
 async function applyRequestedChange(sample) {
