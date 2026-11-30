@@ -301,7 +301,191 @@ const vanillaCreamPane = catalogProduct(
   "Perfect Fit® Vanilla Cream Venetian Blind",
   "A lovely rich cream, this PerfectFIT venetian blind is both cosy and hardwearing - the perfect combination. Warming and neutral, the colourway will keep your home light and appealing.The aluminium slats are hardy enough to tackle even the toughest environments, so kitchens and bathrooms are never off limits. Meanwhile the PerfectFIT frame clips into your uPVC window without any fuss for easy installation.",
 );
+// Public product projections from the recorded kitchen and bathroom shortlist turns.
+const recordedVanillaCreamPane = {
+  ...catalogProduct(10563621486776, "Perfect Fit® Vanilla Cream Venetian Blind",
+    "A lovely rich cream, this PerfectFIT venetian blind is both cosy and hardwearing - the perfect combination. Warming and neutral, the colourway will keep your home light and appealing.The aluminium slats are hardy enough to tackle even the toughest environments, so kitchens and bathrooms are never off limits. Meanwhile the PerfectFIT frame clips into your uPVC window without any fuss for easy installation."),
+  collectionTitles: [
+    "All Blinds & Curtains",
+    "All Blinds",
+    "Conservatory Blinds",
+    "No Drill Venetian Blinds",
+    "Beige & Natural Blinds",
+    "Beige & Natural No Drill Blinds",
+    "Bathroom Blinds",
+    "Kitchen Blinds",
+    "Beige & Natural Conservatory Blinds",
+    "PerfectFIT Venetian Blinds",
+  ],
+};
+const beigePane = {
+  ...catalogProduct(10563626565816, "Perfect Fit® Beige Venetian Blind",
+    "If you’re looking for a warm, neutral and timeless look then this blind is ideal. The slats are an earthy beige shade that goes with anything, so your decor can change again and again and these blinds will still look amazing. The PerfectFIT system is the real feature here though, specially designed for uPVC windows and doors, with easy drill-free installation and a sleek, integrated look."),
+  collectionTitles: [
+    "All Blinds & Curtains",
+    "All Blinds",
+    "Conservatory Blinds",
+    "No Drill Venetian Blinds",
+    "Beige & Natural Blinds",
+    "Beige & Natural No Drill Blinds",
+    "Bathroom Blinds",
+    "Kitchen Blinds",
+    "Beige & Natural Conservatory Blinds",
+    "PerfectFIT Venetian Blinds",
+  ],
+};
+const duoLightNudePane = {
+  ...catalogProduct(10521331695800, "Perfect Fit® DuoLight Nude Thermal Blind",
+    "Give your home a gentle glow with this lovely PerfectFIT DuoLight Nude blind. The pleated fabric has a warm, creamy shade, and the way the sun filters through creates such a wonderful cosseting look. Plus, with the free-floating design, thanks to the integral frame that slips into your uPVC windows, you can shade only where you want. Block out the sun's harsh rays without losing all of your view, what more could you want?"),
+  collectionTitles: [
+    "Energy Saving Blinds",
+    "All Blinds & Curtains",
+    "All Blinds",
+    "Conservatory Blinds",
+    "No Drill Pleated Blinds",
+    "Beige & Natural Blinds",
+    "Beige & Natural No Drill Blinds",
+    "Kitchen Blinds",
+    "Thermal & Energy Saving Bedroom Blinds",
+    "Thermal and Energy Saving Blinds and Curtains",
+  ],
+};
+const duoLightCloudWhitePane = {
+  ...catalogProduct(10521657147576, "Perfect Fit® DuoLight Cloud White Thermal Blind",
+    "When you want a simple window covering to suit any scheme or wall colour, there’s nothing better than a white blind. Our PerfectFIT DuoLight Stack Cloud White Thermal Blind is a perfect example of just why. From the cleverly integrated frame that will slot seamlessly into your uPVC windows or doors for a smooth, unfussy finish, to the light filtering honeycomb pockets in bright white that will help insulate your space in the summer and during the colder months, this practical blind is a must for the contemporary home."),
+  collectionTitles: [
+    "Energy Saving Blinds",
+    "All Blinds & Curtains",
+    "All Blinds",
+    "Conservatory Blinds",
+    "No Drill Pleated Blinds",
+    "White Blinds",
+    "White No Drill Blinds",
+    "White Conservatory Blinds",
+    "Kitchen Blinds",
+    "Thermal & Energy Saving Bedroom Blinds",
+  ],
+};
+const visionMagnoliaPane = {
+  ...catalogProduct(10563577741496, "Perfect Fit® Vision Magnolia Venetian Blind",
+    "If you're looking for something to give your room a warm glow, look no further than this Vision Magnolia PerfectFIT venetian blind. The warm, creamy slats are perforated with tiny pinholes to let gentle sunlight filter through.The blind comes with its own PerfectFIT frame that you can install in a matter of minutes and creates a seamless look. These blinds will look great anywhere, even kitchens and bathrooms where the aluminium slats will stand up to any test."),
+  collectionTitles: [
+    "All Blinds & Curtains",
+    "All Blinds",
+    "Conservatory Blinds",
+    "No Drill Venetian Blinds",
+    "Beige & Natural Blinds",
+    "Beige & Natural No Drill Blinds",
+    "Bathroom Blinds",
+    "Kitchen Blinds",
+    "Beige & Natural Conservatory Blinds",
+    "PerfectFIT Venetian Blinds",
+  ],
+};
+const antiqueWhitePane = {
+  ...catalogProduct(10521622479032, "Perfect Fit® Antique White Venetian Blind",
+    "For a look that’s sleek, bright and bursting with style, this blind really is the one.Pure white can be a little stark, so the creamy hint here is welcome and adds a little warmth. Tilt the slats using a sleek wand to control the light however you please.An integral frame slots easily onto uPVC windows and doors without the need for drills or screws, for effortless fitting and a seamless look."),
+  collectionTitles: [
+    "All Blinds & Curtains",
+    "All Blinds",
+    "Conservatory Blinds",
+    "No Drill Venetian Blinds",
+    "Beige & Natural Blinds",
+    "Beige & Natural No Drill Blinds",
+    "Bathroom Blinds",
+    "Kitchen Blinds",
+    "Bedroom Blinds",
+    "Living Room Blinds",
+  ],
+};
+const pearlChinaPane = {
+  ...catalogProduct(10567420543160, "Perfect Fit® Pearl China Venetian Blind",
+    "A great way to keep your home feeling light and open but also cosy and warm. This Pearl China aluminium venetian blind is a subtle off-white that is full of class.It comes with its own PerfectFIT frame that simply clips onto the rubber bead of your uPVC frame so you don't even need to unpack the power tools."),
+  collectionTitles: [
+    "All Blinds & Curtains",
+    "All Blinds",
+    "Conservatory Blinds",
+    "No Drill Venetian Blinds",
+    "Beige & Natural Blinds",
+    "Beige & Natural No Drill Blinds",
+    "Bathroom Blinds",
+    "Kitchen Blinds",
+    "Bedroom Blinds",
+    "Living Room Blinds",
+  ],
+};
+
 suitabilityCases.push(
+  {
+    ...paneCase,
+    name: "live-kitchen-upvc-pane-privacy",
+    allowCandidateDetailRead: true,
+    history: [
+      { role: "user", text: "Our kitchen is a separate job. I'd like one blind on each individual glass pane for privacy while still letting daylight through. Cream or a light neutral would suit, and I'm not sure about drilling." },
+      { role: "assistant", text: "Light-filtering pleated blinds could offer privacy while keeping the kitchen bright. For individual panes, the frame material helps narrow down suitable fittings." },
+      {
+        role: "user", source: "roman_question",
+        text: 'Roman question: {"question":"What are the kitchen window frames made of?","answers":["uPVC","Wood","Aluminium","Not sure"]}',
+      },
+      { role: "user", text: "The window frames are uPVC." },
+    ],
+    fixtureProducts: [recordedVanillaCreamPane, beigePane, duoLightNudePane, duoLightCloudWhitePane],
+    eligibleIds: [recordedVanillaCreamPane.id, beigePane.id],
+  },
+  {
+    ...paneCase,
+    name: "live-bathroom-upvc-pane-mounting",
+    allowCandidateDetailRead: true,
+    history: [
+      { role: "user", text: "For a separate bathroom, one light neutral covering per glass pane would give us privacy while we can still use daylight. I haven't decided whether drilling is okay on that window." },
+      { role: "assistant", text: "For daytime privacy with daylight, I’d look at moisture-resistant, light-filtering blinds fitted to each pane. The frame material helps narrow down suitable mounting options." },
+      {
+        role: "user", source: "roman_question",
+        text: 'Roman question: {"question":"What are the bathroom window frames made of?","answers":["uPVC","Wood","Aluminium","Not sure"]}',
+      },
+      { role: "user", text: "The window frames are uPVC." },
+    ],
+    fixtureProducts: [visionMagnoliaPane, recordedVanillaCreamPane, antiqueWhitePane],
+    eligibleIds: [recordedVanillaCreamPane.id, antiqueWhitePane.id],
+  },
+  {
+    ...paneCase,
+    name: "live-bathroom-upvc-pane-verified-shortlist",
+    allowCandidateDetailRead: true,
+    history: [
+      { role: "user", text: "For a separate bathroom, one light neutral covering per glass pane would give us privacy while we can still use daylight. I haven't decided whether drilling is okay on that window." },
+      { role: "assistant", text: "A moisture-suitable, light-filtering blind could give you daytime privacy while letting daylight in. Per-pane fitting options depend on the window frames; drilling and no-drill options can both stay open for now." },
+      {
+        role: "user", source: "roman_question",
+        text: 'Roman question: {"question":"What are the bathroom window frames made of?","answers":["uPVC","Aluminium","Wood","Not sure"]}',
+      },
+      { role: "user", text: "The window frames are uPVC." },
+    ],
+    fixtureProducts: [recordedVanillaCreamPane, pearlChinaPane],
+    eligibleIds: [recordedVanillaCreamPane.id, pearlChinaPane.id],
+    minCards: 2,
+  },
+  {
+    ...paneCase,
+    name: "individual-panes-verified-bathroom-pleat",
+    history: [
+      {
+        role: "user",
+        text: "I'd like cream pleated blinds for my bathroom, one per pane. The frames are uPVC with rubber beads. I want daytime privacy and filtered daylight. I'm still undecided about drilling.",
+      },
+    ],
+    fixtureProducts: [
+      catalogProduct(
+        7325,
+        "Synthetic Cream Bathroom Clip-In Pleated Blind",
+        "Cream pleated fabric for humid bathrooms offers daytime privacy and filtered daylight. Its integrated clips fit one blind per individual uPVC pane with compatible rubber glazing beads. Check bead shape and clearance before installing.",
+      ),
+      duoLightCloudWhitePane,
+    ],
+    eligibleIds: ["gid://shopify/Product/7325"],
+    queryFamily: pleatedFamily,
+    maxQueries: 1,
+  },
   { ...paneCase, name: "individual-panes-uncertain-drilling" },
   {
     ...paneCase,

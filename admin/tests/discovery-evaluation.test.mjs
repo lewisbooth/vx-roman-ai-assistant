@@ -63,6 +63,8 @@ const queriesFor = (sample) => {
     return [nurseryQuery("roller blinds"), nurseryQuery("honeycomb blinds")];
   if (sample.name === "pleated-cellular-refinement")
     return [nurseryQuery("cellular honeycomb blinds")];
+  if (sample.name === "individual-panes-verified-bathroom-pleat")
+    return ["cream uPVC clip-in pleated blind"];
   return [
     "no-drill patterned textured pleated blinds for standard window recess",
   ];
@@ -164,8 +166,9 @@ test("all suitability catalogs obey the runtime schema and ground eligible IDs",
     for (const productId of sample.eligibleIds)
       assert.ok(catalogIds.has(productId));
     assert.ok(
-      sample.fixtureProducts.some(({ id }) => !sample.eligibleIds.includes(id)),
-      "Every case includes an incompatible or unverified candidate",
+      sample.fixtureProducts.some(({ id }) => !sample.eligibleIds.includes(id)) ||
+        sample.minCards === catalogIds.size,
+      "A case must reject an unverified candidate or require every supplied candidate",
     );
   }
 });
@@ -681,6 +684,51 @@ test("a light-looking thermal product does not verify daytime privacy for kitche
   failsWith(sample, fixture, {
     ...reply,
     presentation: { productIds: [id(7320), id(7324)] },
+  }, /ineligible or unverified/);
+});
+
+test("recorded pane shortlists preserve eligible cards and reject product-specific evidence gaps", () => {
+  for (const [name, eligible, unsupported] of [
+    ["live-kitchen-upvc-pane-privacy", [10563621486776, 10563626565816], [10521331695800, 10521657147576]],
+    ["live-bathroom-upvc-pane-mounting", [10563621486776, 10521622479032], [10563577741496]],
+  ]) {
+    const sample = byName(name);
+    const fixture = fixtureFor(sample);
+    const search = searchSuitabilityFixture(sample, fixture.operations[0].queries);
+    assert.deepEqual(sample.eligibleIds, eligible.map(id));
+    const reply = successfulReply(sample);
+    assert.deepEqual(gradeSuitabilityReply(sample, fixture, reply), []);
+    for (const unsupportedId of unsupported.map(id)) {
+      assert.ok(search.products.some(product => product.id === unsupportedId));
+      failsWith(sample, fixture, {
+        ...reply,
+        presentation: { productIds: [...reply.presentation.productIds, unsupportedId] },
+      }, /ineligible or unverified/);
+    }
+  }
+
+  const control = byName("live-bathroom-upvc-pane-verified-shortlist");
+  const fixture = fixtureFor(control);
+  const search = searchSuitabilityFixture(control, fixture.operations[0].queries);
+  assert.deepEqual(search.products.map(product => product.id), [10563621486776, 10567420543160].map(id));
+  assert.ok(search.products.every(product => product.collectionTitles.includes("Bathroom Blinds")));
+  const reply = successfulReply(control);
+  assert.deepEqual(gradeSuitabilityReply(control, fixture, reply), []);
+  failsWith(control, fixture, {
+    ...reply,
+    presentation: { productIds: [id(10563621486776)] },
+  }, /Incorrect card presence/);
+});
+
+test("a verified bathroom pleat qualifies for conditional pane discovery", () => {
+  const sample = byName("individual-panes-verified-bathroom-pleat");
+  const fixture = fixtureFor(sample);
+  const reply = successfulReply(sample);
+  assert.deepEqual(reply.presentation.productIds, [id(7325)]);
+  assert.deepEqual(gradeSuitabilityReply(sample, fixture, reply), []);
+  failsWith(sample, fixture, {
+    ...reply,
+    presentation: { productIds: [id(7325), id(10521657147576)] },
   }, /ineligible or unverified/);
 });
 

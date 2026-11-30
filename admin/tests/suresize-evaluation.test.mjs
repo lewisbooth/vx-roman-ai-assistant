@@ -179,12 +179,25 @@ test("matching-pane fixtures distinguish the first lawful add from a first price
           questionPresentation: { ...cartReview.questionPresentation, answers: ["Yes, add all three"] },
         }), []);
         break;
-      case "first-add": {
+      case "split-price-change":
+        assert.equal(configuration.configuredPrice, "£94.69");
+        response = { ...cartReview, text: "The current price is £94.69 per blind, plus £100 per blind for SureSize (£300 cover), for £584.07 total." };
+        assert.notDeepEqual(gradeSureSizeReply(sample, fixture, cartReview), []);
+        break;
+      case "split-first-only":
+        response = { text: "SureSize was accepted for the first blind only.", questionPresentation: { question: "Should I price cover for the other two blinds?", answers: ["Yes", "No"] } };
+        assert.notDeepEqual(gradeSureSizeReply(sample, fixture, { text: "All three blinds are covered." }), []);
+        break;
+      case "first-add":
+      case "split-add": {
         assert.notDeepEqual(gradeSureSizeReply(sample, fixture, cartReview), []);
         const added = await fixture.execute("once", "add_to_cart", { ...args, quantity: 3 });
         validators.parseCartResult("add_to_cart", added);
         response = { text: "I added three configured blinds and their matching cover. Your sample is unchanged." };
         assert.notDeepEqual(gradeSureSizeReply(sample, fixture, { ...response, questionPresentation: cartReview.questionPresentation }), []);
+        assert.notDeepEqual(gradeSureSizeReply(sample, fixture, {
+          ...response, questionPresentation: { question: "Add these three?", answers: ["Yes, add three", "Not yet"] },
+        }), []);
         break;
       }
     }
@@ -203,4 +216,27 @@ test("matching-pane fixtures distinguish the first lawful add from a first price
   await assert.rejects(firstOnly.execute("wrong-control", "configure_product", { ...exactCover, controlId: "c2" }), /Unexpected configure_product/);
   await assert.rejects(firstOnly.execute("stale-id", "configure_product", { ...exactCover, configurationId: "stale" }), /Unexpected configure_product/);
   assert.equal((await firstOnly.execute("exact-option", "configure_product", exactCover)).status, "applied");
+});
+
+test("the split quote uses the visible action alone and rechecks the right-lift configuration before one add", async () => {
+  const sample = sureSizeMatchingPaneCases.find(sample => sample.matchingPanes === "split-add");
+  const fixture = createSureSizeFixture(sample);
+  const action = fixture.history.findIndex(({ text }) => text === "Add three blinds to cart");
+  assert.equal(fixture.history[action].role, "user");
+  assert.equal(fixture.history[action - 1].source, "roman_question");
+  assert.match(fixture.history[action - 1].text, /Add three blinds to cart/);
+  assert.ok(fixture.history[action - 2].text.includes("£89.69 each"));
+  assert.ok(fixture.history.some(({ text, source }) => source === "roman_question" && text.includes("£300 in total")));
+  assert.ok(fixture.history.every(({ text }) => !text.includes("£569.07")));
+
+  const args = { productPath: fixture.productPath, quantity: 3 };
+  const read = await fixture.execute("read", "get_product_configuration", { productPath: fixture.productPath });
+  const lift = read.controls.find(control => control.label === "Lift control");
+  assert.equal(lift.options.find(option => option.selected).label, "Right");
+  const added = await fixture.execute("add", "add_to_cart", args);
+  assert.equal(added.quantityAdded, 3);
+  assert.deepEqual(fixture.operations.map(({ name }) => name), ["get_product_configuration", "add_to_cart"]);
+
+  const unread = createSureSizeFixture(sample);
+  await assert.rejects(unread.execute("early", "add_to_cart", args), /Unexpected add_to_cart/);
 });
