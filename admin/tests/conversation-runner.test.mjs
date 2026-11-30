@@ -420,6 +420,7 @@ test("simultaneous same-request posts create one generation and replay its durab
   const [a, b] = await Promise.all([first, second]);
   assert.equal(a.busy, true);
   assert.deepEqual(plain(a), plain(b));
+  await flush();
   assert.equal(env.calls.requests.length, 1);
   assert.equal(env.rows.get("one").messages.length, 2);
   generation.complete();
@@ -434,6 +435,7 @@ test("a different request cannot enter a conversation while its generation is ac
   env.streams.push(generation.stream);
   await env.api.startTurn("one", firstInput);
   await assert.rejects(env.api.startTurn("one", secondInput), { status: 409 });
+  await flush();
   assert.equal(env.calls.requests.length, 1);
   assert.equal(env.rows.get("one").messages.length, 2);
   generation.complete();
@@ -690,6 +692,13 @@ test("model failure persists safe failed state and releases ownership without an
   await flush();
 });
 
+function sqliteTimeout() {
+  return new Prisma.PrismaClientKnownRequestError("private database diagnostic", {
+    code: "P1008",
+    clientVersion: Prisma.prismaVersion.client,
+  });
+}
+
 test("a SQLite admission timeout retries the same request before generating one reply", async () => {
   const env = setup();
   const first = pendingReply();
@@ -698,10 +707,7 @@ test("a SQLite admission timeout retries the same request before generating one 
   first.complete();
   await flush();
 
-  const timeout = new Prisma.PrismaClientKnownRequestError("SQLite writer timed out", {
-    code: "P1008",
-    clientVersion: Prisma.prismaVersion.client,
-  });
+  const timeout = sqliteTimeout();
   env.mock.beforeBegin = async () => {
     if (env.calls.begins.length === 2) throw timeout;
   };
@@ -720,10 +726,7 @@ test("a SQLite admission timeout retries the same request before generating one 
 
 test("a second SQLite admission timeout returns the error and releases the reply slot", async () => {
   const env = setup();
-  const timeout = new Prisma.PrismaClientKnownRequestError("SQLite writer timed out", {
-    code: "P1008",
-    clientVersion: Prisma.prismaVersion.client,
-  });
+  const timeout = sqliteTimeout();
   env.mock.beforeBegin = async () => {
     throw timeout;
   };
@@ -739,6 +742,104 @@ test("a second SQLite admission timeout returns the error and releases the reply
   next.complete();
   await flush();
   assert.equal(env.calls.requests.length, 1);
+});
+
+test("pending usage retries the same attempt before dispatching one provider request", async () => {
+  const env = setup();
+  const usage = env.mock.usage;
+  env.mock.usage = async (...args) => {
+    await usage(...args);
+    if (env.calls.usage.length === 1) {
+      assert.equal(env.calls.requests.length, 0);
+      throw sqliteTimeout();
+    }
+  };
+  env.streams.push(events(completed()));
+  await env.api.startTurn("one", firstInput);
+  await flush();
+
+  assert.equal(env.calls.requests.length, 1);
+  assert.equal(env.calls.usage.length, 3);
+  assert.deepEqual(env.calls.usage[0], env.calls.usage[1]);
+  assert.equal(env.calls.usage[2][2].id, env.calls.usage[0][2].id);
+  const metrics = JSON.parse(env.calls.metrics[0][1]);
+  assert.equal(metrics.outcome, "complete");
+  assert.equal(metrics.completions, 1);
+  assert.equal(metrics.database.modelUsagePending.calls, 1);
+  assert.equal(metrics.database.modelUsagePending.retries, 1);
+  assert.equal(metrics.database.modelUsageTerminal.calls, 1);
+});
+
+test("post-tool database timeouts preserve a completed action and publish one reply", async () => {
+  const env = setup();
+  const productPath = "/products/shade";
+  env.mock.executeTool = async () => ({
+    status: "already_in_cart",
+    message: "The sample is already in the cart.",
+  });
+  const usage = env.mock.usage;
+  env.mock.usage = async (...args) => {
+    await usage(...args);
+    if (env.calls.usage.length === 4) throw sqliteTimeout();
+  };
+  env.mock.beforeFinish = () => {
+    if (env.calls.finishes.length === 1) throw sqliteTimeout();
+  };
+  env.streams.push(
+    events(completed("", { output: [catalogCall("sample", "add_sample_to_cart", { productPath })] })),
+    events(completed("The sample is already in your cart.")),
+  );
+  await env.api.startTurn("one", { ...firstInput, text: "Please add a sample for this blind." });
+  await flush();
+
+  assert.deepEqual(plain(env.calls.browserTools.map((call) => call.slice(2, 5))), [
+    ["sample", "add_sample_to_cart", { productPath }],
+  ]);
+  assert.equal(env.calls.requests.length, 2);
+  assert.equal(env.calls.usage.length, 5);
+  assert.deepEqual(env.calls.usage[3], env.calls.usage[4]);
+  assert.equal(env.calls.finishes.length, 2);
+  assert.deepEqual(plain(env.calls.finishes[0]), plain(env.calls.finishes[1]));
+  const snapshot = await env.api.readConversation("one");
+  assert.equal(snapshot.messages.length, 2);
+  assert.equal(snapshot.messages[1].parts[0].text, "The sample is already in your cart.");
+  assert.equal(snapshot.messages[1].status, "complete");
+  assert.equal(snapshot.revision, 2);
+  const metrics = JSON.parse(env.calls.metrics[0][1]);
+  assert.equal(metrics.completions, 2);
+  assert.equal(metrics.database.modelUsageTerminal.retries, 1);
+  assert.equal(metrics.database.replyPublication.calls, 1);
+  assert.equal(metrics.database.replyPublication.retries, 1);
+});
+
+test("an exhausted pending usage timeout logs its operation and leaves one safe failed reply", async () => {
+  const env = setup();
+  const usage = env.mock.usage;
+  env.mock.usage = async (...args) => {
+    await usage(...args);
+    throw sqliteTimeout();
+  };
+  env.mock.beforeFinish = () => {
+    if (env.calls.finishes.length === 1) throw sqliteTimeout();
+  };
+  await env.api.startTurn("one", firstInput);
+  await flush();
+
+  assert.equal(env.calls.requests.length, 0);
+  assert.equal(env.calls.usage.length, 2);
+  assert.deepEqual(env.calls.usage[0], env.calls.usage[1]);
+  assert.equal(env.calls.finishes.length, 2);
+  assert.deepEqual(plain(env.calls.finishes[0]), plain(env.calls.finishes[1]));
+  const snapshot = await env.api.readConversation("one");
+  assert.equal(snapshot.busy, false);
+  assert.equal(snapshot.messages[1].status, "failed");
+  const [, details] = env.logs.find(([message]) => message === "[Roman] Text reply failed.");
+  assert.equal(details.assistantId, snapshot.messages[1].id);
+  assert.equal(details.databaseOperation, "modelUsagePending");
+  assert.equal(details.prismaCode, "P1008");
+  assert.doesNotMatch(JSON.stringify(env.logs), /private database diagnostic/);
+  const metrics = JSON.parse(env.calls.metrics[0][1]);
+  assert.equal(metrics.database.failedReplyPublication.retries, 1);
 });
 
 test("a failed initialization releases its owner and permits a later explicit attempt", async () => {

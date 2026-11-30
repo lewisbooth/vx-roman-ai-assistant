@@ -11,7 +11,7 @@ import type {
   SendMessageInput,
 } from "../../shared/conversation";
 import { ConversationError, prismaRequestErrorCode, StaleMeasurementGuideError } from "./errors.server";
-import { TurnMetrics } from "./turn-metrics.server";
+import { TurnMetrics, type TurnDatabaseOperation } from "./turn-metrics.server";
 import {
   assertServiceAvailable,
   isServiceSuspended,
@@ -74,6 +74,21 @@ interface ActiveTurn {
 const active = new Map<string, ActiveTurn>();
 const ending = new Set<string>();
 const MAX_CONCURRENT_TURNS = 100;
+
+/** The caller owns a replay-safe write and keeps its original request or row ID. */
+async function retryDatabaseTimeout<T>(
+  write: () => Promise<T>,
+  onRetry: (code: "P1008") => void,
+): Promise<T> {
+  try {
+    return await write();
+  } catch (error) {
+    const code = prismaRequestErrorCode(error);
+    if (code !== "P1008") throw error;
+    onRetry(code);
+    return write();
+  }
+}
 
 export function openReplyEvents(id: string, signal: AbortSignal) {
   return active.get(id)?.events?.subscribe(signal) ?? finishedReplyEvents();
@@ -153,14 +168,11 @@ export async function startTurn(
   active.set(id, turn);
   try {
     await failPending(id);
-    const started = await beginTurn(id, input).catch((error: unknown) => {
-      // A waiting SQLite writer can time out before admission. Reuse the
-      // request ID and keep ownership until the single retry has settled.
-      const code = prismaRequestErrorCode(error);
-      if (code !== "P1008") throw error;
-      console.warn("[Roman] Retrying text turn admission after a database timeout.", { code });
-      return beginTurn(id, input);
-    });
+    // Reuse the request ID and keep ownership until the single retry settles.
+    const started = await retryDatabaseTimeout(
+      () => beginTurn(id, input),
+      (code) => console.warn("[Roman] Retrying text turn admission after a database timeout.", { code }),
+    );
     if (!started.assistantId) {
       active.delete(id);
       return started.snapshot;
@@ -207,6 +219,39 @@ async function completeTurn(
     turn.controller.signal,
     AbortSignal.timeout(turnBudgetMs),
   ]);
+  let persistenceFailure: { error: unknown; operation: TurnDatabaseOperation } | undefined;
+  async function persist<T>(
+    operation: TurnDatabaseOperation,
+    write: () => Promise<T>,
+    cancellation?: AbortSignal,
+  ): Promise<T> {
+    const started = performance.now();
+    let retried = false;
+    try {
+      return await retryDatabaseTimeout(write, (prismaCode) => {
+        cancellation?.throwIfAborted();
+        retried = true;
+        console.warn("[Roman] Retrying advisor persistence after a database timeout.", {
+          conversationId: id, assistantId, databaseOperation: operation, prismaCode,
+        });
+      });
+    } catch (error) {
+      persistenceFailure = { error, operation };
+      throw error;
+    } finally {
+      metrics.database(operation, performance.now() - started, retried);
+    }
+  }
+  const databaseFailureDetails = (error: unknown) => {
+    const prismaCode = prismaRequestErrorCode(error);
+    return prismaCode === undefined ? {} : {
+      assistantId,
+      prismaCode,
+      ...(persistenceFailure && persistenceFailure.error === error && {
+        databaseOperation: persistenceFailure.operation,
+      }),
+    };
+  };
   const setGuideReading = (kinds?: ProductGuideKind[]) => {
     if (active.get(id) !== turn) return;
     const next = kinds?.length ? kinds : undefined;
@@ -273,9 +318,13 @@ async function completeTurn(
         return result;
       },
       turn.voiceId ? "voice" : "text",
-      async (usage) => {
+      (usage) => {
         metrics.usage(usage);
-        await recordModelUsage(id, assistantId, usage);
+        // The attempt UUID owns both callbacks, including usage arriving during cancellation.
+        return persist(
+          usage.status === "pending" ? "modelUsagePending" : "modelUsageTerminal",
+          () => recordModelUsage(id, assistantId, usage),
+        );
       },
       origin,
       turn.resumeQuestion,
@@ -357,9 +406,15 @@ async function completeTurn(
       voiceId: turn.voiceId,
       resumeQuestionId: turn.resumeQuestion?.invocationId,
     };
+    // The transaction only publishes a pending reply with this exact assistant ID.
+    const publishReply = (value: ModelReply) => persist(
+      "replyPublication",
+      () => finishTurn(id, assistantId, { ...value, ...publication }),
+      signal,
+    );
     let finished;
     try {
-      finished = await finishTurn(id, assistantId, { ...reply, ...publication });
+      finished = await publishReply(reply);
     } catch (error) {
       if (!(error instanceof StaleMeasurementGuideError) || !reply.questionPresentation?.measurement)
         throw error;
@@ -376,7 +431,7 @@ async function completeTurn(
         text: "I couldn’t verify the measuring guide for the blind currently open. Please hold off on measuring. I can check the guide again when you’re ready.",
       };
       readGuides = undefined;
-      finished = await finishTurn(id, assistantId, { ...reply, ...publication });
+      finished = await publishReply(reply);
     }
     if (finished) {
       outcome = "complete";
@@ -416,10 +471,11 @@ async function completeTurn(
     console.error("[Roman] Text reply failed.", {
       conversationId: id,
       category: error instanceof Error ? error.name : "UnknownError",
+      ...databaseFailureDetails(error),
       ...providerFailureDiagnostics(error),
     });
     try {
-      await finishTurn(id, assistantId, {
+      await persist("failedReplyPublication", () => finishTurn(id, assistantId, {
         text: "",
         status: "failed",
         error: isServiceSuspended()
@@ -428,10 +484,11 @@ async function completeTurn(
         model: TEXT_MODEL,
         voiceId: turn.voiceId,
         resumeQuestionId: turn.resumeQuestion?.invocationId,
-      });
-    } catch {
+      }), turn.controller.signal);
+    } catch (error) {
       console.error("[Roman] Could not save the failed reply.", {
         conversationId: id,
+        ...databaseFailureDetails(error),
       });
     }
   } finally {

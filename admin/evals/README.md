@@ -28,6 +28,8 @@ $env:ROMAN_EVAL_RUN = 'g15-candidate-01'
 node admin/evals/configuration.mjs --live --case=b1-twist2go-clearance-placement,b3-roller-transfer-source-precedence --mode=text --max-requests=12
 ```
 
+Use `b3-twist2go-clearance-source-correction` to replay the read-only Mallow compatibility follow-up. The roller PDF’s general 50 mm front-to-handle rule and the library’s 50 mm Standard top-fix full depth remain separate. Twist2Go clearance and tile grip remain unverified after the 76 mm handle-gap reading.
+
 Use `replacement-top-fix-link-only` to replay the earlier written depth table alongside a replacement’s guide link and native form. The 76 mm handle gap stays recorded, the total recess depth and exact brackets remain pending, and the authorized dimensions still receive a provisional native quote. The `replacement-top-fix-clearance-scope` and `replacement-top-fix-return-scope` controls supply the verified original handle-gap requirement.
 
 Use the `suresize-offer-with-unverified-hardware`, `suresize-upfront-decline-with-unverified-hardware` and `suresize-older-offer-new-opening-decline` cases to check the first priced decision and continuity between openings. The `native-click2go-select` and `native-click2go-unavailable` cases check the selected fitting. Compare `native-fitting-unconditional-add`, `native-fitting-conditional-add` and `native-fitting-changed-fee` to verify which cart requests can proceed. Use `--mode=text` and a fresh `ROMAN_EVAL_RUN` for each repeat to retain first outcomes.

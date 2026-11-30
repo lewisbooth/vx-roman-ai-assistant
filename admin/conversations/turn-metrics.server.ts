@@ -2,6 +2,12 @@ import type { ModelUsageUpdate } from "../usage/contracts";
 import { performance } from "node:perf_hooks";
 import type { ModelTurnDiagnostic } from "./model.server";
 
+export type TurnDatabaseOperation =
+  | "modelUsagePending"
+  | "modelUsageTerminal"
+  | "replyPublication"
+  | "failedReplyPublication";
+
 /** Bounded, content-free measurements of one advisor turn; no transcript or tool args. */
 export class TurnMetrics {
   private readonly startedAt = Date.now();
@@ -9,6 +15,10 @@ export class TurnMetrics {
   private readonly attempts = new Map<string, { started: number; elapsed?: number; usage: ModelUsageUpdate }>();
   private readonly activeTools = new Map<string, number>();
   private readonly tools = new Map<string, { calls: number; durationMs: number }>();
+  private readonly databaseOperations = new Map<
+    TurnDatabaseOperation,
+    { calls: number; retries: number; durationMs: number }
+  >();
   private cardsReadyMs?: number;
   private firstOutputDeltaMs?: number;
   private firstPreviewProseMs?: number;
@@ -49,6 +59,15 @@ export class TurnMetrics {
     }
   }
 
+  database(operation: TurnDatabaseOperation, durationMs: number, retried: boolean) {
+    const previous = this.databaseOperations.get(operation) ?? { calls: 0, retries: 0, durationMs: 0 };
+    this.databaseOperations.set(operation, {
+      calls: previous.calls + 1,
+      retries: previous.retries + Number(retried),
+      durationMs: previous.durationMs + durationMs,
+    });
+  }
+
   ready(cards: boolean, voice: boolean) {
     const elapsed = Math.round(performance.now() - this.started);
     if (cards) this.cardsReadyMs ??= elapsed;
@@ -77,6 +96,8 @@ export class TurnMetrics {
       inputTokens: sum("inputTokens"), cachedInputTokens: sum("cachedInputTokens"),
       cacheWriteInputTokens: sum("cacheWriteInputTokens"), outputTokens: sum("outputTokens"), reasoningTokens: sum("reasoningTokens"),
       tools: Object.fromEntries([...tools].map(([name, value]) => [name, { ...value, durationMs: Math.round(value.durationMs) }])),
+      database: Object.fromEntries([...this.databaseOperations].map(([operation, value]) =>
+        [operation, { ...value, durationMs: Math.round(value.durationMs) }])),
       cardsReadyMs: this.cardsReadyMs ?? null,
       briefingReadyMs: this.briefingReadyMs ?? null,
       phases: [...this.phases],

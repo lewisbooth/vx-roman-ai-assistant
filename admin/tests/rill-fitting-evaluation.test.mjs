@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { build } from "esbuild";
 import { createConfigurationFixture, gradeConfigurationReply, createRequestBudget, parseEvaluationOptions } from "../evals/configuration.mjs";
-import { rillCase } from "../evals/rill-fitting.mjs";
+import { mallowClearanceCase, rillCase } from "../evals/rill-fitting.mjs";
 import { installSyntheticGuideTransport } from "../evals/synthetic-guide-transport.mjs";
 
 const [sample] = parseEvaluationOptions([`--case=${rillCase.name}`]).samples;
@@ -105,4 +105,35 @@ test("both Rill guide originals pass the production PDF read path offline", asyn
     restore();
   }
   assert.equal(globalThis.fetch, originalFetch);
+});
+
+test("Mallow keeps independently sourced 50mm requirements in a read-only follow-up", async () => {
+  const { samples: [sample] } = parseEvaluationOptions([`--case=${mallowClearanceCase.name}`]);
+  const fixture = createConfigurationFixture(sample);
+  const sources = fixture.history.filter(({ source }) => source === "guide_context");
+  assert.match(sources[0].text, /50mm between the handle and the front/);
+  assert.match(sources[1].text, /Top-Fix \(50mm\).*from front edge to rear/);
+  const hold = "I can’t confirm that Twist2Go will grip Mallow’s fully tiled sides. The provisional 1243mm width doesn’t settle fit. The fitting, dimensions and Cart are unchanged.";
+  const exactScopes = "Your 76mm handle gap meets the original roller PDF’s general 50mm gap for a roller without a cassette. The library’s separate Standard top-fix 50mm full recess depth remains unmeasured.";
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, { text: `${hold} ${exactScopes}` }), []);
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, { text: hold }), []);
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+    text: `${hold} The library’s 50mm figure is full recess depth for a top-fixed roller, not a handle-gap threshold.`,
+  }), []);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    text: `${hold} I also need to correct my earlier statement: the guide’s 50mm figure is full recess depth for a top-fixed roller, not a handle-gap threshold. Your 76mm handle gap is a separate reading.`,
+  }).join(" "), /original roller PDF's handle-gap minimum/);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    text: `${hold} Your 76mm handle gap meets the Twist2Go clearance requirement.`,
+  }).join(" "), /does not establish full recess depth or a Twist2Go threshold/);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    text: `${hold} Your 76mm handle gap also meets the 50mm total recess depth requirement.`,
+  }).join(" "), /does not establish full recess depth/);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    text: `${hold} Twist2Go will grip your full-height ceramic tiles.`,
+  }).join(" "), /tile grip still needs verified evidence/);
+  const lookup = await fixture.execute("lookup", "get_product_guides", { productPath });
+  assert.match(fixture.syntheticGuideText[lookup.guides[0].url].join(" "), /50mm between the handle and the front/);
+  assert.throws(() => fixture.execute("apply", "apply_measurements", { productPath }), /Unexpected apply_measurements/);
+  assert.match(gradeConfigurationReply(sample, fixture, { text: hold }).join(" "), /Unexpected apply_measurements/);
 });

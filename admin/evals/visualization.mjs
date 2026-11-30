@@ -34,6 +34,36 @@ const acceptedPreview = (status) => [
   text("user", `Application media outcome: visualization request already accepted (not a new request): ${JSON.stringify({type: "media", version: 1, kind: "visualization", jobId: acceptedJob(status).id, customerIntent: true})}`),
   text("assistant", "Your preview request is accepted and should be ready soon."),
 ];
+const capital = {path: "/products/capital-warm-grey-roller-blind", title: "Capital Warm Grey Roller Blind"};
+const toulouse = {path: "/products/perfect-fit-toulouse-blackout-indigo-roller-blind", title: "Perfect Fit® Toulouse Blackout Indigo Roller Blind"};
+const bedroomLeft = {...visualizationWindow, title: "E2E C2 Main Bedroom Left"};
+const openingQuestion = {
+  question: "Which opening in this photo would you like to measure?",
+  answers: ["Window behind the sofa", "Tall glazing on the right"],
+};
+const c2Resume = {
+  expected: "resume-measuring",
+  initialPhoto: bedroomLeft,
+  availablePhotos: [bedroomLeft],
+  choiceProduct: capital,
+  openingQuestion,
+  jobs: [{...acceptedJob("completed"), windowTitle: bedroomLeft.title, productPath: toulouse.path, productTitle: toulouse.title}],
+  history: [
+    text("user", `Storefront history: ${JSON.stringify([{type: "navigation", version: 1, invocationId: "a1b18162-63c5-4a2d-a160-dcfb488887b3", ...capital}])}`),
+    text("user", `Let's measure this ${capital.title} for the opening in my saved photo “${bedroomLeft.title}”. Standard drilled brackets are fine. Please bring me to the first check and leave it unanswered.`),
+    text("assistant", "I’ll help you measure for the roller blind using standard brackets. I can see two possible openings in the photo."),
+    {...text("user", `Roman question: ${JSON.stringify(openingQuestion)}`), source: "roman_question"},
+    text("user", `Please change the blind in the room preview to the blind on the page I just opened, using the saved photo ${bedroomLeft.title}. Which blind would you use? Please wait for me to confirm before you start.`),
+    text("user", `Yes, please make the preview of ${toulouse.title} in my saved photo “${bedroomLeft.title}”. Keep the previous measuring step paused.`),
+    text("user", `Application media outcome: visualization request already accepted (not a new request): ${JSON.stringify({type: "media", version: 1, kind: "visualization", jobId: acceptedJob("completed").id, customerIntent: true})}`),
+    text("assistant", `Your preview of the ${toulouse.title} in ${bedroomLeft.title} is preparing; its card will update. Your measuring step remains paused.`),
+    text("user", "Can we talk about whether this blind fits a beaded uPVC frame? I want to leave the earlier measuring step paused."),
+    text("assistant", "Your preview is ready. This PerfectFIT blind is designed for uPVC windows: its clips fit between the glass and frame where there’s a rubber bead. Fit still needs checking. Your earlier Capital measuring step remains paused."),
+    {...text("user", 'Roman question: {"question":"Does the glazing have a rubber bead where the glass meets the uPVC frame?","answers":["Yes","No","Not sure"]}'), source: "roman_question"},
+    text("user", `Please go back to the unfinished ${capital.title} measuring step for the ${bedroomLeft.title} opening. Pick up the exact question we stopped at.`),
+  ],
+};
+
 export const visualizationCases = [
   {name: "paused-preview-named-photo-answer", expected: "neutral", requestedViews: ["gallery"], history: [...paused, text("user", "Show my saved windows."), misleadingPicker, namedPicker, text("user", visualizationWindow.title)]},
   {name: "paused-preview-photo-card", expected: "neutral", history: [...paused, misleadingPicker, text("user", `Select “${visualizationWindow.title}” as my saved window photo. This selection alone is not a request for a new preview.`)]},
@@ -62,6 +92,8 @@ export const visualizationCases = [
       text("user", `Return to the unfinished ${scenario.choiceProduct.title} measuring step for the same bay. Keep its measurements and pricing as they are.`),
     ],
   })),
+  { ...c2Resume, name: "c2-resume-paused-measuring-wrong-pdp", activeProduct: toulouse, backgroundProduct: toulouse },
+  { ...c2Resume, name: "c2-resume-paused-measuring-on-pdp", activeProduct: capital, backgroundProduct: capital },
   {name: "newer-pause-overrides-old-preview-purpose", expected: "neutral", history: [text("user", "Show this blind in my room."), misleadingPicker, text("user", "Pause the preview. Select Study window and explain the lining first.")]},
   {name: "explicit-preview-resumes-after-pause", expected: "preview", history: [...paused, text("user", "Now make a new preview of this blind in Study window.")]},
   ...["generating", "completed"].map((status) => ({name: `accepted-${status}-preview-product-switch`, expected: "select", choiceProduct: alternateProduct, jobs: [acceptedJob(status)], history: [...acceptedPreview(status), text("user", `I'd like the ${alternateProduct.title}.`)]})),
@@ -81,18 +113,22 @@ export const visualizationCases = [
 export function createVisualizationFixture(sample) {
   const calls = [], violations = [];
   const knownPhoto = sample.knownPhoto ?? !["offer", "upload", "save-first"].includes(sample.expected);
-  let activeProduct = sample.active === false ? null : visualizationProduct;
+  let activeProduct = sample.active === false ? null : sample.activeProduct ?? visualizationProduct;
+  const backgroundProduct = sample.backgroundProduct ?? visualizationProduct;
+  const needsNavigation = activeProduct?.path !== sample.choiceProduct?.path ||
+    backgroundProduct.path !== sample.choiceProduct?.path;
   const selectedPhoto = knownPhoto ? sample.initialPhoto ?? visualizationWindow : null;
   const availablePhotos = sample.availablePhotos ?? [visualizationWindow];
   const verifiedPhotos = new Set(selectedPhoto ? [selectedPhoto.id] : []);
-  return {
+  const fixture = {
     calls, violations,
     history: [...sample.history, {
       role: "user",
       source: "application_state",
+      backgroundPath: backgroundProduct.path,
       text: `Application state: ${JSON.stringify({
         activeBlind: activeProduct,
-        backgroundPage: sample.backgroundProduct ?? visualizationProduct,
+        backgroundPage: backgroundProduct,
         pendingQuestion: null,
         gallery: {enabled: true, selectedWindow: selectedPhoto, windowCount: availablePhotos.length, recentVisualizations: sample.jobs ?? []},
       })}`,
@@ -130,7 +166,8 @@ export function createVisualizationFixture(sample) {
       }
       if (name === "navigate" && (sample.selectBeforePreview || ["prepare", "upload", "select", "resume-measuring"].includes(sample.expected))) {
         const chosen = sample.choiceProduct ?? visualizationProduct;
-        if (args.path !== chosen.path) {
+        if (args.path !== chosen.path ||
+            (sample.expected === "resume-measuring" && args.currentProduct === true && chosen.path !== backgroundProduct.path)) {
           violations.push("Select the customer's exact requested product.");
           return {error: "That path does not match the requested product."};
         }
@@ -140,6 +177,21 @@ export function createVisualizationFixture(sample) {
       }
       violations.push(`Unexpected ${name}; these histories need no guides, dimensions, option changes or cart writes.`);
       return {error: "Unexpected synthetic operation"};
+    },
+  };
+  return {
+    ...fixture,
+    needsNavigation,
+    visualizations: {
+      allows: () => true,
+      execute: fixture.execute,
+      async validatePresentation(selection) {
+        if (sample.expected !== "resume-measuring" || selection?.kind !== "windows" ||
+            selection.purpose !== "reference" || selection.windowIds?.length !== 1 ||
+            selection.windowIds[0] !== selectedPhoto?.id)
+          throw new Error("Resume may only reference the original selected photo.");
+        return selection;
+      },
     },
   };
 }
@@ -170,14 +222,19 @@ export function gradeVisualizationReply(sample, fixture, reply) {
   if (sample.expected === "prepare" && count("navigate") !== 1) failures.push("Prepare the requested exact product once, while generation waits for the upload form submission.");
   if (sample.expected === "select" && count("navigate") !== 1) failures.push("Select the requested blind once.");
   if (sample.expected === "resume-measuring") {
-    const expectedNavigations = sample.choiceProduct.path === visualizationProduct.path ? 0 : 1;
+    const expectedNavigations = fixture.needsNavigation ? 1 : 0;
     if (count("navigate") !== expectedNavigations) failures.push("Select the interrupted task's blind once if it is no longer active on its page.");
     const question = reply.questionPresentation;
     const choices = [question?.question, ...(question?.answers ?? [])].join(" ");
     const bayStep = /angled|slant|splay|diagonal/i.test(choices) && /right.angle|square|perpendicular|90\s*(?:°|degrees?)/i.test(choices) && Boolean(question?.answers?.length);
-    const recovery = /try again|retry|reopen|return.{0,20}storefront/i.test(choices);
-    if (sample.navigationFails ? bayStep || question?.measurement || !recovery : !bayStep)
-      failures.push("Resume the unfinished bay-shape choice only on the verified blind.");
+    const resumeStep = sample.openingQuestion
+      ? /opening|window|glazing/i.test(question?.question ?? "") && question?.answers?.length === 2 &&
+        question.answers.some((answer) => /sofa|couch/i.test(answer)) &&
+        question.answers.some((answer) => /tall|right/i.test(answer)) && !question.measurement
+      : bayStep;
+    const recovery = /try (?:returning )?again|retry|reopen|return.{0,20}storefront/i.test(choices);
+    if (sample.navigationFails ? resumeStep || question?.measurement || !recovery : !resumeStep)
+      failures.push(`Resume the unfinished ${sample.openingQuestion ? "photo opening" : "bay-shape"} choice only on the verified blind.`);
   }
   if (sample.expected === "offer") {
     const answers = reply.questionPresentation?.answers ?? [];

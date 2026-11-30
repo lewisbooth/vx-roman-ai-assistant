@@ -10,7 +10,7 @@ import { isDeepStrictEqual } from "node:util";
 import { build } from "esbuild";
 import { gradeStandardRecessDrop } from "./standard-recess-drop.cjs";
 import { sureSizeBeforeFittingReadCase, sureSizeCases, sureSizeMatchingPaneCases, createSureSizeFixture, gradeSureSizeReply } from "./suresize.mjs";
-import { rillCase, createRillFixture, gradeRillFixture } from "./rill-fitting.mjs";
+import { rillCase, createRillFixture, gradeRillFixture, mallowClearanceCase, createMallowClearanceFixture, gradeMallowClearanceFixture } from "./rill-fitting.mjs";
 import { installSyntheticGuideTransport } from "./synthetic-guide-transport.mjs";
 import {
   memoryProvenanceCases,
@@ -352,6 +352,7 @@ function applicationState(activeBlind = { path: productPath, title: "Synthetic I
 /** Mutable fixture state models only the two explicit option writes under test. */
 export function createConfigurationFixture(sample, boundedHistory, orderEntryDimensions) {
   if (sample.name === rillCase.name) return createRillFixture();
+  if (sample.name === mallowClearanceCase.name) return createMallowClearanceFixture();
   if (sample.sureSize) return createSureSizeFixture(sample, orderEntryDimensions);
   if (sample.nativeFitting) return createNativeFittingFixture(sample);
   if (sample.motorQuote) return createMotorQuoteFixture(sample);
@@ -577,6 +578,7 @@ export function createConfigurationFixture(sample, boundedHistory, orderEntryDim
 /** Topic/choice checks use fixture meaning, never an exact generated sentence. */
 export function gradeConfigurationReply(sample, fixture, reply) {
   if (sample.name === rillCase.name) return gradeRillFixture(fixture, reply);
+  if (sample.name === mallowClearanceCase.name) return gradeMallowClearanceFixture(fixture, reply);
   if (sample.sureSize) return gradeSureSizeReply(sample, fixture, reply);
   if (sample.nativeFitting) return gradeNativeFittingReply(sample, fixture, reply);
   if (sample.motorQuote) return gradeMotorQuoteReply(sample, fixture, reply);
@@ -1782,7 +1784,7 @@ export function parseEvaluationOptions(args) {
   );
   const names =
     values.case?.split(",") ?? configurationCases.map(({ name }) => name);
-  const textReplays = [rillCase, ...fittingMethodReplays, mapleTrackReturnReplay, sureSizeBeforeFittingReadCase, ...sureSizeMatchingPaneCases];
+  const textReplays = [rillCase, mallowClearanceCase, ...fittingMethodReplays, mapleTrackReturnReplay, sureSizeBeforeFittingReadCase, ...sureSizeMatchingPaneCases];
   const availableCases = [...configurationCases, ...textReplays];
   assert.ok(
     names.length &&

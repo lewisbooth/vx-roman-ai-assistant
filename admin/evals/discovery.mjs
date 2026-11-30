@@ -12,6 +12,11 @@ import {
   createCurrentProductFixture,
   gradeCurrentProductReply,
 } from "./current-product.mjs";
+import {
+  visualizationCases,
+  createVisualizationFixture,
+  gradeVisualizationReply,
+} from "./visualization.mjs";
 
 import {
   suitabilityCases,
@@ -102,6 +107,7 @@ const kitchenHistory = [
 ];
 const flowCases = [
   ...currentProductCases,
+  ...visualizationCases.filter(({ expected }) => expected === "resume-measuring"),
   ...suitabilityCases,
   { name: "catalogue-busy", history, throttle: "all" },
   { name: "catalogue-busy-with-wait", history, throttle: "all", retryWaits: [7, 29, 19] },
@@ -256,12 +262,15 @@ for (const sample of samples) {
   const currentProductFixture = sample.currentProductFlow
     ? createCurrentProductFixture(sample)
     : undefined;
-  const operations = currentProductFixture?.operations ?? [];
+  const visualizationFixture = sample.expected === "resume-measuring"
+    ? createVisualizationFixture(sample)
+    : undefined;
+  const operations = currentProductFixture?.operations ?? visualizationFixture?.calls ?? [];
   const products = currentProductFixture?.products ?? new Map();
   let attempts = 0;
   try {
     const reply = await generateReply(
-      currentProductFixture?.history ?? sample.history,
+      currentProductFixture?.history ?? visualizationFixture?.history ?? sample.history,
       () => {},
       AbortSignal.timeout(60_000),
       async (_callId, name, input) => {
@@ -269,6 +278,8 @@ for (const sample of samples) {
           await delay(100);
           return currentProductFixture.execute(_callId, name, input);
         }
+        if (visualizationFixture)
+          return visualizationFixture.execute(_callId, name, input);
         const operation = {
           name,
           ...(name === "search_products" ? { queries: input.queries } : {}),
@@ -353,7 +364,7 @@ for (const sample of samples) {
       effort,
       { memo: {}, throughSequence: 0, checkpoints: [] },
       undefined,
-      undefined,
+      visualizationFixture?.visualizations,
       (event) => metrics.diagnostic(event),
     );
     metrics.ready(!!reply.presentation, mode === "voice");
@@ -386,6 +397,8 @@ for (const sample of samples) {
       failures.push(
         ...gradeCurrentProductReply(sample, currentProductFixture, reply, mode),
       );
+    } else if (visualizationFixture) {
+      failures.push(...gradeVisualizationReply(sample, visualizationFixture, reply));
     } else if (sample.throttle) {
       const wait = sample.retryWaits ? Math.max(...sample.retryWaits.filter(Number.isFinite)) : null;
       const notice = wait === null ? "Product search is currently busy. Please try again."

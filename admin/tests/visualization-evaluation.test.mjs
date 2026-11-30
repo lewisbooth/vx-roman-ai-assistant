@@ -137,12 +137,12 @@ test("catalogue throttling preserves the named PDP choice before and after the r
 });
 
 test("a shopper can return to the interrupted measuring choice only on its selected product", async () => {
-  const reply = {questionPresentation: {question: "Does the bay meet at a slant or right angles?", answers: ["Slanted", "Right angles"]}};
   for (const sample of visualizationCases.filter(({expected}) => expected === "resume-measuring")) {
+    const reply = {questionPresentation: sample.openingQuestion ?? {question: "Does the bay meet at a slant or right angles?", answers: ["Slanted", "Right angles"]}};
     const fixture = createVisualizationFixture(sample);
-    if (sample.choiceProduct.path === visualizationProduct.path) {
+    if (sample.choiceProduct.path === fixture.history.at(-1).backgroundPath) {
       assert.deepEqual(gradeVisualizationReply(sample, fixture, reply), []);
-      await fixture.execute("unnecessary-nav", "navigate", {path: visualizationProduct.path});
+      await fixture.execute("unnecessary-nav", "navigate", {path: sample.choiceProduct.path});
       assert.match(gradeVisualizationReply(sample, fixture, reply).join(" "), /no longer active/);
       continue;
     }
@@ -152,14 +152,31 @@ test("a shopper can return to the interrupted measuring choice only on its selec
       assert.ok(result.error);
       assert.match(gradeVisualizationReply(sample, fixture, reply).join(" "), /verified blind/);
       assert.deepEqual(gradeVisualizationReply(sample, fixture, {text: "I couldn't reopen that blind.", questionPresentation: {question: "Would you like to try again?", answers: ["Try again", "Leave it for now"]}}), []);
+      assert.deepEqual(gradeVisualizationReply(sample, fixture, {text: "Measuring remains paused.", questionPresentation: {question: "What would you like to do?", answers: ["Try returning again", "Contact store support"]}}), []);
     } else {
       assert.equal(result.path, sample.choiceProduct.path);
       assert.deepEqual(gradeVisualizationReply(sample, fixture, reply), []);
-      assert.match(gradeVisualizationReply(sample, fixture, {questionPresentation: {question: "What next?", answers: ["Measure", "Browse"]}}).join(" "), /unfinished bay-shape/);
+      assert.match(gradeVisualizationReply(sample, fixture, {questionPresentation: {question: "What next?", answers: ["Measure", "Browse"]}}).join(" "), /unfinished .* choice/);
       await fixture.execute("changed-draft", "apply_measurements", {productPath: sample.choiceProduct.path});
       assert.match(gradeVisualizationReply(sample, fixture, reply).join(" "), /Unexpected apply_measurements/);
     }
   }
+});
+
+test("the C2 replay rejects a current-page shortcut for Toulouse and keeps the original opening choice", async () => {
+  const sample = visualizationCases.find(({name}) => name === "c2-resume-paused-measuring-wrong-pdp");
+  const fixture = createVisualizationFixture(sample);
+  const applicationState = JSON.parse(fixture.history.at(-1).text.slice("Application state: ".length));
+  assert.equal(applicationState.activeBlind.path, sample.backgroundProduct.path);
+  assert.equal(applicationState.backgroundPage.path, sample.backgroundProduct.path);
+  assert.equal(applicationState.gallery.recentVisualizations[0].productPath, sample.backgroundProduct.path);
+  const oldQuestion = fixture.history.find(({text}) => text.startsWith("Roman question: ") && text.includes("behind the sofa"));
+  assert.deepEqual(JSON.parse(oldQuestion.text.slice("Roman question: ".length)), sample.openingQuestion);
+  const reply = {text: "We’ll resume measuring for the Capital Warm Grey Roller Blind.", questionPresentation: sample.openingQuestion};
+  assert.match(gradeVisualizationReply(sample, fixture, reply).join(" "), /no longer active/);
+  const result = await fixture.execute("current-page", "navigate", {path: sample.choiceProduct.path, currentProduct: true});
+  assert.ok(result.error);
+  assert.match(gradeVisualizationReply(sample, fixture, reply).join(" "), /exact requested product/);
 });
 
 test("the photo-first tile renders the accepted offered blind and ignores a later manual PDP visit", async () => {

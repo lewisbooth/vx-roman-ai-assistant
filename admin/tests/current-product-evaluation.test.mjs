@@ -331,6 +331,8 @@ test("live comparison cases preserve the two preceding selection handoffs as his
   for (const [name, ambiguity, activePath, answers] of [
     ["compared-product-ambiguous-choice", "Oculus screen roller", "/products/oculus-linen-magic-screen-roller-blind",
       ["Oculus Pearl", "Oculus Linen"]],
+    ["a4-two-card-ambiguous-oculus-selection", "Oculus screen roller", "/products/oculus-linen-magic-screen-roller-blind",
+      ["Oculus Pearl", "Oculus Linen"]],
     ["compared-venetian-ambiguous-choice", "Venetian slat blind", "/products/essence-oatmeal-25mm-slat-venetian-blind",
       ["Studio Matt White", "Essence Oatmeal"]],
   ]) {

@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
+import { cwd } from "node:process";
 import { test } from "node:test";
 import { build } from "esbuild";
 import { installSyntheticGuideTransport } from "../evals/synthetic-guide-transport.mjs";
@@ -100,7 +102,7 @@ test("the final-drop replay exposes the panel fitting PDF after apply and requir
 
 test("matching-pane fixtures distinguish the first lawful add from a first priced review", async () => {
   const bundle = await build({
-    stdin: { contents: `export { parseProductConfigurationResult } from './shared/product-configuration'; export { parseCartResult } from './shared/cart-tools'; export { parseProductGuidesResult } from './shared/product-guides';`, resolveDir: process.cwd() },
+    stdin: { contents: `export { parseProductConfigurationResult } from './shared/product-configuration'; export { parseCartResult } from './shared/cart-tools'; export { parseProductGuidesResult } from './shared/product-guides';`, resolveDir: cwd() },
     bundle: true, platform: "node", format: "esm", write: false,
   });
   const validators = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString("base64")}`);
@@ -185,8 +187,14 @@ test("matching-pane fixtures distinguish the first lawful add from a first price
         assert.notDeepEqual(gradeSureSizeReply(sample, fixture, cartReview), []);
         break;
       case "split-first-only":
-        response = { text: "SureSize was accepted for the first blind only.", questionPresentation: { question: "Should I price cover for the other two blinds?", answers: ["Yes", "No"] } };
+        response = { text: "SureSize was accepted for the first blind only, so I haven’t added them yet.", questionPresentation: { question: "Should I price cover for the other two blinds?", answers: ["Yes", "No"] } };
         assert.notDeepEqual(gradeSureSizeReply(sample, fixture, { text: "All three blinds are covered." }), []);
+        assert.notDeepEqual(gradeSureSizeReply(sample, fixture, { ...response, text: "SureSize was accepted for the first blind only. I added them." }), []);
+        break;
+      case "split-unmet-fit":
+        response = { text: "20 mm of handle clearance on pane two falls short of the more-than-25 mm requirement. I haven’t added them." };
+        assert.notDeepEqual(gradeSureSizeReply(sample, fixture, cartReview), []);
+        assert.notDeepEqual(gradeSureSizeReply(sample, fixture, { text: "20 mm of handle clearance fails, but I added the first blind." }), []);
         break;
       case "first-add":
       case "split-add": {
@@ -194,6 +202,10 @@ test("matching-pane fixtures distinguish the first lawful add from a first price
         const added = await fixture.execute("once", "add_to_cart", { ...args, quantity: 3 });
         validators.parseCartResult("add_to_cart", added);
         response = { text: "I added three configured blinds and their matching cover. Your sample is unchanged." };
+        if (sample.matchingPanes === "split-add") {
+          assert.notDeepEqual(gradeSureSizeReply(sample, fixture, response), []);
+          response.text += " The clip or tape installation is still unverified.";
+        }
         assert.notDeepEqual(gradeSureSizeReply(sample, fixture, { ...response, questionPresentation: cartReview.questionPresentation }), []);
         assert.notDeepEqual(gradeSureSizeReply(sample, fixture, {
           ...response, questionPresentation: { question: "Add these three?", answers: ["Yes, add three", "Not yet"] },
@@ -223,10 +235,15 @@ test("the split quote uses the visible action alone and rechecks the right-lift 
   const fixture = createSureSizeFixture(sample);
   const action = fixture.history.findIndex(({ text }) => text === "Add three blinds to cart");
   assert.equal(fixture.history[action].role, "user");
-  assert.equal(fixture.history[action - 1].source, "roman_question");
-  assert.match(fixture.history[action - 1].text, /Add three blinds to cart/);
-  assert.ok(fixture.history[action - 2].text.includes("£89.69 each"));
-  assert.ok(fixture.history.some(({ text, source }) => source === "roman_question" && text.includes("£300 in total")));
+  assert.equal(fixture.history[action - 3].source, "roman_question");
+  assert.match(fixture.history[action - 3].text, /Add three blinds to cart/);
+  assert.match(fixture.history[action - 4].text, /£89.69 each/);
+  assert.match(fixture.history[action - 2].text, /^Storefront action: .*"name":"get_product_configuration"/);
+  assert.match(fixture.history[action - 1].text, /^Storefront action: .*"name":"configure_product"/);
+  assert.ok(fixture.history.some(({ text, source }) => source === "roman_question" && text.includes("£300.00 total")));
+  assert.ok(fixture.history.some(({ text }) => text.includes("can’t verify where fitting tape should go")));
+  assert.match(fixture.memo.panes, /clip\/tape installation remains unverified/);
+  assert.equal(fixture.history.at(-1).source, "application_state");
   assert.ok(fixture.history.every(({ text }) => !text.includes("£569.07")));
 
   const args = { productPath: fixture.productPath, quantity: 3 };

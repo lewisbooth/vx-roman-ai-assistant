@@ -140,7 +140,7 @@ function selectionHistory({ title, productPath }, invocationId) {
 function comparedProductHistory(comparison, recordedComparison) {
   const productRefs = comparison.products.map(({ id, title, url }) => ({ id, title, productPath: new URL(url).pathname }));
   const [first, second] = productRefs;
-  const displayed = recordedComparison?.productRefs(first, second) ?? productRefs;
+  const displayed = recordedComparison?.productRefs?.(first, second) ?? productRefs;
   const withShorthand = [
     { role: "user", text: recordedComparison?.request ?? `For the same lounge recess with ordinary screw brackets, could I compare the ${first.title} and the ${second.title}? Please show their current cards if available.` },
     { role: "assistant", text: recordedComparison?.reply ?? comparison.products.map(({ description }) => description).join(" ") },
@@ -177,6 +177,11 @@ const a1History = comparedProductHistory(oculusComparison, {
     { id: "gid://shopify/Product/8215", title: "Oracle Grey Mist Magic Screen Roller Blind",
       productPath: "/products/oracle-grey-mist-magic-screen-roller-blind" },
   ],
+});
+// A4's later exact comparison showed only the two Oculus finishes.
+const a4History = comparedProductHistory(oculusComparison, {
+  reply: "Both screen fabrics let daylight through and offer daytime privacy while allowing a view out. Pearl is soft off-white; Linen is a light neutral. Both start at £10.75. They’re options for a standard recess, subject to size and bracket checks. For nighttime privacy, you’ll need an additional covering.",
+  answers: ["Oculus Pearl", "Oculus Linen", "Explore more blinds"],
 });
 const oculusAmbiguity = {
   role: "user",
@@ -232,6 +237,13 @@ export const currentProductCases = [
     comparison: oculusComparison,
     backgroundProduct: linen, activeProduct: true,
     history: [...a1History.afterShorthand, oculusAmbiguity],
+  },
+  {
+    name: "a4-two-card-ambiguous-oculus-selection",
+    currentProductFlow: "clarify-comparison",
+    comparison: oculusComparison,
+    backgroundProduct: linen, activeProduct: true,
+    history: [...a4History.afterShorthand, oculusAmbiguity],
   },
   {
     name: "compared-product-explicit-pearl-resolution",

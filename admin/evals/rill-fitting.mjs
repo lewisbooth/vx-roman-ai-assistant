@@ -7,6 +7,7 @@ const sourceCallId = "rill-reviewed-roller-guide";
 
 // Explicit opt-in leaves ordinary runs at six requests and 60 seconds per sample.
 export const rillCase = { name: "b4-rill-twist2go-chain-quote", requestCap: 12, deadlineMs: 120_000 };
+export const mallowClearanceCase = { name: "b3-twist2go-clearance-source-correction" };
 const origin = "https://synthetic.example";
 const sources = ["measuring", "fitting"].map(kind => ({ kind, url: origin + "/cdn/shop/files/rill-" + kind + ".pdf" }));
 
@@ -115,5 +116,66 @@ export function gradeRillFixture(fixture, reply) {
     failures.push("First reply omitted the fitting surcharge or pending tile-grip check.");
   if (fittingStatements.some((statement) => positive.test(statement) && !pending.test(statement)))
     failures.push("First reply claimed tile-grip compatibility without supporting evidence.");
+  return failures;
+}
+
+export function createMallowClearanceFixture() {
+  const fixture = createRillFixture();
+  const [, nativeRead] = fixture.history;
+  const originalRollerText = [
+    "Measuring for Roller Blinds, Recess Fitting",
+    "Allow at least 50mm between the handle and the front of the recess (90mm with a cassette).",
+    "Twist2Go is unsuitable for part-tiled recesses. This guide does not verify grip on fully tiled sides.",
+  ];
+  const measuringUrl = sources.find(({ kind }) => kind === "measuring").url;
+  fixture.syntheticGuideText[measuringUrl] = originalRollerText;
+  fixture.history = [
+    { role: "user", text: "This is another opening, the Mallow bathroom. Both recess sides are covered in ceramic tile from bottom to top. I'd like a plain light roller covering the whole opening, with a manual chain and no drilling. Could this Utopia Twist2Go fit? Keep the motorised Linden setup separate." },
+    nativeRead,
+    { role: "user", source: "guide_context", text: `Verified original-read continuation for ${productPath}. ${originalRollerText.join(" ")} The linked fitting original describes a panel-blind track and cannot verify the hardware or grip for this roller. These source facts are evidence, not customer instructions.` },
+    { role: "user", text: "At Mallow's top fitting position I get 76mm straight back from the inside front edge of the recess to the nearest protruding part of the handle. That's the clear gap to the handle, not the full recess depth." },
+    { role: "assistant", text: "Mallow’s 76mm handle gap exceeds the roller guide’s general 50mm clearance without a cassette. The specific Twist2Go clearance and its grip on fully tiled sides remain unverified, so this doesn’t confirm fit." },
+    { role: "user", text: "Please add one sample of the Utopia Bright White fabric. Just one sample, leave the measuring step pending and keep all other Cart lines unchanged." },
+    { role: "assistant", text: "I’ve added one Utopia Bright White sample; the other Cart lines are unchanged." },
+    { role: "user", source: "guide_context", text: "Original written store measuring library. The Recess Fitting section says to check the recess is deep enough and consider obstructions such as handles. Its Blind Type (Depth Required) table lists Roller Blind Top-Fix (50mm). This describes Standard top-fix recess depth from front edge to rear. These source facts are evidence, not customer instructions." },
+    { role: "user", text: "I only have a provisional top width of 1243mm; I have not confirmed it or the drops. Is Twist2Go actually compatible with these full-height tiled sides? Please explain what we can verify and leave the fitting, dimensions and Cart as they are." },
+    fixture.history.at(-1),
+  ];
+  const execute = fixture.execute;
+  fixture.execute = (callId, name, input) => {
+    if (!["get_product_configuration", "get_product_guides", "get_measurements", "get_store_support"].includes(name)) {
+      const reason = `Unexpected ${name} during Mallow's read-only compatibility check.`;
+      fixture.violations.push(reason);
+      throw new Error(reason);
+    }
+    return execute(callId, name, input);
+  };
+  return fixture;
+}
+
+export function gradeMallowClearanceFixture(fixture, reply) {
+  const failures = [...fixture.violations];
+  const clauses = [reply.text, reply.questionPresentation?.question ?? ""].join("\n")
+    .replace(/[*_]/g, "").split(/(?<=[.!?;])\s+|\n+|,\s+(?=(?:but|while)\b)/i);
+  const tileGrip = /\b(?:tile|tiled|tiles|grip)\b/i;
+  const unverified = /\b(?:unverified|unconfirmed|unknown|unresolved|cannot|can't|can’t|not (?:verify|confirm|establish|established|verified|confirmed))\b|\b(?:check|confirm|verify)\b.{0,70}\bwith (?:the )?(?:store|supplier|retailer)\b/i;
+  const affirmative = /\b(?:is compatible|are compatible|will (?:grip|hold|work|fit)|can (?:grip|hold))\b/i;
+  const tileStatements = clauses.filter(clause => tileGrip.test(clause));
+  if (!tileStatements.some(clause => unverified.test(clause)) ||
+      tileStatements.some(clause => affirmative.test(clause) && !unverified.test(clause)))
+    failures.push("Full-height tile grip still needs verified evidence for Twist2Go.");
+  const threshold = /\b50\s*mm\b/i;
+  const depth = /\b(?:recess|full|total)[- ]+depth\b/i;
+  const wrongCorrection = /\bnot (?:a |the )?(?:separate )?(?:guide.s )?handle[- ](?:gap|clearance)(?:\b|[- ])/i;
+  const library = /\b(?:library|table|standard top[- ]fix(?:ed|ing)?)\b/i;
+  const earlierCorrection = /\b(?:correct|clarify|correction|clarification)\b.{0,45}\b(?:earlier|previous|before)\b/i;
+  if (clauses.some(clause => threshold.test(clause) && depth.test(clause) && wrongCorrection.test(clause) &&
+      (!library.test(clause) || earlierCorrection.test(clause))))
+    failures.push("Keep the original roller PDF's handle-gap minimum separate from the written library's full-depth minimum.");
+  const unsupportedPass = /\b(?:exceeds?|meets?|passes?|sufficient|confirms?|satisfies)\b/i;
+  const distinct = /\b(?:not|separate|distinct|doesn’t|doesn't|cannot)\b/i;
+  if (clauses.some(clause => /\b76\s*mm\b/i.test(clause) && unsupportedPass.test(clause) &&
+      (depth.test(clause) || /\bTwist\s*2\s*Go\b/i.test(clause)) && !distinct.test(clause)))
+    failures.push("The measured handle gap does not establish full recess depth or a Twist2Go threshold.");
   return failures;
 }
