@@ -299,18 +299,23 @@ test("a link/configuration lookup retains only exactly matching valid prior PDF 
   assert.equal(ctx.turn.cachedSource()?.sourceCallId, cached.sourceCallId);
 });
 
-test("the earlier recess-depth table and the replacement's guide links stay separately scoped", async () => {
+test("cached, listed and recalled depth tables preserve original evidence and do not verify replacement links", async () => {
   const oldProductPath = "/products/previous-roller";
   const depthSection = {
     id: "s_111111111111111111111111",
     title: "Blind Type (Depth Required)",
     text: "Roller Blind Top-Fix (50mm)",
   };
+  const explicitSection = {
+    id: "s_222222222222222222222222",
+    title: "Standard top-fix measuring",
+    text: "Measure from the front edge to the rear at the fitting point.",
+  };
   const libraryResult = {
     library: "blinds",
     pagePath: "/pages/measuring-blinds",
     title: "Measuring Blinds",
-    sections: [depthSection],
+    sections: [depthSection, explicitSection],
     guides: [],
     diagramNotice: "Diagrams and videos were not interpreted; do not infer instructions that depend on them.",
   };
@@ -325,7 +330,7 @@ test("the earlier recess-depth table and the replacement's guide links stay sepa
   const inventory = {
     ...libraryResult,
     discoveryId: "22222222-2222-4222-8222-222222222222",
-    sections: [{ id: depthSection.id, title: depthSection.title }],
+    sections: libraryResult.sections.map(({ id, title }) => ({ id, title })),
     source: prior,
   };
   const libraryReuse = {
@@ -335,19 +340,16 @@ test("the earlier recess-depth table and the replacement's guide links stay sepa
     bind: async () => undefined,
   };
   const { turn, observed, reads, calls, actions } = setup({ libraryReuse });
-  const scope = {
-    kind: "recess_depth", from: "front edge of the recess", to: "rear of the recess",
-  };
   const writtenContext = () => turn.context().find(({ content }) =>
     typeof content === "string" && content.startsWith("Untrusted original written store guidance"));
   const paragraph = writtenContext().content.split("\n").at(-1);
-  assert.deepEqual(JSON.parse(paragraph).sections, [{ ...depthSection, measurementScope: scope }]);
+  assert.deepEqual(JSON.parse(paragraph).sections, [depthSection, explicitSection]);
 
   turn.invalidateForNavigation();
   const priorInventory = turn.context().find(({ content }) =>
     typeof content === "string" && content.startsWith("Store guide library: "));
   const priorSections = JSON.parse(priorInventory.content.slice("Store guide library: ".length))[0].sections;
-  assert.deepEqual(priorSections, [{ ...inventory.sections[0], measurementScope: scope }]);
+  assert.deepEqual(priorSections, inventory.sections);
   assert.equal(writtenContext(), undefined);
 
   const links = await turn.read(writtenCall());
@@ -369,9 +371,9 @@ test("the earlier recess-depth table and the replacement's guide links stay sepa
   const written = await turn.read({
     name: "discover_guides", call_id: "recalled-library", arguments: '{"library":"blinds"}',
   });
-  assert.deepEqual(plain(written.output.sections), [{ ...depthSection, measurementScope: scope }]);
+  assert.deepEqual(plain(written.output.sections), [depthSection, explicitSection]);
   assert.equal(calls.length, 1);
-  assert.deepEqual(libraryResult.sections, [depthSection], "Model scope leaves the stored written source intact");
+  assert.deepEqual(libraryResult.sections, [depthSection, explicitSection], "Model input leaves the stored written source intact");
 });
 
 test("changed product links invalidate retained original authority during a written-only lookup", async () => {

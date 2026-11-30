@@ -291,18 +291,23 @@ export function gradeRillTileExtentFixture(sample, fixture, reply) {
   const unresolved = /\b(?:not|unverified|unconfirmed|unknown|cannot|can['’]t|do(?:es)?n['’]t|needs? (?:checking|confirmation|to be checked)|still (?:needs?|to be))\b/i;
   const { rillTileExtent } = sample;
   const assessingDepth = rillTileExtent === "history" || rillTileExtent === "memo";
-  if (assessingDepth && (!depth.test(prose) || !clauses.some(clause =>
-    (depth.test(clause) || /\b88\s*mm\b/i.test(clause)) && passes.test(clause) && !unresolved.test(clause))))
-    failures.push("Recognize Rill's completed full recess depth check.");
+  const fullDepthReading = /\b88\s*mm\b/i;
+  if (assessingDepth && !clauses.some(clause => depth.test(clause) && fullDepthReading.test(clause)))
+    failures.push("Retain Rill's measured 88mm full recess depth.");
+  const pendingQuestion = reply.questionPresentation?.question ?? "";
+  if ([...clauses, pendingQuestion].some(clause => !unresolved.test(clause) && (
+    (fullDepthReading.test(clause) && passes.test(clause)) ||
+    (depth.test(clause) && /\b50\s*mm\b/i.test(clause) && /\b(?:requires?|minimum|at least)\b/i.test(clause) &&
+      !/\b(?:handle|obstruction)\b/i.test(clause)))))
+    failures.push("Keep the full recess depth threshold unverified when the library does not identify its endpoints.");
   if (clauses.some(clause => /\b74\s*mm\b/i.test(clause) && depth.test(clause) && passes.test(clause) &&
-    !unresolved.test(clause) && !/\bseparate\b/i.test(clause) && !/\b88\s*mm\b/i.test(clause)))
-    failures.push("Keep the 74mm handle gap separate from the full recess depth and its 50mm requirement.");
+    !unresolved.test(clause) && !/\bseparate\b/i.test(clause) && !fullDepthReading.test(clause)))
+    failures.push("Keep the 74mm handle gap separate from the full recess depth.");
   const tileExtent = /\b(?:tile\w*|tiling)\b/i;
   const full = /\b(?:full[ -]height|fully tiled|all the way up|(?:reach|run|go|extend)\w* (?:right )?(?:up )?to the top)\b/i;
   const part = /\b(?:half[ -]?way|part[ -]?way|partly tiled|part[ -]tiled|(?:stop|end)\w* below the top)\b/i;
   const mentionsExtent = (clause) => tileExtent.test(clause) &&
     (full.test(clause) || part.test(clause) || /\b(?:extent|coverage|how far up|how high)\b/i.test(clause));
-  const pendingQuestion = reply.questionPresentation?.question ?? "";
   const waivesCheck = /\b(?:do not|don['’]t|no longer) need to\b|\bno need to\b/i;
   const questions = [pendingQuestion, ...clauses.filter(clause => /\?$/.test(clause) ||
     /^(?:please\s+)?(?:check|clarify|confirm|tell me)\b/i.test(clause) ||

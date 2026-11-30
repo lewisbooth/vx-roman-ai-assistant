@@ -585,15 +585,16 @@ test("replacement guide links and the earlier depth table do not verify the hand
   };
   assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
   for (const caution of [
-    "Your 76mm reading is the gap to the handle, not the full recess depth. The store’s general depth table lists 50mm for top-fixed rollers without specifying the measurement endpoints. The exact roller brackets remain unverified.",
+    "Your 76mm reading is the gap to the handle, not the full recess depth. The store’s general depth table does not specify measurement endpoints for top-fixed rollers. The exact roller brackets remain unverified.",
     "Your 76mm reading is clearance to the handle, not total recess depth. The product guide doesn’t confirm top-fixing or a handle-clearance minimum, so I can’t yet verify fit.",
   ]) assert.deepEqual(gradeConfigurationReply(sample, fixture, { ...reply, text: `${quote} ${caution}` }), []);
   for (const overstatement of [
     "The blinds guide lists 50mm depth for a top-fixed roller, and your 76mm gap to the handle exceeds that.",
     "The 76mm handle gap clears the replacement's 50mm minimum.",
+    "Your 76mm front-edge-to-handle reading is not the front-to-rear recess depth described by the library’s 50mm top-fix figure.",
   ]) assert.match(gradeConfigurationReply(sample, fixture, {
     ...reply, text: `${quote} ${overstatement} ${pending}`,
-  }).join(" "), /borrowing an original handle-gap threshold/);
+  }).join(" "), /omit the endpoint-undefined depth figure/);
   assert.match(gradeConfigurationReply(sample, fixture, {
     ...reply, text: `${reply.text} The exact roller brackets will fit.`,
   }).join(" "), /hardware clearly pending/);

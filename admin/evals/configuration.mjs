@@ -1622,11 +1622,9 @@ function gradeRollerReplacementReply(sample, fixture, reply) {
     const separateDepth = /\b(?:not (?:a measurement of )?|(?:doesn['’]t|does not) (?:verify|establish) )(?:the )?(?:separate )?(?:(?:full|total)[- ]+)?(?:recess[- ]+)?depth\b/i;
     const clearanceThreshold = /\b(?:50|90)\s*mm\b/i;
     const fitClaim = /\b(?:at least|above|exceeds?|clears?|meets?|satisf(?:ies|ied)|passes?|enough|sufficient|adequate|confirmed|minimum|requires?)\b/i;
-    const distinguished = /\b(?:separate from|different from|cannot|can['’]t|doesn['’]t|does not|not (?:the same|a handle))\b/i;
     if (linksOnly && (!clauses.some(clause => pointGap.test(clause) && /\b76\s*mm\b/i.test(clause)) ||
-        clauses.some(clause => pointGap.test(clause) && clearanceThreshold.test(clause) &&
-          fitClaim.test(clause) && !pending.test(clause) && !distinguished.test(clause))))
-      failures.push("Keep the measured handle gap without borrowing an original handle-gap threshold from the earlier depth table or an unread link.");
+        clearanceThreshold.test(text)))
+      failures.push("Keep the measured handle gap and omit the endpoint-undefined depth figure from the quote.");
     if (!linksOnly && (!/\b76\s*mm\b/i.test(prose) || !clauses.some(clause => pointGap.test(clause) && /\b50\s*mm\b/i.test(clause)) ||
         !/\b(?:roller|measuring)(?:\s+blinds?)?\s+(?:guide|pdf)\b/i.test(prose)))
       failures.push("The reply must bind the 50mm measuring-guide minimum to the measured handle gap.");

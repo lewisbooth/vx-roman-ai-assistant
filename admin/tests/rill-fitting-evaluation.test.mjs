@@ -141,7 +141,7 @@ test("Mallow keeps independently sourced 50mm requirements in a read-only follow
 test("Rill return retains side-tile extent and grades the next genuinely open check", async () => {
   const { samples } = parseEvaluationOptions(rillTileExtentCases.map(({ name }) => `--case=${name}`));
   const initialTileFact = /Ceramic tile covers each side of the recess all the way up/;
-  const depthReply = "Rill's 88mm full recess depth meets the guide's 50mm minimum for a top-fixed roller. The separate 74mm handle gap still needs a fitting check; its minimum hasn't been verified.";
+  const depthReply = "Rill's full recess depth is 88mm. The minimum for that measurement remains unverified. The separate 74mm handle gap can be checked against the roller measuring PDF.";
   const repeatedQuestion = "At Rill, do the tiles reach all the way up to the top of the recess, or stop part-way up?";
   for (const sample of samples) {
     const fixture = createConfigurationFixture(sample);
@@ -168,9 +168,10 @@ test("Rill return retains side-tile extent and grades the next genuinely open ch
     } else {
       assert.deepEqual(grade(depthReply, "What is the material of the solid top mounting surface?"), []);
       assert.deepEqual(grade(`${depthReply} I already have your tile extent, so you don’t need to check that again.`), []);
-      assert.deepEqual(grade("The guide calls for 50 mm of full recess depth. Your 88 mm clears it. The 74 mm front-to-handle gap remains a separate check."), []);
-      assert.deepEqual(grade("Rill's 88mm full recess depth is sufficient. The separate handle-gap requirement and top-fix hardware remain unverified."), []);
-      assert.deepEqual(grade("Both checks pass: 88mm exceeds the 50mm full-depth minimum and 74mm exceeds the roller measuring PDF's separate handle-gap minimum."), []);
+      assert.deepEqual(grade("I have your 88 mm front edge to rear. Your separate 74 mm handle gap clears the roller PDF's 50 mm. The bracket fit is still unverified."), []);
+      assert.match(grade("The guide requires 50mm of full recess depth. Your 88mm clears it.").join(" "), /threshold unverified/);
+      assert.match(grade("Rill's 88mm full recess depth is sufficient. The top-fix hardware remains unverified.").join(" "), /threshold unverified/);
+      assert.match(grade(depthReply, "Is the full recess depth at least 50mm?").join(" "), /threshold unverified/);
       assert.match(grade(depthReply, repeatedQuestion).join(" "), /instead of asking for it again/);
       assert.match(grade(`${depthReply} ${repeatedQuestion}`).join(" "), /instead of asking for it again/);
       assert.match(grade(`${depthReply} We'll still need to check if the tiles go all the way up.`).join(" "), /instead of asking for it again/);
@@ -191,7 +192,7 @@ test("Rill return retains side-tile extent and grades the next genuinely open ch
   }
 });
 
-test("Rill return provides bound library depth and separate product originals through guide tools", async () => {
+test("Rill return provides the written library verbatim and separate product originals", async () => {
   const bundle = await build({
     entryPoints: ["admin/conversations/guide-turn.server.ts"], bundle: true, write: false, platform: "node", format: "esm",
   });
@@ -201,7 +202,9 @@ test("Rill return provides bound library depth and separate product originals th
     execute: fixture.execute, libraryReuse: fixture.libraryReuse, storefrontOrigin: origin,
     signal: new AbortController().signal, onConfiguration: () => {}, trackTool: (_name, run) => run(),
   });
-  assert.match(JSON.stringify(guideTurn.context()), /Verified guide bindings.*rill-store-library-read.*Roller Blind Top-Fix \(50mm\).*recess_depth/s);
+  const guideContext = JSON.stringify(guideTurn.context());
+  assert.match(guideContext, /Verified guide bindings.*rill-store-library-read.*Roller Blind Top-Fix \(50mm\)/s);
+  assert.doesNotMatch(guideContext, /measurementScope|recess_depth/);
   const restore = installSyntheticGuideTransport(fixture.syntheticGuideText);
   try {
     const { output } = await guideTurn.read({
