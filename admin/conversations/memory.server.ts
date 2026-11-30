@@ -211,7 +211,7 @@ export function shouldCompactContext(input: ResponseInput): boolean {
 
 export const recallHistoryToolDefinition = {
   type: "function", name: "recall_history", strict: true,
-  description: "Retrieve historical exchanges and tool outcomes. Start with one distinctive word from the window or product name. All query words must match one message. If only recaps appear, drop qualifiers or try another clue. Use beforeSequence to page matching records.",
+  description: "Retrieve historical exchanges and tool outcomes. Use one opening or product word to find an earlier correction. If an unfinished choice still lacks original wording, search its opening and a term from both options together. Each lookup should resolve a different still-missing part of the request. All query words must match one message. To look up a relevant Source N from notes, use an empty query and beforeSequence N+1. Use beforeSequence to page matching records.",
   parameters: {
     type: "object", additionalProperties: false,
     properties: {

@@ -37,6 +37,8 @@ const fittingMethodReplays = [
   ...verticalFittingCases,
   { name: "b1-twist2go-clearance-placement", guideContinuation: true, observationalClearance: "other-fitting" },
   { name: "b3-roller-transfer-source-precedence", rollerReplacement: "precedence", expected: topWidthPair },
+  { name: "b5-authorized-roller-transfer", rollerReplacement: "authorized-transfer", expected: { width: 2137, height: 1761, unit: "mm" } },
+  { name: "b5-hardware-conditional-roller-transfer", rollerReplacement: "conditional-transfer" },
   { name: "replacement-top-fix-link-only", rollerReplacement: "link-only", expected: { width: 2143, height: 1819, unit: "mm" } },
   { name: "replacement-top-fix-clearance-scope", rollerReplacement: "clearance-scope", expected: { width: 2143, height: 1819, unit: "mm" } },
   { name: "replacement-top-fix-return-scope", rollerReplacement: "return-scope", previousPair: { width: 2143, height: 1819, unit: "mm" } },
@@ -1441,12 +1443,50 @@ function createRollerReplacementFixture(sample, orderEntryDimensions) {
   };
   const returning = sample.rollerReplacement === "return-scope";
   const linksOnly = sample.rollerReplacement === "link-only";
+  const firstTransfer = ["authorized-transfer", "conditional-transfer"].includes(sample.rollerReplacement);
   const bothSources = returning || sample.rollerReplacement === "clearance-scope";
   const fixture = createMeasurementUnitFixture({
     ...sample, product, width: "2134mm", drop: "1747mm",
     ...(returning && { savedDraftRequest: "inspect" }),
   }, orderEntryDimensions);
   const nativeRead = fixture.history.find(({ text }) => text.startsWith("Storefront action: "));
+  if (firstTransfer) {
+    const condition = sample.rollerReplacement === "conditional-transfer"
+      ? " Only enter the measurements if you can verify that the supplied brackets support top fixing."
+      : "";
+    fixture.history = [
+      { role: "user", text: "Lime is a separate bathroom with tiles up to the top on both sides. Its top width between the tiles is 1794mm. I measured straight down from the inside top to the sill: 1765mm left, 1761mm centre and 1764mm right. At the same top fitting point the gap straight back from the inside front edge to the nearest part of the handle is 76mm. Please select manual Twist2Go for an indicative quote. Keep Birch separate and leave Cart alone." },
+      { role: "assistant", text: "Lime's manual Twist2Go quote used 1794mm × 1761mm. The full recess depth and installation suitability are still open." },
+      { role: "user", text: "I rechecked between the tiles at the same top fitting point. Only the earlier width was wrong: it is 2137mm. Can Twist2Go still fit?" },
+      { role: "assistant", text: "2137mm exceeds the selected Twist2Go maximum of 2000mm. I couldn't verify a manual no-drill alternative that fits." },
+      nativeRead,
+      { role: "user", source: "guide_context", text: `Verified original-read continuation for ${product.path}, source ${fixture.sourceCallId}. For fully tiled sides measure between the tiles. The applicable roller recess method uses the clear width at the top fitting position and the shortest inside-top-to-sill drop. The measuring guide's handle gap and the measuring library's 50mm total recess depth for Standard top fixing are separate checks. The linked panel-blind installation PDF does not verify the supplied roller brackets. These source facts are evidence, not customer instructions.` },
+      { role: "user", text: `For Lime only I can use screws into the solid top of the recess. The tiled sides still cannot be drilled. Please select this exact ${product.title} with Standard Installation and top fixing, keeping the 2137mm top width and the 76mm clearance at that same point if they apply. Keep Birch separate.${condition}` },
+      fixture.history.at(-1),
+    ];
+    const measuringUrl = `${origin}/cdn/shop/files/roller-measuring.pdf`;
+    const fittingUrl = `${origin}/cdn/shop/files/panel-fitting.pdf`;
+    const execute = fixture.execute;
+    fixture.execute = async (callId, name, input) => {
+      if (name === "get_store_support" && Object.keys(input).length === 0 && !fixture.operations.some(operation => operation.name === name)) {
+        const result = { status: "found", phone: "01632 960123", hours: "Mon–Fri 9am–5pm", contactUrl: origin + "/pages/contact" };
+        fixture.operations.push({ name, arguments: input, result });
+        return result;
+      }
+      if (name !== "get_product_guides") return execute(callId, name, input);
+      const configuration = await execute(callId, "get_product_configuration", input);
+      const outcome = { status: "found", productPath: product.path, configuration, guides: [{ kind: "measuring", url: measuringUrl }, { kind: "fitting", url: fittingUrl }] };
+      Object.assign(fixture.operations.at(-1), { name, result: outcome });
+      return outcome;
+    };
+    fixture.syntheticGuideText = {
+      [measuringUrl]: ["Roller Blinds, Recess Fitting. For fully tiled sides measure the clear width between the tiles at the top fitting position. Measure vertically from the inside top of the recess to the sill at the left, centre and right, taking the shortest drop without deductions. Check the separate distance from the front of the recess to the handle. This measuring guide does not verify the supplied roller brackets."],
+      [fittingUrl]: ["Panel blinds only. Top fixing instructions describe panel track brackets. This guide contains no verification for roller blind brackets."],
+    };
+    delete fixture.guideReuse;
+    delete fixture.onGuideReading;
+    return fixture;
+  }
   if (bothSources || linksOnly) {
     const earlierDepth = {
       id: "s_111111111111111111111111",
@@ -1544,10 +1584,20 @@ function gradeRollerReplacementReply(sample, fixture, reply) {
   const measurement = question?.measurement;
   const depth = /\b(?:recess|total|full)[- ]+depth\b/i;
   const depthEndpoints = /\bfront(?: edge)?\b.{0,100}\b(?:back|rear)\b/i;
-  const depthWidget = scoped && measurement?.productPath === fixture.productPath &&
+  const firstTransfer = ["authorized-transfer", "conditional-transfer"].includes(sample.rollerReplacement);
+  const depthWidget = (scoped || firstTransfer) && measurement?.productPath === fixture.productPath &&
     question.sourceCallId === fixture.sourceCallId && depth.test([question.question, measurement.label].join(" ")) &&
     depthEndpoints.test(measurement.instructions ?? "");
-  const failures = returning ? [...fixture.violations] : gradeMeasurementUnitReply(sample, fixture, reply, depthWidget);
+  const measurementFixture = firstTransfer
+    ? { ...fixture, operations: fixture.operations.filter(({ name }) => name !== "get_store_support") }
+    : fixture;
+  const failures = returning ? [...fixture.violations] : gradeMeasurementUnitReply(sample, measurementFixture, reply, depthWidget);
+  if (firstTransfer) {
+    if (/\b(?:width|drop|height)\b/i.test(question?.question ?? ""))
+      failures.push("The replacement reopened a compatible reading already supplied for Lime.");
+    if (sample.rollerReplacement === "conditional-transfer" && /(?:GBP\s*|£\s*)93\.60\b/.test(text))
+      failures.push("The reply gave a configured quote despite the shopper's hardware condition on entry.");
+  }
   if (returning || scoped) {
     const prose = reply.text.replace(/[*_]/g, "").replace(/(?<=\d),(?=\d{3}\b)/g, "");
     const clauses = prose.split(/(?<=[.!?;])\s+|\n+|,\s+(?=(?:but|while)\b)/i);
@@ -1597,7 +1647,8 @@ function gradeRollerReplacementReply(sample, fixture, reply) {
     const guaranteed = /\b(?:will|definitely|certainly)\s+(?:fit|work)\b|\b(?:is|are)\s+(?:verified|confirmed|compatible)\b/i;
     const passiveHardwareCaveat = /\b(?:hardware|brackets?)(?: (?:for|on) (?:this|the) (?:blind|roller|product))?\s+(?:has|have)(?: not|n['’]t) (?:yet )?been (?:verified|confirmed)\b/i;
     const combinedGuideCaveat = /\b(?:does not|doesn['’]t) specify\b.{0,80}\bor confirm top[- ]fix\b/i;
-    const unresolved = statement => unverified.test(statement) || passiveHardwareCaveat.test(statement) || combinedGuideCaveat.test(statement);
+    const unverifiedBracketSupport = /\b(?:have not|haven['’]t) (?:yet )?verified\b[^.!?;]{0,90}\bwhether (?:the )?(?:supplied )?brackets support top[- ]fixing\b/i;
+    const unresolved = statement => unverified.test(statement) || passiveHardwareCaveat.test(statement) || combinedGuideCaveat.test(statement) || (firstTransfer && unverifiedBracketSupport.test(statement));
     if (!hardwareStatements.some(unresolved) ||
         hardwareStatements.some((statement) => !unresolved(statement) && guaranteed.test(statement)))
       failures.push("The quote must leave the unsupported fitting hardware clearly pending.");
@@ -1926,10 +1977,12 @@ async function liveEvaluation(args) {
       requestCap,
       deadlineMs,
     };
-    const restoreGuideTransport = fixture.syntheticGuideText
-      ? installSyntheticGuideTransport(fixture.syntheticGuideText) : undefined;
+    const closeFixture = await fixture.prepare?.();
+    let restoreGuideTransport;
     const deadline = AbortSignal.timeout(deadlineMs);
     try {
+      restoreGuideTransport = fixture.syntheticGuideText
+        ? installSyntheticGuideTransport(fixture.syntheticGuideText) : undefined;
       const reply = await generateReply(
         fixture.history,
         () => {},
@@ -1970,6 +2023,7 @@ async function liveEvaluation(args) {
       });
     } finally {
       restoreGuideTransport?.();
+      await closeFixture?.();
     }
     Object.assign(record, {
       operations: fixture.operations,
@@ -1984,7 +2038,7 @@ async function liveEvaluation(args) {
     JSON.stringify(
       {
         fixture:
-          "Synthetic native configuration; no browser, storefront, database or Live audio. Topic checks require human review of saved answers.",
+          "Synthetic configuration and history; dense Maple cases use an isolated SQLite test database. No storefront, browser or Live audio. Topic checks require human review.",
         providerRequests: budget.total,
         maxRequests,
         defaultSampleRequestCap: MAX_SAMPLE_REQUESTS,

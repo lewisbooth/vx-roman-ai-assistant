@@ -40,6 +40,29 @@ async function receipt(conversationId, assistantId, overrides = {}) {
 const lookup = (id, beforeSequence = null) => recall(id, {query: "Willow pane", beforeSequence}, new AbortController().signal, 20, true);
 const toolEntries = (result) => result.entries.filter((entry) => entry.source.startsWith("tool:"));
 
+test("targeted retrieval preserves original shopper details and paginates the remaining recap matches", async () => {
+  const own = await conversation(), foreign = await conversation();
+  await message(own.id, 1, "Maple wall or ceiling fixing is still open.", "user");
+  await message(own.id, 9, "For Maple, compare the wall track below the picture rail with ceiling fixing.", "user");
+  await message(own.id, 13, "The Maple wall can take a track, but ceiling fixing remains an option.", "user");
+  await message(foreign.id, 14, "Maple wall source from another conversation.", "user");
+  const linked = await message(own.id, 15, "I have kept Maple wall fixing open.");
+  const proof = await receipt(own.id, linked.id);
+  for (let sequence = 16; sequence <= 28; sequence++)
+    await message(own.id, sequence, "Maple wall fixing appears in this recap.");
+  const signal = new AbortController().signal;
+  const first = await recall(own.id, {query: "Maple wall", beforeSequence: null}, signal, 30, true);
+  const sequences = page => page.entries.filter(entry => entry.source.startsWith("message:")).map(entry => entry.sequence);
+  assert.ok(sequences(first).includes(9), "the original physical option survives the newer recap density");
+  assert.ok(sequences(first).includes(13), "the newer original is retained alongside it");
+  assert.ok(!sequences(first).includes(14));
+  assert.ok(sequences(first).length <= 12);
+  const second = await recall(own.id, { query: "Maple wall", beforeSequence: first.nextBeforeSequence }, signal, 30, false);
+  assert.ok(toolEntries(second).some(entry => entry.source === `tool:${proof.id}`));
+  assert.ok([...Array(14)].every((_, index) => [...sequences(first), ...sequences(second)].includes(15 + index)),
+    "the priority shopper rows do not push the cursor past an unseen matching recap");
+});
+
 test("a customer window label recalls confirmed receipts from its exact matched assistant turn without adjacent or foreign expansion", async () => {
   const own = await conversation(), foreign = await conversation();
   const matched = await message(own.id, 4, "Willow pane 2 was entered; purchase remains pending.");

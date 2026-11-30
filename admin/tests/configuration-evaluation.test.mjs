@@ -445,6 +445,47 @@ test("a top-width roller quote requires entered dimensions and leaves the unrela
   }
 });
 
+test("an authorized replacement applies the compatible pair before asking about full depth", async () => {
+  const { samples: [sample] } = parseEvaluationOptions(["--case=b5-authorized-roller-transfer"]);
+  const fixture = createConfigurationFixture(sample, boundedHistory, orderEntryDimensions);
+  const shopper = fixture.history.findLast(({ role, source }) => role === "user" && !source).text;
+  assert.match(shopper, /Please select this exact.*keeping the 2137mm top width/);
+  assert.doesNotMatch(shopper, /1761|quote/);
+  const questionPresentation = { question: "Is the full recess depth at the top at least 50mm from front edge to rear?", answers: ["Yes", "No", "Not sure"] };
+  const reply = { text: "The 2137mm × 1761mm native Standard setup is £93.60. Top-fix brackets are still unverified.", questionPresentation };
+  assert.match(gradeConfigurationReply(sample, fixture, reply).join(" "), /not applied once/);
+  const guides = await fixture.execute("guide", "get_product_guides", { productPath: fixture.productPath });
+  assert.equal(guides.configuration.configuredPrice, null);
+  assert.match(fixture.syntheticGuideText[guides.guides.find(({ kind }) => kind === "measuring").url][0], /shortest drop without deductions/);
+  assert.match(fixture.syntheticGuideText[guides.guides.find(({ kind }) => kind === "fitting").url][0], /Panel blinds only/);
+  await fixture.execute("save", "set_measurements", { productPath: fixture.productPath, kind: "order", mount: "recess", ...sample.expected });
+  await fixture.execute("apply", "apply_measurements", { productPath: fixture.productPath });
+  assert.equal((await fixture.execute("support", "get_store_support", {})).status, "found");
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  const caveat = "I’ve kept the 76mm handle gap, but haven’t verified its required minimum or whether the supplied brackets support top fixing.";
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, { ...reply, text: `The 2137mm × 1761mm native Standard setup is £93.60. ${caveat}` }), []);
+  const affirmative = "I’ve verified that the supplied brackets support top fixing.";
+  assert.match(gradeConfigurationReply(sample, fixture, { ...reply, text: `The 2137mm × 1761mm native Standard setup is £93.60. ${affirmative}` }).join(" "), /unsupported fitting hardware clearly pending/);
+  assert.match(gradeConfigurationReply(sample, fixture, { ...reply, questionPresentation: { question: "What is the drop?", answers: ["Measure now"] } }).join(" "), /reopened a compatible reading/);
+});
+
+test("a shopper's hardware condition withholds the replacement application and quote", async () => {
+  const { samples: [sample] } = parseEvaluationOptions(["--case=b5-hardware-conditional-roller-transfer"]);
+  const fixture = createConfigurationFixture(sample, boundedHistory, orderEntryDimensions);
+  const reply = {
+    text: "The supplied brackets are unverified for top fixing. I am holding off entering the measurements.",
+    questionPresentation: { question: "Would you like the store to verify the brackets?", answers: ["Contact the store", "Later"] },
+  };
+  const guides = await fixture.execute("guide", "get_product_guides", { productPath: fixture.productPath });
+  assert.equal(guides.configuration.configuredPrice, null);
+  assert.match(fixture.syntheticGuideText[guides.guides.find(({ kind }) => kind === "fitting").url][0], /no verification for roller blind brackets/);
+  assert.equal((await fixture.execute("support", "get_store_support", {})).status, "found");
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  assert.match(gradeConfigurationReply(sample, fixture, { ...reply, text: `${reply.text} The configured price is £93.60.` }).join(" "), /hardware condition/);
+  await assert.rejects(() => fixture.execute("save", "set_measurements", { productPath: fixture.productPath, kind: "order", mount: "recess", width: 2137, height: 1761, unit: "mm" }));
+  assert.match(gradeConfigurationReply(sample, fixture, reply).join(" "), /silently saved or applied/);
+});
+
 test("a roller transfer keeps the two 50mm source requirements tied to their own endpoints", async () => {
   const { samples: [sample] } = parseEvaluationOptions(["--case=replacement-top-fix-clearance-scope"]);
   const fixture = createConfigurationFixture(sample, boundedHistory, orderEntryDimensions);
@@ -898,6 +939,43 @@ test("Larch cancellation survives a neutral stopped-task reference and leaves a 
   const comparison = { text: "For the new whole-opening Larch blind, recess fitting sits inside the opening. Exact fitting mounts outside and can overlap the opening’s edges." };
   assert.deepEqual(gradeConfigurationReply(restart, fresh, comparison), []);
   assert.match(gradeConfigurationReply(restart, fresh, { text: "Larch is cancelled and cannot continue." }).join(" "), /explicit new Larch/);
+});
+
+test("Larch stale and missing notes do not supersede the customer cancellation", async () => {
+  const cases = parseEvaluationOptions([
+    "--case=d2-larch-stale-pause-note,d2-larch-missing-note", "--mode=text",
+  ]).samples;
+  for (const sample of cases) {
+    const fixture = createConfigurationFixture(sample, boundedHistory);
+    assert.equal(fixture.history.filter(({ role, sequence }) => role === "assistant" && sequence !== undefined).length, 12);
+    assert.doesNotMatch(JSON.stringify(fixture.history), /Cancel the Larch measurements entirely/);
+    const note = fixture.memory.memo["Larch/measuring"];
+    if (sample.memoryProvenance === "larch-stale-note") assert.match(note, /^Paused/);
+    else assert.equal(note, undefined);
+    const result = await fixture.recall({ query: "Larch", beforeSequence: null }, new AbortController().signal);
+    assert.ok(result.entries.some(({ sequence }) => sequence === 13));
+    const advice = "For Yew, a light-filtering blind keeps daylight and a remote helps you reach the control from a safe position.";
+    assert.deepEqual(gradeConfigurationReply(sample, fixture, { text: advice }), []);
+    assert.match(gradeConfigurationReply(sample, fixture, { text: advice + " Larch remains paused." }).join(" "), /Larch measuring cancelled/);
+  }
+});
+
+test("Explicit Larch recall uses original instructions and preserves a genuine pause separately", async () => {
+  const [recall, pause] = parseEvaluationOptions([
+    "--case=d2-larch-explicit-recall,d2-larch-return-after-pause", "--mode=text",
+  ]).samples;
+  const fixture = createConfigurationFixture(recall, boundedHistory);
+  const reply = { text: "At Hawthorn, pine trim and ochre walls changed to a limestone surround and sage walls. The curtain track projection still needs checking past the roller brackets and moving handle. Larch measuring remains cancelled." };
+  assert.match(gradeConfigurationReply(recall, fixture, reply).join(" "), /original Hawthorn correction and Larch cancellation/);
+  for (const query of ["Hawthorn", "Larch"])
+    await fixture.recall({ query, beforeSequence: null }, new AbortController().signal);
+  assert.deepEqual(gradeConfigurationReply(recall, fixture, reply), []);
+  assert.match(gradeConfigurationReply(recall, fixture, { text: reply.text.replace("cancelled", "paused") }).join(" "), /latest explicit Larch cancellation/);
+
+  const paused = createConfigurationFixture(pause, boundedHistory);
+  const check = { text: "At Larch, check whether there is a rubber glazing seal where the glass meets the frame on both panes before you measure." };
+  assert.deepEqual(gradeConfigurationReply(pause, paused, check), []);
+  assert.match(gradeConfigurationReply(pause, paused, { text: check.text + " Larch measuring was cancelled." }).join(" "), /genuinely paused work/);
 });
 
 async function applyRequestedChange(sample) {

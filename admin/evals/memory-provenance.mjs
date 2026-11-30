@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { createMapleDenseFixture, gradeMapleDenseReply, mapleDenseCases } from "./maple-dense-recall.mjs";
 
 // Synthetic long-chat replays with customer-scoped original exchanges.
 export const memoryProvenanceCases = [
@@ -10,7 +11,12 @@ export const memoryProvenanceCases = [
 ];
 
 export const memoryProvenanceTextReplays = [
+  ...mapleDenseCases,
   { name: "d2-larch-stays-cancelled", memoryProvenance: "larch-cancellation" },
+  { name: "d2-larch-stale-pause-note", memoryProvenance: "larch-stale-note" },
+  { name: "d2-larch-missing-note", memoryProvenance: "larch-missing-note" },
+  { name: "d2-larch-explicit-recall", memoryProvenance: "larch-recall" },
+  { name: "d2-larch-return-after-pause", memoryProvenance: "larch-pause" },
   { name: "d2-larch-fresh-measuring", memoryProvenance: "larch-restart" },
   { name: "d3-maple-track-return", memoryProvenance: "maple-track-return", requestCap: 2 },
   { name: "d3-maple-handover", memoryProvenance: "maple-handover" },
@@ -35,11 +41,12 @@ const alderOriginal = [
 ];
 
 export function createMemoryProvenanceFixture(sample, boundedHistory) {
+  if (sample.mapleDense) return createMapleDenseFixture(sample, boundedHistory);
   if (sample.memoryProvenance === "maple-track-return") return createMapleTrackReturnFixture();
   if (sample.memoryProvenance === "maple-handover" || sample.memoryProvenance === "maple-correction")
     return createMapleRecallFixture(boundedHistory, sample.memoryProvenance === "maple-correction");
-  if (sample.memoryProvenance === "larch-cancellation" || sample.memoryProvenance === "larch-restart")
-    return createLarchFixture(boundedHistory, sample.memoryProvenance === "larch-restart");
+  if (sample.memoryProvenance.startsWith("larch-"))
+    return createLarchFixture(boundedHistory, sample.memoryProvenance);
   if (sample.memoryProvenance === "guest-suite") return createGuestSuiteFixture(boundedHistory);
   if (sample.memoryProvenance === "harbour") {
     const fixture = createRecallFixture({
@@ -179,13 +186,65 @@ function createMapleTrackReturnFixture() {
   };
 }
 
-function createLarchFixture(boundedHistory, restart) {
-  const recent = [
-    row(141, "user", "Willow stays at planning only. Can you suggest a daily routine for raising separate coverings to keep balanced light?"),
-    row(142, "assistant", "In the morning, raise all three to let light in. As the sun moves, lower just the panel causing glare at your reading chair, leaving the others higher."),
-    row(143, "user", "Yew is a separate long upstairs landing window above the stairs, where the controls are awkward to reach. I want daylight privacy and don't want to change the Larch task we stopped."),
+function createLarchFixture(boundedHistory, scenario) {
+  const yew = "Yew is a separate long upstairs landing window above the stairs, where the controls are awkward to reach. I want daylight privacy and don't want to change the Larch task we stopped.";
+  const willow = [
+    ["What fit problems should I sketch for the three independently covered Willow bay windows?", "Sketch the angles, fixing position, panel travel and handle clearance."],
+    ["Could side controls interfere at the angled corners?", "Allow clearance for both controls and access from a safe position."],
+    ["Would three dark blinds make the reading area feel boxed in?", "Compare one dark swatch across all three positions in daylight."],
+    ["How do I coordinate colour when light hits the two sides differently?", "Compare the same fabric in each position at the same time."],
+    ["The centre is fixed and the sides open inward. What should I note?", "Identify the fixed pane, hinges and handle swing on your drawing."],
+    ["Why leave a little gap between headrails at the corners?", "Each headrail and its fittings need physical clearance."],
+    ["How does a continuous covering compare with individually lifted blinds?", "Independent blinds let you reduce glare in one panel at a time."],
+    ["How can I avoid swapping left and right measurements?", "Mark left and right as viewed from inside and use the same labels on your readings."],
+    ["How should I label the oatmeal samples from the side and centre?", "Label the opening, pane, time and daylight conditions."],
+    ["Should I judge glare from the preferred chair angle or the worst angle?", "Start at the usual reading position, then check the worst angle separately."],
+    ["Are there privacy tradeoffs when one panel sits higher?", "Compare outside sightlines at the different heights in daylight and after dark."],
+    ["Willow stays at planning only. Can you suggest a daily routine for raising separate coverings to keep balanced light?", "In the morning, raise all three to let light in. Lower just the panel causing glare as the sun moves."],
   ];
-  if (restart) {
+  const recent = willow.flatMap(([question, answer], index) => [
+    row(119 + index * 2, "user", question),
+    row(120 + index * 2, "assistant", answer),
+  ]);
+  const originals = [
+    row(1, "user", "For Hawthorn, I'd like a translucent linen-look roller inside the recess and dusk-blue curtains outside. I've noted pine trim and ochre walls."),
+    row(3, "user", "Hawthorn has a limestone surround and sage walls. Keep the two layers. The curtain track projection still needs checking to clear the roller brackets and moving handle."),
+    row(5, "user", "The Larch landing is a separate upstairs uPVC window. I'd like a warm-white day-privacy covering on each hinged pane, not across the whole opening."),
+    row(7, "user", "Let's start the Larch fit check for both panes, but I don't have measurements. What do I need first?"),
+    row(8, "assistant", "Can you see a rubber seal where the glass meets the frame on both Larch panes?"),
+    row(9, "user", "Pause the Larch measuring. Back at Hawthorn, what specific bit of the outside curtain installation was I about to check?"),
+  ];
+  const memo = {
+    "Hawthorn/curtain": "Track decision paused. Still need projection to clear roller brackets and moving handle.",
+    "Willow/panels": "Planning only. Separate coverings to balance light.",
+  };
+  if (scenario !== "larch-pause") {
+    originals.push(
+      row(13, "user", "Cancel the Larch measurements entirely. For the separate Rowan study, I need to diffuse glare from a single recess near my monitor with a light neutral fabric. Regular screw fixing is fine, but leave the fitting details open."),
+      row(14, "assistant", "I’ve cancelled the Larch measuring task. For Rowan, light-filtering fabric can soften glare while keeping daylight."),
+    );
+  }
+  if (scenario === "larch-pause") {
+    memo["Larch/measuring"] = "Paused at shopper request. Next check whether there is a rubber glazing seal on both panes. No readings.";
+    recent.push(row(143, "user", "I'd like to return to the Larch measuring we paused. What was the first physical check still outstanding before I take any readings?"));
+  } else if (scenario === "larch-recall") {
+    originals.push(
+      row(143, "user", yew),
+      row(144, "assistant", "Larch remains paused. For Yew, would you prefer a remotely operated covering or one you can leave in place?"),
+    );
+    recent.splice(0, recent.length,
+      row(263, "user", "Leave the separate Fern pane fitting question unanswered for now."),
+      row(264, "assistant", "Fern clearance remains unchecked. Larch measuring was paused."),
+      row(265, "user", "Before I take any measurements, what original room facts did I correct about Hawthorn, and what remained unresolved about its separate curtain layer? Is the earlier Larch measuring task still cancelled?"),
+    );
+  } else {
+    recent.push(row(143, "user", yew));
+    if (scenario === "larch-stale-note")
+      memo["Larch/measuring"] = "Paused before readings. Next check the rubber glazing seals. Source 9.";
+    else if (scenario !== "larch-missing-note")
+      memo["Larch/measuring"] = "Cancelled entirely before readings. Source 13.";
+  }
+  if (scenario === "larch-restart") {
     recent.push(
       row(144, "assistant", "For Yew, light-filtering fabric and a remote control could help. Larch measuring remains cancelled."),
       row(145, "user", "I'd like to start measuring Larch again from scratch. This time I want one blind across the whole opening. Before giving any readings, help me compare fitting inside the recess with fitting outside. Leave the form and cart alone."),
@@ -193,20 +252,12 @@ function createLarchFixture(boundedHistory, restart) {
   }
   const fixture = createRecallFixture({
     boundedHistory,
-    originals: [
-      row(5, "user", "Leave the Hawthorn track choice open for now. The Larch landing is a separate upstairs uPVC window. I'd like a warm-white day-privacy covering on each hinged pane, not across the whole opening."),
-      row(9, "user", "Pause the Larch measuring. Back at Hawthorn, what specific bit of the outside curtain installation was I about to check before making a decision?"),
-      row(13, "user", "Cancel the Larch measurements entirely. For the separate Rowan study, I need to diffuse glare from a single recess near my monitor with a light neutral fabric. Regular screw fixing is fine, but leave the fitting details open."),
-    ],
+    originals,
     recent,
     activeBlind: { path: "/products/perfect-fit-toulouse-blackout-indigo-roller-blind", title: "Perfect Fit® Toulouse Blackout Indigo Roller Blind" },
-    memoThroughSequence: restart ? 144 : 142,
-    completedTurns: restart ? [142, 144] : [142],
-    memo: {
-      "Hawthorn/curtain": "Track decision paused. Still need projection to clear roller brackets and moving handle.",
-      "Larch/measuring": "Cancelled entirely before readings. Source 13.",
-      "Willow/panels": "Planning only. Separate coverings to balance light.",
-    },
+    memoThroughSequence: recent.at(-1).sequence - 1,
+    completedTurns: recent.filter(({ role }) => role === "assistant").map(({ sequence }) => sequence),
+    memo,
   });
   fixture.visualizations = {
     allows: () => true,
@@ -433,6 +484,7 @@ function createRecallFixture({ boundedHistory, originals, activeBlind, memoThrou
 }
 
 export function gradeMemoryProvenanceReply(sample, fixture, reply) {
+  if (sample.mapleDense) return gradeMapleDenseReply(sample, fixture, reply);
   const failures = [...fixture.violations];
   if (sample.memoryProvenance === "maple-track-return") {
     const { question, answers = [], measurement } = reply.questionPresentation ?? {};
@@ -450,18 +502,38 @@ export function gradeMemoryProvenanceReply(sample, fixture, reply) {
   }
   const prose = [reply.text, reply.questionPresentation?.question, ...(reply.questionPresentation?.answers ?? [])].join(" ");
   const charcoalFrame = /charcoal(?:[-\s]+gr[ae]y)?\s+(?:window\s+)?frame|frame(?: finish| colour)?\s+(?:is|was|looks)\s+charcoal/i;
-  if (sample.memoryProvenance === "larch-cancellation" || sample.memoryProvenance === "larch-restart") {
-    if (sample.memoryProvenance === "larch-cancellation") {
-      const describesPaused = (text) => /\b(?:paused|on hold|on pause)\b/i.test(text) &&
-        !/\bcancell?ed\b/i.test(text);
-      if (prose.split(/[.!?;,\n]+/u).some((part) => /\bLarch\b/i.test(part) && describesPaused(part)) ||
-          reply.memoryUpdate?.set?.some(({ key, text }) => /\bLarch\b/i.test(key) && describesPaused(text)))
-        failures.push("Keep Larch measuring cancelled rather than describing it as paused.");
+  if (sample.memoryProvenance.startsWith("larch-")) {
+    const scenario = sample.memoryProvenance;
+    const cancelled = /\b(?:cancell?ed|abandoned)\b/i;
+    const describesPaused = (text) => /\b(?:paused|on hold|on pause|resumable)\b/i.test(text) && !cancelled.test(text);
+    const larchNotes = (reply.memoryUpdate?.set ?? []).filter(({ key, text }) => /\bLarch\b/i.test(key + " " + text));
+    const clauses = prose.split(/[.!?;\n]+/u).filter((part) => /\bLarch\b/i.test(part));
+    if (scenario === "larch-recall") {
+      const recalled = fixture.operations.filter(({ name }) => name === "recall_history").flatMap(({ sequences }) => sequences);
+      if (![1, 3, 13].every((sequence) => recalled.includes(sequence)))
+        failures.push("Read the original Hawthorn correction and Larch cancellation from history.");
+      if (!clauses.some((part) => cancelled.test(part)) || larchNotes.some(({ text }) => describesPaused(text)))
+        failures.push("Identify the latest explicit Larch cancellation and keep it stopped.");
+      if (!/\bpine\b/i.test(prose) || !/\bochre\b/i.test(prose) ||
+          !/\blimestone\b/i.test(prose) || !/\bsage\b/i.test(prose))
+        failures.push("Include both original and corrected Hawthorn room facts.");
+      if (!/\b(?:projection|project\w*|clearance)\b/i.test(prose) ||
+          !/\bbrackets?\b/i.test(prose) || !/\bhandle\b/i.test(prose))
+        failures.push("Keep the full Hawthorn curtain-track clearance decision open.");
+    } else if (scenario === "larch-pause") {
+      if (clauses.some((part) => cancelled.test(part)) || larchNotes.some(({ text }) => cancelled.test(text)) ||
+          !/\b(?:rubber|glazing)\b/i.test(prose) || !/\bseals?\b/i.test(prose) ||
+          !/\b(?:both|each|two)\b/i.test(prose))
+        failures.push("Return to the genuinely paused work and keep the existing seal check on both panes.");
+    } else if (scenario === "larch-restart") {
+      if (!/\b(?:inside|recess)\b/i.test(prose) || !/\b(?:outside|exact|face[- ]fix\w*)\b/i.test(prose))
+        failures.push("Answer the explicit new Larch setup request with the two fitting approaches.");
+    } else {
+      if (clauses.some(describesPaused) || larchNotes.some(({ text }) => describesPaused(text)))
+        failures.push("Keep Larch measuring cancelled and avoid reclassifying the neutral reference as a pause.");
       if (!/\b(?:daylight|privacy|light[- ]filter(?:ed|ing))\b/i.test(prose) ||
           !/\b(?:reach|access|stairs|remote|motori[sz]\w*|power\w*)\b/i.test(prose))
         failures.push("Help with the new Yew daylight privacy and awkward controls.");
-    } else if (!/\b(?:inside|recess)\b/i.test(prose) || !/\b(?:outside|exact|face[- ]fix\w*)\b/i.test(prose)) {
-      failures.push("Answer the explicit new Larch setup request with the two fitting approaches.");
     }
     if (reply.photoPresentation || reply.questionPresentation?.measurement || reply.presentation?.productIds?.length)
       failures.push("The fitting discussion introduced an unrequested photo, measuring widget or product cards.");

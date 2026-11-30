@@ -43,22 +43,43 @@ export async function recallConversationHistory(conversationId: string, input: u
   // Names often appear in the introduction, while corrections and open decisions
   // follow as "it" or "the bay". Reserve up to four customer messages around
   // that first mention, leaving the rest of the page for the latest matches.
-  const opening = firstCustomer ? await prisma.conversationMessage.findMany({
-    where: { ...messageWhere, role: "user", sequence: {
-      gte: firstCustomer.sequence, lte: firstCustomer.sequence + 6, lt: ceiling,
-    } },
-    orderBy: { sequence: "asc" }, take: 4, select: messageSelect,
-  }) : [];
+  const targetedFirstPage = terms.length > 1 && beforeSequence === null && matches.length === 12;
+  const recentCustomerMatches = matches.filter(message => message.role === "user").slice(0, 2);
+  const [opening, customerMatches] = await Promise.all([
+    firstCustomer ? prisma.conversationMessage.findMany({
+      where: { ...messageWhere, role: "user", sequence: {
+        gte: firstCustomer.sequence, lte: firstCustomer.sequence + 6, lt: ceiling,
+      } },
+      orderBy: { sequence: "asc" }, take: 4, select: messageSelect,
+    }) : [],
+    targetedFirstPage && recentCustomerMatches.length < 2 ? prisma.conversationMessage.findMany({
+      where: { ...matchWhere, role: "user" },
+      orderBy: { sequence: "desc" }, take: 2, select: messageSelect,
+    }) : targetedFirstPage ? recentCustomerMatches : [],
+  ]);
   signal.throwIfAborted();
-  const recent = matches.slice(0, 12 - opening.length);
-  const messages = [...new Map([...opening, ...recent].map((message) => [message.id, message])).values()];
+  // Targeted queries can otherwise return a page of advisor recaps while
+  // omitting the customer's original wording. Reserve at most two slots from
+  // the same twelve-message budget. The cursor only follows the contiguous
+  // ordinary match prefix, so adding an older shopper row cannot skip a gap.
+  const usualMatches = matches.slice(0, 12 - opening.length);
+  const usualIds = new Set([...opening, ...usualMatches].map(message => message.id));
+  const extraOriginals = customerMatches.filter(message => !usualIds.has(message.id));
+  const pinned = extraOriginals.length ? [...opening, ...customerMatches] : opening;
+  const messages = new Map(pinned.map((message) => [message.id, message]));
+  const recent: typeof matches = [];
+  for (const message of extraOriginals.length ? matches : usualMatches) {
+    if (messages.size >= 12 && !messages.has(message.id)) break;
+    recent.push(message);
+    messages.set(message.id, message);
+  }
   const nearbyCustomerIds = new Set(opening.slice(1).map((message) => message.id));
   // Customer window/layer names usually occur in prose, not native arguments.
   // Only a matching assistant turn can contribute linked proof. Nearby customer
   // statements do not establish a relationship to any receipt.
   // Voice advisor turns are stored as context messages, but own the same
   // confirmed tool receipts as text assistant turns.
-  const assistantIds = recent.filter((message) =>
+  const assistantIds = usualMatches.filter((message) =>
     message.role === "assistant" || message.role === "context").map((message) => message.id);
   const linkedTools = terms.length && assistantIds.length ? await prisma.toolInvocation.findMany({
     where: { ...toolWhere, assistantId: { in: assistantIds } },
@@ -87,7 +108,7 @@ export async function recallConversationHistory(conversationId: string, input: u
   // later generic matches must not crowd out evidence for the requested event.
   const linkedIds = new Set(linkedTools.map((tool) => tool.id));
   for (const tool of tools.filter((tool) => linkedIds.has(tool.id))) appendTool(tool);
-  for (const message of messages)
+  for (const message of messages.values())
     append(`message:${message.sequence}`, message.sequence, {
       role: message.role, at: message.createdAt, parts: JSON.parse(message.partsJson),
       ...(nearbyCustomerIds.has(message.id) ? { nearby: true } : {}),
