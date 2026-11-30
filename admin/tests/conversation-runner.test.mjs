@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { test } from "node:test";
 import { setImmediate } from "node:timers";
 import { runInNewContext } from "node:vm";
+import { Prisma } from "@prisma/client";
 import { build } from "esbuild";
 
 const require = createRequire(import.meta.url);
@@ -687,6 +688,57 @@ test("model failure persists safe failed state and releases ownership without an
   assert.equal(env.calls.requests.length, 2);
   next.complete();
   await flush();
+});
+
+test("a SQLite admission timeout retries the same request before generating one reply", async () => {
+  const env = setup();
+  const first = pendingReply();
+  env.streams.push(first.stream);
+  await env.api.startTurn("one", firstInput);
+  first.complete();
+  await flush();
+
+  const timeout = new Prisma.PrismaClientKnownRequestError("SQLite writer timed out", {
+    code: "P1008",
+    clientVersion: Prisma.prismaVersion.client,
+  });
+  env.mock.beforeBegin = async () => {
+    if (env.calls.begins.length === 2) throw timeout;
+  };
+  const second = pendingReply();
+  env.streams.push(second.stream);
+  const admitted = await env.api.startTurn("one", secondInput);
+  assert.equal(admitted.busy, true);
+  assert.deepEqual(env.calls.begins.map(({ input }) => input), [firstInput, secondInput, secondInput]);
+  assert.equal(admitted.messages.filter(({ role }) => role === "user").length, 2);
+  assert.equal(admitted.messages.filter(({ role }) => role === "assistant").length, 2);
+  await flush();
+  assert.equal(env.calls.requests.length, 2);
+  second.complete();
+  await flush();
+});
+
+test("a second SQLite admission timeout returns the error and releases the reply slot", async () => {
+  const env = setup();
+  const timeout = new Prisma.PrismaClientKnownRequestError("SQLite writer timed out", {
+    code: "P1008",
+    clientVersion: Prisma.prismaVersion.client,
+  });
+  env.mock.beforeBegin = async () => {
+    throw timeout;
+  };
+  await assert.rejects(env.api.startTurn("one", firstInput), (error) => error === timeout);
+  assert.deepEqual(env.calls.begins.map(({ input }) => input), [firstInput, firstInput]);
+  assert.equal(env.calls.requests.length, 0);
+  assert.deepEqual(env.snapshot("one").messages, []);
+
+  env.mock.beforeBegin = undefined;
+  const next = pendingReply();
+  env.streams.push(next.stream);
+  await env.api.startTurn("one", secondInput);
+  next.complete();
+  await flush();
+  assert.equal(env.calls.requests.length, 1);
 });
 
 test("a failed initialization releases its owner and permits a later explicit attempt", async () => {

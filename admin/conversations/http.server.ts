@@ -12,6 +12,7 @@ import {
 import { allowedOrigin, UUID_PATTERN } from "./auth.server";
 import {
   ConversationError,
+  prismaRequestErrorCode,
   ServiceUnavailableError,
 } from "./errors.server";
 
@@ -93,6 +94,7 @@ async function handleRequest(
   } catch (error) {
     const known =
       error instanceof ConversationError && error.status in errorCodes;
+    const prismaCode = prismaRequestErrorCode(error);
     if (!known)
       console.error("[Roman] Conversation request failed.", {
         route:
@@ -112,6 +114,7 @@ async function handleRequest(
             new URL(request.url).pathname.endsWith(`/${route}`),
           ) ?? "conversation",
         category: error instanceof Error ? error.name : "UnknownError",
+        ...(prismaCode && { prismaCode }),
       });
     return Response.json(
       {

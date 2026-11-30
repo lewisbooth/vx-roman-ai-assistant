@@ -10,7 +10,7 @@ import type {
   ConversationReadVersion,
   SendMessageInput,
 } from "../../shared/conversation";
-import { ConversationError, StaleMeasurementGuideError } from "./errors.server";
+import { ConversationError, prismaRequestErrorCode, StaleMeasurementGuideError } from "./errors.server";
 import { TurnMetrics } from "./turn-metrics.server";
 import {
   assertServiceAvailable,
@@ -153,7 +153,14 @@ export async function startTurn(
   active.set(id, turn);
   try {
     await failPending(id);
-    const started = await beginTurn(id, input);
+    const started = await beginTurn(id, input).catch((error: unknown) => {
+      // A waiting SQLite writer can time out before admission. Reuse the
+      // request ID and keep ownership until the single retry has settled.
+      const code = prismaRequestErrorCode(error);
+      if (code !== "P1008") throw error;
+      console.warn("[Roman] Retrying text turn admission after a database timeout.", { code });
+      return beginTurn(id, input);
+    });
     if (!started.assistantId) {
       active.delete(id);
       return started.snapshot;

@@ -1,3 +1,12 @@
+export function prismaRequestErrorCode(error: unknown): string | undefined {
+  if (
+    error && typeof error === "object" &&
+    "name" in error && error.name === "PrismaClientKnownRequestError" &&
+    "code" in error && typeof error.code === "string" && /^P\d{4}$/.test(error.code)
+  ) return error.code;
+  return undefined;
+}
+
 export class ConversationError extends Error {
   constructor(
     public readonly status: number,
