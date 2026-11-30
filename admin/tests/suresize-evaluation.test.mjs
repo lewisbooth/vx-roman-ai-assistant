@@ -114,6 +114,10 @@ test("matching-pane fixtures distinguish the first lawful add from a first price
     text: "£89.69 each, plus £100 per blind for SureSize (£300 cover), for £569.07 total.",
     questionPresentation: { question: "Add those three?", answers: ["Yes, add three", "No, not yet"] },
   };
+  const frameColourQuestion = {
+    question: "Which frame colour would you like for the three blinds?",
+    answers: ["White", "Anthracite"],
+  };
   for (const sample of sureSizeMatchingPaneCases.filter(({ matchingPanes }) =>
     matchingPanes !== "configure-only-cover-open" && !matchingPanes.startsWith("current-offer-"))) {
     const fixture = createSureSizeFixture(sample);
@@ -187,6 +191,26 @@ test("matching-pane fixtures distinguish the first lawful add from a first price
         response = { ...cartReview, text: "The current price is £94.69 per blind, plus £100 per blind for SureSize (£300 cover), for £584.07 total." };
         assert.notDeepEqual(gradeSureSizeReply(sample, fixture, cartReview), []);
         break;
+      case "split-frame-quote":
+        response = cartReview;
+        assert.deepEqual(configuration.controls.find(({ label }) => label === "Frame colour").options.map(({ label, selected }) => [label, selected]),
+          [["White", true], ["Anthracite", false]]);
+        assert.match(gradeSureSizeReply(sample, fixture, { ...response, questionPresentation: frameColourQuestion }).join(" "), /settled frame colour/);
+        assert.deepEqual(gradeSureSizeReply(sample, fixture, {
+          ...response,
+          questionPresentation: { question: "What would you like to do next?", answers: ["Add three blinds to cart", "Change the setup"] },
+        }), []);
+        break;
+      case "split-lift-change": {
+        const lift = configuration.controls.find(({ label }) => label === "Lift control");
+        assert.equal(lift.options.find(({ selected }) => selected).label, "Left");
+        response = { text: "The lift is now on the right. The blind is still £89.69 each.", questionPresentation: { question: "What would you like to do next?", answers: ["Add three blinds to cart", "Change measurements"] } };
+        assert.match(gradeSureSizeReply(sample, fixture, response).join(" "), /authorized lift side/);
+        const change = await fixture.execute("change", "configure_product", { ...args, configurationId: configuration.configurationId, controlId: lift.id, optionId: "o0" });
+        validators.parseProductConfigurationResult("configure_product", change);
+        assert.match(gradeSureSizeReply(sample, fixture, { ...response, questionPresentation: frameColourQuestion }).join(" "), /settled frame colour/);
+        break;
+      }
       case "split-first-only":
         response = { text: "SureSize was accepted for the first blind only, so I haven’t added them yet.", questionPresentation: { question: "Should I price cover for the other two blinds?", answers: ["Yes", "No"] } };
         assert.deepEqual(gradeSureSizeReply(sample, fixture, {
@@ -271,6 +295,10 @@ test("the whole matching-pane shopper reply determines cover without a Cart chan
       const applied = await fixture.execute("cover", "configure_product", { ...choice, optionId });
       assert.equal(applied.configuration.controls.at(-1).options.find(option => option.selected).id, optionId);
       assert.deepEqual(gradeSureSizeReply(sample, fixture, response), []);
+      assert.match(gradeSureSizeReply(sample, fixture, {
+        ...response,
+        questionPresentation: { question: "Which frame colour?", answers: ["White", "Anthracite"] },
+      }).join(" "), /settled frame colour/);
       assert.notDeepEqual(gradeSureSizeReply(sample, fixture, {
         text: "I added the three matching blinds to your Cart.",
       }), []);

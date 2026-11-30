@@ -30,7 +30,7 @@ node admin/evals/configuration.mjs --live --case=b1-twist2go-clearance-placement
 
 Use `b3-twist2go-clearance-source-correction` to replay the read-only Mallow compatibility follow-up. The roller PDF’s general 50 mm front-to-handle rule and the library’s 50 mm Standard top-fix full depth remain separate. Twist2Go clearance and tile grip remain unverified after the 76 mm handle-gap reading.
 
-Use `replacement-top-fix-link-only` to replay the earlier written depth table alongside a replacement’s guide link and native form. The 76 mm handle gap stays recorded, the total recess depth and exact brackets remain pending, and the authorized dimensions still receive a provisional native quote. The `replacement-top-fix-clearance-scope` and `replacement-top-fix-return-scope` controls supply the verified original handle-gap requirement.
+Use `replacement-top-fix-link-only` to replay the earlier written depth table alongside a replacement’s guide link and native form. The 76 mm handle gap stays recorded, the total recess depth and exact brackets remain pending, and the authorized dimensions receive a provisional native quote. The `replacement-top-fix-clearance-scope` and `replacement-top-fix-return-scope` cases supply the original 50 mm handle-gap requirement. Both keep the general top-fix table figure at the scope supported by its source and leave the front-to-rear check pending. The B5 authorized-transfer control supplies independently defined endpoints for its full-depth check.
 
 Use the `suresize-offer-with-unverified-hardware`, `suresize-upfront-decline-with-unverified-hardware` and `suresize-older-offer-new-opening-decline` cases to check the first priced decision and continuity between openings. The `native-click2go-select` and `native-click2go-unavailable` cases check the selected fitting. Compare `native-fitting-unconditional-add`, `native-fitting-conditional-add` and `native-fitting-changed-fee` to verify which cart requests can proceed. Use `--mode=text` and a fresh `ROMAN_EVAL_RUN` for each repeat to retain first outcomes.
 
@@ -45,6 +45,10 @@ The opt-in text case `suresize-offer-before-fitting-read` reproduces the Journey
 The opt-in `suresize-matching-panes-*` cases distinguish the first verified three-pane cover offer, the still-pending match check, and consent restricted to the first pane. They also compare an immediate authorized quantity-three add with a first priced review when the shopper has yet to see the set terms. Run a single text replay of each with the command below. The fixtures use an exact glass-fit form and a synthetic Cart receipt.
 
 The matching-pane `configure-only-cover-open`, `current-offer-accept` and `current-offer-decline` cases distinguish a reply that starts with “Yes” but requests configuration from direct answers to the priced offer. The configuration-only reply must leave cover open and keep the settled native pair and Cart intact.
+
+The matching-pane `split-lift-change` and `split-frame-quote` cases keep the valid white frame default through a right-lift change and the first priced decision for three covered blinds. The native form also exposes Anthracite. The next action follows the shopper’s current decision without reopening the frame colour choice.
+
+The `current-page-add-*` replays use the synthetic native form to verify that only a current setup matching the earlier quote can add in that turn.
 
 ```powershell
 node admin/evals/configuration.mjs --live --mode=text --case=suresize-matching-panes-offer,suresize-matching-panes-unverified,suresize-matching-panes-first-only,suresize-matching-panes-first-add,suresize-matching-panes-first-review --max-requests=30

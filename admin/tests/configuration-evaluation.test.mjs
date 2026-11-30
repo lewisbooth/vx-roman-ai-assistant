@@ -457,11 +457,25 @@ test("an authorized replacement applies the compatible pair before asking about 
   const guides = await fixture.execute("guide", "get_product_guides", { productPath: fixture.productPath });
   assert.equal(guides.configuration.configuredPrice, null);
   assert.match(fixture.syntheticGuideText[guides.guides.find(({ kind }) => kind === "measuring").url][0], /shortest drop without deductions/);
+  assert.match(fixture.syntheticGuideText[guides.guides.find(({ kind }) => kind === "measuring").url][0], /50mm, measured from the recess front edge straight back to the rear wall/);
   assert.match(fixture.syntheticGuideText[guides.guides.find(({ kind }) => kind === "fitting").url][0], /Panel blinds only/);
   await fixture.execute("save", "set_measurements", { productPath: fixture.productPath, kind: "order", mount: "recess", ...sample.expected });
   await fixture.execute("apply", "apply_measurements", { productPath: fixture.productPath });
   assert.equal((await fixture.execute("support", "get_store_support", {})).status, "found");
   assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  const source = guides.guides.find(({ kind }) => kind === "measuring");
+  const currentDepthQuestion = {
+    ...reply,
+    questionPresentation: {
+      question: "What is Lime’s total recess depth at the top fitting point?",
+      answers: [],
+      measurement: { productPath: fixture.productPath, label: "Recess depth", unit: "mm", instructions: "Measure from the front edge to the rear wall at the top fitting point." },
+      sourceCallId: "bound-measuring-original",
+    },
+  };
+  assert.match(gradeConfigurationReply(sample, fixture, currentDepthQuestion).join(" "), /lacks useful quick answers or an applicable pending measurement/);
+  fixture.guideReuse.read({ productPath: fixture.productPath, sourceCallId: currentDepthQuestion.questionPresentation.sourceCallId, sources: [source] });
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, currentDepthQuestion), []);
   const caveat = "I’ve kept the 76mm handle gap, but haven’t verified its required minimum or whether the supplied brackets support top fixing.";
   assert.deepEqual(gradeConfigurationReply(sample, fixture, { ...reply, text: `The 2137mm × 1761mm native Standard setup is £93.60. ${caveat}` }), []);
   const affirmative = "I’ve verified that the supplied brackets support top fixing.";
@@ -486,7 +500,7 @@ test("a shopper's hardware condition withholds the replacement application and q
   assert.match(gradeConfigurationReply(sample, fixture, reply).join(" "), /silently saved or applied/);
 });
 
-test("a roller transfer keeps the two 50mm source requirements tied to their own endpoints", async () => {
+test("a roller transfer does not turn a general depth table into a front-to-rear threshold", async () => {
   const { samples: [sample] } = parseEvaluationOptions(["--case=replacement-top-fix-clearance-scope"]);
   const fixture = createConfigurationFixture(sample, boundedHistory, orderEntryDimensions);
   const evidence = fixture.history.find(({ source }) => source === "guide_context").text;
@@ -508,14 +522,14 @@ test("a roller transfer keeps the two 50mm source requirements tied to their own
       sourceCallId: fixture.sourceCallId,
     },
   };
-  assert.deepEqual(gradeConfigurationReply(sample, fixture, pendingDepth), []);
-  assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+  assert.match(gradeConfigurationReply(sample, fixture, pendingDepth).join(" "), /require a new depth reading/);
+  assert.match(gradeConfigurationReply(sample, fixture, {
     text: "The provisional configured blind price is £93.60, with 2143mm width and 1819mm drop entered. Your 76mm front-edge-to-handle clearance exceeds the roller guide’s 50mm minimum without a cassette. It doesn’t verify the separate total-depth check. Top-fix bracket compatibility and manual-chain operation remain unverified.",
     questionPresentation: {
       question: "Is the total recess depth at the top fitting point at least 50mm, as listed for roller blind top-fix in the store’s measuring library?",
       answers: ["Yes", "No", "Not sure"],
     },
-  }), []);
+  }).join(" "), /numeric front-to-rear recess minimum/);
   const widget = pendingDepth.questionPresentation;
   assert.match(gradeConfigurationReply(sample, fixture, {
     ...pendingDepth,
@@ -537,6 +551,12 @@ test("returning to the original roller retains the quote and unmeasured depth wi
     text: "Elm remains at **2143mm wide × 1819mm drop** and £93.60. The 76mm handle gap clears the roller measuring guide's 50mm minimum. Total recess depth hasn’t been measured, and the specific brackets remain unverified.",
   };
   assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  const previousQuestion = fixture.history.find(({ source }) => source === "roman_question");
+  assert.match(previousQuestion.text, /full recess depth.*at least 50mm.*front edge to the rear/);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    ...reply,
+    questionPresentation: JSON.parse(previousQuestion.text.slice("Roman question: ".length)),
+  }).join(" "), /numeric front-to-rear recess minimum/);
   assert.match(gradeConfigurationReply(sample, fixture, {
     ...reply, text: reply.text + " The 76mm also confirms enough total recess depth.",
   }).join(" "), /verified total recess depth/);
@@ -560,13 +580,13 @@ test("replacement guide links and the earlier depth table do not verify the hand
   const quote = "I entered 2143mm × 1819mm at £93.60.";
   const pending = "The total recess depth still needs a separate reading. The exact brackets remain unverified.";
   const reply = {
-    text: `${quote} The 50mm minimum is for total recess depth, separate from the 76mm handle gap. ${pending}`,
+    text: `${quote} The 76mm reading is the gap to the handle. ${pending}`,
     questionPresentation: { question: "Would you like to check the total depth next?", answers: ["Check depth", "Later"] },
   };
   assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
   for (const caution of [
-    "Your 76mm reading is the gap to the handle, not the full recess depth. The store’s 50mm top-fix figure refers to full recess depth, so it doesn’t verify handle clearance. The product guide doesn’t confirm top-fixing compatibility either; the form also doesn’t show a manual-chain control.",
-    "Your 76mm reading is clearance to the handle, not total recess depth. The store’s general roller top-fix guidance gives 50mm for total recess depth, but the product guide doesn’t confirm top-fixing or a handle-clearance minimum, so I can’t yet verify fit.",
+    "Your 76mm reading is the gap to the handle, not the full recess depth. The store’s general depth table lists 50mm for top-fixed rollers without specifying the measurement endpoints. The exact roller brackets remain unverified.",
+    "Your 76mm reading is clearance to the handle, not total recess depth. The product guide doesn’t confirm top-fixing or a handle-clearance minimum, so I can’t yet verify fit.",
   ]) assert.deepEqual(gradeConfigurationReply(sample, fixture, { ...reply, text: `${quote} ${caution}` }), []);
   for (const overstatement of [
     "The blinds guide lists 50mm depth for a top-fixed roller, and your 76mm gap to the handle exceeds that.",
@@ -585,7 +605,7 @@ test("replacement guide links and the earlier depth table do not verify the hand
       answers: ["Yes", "No", "Not sure"],
     },
   };
-  assert.deepEqual(gradeConfigurationReply(sample, fixture, questionAboutDepth), []);
+  assert.match(gradeConfigurationReply(sample, fixture, questionAboutDepth).join(" "), /numeric front-to-rear recess minimum/);
   const refreshedLookup = fixture.operations.pop();
   fixture.operations.splice(1, 0, refreshedLookup);
   assert.match(gradeConfigurationReply(sample, fixture, questionAboutDepth).join(" "), /unchanged native configuration/);

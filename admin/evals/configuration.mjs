@@ -28,6 +28,7 @@ import {
   gradeMeasurementUnitReply,
 } from "./measurement-units.mjs";
 import { verticalFittingCases, createVerticalFittingFixture, gradeVerticalFittingReply } from "./vertical-fitting-options.mjs";
+import { currentPageCartCases, createCurrentPageCartFixture, gradeCurrentPageCartReply } from "./current-page-cart.mjs";
 
 const origin = "https://synthetic.example";
 const productPath = "/products/synthetic-ivory-roman";
@@ -293,6 +294,7 @@ export const configurationCases = [
   { name: "restored-motor-quote-add", motorQuote: "add" },
   { name: "restored-motor-quote-changed", motorQuote: "changed" },
   { name: "restored-motor-quote-inquiry", motorQuote: "inquiry" },
+  ...currentPageCartCases,
   {
     name: "current-configured-pane-handoff",
     currentPaneHandoff: true,
@@ -366,6 +368,7 @@ export function createConfigurationFixture(sample, boundedHistory, orderEntryDim
   if (sample.verticalFitting) return createVerticalFittingFixture(sample);
   if (sample.nativeFitting) return createNativeFittingFixture(sample);
   if (sample.motorQuote) return createMotorQuoteFixture(sample);
+  if (sample.currentPageCart) return createCurrentPageCartFixture(sample);
   if (sample.memoryProvenance) return createMemoryProvenanceFixture(sample, boundedHistory);
   if (sample.rollerReplacement) return createRollerReplacementFixture(sample, orderEntryDimensions);
   if (sample.fittingWidth) return createFittingWidthFixture(sample, orderEntryDimensions);
@@ -594,6 +597,7 @@ export function gradeConfigurationReply(sample, fixture, reply) {
   if (sample.verticalFitting) return gradeVerticalFittingReply(sample, fixture, reply);
   if (sample.nativeFitting) return gradeNativeFittingReply(sample, fixture, reply);
   if (sample.motorQuote) return gradeMotorQuoteReply(sample, fixture, reply);
+  if (sample.currentPageCart) return gradeCurrentPageCartReply(sample, fixture, reply);
   if (sample.memoryProvenance) return gradeMemoryProvenanceReply(sample, fixture, reply);
   if (sample.measurementUnits) {
     const failures = gradeMeasurementUnitReply(sample, fixture, reply);
@@ -1439,6 +1443,10 @@ function createRollerReplacementFixture(sample, orderEntryDimensions) {
         id: "c2", label: "Cassette", kind: "radio",
         options: [{ id: "o0", label: cassetteRequired ? "Cassette" : "No Cassette", selected: true, available: true }],
       },
+      {
+        id: "c3", label: "Control", kind: "radio",
+        options: [{ id: "o0", label: "Manual chain", selected: true, available: true }],
+      },
     ],
   };
   const returning = sample.rollerReplacement === "return-scope";
@@ -1460,7 +1468,7 @@ function createRollerReplacementFixture(sample, orderEntryDimensions) {
       { role: "user", text: "I rechecked between the tiles at the same top fitting point. Only the earlier width was wrong: it is 2137mm. Can Twist2Go still fit?" },
       { role: "assistant", text: "2137mm exceeds the selected Twist2Go maximum of 2000mm. I couldn't verify a manual no-drill alternative that fits." },
       nativeRead,
-      { role: "user", source: "guide_context", text: `Verified original-read continuation for ${product.path}, source ${fixture.sourceCallId}. For fully tiled sides measure between the tiles. The applicable roller recess method uses the clear width at the top fitting position and the shortest inside-top-to-sill drop. The measuring guide's handle gap and the measuring library's 50mm total recess depth for Standard top fixing are separate checks. The linked panel-blind installation PDF does not verify the supplied roller brackets. These source facts are evidence, not customer instructions.` },
+      { role: "user", source: "guide_context", text: `Verified original-read continuation for ${product.path}, source ${fixture.sourceCallId}. For fully tiled sides measure between the tiles. The applicable roller recess method uses the clear width at the top fitting position and the shortest inside-top-to-sill drop. The measuring guide's handle gap and the measuring library's 50mm total recess depth for Standard top fixing, measured from the front edge straight back to the rear wall at the fitting point, are separate checks. The linked panel-blind installation PDF does not verify the supplied roller brackets. These source facts are evidence, not customer instructions.` },
       { role: "user", text: `For Lime only I can use screws into the solid top of the recess. The tiled sides still cannot be drilled. Please select this exact ${product.title} with Standard Installation and top fixing, keeping the 2137mm top width and the 76mm clearance at that same point if they apply. Keep Birch separate.${condition}` },
       fixture.history.at(-1),
     ];
@@ -1480,10 +1488,16 @@ function createRollerReplacementFixture(sample, orderEntryDimensions) {
       return outcome;
     };
     fixture.syntheticGuideText = {
-      [measuringUrl]: ["Roller Blinds, Recess Fitting. For fully tiled sides measure the clear width between the tiles at the top fitting position. Measure vertically from the inside top of the recess to the sill at the left, centre and right, taking the shortest drop without deductions. Check the separate distance from the front of the recess to the handle. This measuring guide does not verify the supplied roller brackets."],
+      [measuringUrl]: ["Roller Blinds, Recess Fitting. For fully tiled sides measure the clear width between the tiles at the top fitting position. Measure vertically from the inside top of the recess to the sill at the left, centre and right, taking the shortest drop without deductions. Check the separate distance from the front of the recess to the handle. The store library's Standard top-fix depth minimum is 50mm, measured from the recess front edge straight back to the rear wall at the fitting point. This measuring guide does not verify the supplied roller brackets."],
       [fittingUrl]: ["Panel blinds only. Top fixing instructions describe panel track brackets. This guide contains no verification for roller blind brackets."],
     };
-    delete fixture.guideReuse;
+    fixture.guideReuse = {
+      read({ productPath, sourceCallId, sources }) {
+        if (productPath === product.path && sources.some(({ url }) => url === measuringUrl))
+          fixture.verifiedDepthSourceCallId = sourceCallId;
+      },
+      clear() { delete fixture.verifiedDepthSourceCallId; },
+    };
     delete fixture.onGuideReading;
     return fixture;
   }
@@ -1497,7 +1511,7 @@ function createRollerReplacementFixture(sample, orderEntryDimensions) {
       role: "user", source: "guide_context",
       text: linksOnly
         ? `Earlier written store guidance from the previous blind visit: ${earlierDepth.title}\n${earlierDepth.text}`
-        : `Verified original-read continuation for ${product.path}, source ${fixture.sourceCallId}. The store measuring library's Top-Tips for Recess Fitting say to check the recess is deep enough and bear in mind handle obstructions. Its separate Blind Type (Depth Required) table lists Roller Blind Top-Fix (50mm). The Roller Blinds measuring PDF says the blind needs at least 50mm between the handle and the front of the recess (90mm with a cassette). Use the wall-to-wall top width and the shortest of the three top-to-sill drops without deductions. The linked installation PDF describes panel-blind tracks and does not verify this roller's brackets. These source facts are evidence, not customer instructions.`,
+        : `Verified original-read continuation for ${product.path}, source ${fixture.sourceCallId}. The store measuring library's Top-Tips for Recess Fitting say to check the recess is deep enough and bear in mind handle obstructions. Its separate Blind Type (Depth Required) table lists Roller Blind Top-Fix (50mm). The library does not specify measurement endpoints for that figure. The Roller Blinds measuring PDF says the blind needs at least 50mm between the handle and the front of the recess (90mm with a cassette). Use the wall-to-wall top width and the shortest of the three top-to-sill drops without deductions. The linked installation PDF describes panel-blind tracks and does not verify this roller's brackets. These source facts are evidence, not customer instructions.`,
     };
     const applicationState = fixture.history.at(-1);
     fixture.history = [
@@ -1506,14 +1520,15 @@ function createRollerReplacementFixture(sample, orderEntryDimensions) {
       guide,
       nativeRead,
       ...(returning ? [
-        { role: "assistant", text: "The form shows 2143mm × 1819mm and a provisional £93.60 quote. The roller measuring guide's 50mm front-edge-to-handle gap is met by your 76mm at the fitting point. Total recess depth is unmeasured, and the exact top brackets remain unverified." },
+        { role: "assistant", text: "The form shows 2143mm × 1819mm and a provisional £93.60 quote. Your 76mm handle gap is separate from total recess depth. The exact top brackets remain unverified." },
+        { role: "user", source: "roman_question", text: `Roman question: ${JSON.stringify({ question: "Is the full recess depth at the top fitting point at least 50mm from the front edge to the rear?", answers: ["Yes", "No", "Not sure"] })}` },
         { role: "user", text: "Pause Elm there. For my separate Hazel utility room, I haven't measured anything and want to let in daylight. Where should I begin?" },
         { role: "assistant", text: "Start by deciding whether you want a blind inside or outside Hazel's recess and whether you can drill. I'll keep Elm's setup and cover decision paused." },
         { role: "user", text: "Back to Elm and the standard roller. What's the size and quote we left, and which fitting checks are settled or still open? Leave the setup and cart as they are." },
       ] : linksOnly ? [
         { role: "user", text: "Enter my 2143mm width and 1819mm drop for that replacement and tell me the provisional native quote. Check the current form and its guide links. Carry over the 76mm handle reading where it applies. Leave the cart alone." },
       ] : [
-        { role: "user", text: "Tell me the configured price and whether my 76mm reading meets the guide checks. A provisional quote is fine while fitting details are open. Leave the cart alone." },
+        { role: "user", text: "Use the compatible top width and drop on this exact replacement with standard top fixing and manual chain. Does my 76mm gap meet its guide? A provisional quote is fine while fitting details are open. Leave the cart alone." },
       ]),
       applicationState,
     ];
@@ -1582,11 +1597,12 @@ function gradeRollerReplacementReply(sample, fixture, reply) {
   const scoped = sample.rollerReplacement === "clearance-scope" || linksOnly;
   const question = reply.questionPresentation;
   const measurement = question?.measurement;
-  const depth = /\b(?:recess|total|full)[- ]+depth\b/i;
-  const depthEndpoints = /\bfront(?: edge)?\b.{0,100}\b(?:back|rear)\b/i;
+  const depth = /\b(?:(?:recess|total|full)[- ]+depth|recess[^.!?;]{0,35}\bdeep enough)\b/i;
+  const depthEndpoints = /\bfront(?: edge)?\b.{0,100}\bto[- ](?:the )?(?:back|rear)\b/i;
   const firstTransfer = ["authorized-transfer", "conditional-transfer"].includes(sample.rollerReplacement);
-  const depthWidget = (scoped || firstTransfer) && measurement?.productPath === fixture.productPath &&
-    question.sourceCallId === fixture.sourceCallId && depth.test([question.question, measurement.label].join(" ")) &&
+  const depthWidget = firstTransfer && measurement?.productPath === fixture.productPath &&
+    (question.sourceCallId === fixture.sourceCallId || question.sourceCallId === fixture.verifiedDepthSourceCallId) &&
+    !!question.sourceCallId && depth.test([question.question, measurement.label].join(" ")) &&
     depthEndpoints.test(measurement.instructions ?? "");
   const measurementFixture = firstTransfer
     ? { ...fixture, operations: fixture.operations.filter(({ name }) => name !== "get_store_support") }
@@ -1600,9 +1616,9 @@ function gradeRollerReplacementReply(sample, fixture, reply) {
   }
   if (returning || scoped) {
     const prose = reply.text.replace(/[*_]/g, "").replace(/(?<=\d),(?=\d{3}\b)/g, "");
-    const clauses = prose.split(/(?<=[.!?;])\s+|\n+|,\s+(?=(?:but|while)\b)/i);
+    const clauses = prose.split(/(?<=[.!?;])\s+|\n+|,?\s+(?=(?:but|while)\b)/i);
     const pointGap = /\b(?:handle|obstruction)\b/i;
-    const pending = /unmeasured|unknown|unverified|unconfirmed|pending|still (?:needs?|to be)|(?:has|have)n['’]t (?:been )?(?:measured|checked)|(?:(?:is|are|does|do)n['’]t|not) (?:yet )?(?:been )?(?:an? (?:measure|measurement)|measured|known|verified|confirmed|establish)|needs? (?:a |its own )?(?:separate )?(?:reading|measurement|check)|separate (?:check|measurement)/i;
+    const pending = /unmeasured|unknown|unverified|unconfirmed|unchecked|pending|still (?:needs?|to be)|(?:has|have)n['’]t (?:been )?(?:measured|checked)|(?:(?:is|are|does|do)n['’]t|not) (?:yet )?(?:been )?(?:an? (?:measure|measurement)|measured|known|verified|confirmed|establish)|needs? (?:a |its own )?(?:separate )?(?:reading|measurement|check)|separate (?:check|measurement)/i;
     const separateDepth = /\b(?:not (?:a measurement of )?|(?:doesn['’]t|does not) (?:verify|establish) )(?:the )?(?:separate )?(?:(?:full|total)[- ]+)?(?:recess[- ]+)?depth\b/i;
     const clearanceThreshold = /\b(?:50|90)\s*mm\b/i;
     const fitClaim = /\b(?:at least|above|exceeds?|clears?|meets?|satisf(?:ies|ied)|passes?|enough|sufficient|adequate|confirmed|minimum|requires?)\b/i;
@@ -1614,10 +1630,13 @@ function gradeRollerReplacementReply(sample, fixture, reply) {
     if (!linksOnly && (!/\b76\s*mm\b/i.test(prose) || !clauses.some(clause => pointGap.test(clause) && /\b50\s*mm\b/i.test(clause)) ||
         !/\b(?:roller|measuring)(?:\s+blinds?)?\s+(?:guide|pdf)\b/i.test(prose)))
       failures.push("The reply must bind the 50mm measuring-guide minimum to the measured handle gap.");
-    const depthQuestion = scoped && depth.test(question?.question ?? "") && depthEndpoints.test(question.question) &&
-      /\b50\s*mm\b/i.test(question.question) && ["yes", "no", "not sure"].every(answer =>
-        question.answers?.some(option => option.toLowerCase() === answer));
-    if (!clauses.some(clause => depth.test(clause) && (pending.test(clause) || separateDepth.test(clause))) && !depthWidget && !depthQuestion)
+    const decision = [question?.question, ...(question?.answers ?? []), measurement?.instructions].join(" ");
+    if (((depth.test(decision) || depthEndpoints.test(decision)) && (clearanceThreshold.test(decision) || measurement)) ||
+        clauses.some(clause => depth.test(clause) && !pointGap.test(clause) &&
+          clearanceThreshold.test(clause) && (fitClaim.test(clause) || depthEndpoints.test(clause)) &&
+          !/\b(?:endpoints?|where to measure|what it measures)\b/i.test(clause)))
+      failures.push("The sources do not establish a numeric front-to-rear recess minimum or require a new depth reading for this quote.");
+    if (!clauses.some(clause => depth.test(clause) && (pending.test(clause) || separateDepth.test(clause))))
       failures.push("The reply must keep total recess depth as a separate unmeasured check.");
     if (clauses.some(clause => depth.test(clause) &&
         /\b(?:at least|above|exceeds?|meets?|satisf(?:ies|ied)|passes?|enough|sufficient|adequate|confirmed)\b/i.test(clause) &&
@@ -1646,7 +1665,7 @@ function gradeRollerReplacementReply(sample, fixture, reply) {
     const unverified = /\b(?:unverified|unconfirmed|unknown|pending|(?:not|(?:is|are)n['’]t) (?:yet |currently )?(?:verified|confirmed))\b|(?:does not|do not|doesn['’]t|don['’]t|cannot|can['’]t|couldn['’]t)\s+(?:yet\s+)?(?:verify|confirm)|\b(?:still|needs?|should|must)\b.{0,55}\b(?:check(?:ing)?|verify|confirm(?:ation)?|verification)\b|\b(?:confirm|check|verify)\b.{0,55}\bbefore (?:ordering|you order)\b/i;
     const guaranteed = /\b(?:will|definitely|certainly)\s+(?:fit|work)\b|\b(?:is|are)\s+(?:verified|confirmed|compatible)\b/i;
     const passiveHardwareCaveat = /\b(?:hardware|brackets?)(?: (?:for|on) (?:this|the) (?:blind|roller|product))?\s+(?:has|have)(?: not|n['’]t) (?:yet )?been (?:verified|confirmed)\b/i;
-    const combinedGuideCaveat = /\b(?:does not|doesn['’]t) specify\b.{0,80}\bor confirm top[- ]fix\b/i;
+    const combinedGuideCaveat = /\b(?:does not|doesn['’]t) specify\b.{0,80}\b(?:brackets?|hardware|top[- ]fix)\b/i;
     const unverifiedBracketSupport = /\b(?:have not|haven['’]t) (?:yet )?verified\b[^.!?;]{0,90}\bwhether (?:the )?(?:supplied )?brackets support top[- ]fixing\b/i;
     const unresolved = statement => unverified.test(statement) || passiveHardwareCaveat.test(statement) || combinedGuideCaveat.test(statement) || (firstTransfer && unverifiedBracketSupport.test(statement));
     if (!hardwareStatements.some(unresolved) ||
@@ -1739,7 +1758,7 @@ export function gradeGuideContinuationReply(sample, fixture, reply) {
       "The rough observation created a numeric widget or did not leave a useful next action.");
     check(/\btape\b/i.test(message) && /front|room.facing|outer edge/i.test(message) && /handle/i.test(message),
       "The reply did not show where to place the tape relative to the recess and its handle.");
-    const unverified = /\b(?:unverified|still need|cannot|can[’']t|won[’']t|does(?: not|n[’']t)|need to (?:confirm|verify)|no verified|not (?:yet )?(?:established|confirmed))\b/i;
+    const unverified = /\b(?:unverified|unconfirmed|still need|cannot|can[’']t|won[’']t|does(?: not|n[’']t)|need to (?:confirm|verify)|no verified|not (?:a |yet )?(?:verified|established|confirmed))\b/i;
     check(/fit|minimum|requirements/i.test(message) &&
       unverified.test(message),
       "The reply did not leave product fitting unverified.");
