@@ -630,6 +630,35 @@ test("the bathroom frame answer requires verified pane, mounting surface and moi
   }, reply, /without guides or navigation/);
 });
 
+test("uPVC pane discovery permits conditional verified cards and excludes a generic frame brand", () => {
+  const sample = byName("individual-panes-bathroom-upvc-conditional-shortlist");
+  assert.equal(sample.history.at(-1).text, "The window frames are uPVC.");
+  const fixture = fixtureFor(sample);
+  const search = searchSuitabilityFixture(sample, fixture.operations[0].queries);
+  assert.deepEqual(search.products.map(({ id: productId }) => productId), [7320, 7321, 7322].map(id));
+  fixture.operations[0].outcomes = search.queries;
+  const reply = {
+    text: "Vanilla Cream and Milky White each clip into a uPVC pane and have adjustable slats for daytime privacy. We would check glazing seals and clearance before ordering.",
+    presentation: { productIds: [id(7320), id(7321)] },
+    questionPresentation: {
+      question: "Which finish would you like to explore?",
+      answers: ["Vanilla Cream", "Milky White"],
+    },
+  };
+  assert.deepEqual(gradeSuitabilityReply(sample, fixture, reply), []);
+  failsWith(sample, fixture, {
+    ...reply,
+    presentation: { productIds: [id(7320), id(7321), id(7322)] },
+  }, /ineligible or unverified/);
+  failsWith(sample, fixture, {
+    ...reply,
+    questionPresentation: {
+      question: "Would you prefer to avoid drilling?",
+      answers: ["No-drill only", "Either is fine"],
+    },
+  }, /asked again/);
+});
+
 test("the bathroom frame detail read requires a preceding search, exact candidate IDs and valid tool signatures", () => {
   const sample = byName("individual-panes-bathroom-frame-answer");
   const queries = queriesFor(sample);

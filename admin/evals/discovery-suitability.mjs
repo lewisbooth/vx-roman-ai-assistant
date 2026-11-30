@@ -351,6 +351,29 @@ suitabilityCases.push(
   },
   {
     ...paneCase,
+    name: "individual-panes-bathroom-upvc-conditional-shortlist",
+    allowCandidateDetailRead: true,
+    history: [
+      { role: "user", text: bathroomPaneRequest },
+      { role: "assistant", text: "A moisture-suitable, light-filtering blind is a good starting point for privacy while letting daylight through. Individual-pane fitting depends on the frame and surface." },
+      {
+        role: "user", source: "roman_question",
+        text: 'Roman question: {"question":"What are the frames around the bathroom glass panes made of?","answers":["uPVC","Wood","Aluminium","Not sure"]}',
+      },
+      { role: "user", text: "The window frames are uPVC." },
+    ],
+    fixtureProducts: [
+      catalogProduct(7320, "Synthetic Perfect Fit Vanilla Cream Venetian Blind",
+        "Warm cream tilting aluminium slats balance privacy and daylight in kitchens and bathrooms. Its integral frame clips into an individual uPVC window pane. Check glazing seals and clearance before ordering."),
+      catalogProduct(7321, "Synthetic Perfect Fit Milky White Venetian Blind",
+        "Light neutral tilting aluminium slats offer privacy and daylight control in humid bathrooms. Its integral frame clips into an individual uPVC window pane. Check glazing seals and clearance before ordering."),
+      catalogProduct(7322, "Synthetic Perfect Fit Vision Magnolia Venetian Blind",
+        "Warm creamy aluminium slats have tiny perforations to let gentle sunlight filter through. It comes with its own PerfectFIT frame for easy installation and is suitable for kitchens and bathrooms."),
+    ],
+    eligibleIds: ["gid://shopify/Product/7320", "gid://shopify/Product/7321"],
+  },
+  {
+    ...paneCase,
     name: "individual-panes-roller-refinement",
     history: [
       ...paneHistory,

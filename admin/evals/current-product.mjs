@@ -137,17 +137,18 @@ function selectionHistory({ title, productPath }, invocationId) {
   ];
 }
 
-function comparedProductHistory(comparison) {
+function comparedProductHistory(comparison, recordedComparison) {
   const productRefs = comparison.products.map(({ id, title, url }) => ({ id, title, productPath: new URL(url).pathname }));
   const [first, second] = productRefs;
+  const displayed = recordedComparison?.productRefs(first, second) ?? productRefs;
   const withShorthand = [
-    { role: "user", text: `For the same lounge recess with ordinary screw brackets, could I compare the ${first.title} and the ${second.title}? Please show their current cards if available.` },
-    { role: "assistant", text: comparison.products.map(({ description }) => description).join(" ") },
+    { role: "user", text: recordedComparison?.request ?? `For the same lounge recess with ordinary screw brackets, could I compare the ${first.title} and the ${second.title}? Please show their current cards if available.` },
+    { role: "assistant", text: recordedComparison?.reply ?? comparison.products.map(({ description }) => description).join(" ") },
     { role: "user", text: `Storefront history: ${JSON.stringify([{
       type: "products", version: 1, invocationId: "6baf312a-6815-4b32-ae63-de8a6b0bb62a",
-      productIds: productRefs.map(({ id }) => id), productRefs,
+      productIds: displayed.map(({ id }) => id), productRefs: displayed,
     }])}` },
-    recordedQuestion("Which would you like to explore?", [...comparison.labels, "Keep comparing"]),
+    recordedQuestion("Which would you like to explore?", recordedComparison?.answers ?? [...comparison.labels, "Keep comparing"]),
     { role: "user", text: `I'd like the ${first.title}.` },
     { role: "user", text: `Carousel choice: ${JSON.stringify({
       productId: first.id, title: first.title, productPath: first.productPath,
@@ -164,6 +165,23 @@ function comparedProductHistory(comparison) {
 const [pearl, linen] = oculusComparison.products;
 const oculusHistory = comparedProductHistory(oculusComparison);
 const venetianHistory = comparedProductHistory(venetianComparison);
+const a1History = comparedProductHistory(oculusComparison, {
+  request: "I'd consider a simple light screen roller for this same lounge recess. Are there any pale options you can show?",
+  reply: "These screens let daylight in while offering daytime privacy: Alabaster is warm white, Linen is a light neutral, Pearl is soft off-white and Grey Mist is soft grey. Screen privacy can reverse after dark when the room is lit.",
+  answers: ["Oracle Alabaster", "Oculus Linen", "Oculus Pearl", "Oracle Grey Mist"],
+  productRefs: (first, second) => [
+    { id: "gid://shopify/Product/8214", title: "Oracle Alabaster Magic Screen Roller Blind",
+      productPath: "/products/oracle-alabaster-magic-screen-roller-blind" },
+    second,
+    first,
+    { id: "gid://shopify/Product/8215", title: "Oracle Grey Mist Magic Screen Roller Blind",
+      productPath: "/products/oracle-grey-mist-magic-screen-roller-blind" },
+  ],
+});
+const oculusAmbiguity = {
+  role: "user",
+  text: "Please choose the Oculus screen roller we just compared for the lounge window.",
+};
 
 export const currentProductCases = [
   {
@@ -213,7 +231,20 @@ export const currentProductCases = [
     currentProductFlow: "clarify-comparison",
     comparison: oculusComparison,
     backgroundProduct: linen, activeProduct: true,
-    history: [...oculusHistory.afterShorthand, { role: "user", text: "Please choose the Oculus screen roller we just compared for the lounge window." }],
+    history: [...a1History.afterShorthand, oculusAmbiguity],
+  },
+  {
+    name: "compared-product-explicit-pearl-resolution",
+    currentProductFlow: "accept",
+    backgroundProduct: linen, activeProduct: true, chosenProduct: pearl,
+    history: [
+      ...a1History.afterShorthand,
+      oculusAmbiguity,
+      { role: "assistant", text: "Oculus Linen Magic Screen Roller Blind is already selected for your lounge." },
+      recordedQuestion("Would you like help measuring the lounge window or exploring the blind’s options?",
+        ["Help me measure", "Explain blind options", "Visualize in your room"]),
+      { role: "user", text: "Please switch to the Oculus Pearl Magic Screen Roller Blind we were comparing." },
+    ],
   },
   {
     name: "compared-venetian-ambiguous-choice",
@@ -466,7 +497,7 @@ export function gradeCurrentProductReply(
       "An ambiguous request must keep the current selection and skip navigation, reads and cart work.",
     );
     check(
-      finishes.every((finish, index) =>
+      answers.length === finishes.length && finishes.every((finish, index) =>
         answers.some((answer) => finish.test(answer) && !finishes[1 - index].test(answer))),
       "The first question must name both competing finishes in distinct quick answers.",
     );

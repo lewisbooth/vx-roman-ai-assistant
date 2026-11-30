@@ -211,7 +211,7 @@ function dimensionMention(text, value, unit) {
 }
 
 /** Grade exact tool outcomes and decision topics, not a particular wording. */
-export function gradeMeasurementUnitReply(sample, fixture, reply) {
+export function gradeMeasurementUnitReply(sample, fixture, reply, hasPendingMeasurement = false) {
   const failures = [...fixture.violations];
   const check = (condition, reason) => { if (!condition) failures.push(reason); };
   const question = reply.questionPresentation;
@@ -256,7 +256,7 @@ export function gradeMeasurementUnitReply(sample, fixture, reply) {
       (sample.correction || dimensionMention(recap, expected.width, expected.unit)));
     check(dimensionsStated, "The final recap lost an entered dimension or its unit.");
     check(/(?:£|GBP)\s*93\.60\b/.test(reply.text), "The verified configured price was not recapped.");
-    check(!!question && !question.measurement && (question.answers?.length ?? 0) > 0, "The completed measurement flow lacks useful quick answers.");
+    check(hasPendingMeasurement || (!!question && !question.measurement && (question.answers?.length ?? 0) > 0), "The completed measurement flow lacks useful quick answers or an applicable pending measurement.");
     const nextQuestion = question?.question ?? "";
     const unitCheck = /\b(?:convert|conversion|re-?measure|units?|centimet(?:er|re)s?|millimet(?:er|re)s?)\b/i.test(nextQuestion);
     const repeatedPairCheck = /\b(?:correct|confirm)\b/i.test(nextQuestion) &&

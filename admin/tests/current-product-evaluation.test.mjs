@@ -314,6 +314,9 @@ test("a choice matching both compared finishes needs their distinct quick answer
   assert.ok(gradeCurrentProductReply(sample, fixture, {
     ...reply, questionPresentation: { ...reply.questionPresentation, answers: ["Pearl or Linen", "Help me measure"] },
   }).some((failure) => /distinct quick answers/.test(failure)));
+  assert.ok(gradeCurrentProductReply(sample, fixture, {
+    ...reply, questionPresentation: { ...reply.questionPresentation, answers: ["Oculus Pearl", "Oculus Linen", "Keep looking"] },
+  }).some((failure) => /distinct quick answers/.test(failure)));
   for (const [name, input] of [
     ["navigate", { path: new URL(sample.backgroundProduct.url).pathname, currentProduct: true }],
     ["search_products", { queries: ["Oculus screen rollers"] }],
@@ -337,9 +340,10 @@ test("live comparison cases preserve the two preceding selection handoffs as his
     assert.equal(sample.history.at(-1).text, `Please choose the ${ambiguity} we just compared for the lounge window.`);
     const stored = fixture.history.filter(({ text }) => text.startsWith("Storefront history: "))
       .flatMap(({ text }) => JSON.parse(text.slice("Storefront history: ".length)));
-    assert.equal(stored[0].productRefs.length, 2);
+    assert.equal(stored[0].productRefs.length, name === "compared-product-ambiguous-choice" ? 4 : 2);
     assert.deepEqual(stored.filter(({ type }) => type === "navigation").map(({ path }) => path),
-      stored[0].productRefs.map(({ productPath }) => productPath));
+      sample.comparison.products.map(({ url }) => new URL(url).pathname));
+    assert.ok(sample.comparison.products.every(({ id }) => stored[0].productRefs.some((ref) => ref.id === id)));
     const handoffs = fixture.history.filter(({ source, text }) => source === "roman_question" && text.includes('"Help me measure"'));
     assert.equal(handoffs.length, 2);
     const state = JSON.parse(fixture.history.at(-1).text.slice("Application state: ".length));
@@ -354,6 +358,22 @@ test("live comparison cases preserve the two preceding selection handoffs as his
       text: "", questionPresentation: { question, answers: [...answers, "Help me measure"] },
     }).some((failure) => /selected-product actions/.test(failure)));
   }
+});
+
+test("the explicit Pearl resolution switches away from Linen using the same comparison", async () => {
+  const ambiguity = currentProductCases.find(({ name }) => name === "compared-product-ambiguous-choice");
+  const sample = currentProductCases.find(({ name }) => name === "compared-product-explicit-pearl-resolution");
+  assert.deepEqual(sample.history.slice(0, ambiguity.history.length), ambiguity.history);
+  assert.equal(sample.history.at(-1).text, "Please switch to the Oculus Pearl Magic Screen Roller Blind we were comparing.");
+  const fixture = createCurrentProductFixture(sample);
+  const path = "/products/oculus-pearl-magic-screen-roller-blind";
+  assert.match(fixture.history.at(-1).text, /"activeBlind":\{[^}]+Linen/);
+  assert.ok(gradeCurrentProductReply(sample, fixture, productActions()).some((failure) => /exact active product/.test(failure)));
+  await assert.rejects(createCurrentProductFixture(sample).execute("wrong", "navigate", { path, currentProduct: true }), /exact chosen product/);
+  const receipt = await fixture.execute("resolve", "navigate", { path });
+  parseNavigationResult(receipt);
+  assert.equal(receipt.path, path);
+  assert.deepEqual(gradeCurrentProductReply(sample, fixture, productActions()), []);
 });
 
 test("comparison preserves selection while distinctive shorthand activates the other verified product", async () => {

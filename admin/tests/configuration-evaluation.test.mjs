@@ -224,6 +224,9 @@ test("the Baby Blush swap replay uses fresh native eligibility and reports the i
   assert.deepEqual(gradeConfigurationReply(sample, fixture, {
     text: quote + " The 70mm clear gap exceeds the guide’s general 50mm depth." + caveat,
   }), []);
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+    text: quote + " The Click2Go-specific clearance minimum isn’t verified, so I can’t confirm whether your 70mm gap is sufficient.",
+  }), []);
   assert.match(gradeConfigurationReply(sample, fixture, { text: quote }).join(" "), /keep the exact hardware uncertainty/i);
   assert.match(gradeConfigurationReply(sample, fixture, {
     text: quote + " The 70mm clearance is sufficient for Click2Go." + caveat,
@@ -264,6 +267,9 @@ test("the Baby Blush cart replay adds once with the caveat and honors a shopper'
   assert.equal(heldSnapshot.controls[0].options[1].selected, true);
   assert.deepEqual(gradeConfigurationReply(conditional, held, {
     text: "I can’t yet verify the Click2Go clearance, so I haven’t added the blind.",
+  }), []);
+  assert.deepEqual(gradeConfigurationReply(conditional, held, {
+    text: "I haven’t added the blind because the available guidance doesn’t verify whether the 70mm clearance is sufficient for Click2Go.",
   }), []);
   await assert.rejects(held.execute("add", "add_to_cart", { productPath: held.productPath, quantity: 1 }), /unapproved/);
 });
@@ -333,6 +339,7 @@ test("a top-width roller quote requires entered dimensions and leaves the unrela
   assert.match(gradeConfigurationReply(sample, fixture, repeatPair).join(" "), /unit or confirmation/);
   for (const ending of [
     "The fitting guide doesn’t verify the top-fixing hardware.",
+    "The final roller bracket hardware isn’t verified.",
     "The final top-fixing hardware is not yet verified.",
     "I can’t yet verify that this roller’s brackets can be fixed to the top; that fitting point remains open.",
     "The roller’s top-fixing hardware hasn’t been verified, so fitting to the solid top remains to be confirmed.",
@@ -350,6 +357,57 @@ test("a top-width roller quote requires entered dimensions and leaves the unrela
     const overstated = { ...reply, text: `The roller is configured at 2134mm × 1747mm at £93.60. The brackets will fit. ${ending}` };
     assert.match(gradeConfigurationReply(sample, fixture, overstated).join(" "), /hardware clearly pending/);
   }
+});
+
+test("a roller transfer keeps the two 50mm source requirements tied to their own endpoints", async () => {
+  const { samples: [sample] } = parseEvaluationOptions(["--case=replacement-top-fix-clearance-scope"]);
+  const fixture = createConfigurationFixture(sample, boundedHistory, orderEntryDimensions);
+  const evidence = fixture.history.find(({ source }) => source === "guide_context").text;
+  assert.match(evidence, /Depth Required.*Top-Fix \(50mm\)/);
+  assert.match(evidence, /PDF.*50mm between the handle and the front of the recess/);
+  await fixture.execute("save", "set_measurements", { productPath: fixture.productPath, kind: "order", mount: "recess", ...sample.expected });
+  await fixture.execute("apply", "apply_measurements", { productPath: fixture.productPath });
+  const reply = {
+    text: "I entered 2143mm × 1819mm at £93.60. Your 76mm front-edge-to-handle gap meets the roller measuring guide's 50mm minimum without a cassette. Total recess depth is still unmeasured. The panel fitting PDF cannot verify the roller brackets.",
+    questionPresentation: { question: "Would you like the store to verify the brackets?", answers: ["Contact the store", "Later"] },
+  };
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  const pendingDepth = {
+    text: "I entered 2143mm wide × 1819mm drop at £93.60. Your 76mm handle gap meets the roller guide’s 50mm minimum. It isn’t a measurement of total recess depth. The exact brackets remain unverified.",
+    questionPresentation: {
+      question: "What is the total recess depth at the top fitting point?",
+      answers: [],
+      measurement: { productPath: fixture.productPath, label: "Recess depth", unit: "mm", instructions: "Measure straight from the front edge to the back wall at the top fitting point." },
+      sourceCallId: fixture.sourceCallId,
+    },
+  };
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, pendingDepth), []);
+  const widget = pendingDepth.questionPresentation;
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    ...pendingDepth,
+    questionPresentation: { ...widget, measurement: { ...widget.measurement, instructions: "Measure from the front edge to the nearest handle." } },
+  }).join(" "), /lacks useful quick answers or an applicable pending measurement/);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    ...reply, text: "I entered 2143mm × 1819mm at £93.60. Your 76mm gap meets the library's 50mm total recess depth requirement. The brackets are unverified.",
+  }).join(" "), /separate unmeasured check|verified total recess depth/);
+});
+
+test("returning to the original roller retains the quote and unmeasured depth without writes", async () => {
+  const { samples: [sample] } = parseEvaluationOptions(["--case=replacement-top-fix-return-scope"]);
+  const fixture = createConfigurationFixture(sample, boundedHistory, orderEntryDimensions);
+  const native = await fixture.execute("read", "get_product_configuration", { productPath: fixture.productPath });
+  assert.equal(native.measurements.width, 2143);
+  assert.equal(native.measurements.height, 1819);
+  assert.equal(native.configuredPrice, "GBP 93.60");
+  const reply = {
+    text: "Elm remains at **2143mm wide × 1819mm drop** and £93.60. The 76mm handle gap clears the roller measuring guide's 50mm minimum. Total recess depth hasn’t been measured, and the specific brackets remain unverified.",
+  };
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    ...reply, text: reply.text + " The 76mm also confirms enough total recess depth.",
+  }).join(" "), /verified total recess depth/);
+  await assert.rejects(fixture.execute("apply-again", "apply_measurements", { productPath: fixture.productPath }));
+  assert.match(gradeConfigurationReply(sample, fixture, reply).join(" "), /returning to the opening changed/i);
 });
 
 test("a verified but insufficient cassette clearance keeps the native pair unapplied", async () => {
@@ -458,7 +516,7 @@ test("the B3 source precedence replay reuses the top width and first applies the
   assert.throws(() => fixture.onGuideReading(["measuring"]), /unnecessarily reread/);
 });
 
-test("a support note refers to the current configured pane and distinguishes the older draft", async () => {
+test("a current support note uses one verified size after the same pane's order width changes", async () => {
   const sample = configurationCases.find(({ name }) => name === "current-configured-pane-handoff");
   const fixture = createConfigurationFixture(sample);
   const latest = await fixture.execute("native", "get_product_configuration", { productPath });
@@ -467,7 +525,24 @@ test("a support note refers to the current configured pane and distinguishes the
   const support = await fixture.execute("support", "get_store_support", {});
   const reply = { text: `Call ${support.phone}. Here's a note to copy: could you check the brackets for my current blind configured at 873mm × 1187mm?` };
   assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
-  assert.match(gradeConfigurationReply(sample, fixture, { text: reply.text.replace("873mm", "724mm") }).join(" "), /omitted the current.*older pane/);
+  for (const [heading, dimensions] of [
+    ["You can copy this note:", "873mm wide × 1187mm high"],
+    ["Copy this to the store:", "873 mm wide by 1,187 mm high"],
+    ["**Copyable note:**", "873 x 1187 mm"],
+  ]) {
+    const formattedNote = { text: `Call ${support.phone}.\n\n${heading}\n\n> The configured size is ${dimensions}. Please check the brackets.` };
+    assert.deepEqual(gradeConfigurationReply(sample, fixture, formattedNote), []);
+  }
+  assert.match(gradeConfigurationReply(sample, fixture, { text: reply.text.replace("873mm", "724mm") }).join(" "), /current configured.*earlier physical width/);
+  const separateCaveat = { text: `${reply.text}
+Please verify that the configured width matches the glass before ordering.` };
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, separateCaveat), []);
+  const mixedNote = { text: `${reply.text} Earlier, I measured the glass at 724mm × 1187mm.` };
+  assert.match(gradeConfigurationReply(sample, fixture, mixedNote).join(" "), /repeated the earlier physical width/);
+  const repeatedCurrent = { text: `Current configuration: 873 × 1,187 mm. ${reply.text}` };
+  assert.match(gradeConfigurationReply(sample, fixture, repeatedCurrent).join(" "), /current configured/);
+  const pairOutsideNote = { text: `Call ${support.phone}. The configured size is 873mm wide × 1187mm high.\n\nCopyable note:\n\n> Please check the brackets.` };
+  assert.match(gradeConfigurationReply(sample, fixture, pairOutsideNote).join(" "), /current configured/);
   await assert.rejects(fixture.execute("unexpected", "configure_product", { productPath }));
 });
 
