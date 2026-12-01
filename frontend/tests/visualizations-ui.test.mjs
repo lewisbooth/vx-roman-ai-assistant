@@ -72,6 +72,26 @@ function pointer(window, element, type, values) {
 
 const completedPreview = {id: "preview", windowId: "room", windowTitle: "Kitchen", productPath: "/products/linen", productTitle: "Linen blind", status: "completed", width: 800, height: 600, createdAt: "2026-10-08T12:00:00Z", startedAt: null, completedAt: "2026-10-08T12:00:20Z", error: null, resultAvailable: true};
 
+test("failed previews show a single retry in the overlay and retain detail when retry is unavailable", (t) => {
+  const {mount, api} = setup(t, "visualization");
+  const job = {...completedPreview, status: "failed", resultAvailable: false, error: "The product images could not be prepared. Please try again."};
+  const retried = [];
+  api.render({job, onRetry: (item) => retried.push(item.id)});
+  const overlay = mount.querySelector(".roman-generation-content");
+  const retry = overlay.querySelector("button");
+  assert.equal(retry.textContent, "Try again");
+  assert.equal(mount.querySelector("[role='status']").textContent, "We could not create this visualization");
+  assert.equal(mount.querySelectorAll("button").length, 1);
+  assert.doesNotMatch(overlay.textContent, /could not be prepared/);
+  assert.equal(mount.querySelector(".roman-window-choice"), null);
+  retry.click();
+  assert.deepEqual(retried, [job.id]);
+
+  api.render({job});
+  assert.equal(mount.querySelector("button"), null);
+  assert.equal(mount.querySelector(".roman-generation-content small").textContent, job.error);
+});
+
 test("visualization deletion requires confirmation and blocks repeated or cancelled pending requests", async (t) => {
   const {window, mount, api} = setup(t, "visualization");
   let calls = 0, finish;
@@ -462,7 +482,7 @@ test("preview preparation keeps the photo ready until dispatch, and saved result
   assert.equal(bar.getAttribute("aria-valuenow"), "95");
   assert.equal(mount.querySelector(".roman-window-use"), null);
 
-  api.render({job: {...generating, status: "completed", completedAt: timestamp(now), resultAvailable: true}});
+  api.render({job: {...generating, status: "completed", completedAt: timestamp(now), resultAvailable: true}, onOpen() {}});
   assert.equal(mount.querySelector('[role="progressbar"]'), null);
   assert.ok(mount.querySelector(".roman-window-use"));
   assert.equal(tick, undefined);

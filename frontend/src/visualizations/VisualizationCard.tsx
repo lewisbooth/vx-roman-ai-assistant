@@ -4,6 +4,7 @@ import type { ImageSource } from "../../../shared/visualizations/ImageComparison
 import { PrivateImage } from "./PrivateImage";
 import { BrandedDialog } from "../chat/BrandedDialog";
 import { MediaCardActions } from "./MediaCardActions";
+import { MediaCardTarget } from "./MediaCardTarget";
 
 const statusCopy: Record<VisualizationStatus, string> = {
   awaiting_product: "Preparing your visualization",
@@ -64,21 +65,9 @@ export function VisualizationCard({ job, source, result, uploadProgress, analysi
   }
   const label = analyzing ? "Analyzing your room" : uploadProgress !== undefined ? "Uploading your image" : hasProduct ? statusCopy[job.status] : pending ? "Saving your image" : "Checking your upload";
   const complete = job.status === "completed" && job.resultAvailable;
+  const open = complete && onOpen ? () => onOpen(job) : undefined;
+  const retry = job.status === "failed" && onRetry ? () => onRetry(job) : undefined;
   const image = complete ? result : source;
-  const preview = <div className="roman-visualization-card-image" style={{ aspectRatio: `${job.width || 1} / ${job.height || 1}` }}>
-    {image && <PrivateImage source={image} sourceKey={`${job.id}/${complete ? "result" : "source"}`} alt={complete ? `${job.productTitle} in ${job.windowTitle}` : ""} />}
-    {!complete && <div className="roman-generation-content">
-      <p role="status" aria-live="polite">{label}</p>
-      {pending && progress && <div className="roman-generation-progress" role="progressbar" aria-label={progress.label}
-        aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progress.value)}
-        aria-valuetext={progress.text}>
-        <span style={{ width: `${progress.value}%` }} />
-      </div>}
-      {pending && <small>You can keep chatting while your image is prepared.</small>}
-      {!pending && job.error && <small>{job.error}</small>}
-    </div>}
-    {complete && <span className="roman-window-use" aria-hidden="true">View visualization →</span>}
-  </div>;
   const remove = async () => {
     if (!onDelete || deleting) return;
     setDeleting(true); setDeleteError(null);
@@ -87,13 +76,28 @@ export function VisualizationCard({ job, source, result, uploadProgress, analysi
     finally { setDeleting(false); }
   };
   return <article className="roman-media-card roman-visualization-card" data-pending={pending} aria-busy={deleting}>
-    {complete && onOpen ? <button type="button" className="roman-window-choice" onClick={() => onOpen(job)} aria-label={`View ${job.productTitle} in ${job.windowTitle}`}>{preview}</button> : preview}
-    <div className="roman-visualization-card-copy">
-      <h3 className="roman-product-title">{hasProduct ? job.productTitle : job.windowTitle}</h3>
-      {hasProduct && <p className="roman-product-price">{job.windowTitle}</p>}
-      {job.status === "failed" && onRetry && <button type="button" className="roman-media-button" onClick={() => onRetry(job)}>Try again</button>}
-      {job.status === "unknown" && onCheck && <button type="button" className="roman-media-button" onClick={() => onCheck(job)}>Check status</button>}
-    </div>
+    <MediaCardTarget label={`View ${job.productTitle} in ${job.windowTitle}`} onActivate={open}>
+      <span className="roman-visualization-card-image" style={{ aspectRatio: `${job.width || 1} / ${job.height || 1}` }}>
+        {image && <PrivateImage source={image} sourceKey={`${job.id}/${complete ? "result" : "source"}`} alt={complete ? `${job.productTitle} in ${job.windowTitle}` : ""} />}
+        {!complete && <span className="roman-generation-content">
+          <span className="roman-generation-label" role="status" aria-live="polite">{label}</span>
+          {pending && progress && <span className="roman-generation-progress" role="progressbar" aria-label={progress.label}
+            aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progress.value)}
+            aria-valuetext={progress.text}>
+            <span style={{ width: `${progress.value}%` }} />
+          </span>}
+          {pending && <small>You can keep chatting while your image is prepared.</small>}
+          {retry ? <button type="button" className="roman-media-button" onClick={retry}>Try again</button>
+            : !pending && job.error && <small>{job.error}</small>}
+        </span>}
+        {open && <span className="roman-window-use" aria-hidden="true">View visualization →</span>}
+      </span>
+      <span className="roman-visualization-card-copy">
+        <span className="roman-product-title" role={open ? undefined : "heading"} aria-level={open ? undefined : 3}>{hasProduct ? job.productTitle : job.windowTitle}</span>
+        {hasProduct && <span className="roman-product-price">{job.windowTitle}</span>}
+        {job.status === "unknown" && onCheck && <button type="button" className="roman-media-button" onClick={() => onCheck(job)}>Check status</button>}
+      </span>
+    </MediaCardTarget>
     {onDelete && <MediaCardActions title={`${job.productTitle} in ${job.windowTitle}`}>
       <button type="button" disabled={deleting} onClick={() => { setDeleteError(null); setConfirmingDelete(true); }}>Delete visualization</button>
     </MediaCardActions>}
