@@ -72,7 +72,8 @@
 .roman-visualization-gallery { display: flex; flex-direction: column; gap: 42px; }
 .roman-gallery-section-heading { margin-bottom: 20px; text-align: center; }
 .roman-gallery-section-heading h2 { margin: 0; }
-.roman-media-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 20px; list-style: none; margin: 0; padding: 0; }
+.roman-media-grid { display: flex; flex-wrap: wrap; justify-content: center; gap: 20px; list-style: none; margin: 0; padding: 0; }
+.roman-media-grid > li { min-width: 0; max-width: 100%; }
 .roman-media-grid .roman-visualization-card { width: 100%; }
 .roman-media-empty { margin: 0; border: 1px solid #e3e0d8; border-radius: 18px; padding: 32px 20px; color: #716b60; background: #eee9df; font-size: 16px; line-height: 1.5; text-align: center; box-shadow: 0 4px 12px #29161512; }
 .roman-media-more { height: 1px; width: 100%; }
@@ -89,7 +90,7 @@
   .roman-photo-picker { min-height: 280px; padding: 24px 16px; }
   .roman-photo-setup { display: flex; flex-direction: column; gap: 22px; }
   .roman-photo-preview { min-height: 260px; }
-  .roman-media-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .roman-media-grid { gap: 12px; }
   .roman-media-card-title { padding: 14px; font-size: 18px; }
   .roman-generation-content { width: calc(100% - 20px); padding: 14px 10px; gap: 8px; }
   .roman-generation-content p { font-size: 16px; }

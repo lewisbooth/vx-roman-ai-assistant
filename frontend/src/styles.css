@@ -671,7 +671,8 @@
     justify-content: center;
   }
 
-  .roman-product-list > li {
+  .roman-product-list > li,
+  .roman-media-grid > li {
     @apply w-[280px] shrink-0;
   }
 
@@ -685,19 +686,23 @@
   }
 
   .roman-product-card img,
-  .roman-product-skeleton > .roman-product-image {
+  .roman-product-skeleton > .roman-product-image,
+  .roman-media-grid :is(.roman-window-image, .roman-visualization-card-image) {
     @apply block h-[260px] w-full shrink-0 object-cover;
   }
 
   @media (min-width: 1024px) {
-    .roman-product-carousel {
+    .roman-product-carousel,
+    .roman-media-grid {
       --roman-product-image-height: clamp(320px, 25vw, 380px);
     }
-    .roman-product-list > li {
+    .roman-product-list > li,
+    .roman-media-grid > li {
       width: clamp(360px, 28vw, 400px);
     }
     .roman-product-card img,
-    .roman-product-skeleton > .roman-product-image {
+    .roman-product-skeleton > .roman-product-image,
+    .roman-media-grid :is(.roman-window-image, .roman-visualization-card-image) {
       height: var(--roman-product-image-height);
     }
     .roman-carousel-previous,
@@ -1603,11 +1608,13 @@
       font-size: 14px;
       padding: 10px 12px;
     }
-    .roman-product-list > li {
+    .roman-product-list > li,
+    .roman-media-grid > li {
       width: 230px;
     }
     .roman-product-card img,
-    .roman-product-skeleton > .roman-product-image {
+    .roman-product-skeleton > .roman-product-image,
+    .roman-media-grid :is(.roman-window-image, .roman-visualization-card-image) {
       height: 210px;
     }
     .roman-product-title {
