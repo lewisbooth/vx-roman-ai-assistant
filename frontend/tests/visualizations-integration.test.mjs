@@ -21,6 +21,7 @@ const bundle = await build({
 const ownerId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const windowId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const jobId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+const retryJobId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
 const questionId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 const photo = () => ({id: windowId, title: "Kitchen window", revision: 1, cleanup: true, width: 864, height: 1152, createdAt: "2026-10-06T12:00:00Z"});
 const job = (window = photo()) => ({id: jobId, windowId: window.id, windowTitle: window.title, productPath: "/products/linen", productTitle: "Linen blind", status: "generating", width: window.width, height: window.height, createdAt: new Date().toISOString(), startedAt: new Date().toISOString(), completedAt: null, error: null, resultAvailable: false});
@@ -75,6 +76,7 @@ async function setup(t, options = {}) {
   let state = {conversation: options.conversation ?? (options.active ? conversation({active: true}) : null), pending: !!options.pending, restoring: false, error: null, voice: {status: options.voice ? "active" : "idle", muted: false, error: null}};
   let windows = options.windows ?? (options.saved ? [photo()] : []), visualizations = options.jobs ?? [], historicalJobs = options.productJobs ?? [], pendingParts = [];
   let loseStart = !!options.loseStart, loseStatus = !!options.loseStart, loseUploadStatus = !!options.loseUpload;
+  let retryRequestId;
   const update = (patch) => { state = {...state, ...patch}; listeners.forEach((listener) => listener()); };
   const snapshot = () => ({enabled: options.enabled ?? true, liveWindowIds: windows.map((item) => item.id), liveVisualizationIds: [...new Set([...visualizations, ...historicalJobs].map((item) => item.id))], windows: options.firstPageWindowIds ? windows.filter((item) => options.firstPageWindowIds.includes(item.id)) : windows, visualizations, nextWindowsCursor: options.firstPageWindowIds ? "older-uploads" : null, nextVisualizationsCursor: historicalJobs.length ? "older-page" : null});
   const respond = (value) => new Response(JSON.stringify(value), {headers: {"Content-Type": "application/json"}});
@@ -107,6 +109,19 @@ async function setup(t, options = {}) {
       visualizations = [job(windows[0])];
       pendingParts.push({type: "media", version: 1, kind: "visualization", jobId, customerIntent: true});
       if (loseStart) { loseStart = false; throw new Error("Start acknowledgement lost"); }
+      return respond(visualizations[0]);
+    }
+    if (operation === "retry") {
+      const previous = visualizations.find((item) => item.id === body.jobId && item.status === "failed");
+      assert.ok(previous, "Retry must reference the failed preview");
+      if (retryRequestId) {
+        assert.equal(body.requestId, retryRequestId, "An uncertain acknowledgement must reuse the request ID");
+        return respond(visualizations[0]);
+      }
+      retryRequestId = body.requestId;
+      visualizations = [{...job(windows[0]), id: retryJobId, productPath: previous.productPath, productTitle: previous.productTitle}, ...visualizations];
+      pendingParts.push({type: "media", version: 1, kind: "visualization", jobId: retryJobId, customerIntent: true});
+      if (loseStart) { loseStart = false; throw new Error("Retry acknowledgement lost"); }
       return respond(visualizations[0]);
     }
     if (operation === "request-status") {
@@ -716,35 +731,45 @@ test("Gallery has no upload button while Chat retains its upload action", async 
   assert.equal(ctx.dialog().querySelector('[type="text"]'), null, "Roman still names ordinary uploads from context");
 });
 
-test("Gallery card rename and explicit retry recover a lost generation acknowledgement without another paid start", async (t) => {
+test("Gallery hides failed previews and Chat starts an idempotent fresh preview from its original photo and blind", async (t) => {
   const failed = {...job(), status: "failed", error: "Generation failed"};
-  const ctx = await setup(t, {active: true, saved: true, jobs: [failed], loseStart: true});
+  const original = conversation({parts: [{type: "media", version: 1, kind: "visualization", jobId, customerIntent: true}]});
+  const ctx = await setup(t, {saved: true, jobs: [failed], conversation: original, loseStart: true});
   await ctx.selectTab("Gallery");
+  assert.equal(ctx.container.querySelector(".roman-gallery .roman-visualization-card"), null);
+  assert.match(ctx.container.querySelector(".roman-gallery").textContent, /Your room previews will appear here/);
   await until(() => ctx.container.querySelector(".roman-window-card .roman-media-card-actions button"), "Saved image actions did not load");
   [...ctx.container.querySelectorAll(".roman-window-card .roman-media-card-actions button")].find((button) => button.textContent === "Rename image").click();
   await until(() => ctx.container.querySelector('.roman-window-rename [type="text"]'), "Gallery title editor did not open");
   await ctx.setText(ctx.container.querySelector('.roman-window-rename [type="text"]'), "Breakfast window");
   ctx.container.querySelector(".roman-window-rename").dispatchEvent(new ctx.window.Event("submit", {bubbles: true, cancelable: true}));
   await until(() => ctx.calls.some((call) => call.path.endsWith("/rename")) && !ctx.container.querySelector(".roman-window-rename"), "Gallery rename did not finish");
-  [...ctx.container.querySelectorAll(".roman-visualization-card button")].find((button) => button.textContent === "Try again").click();
-  await until(ctx.dialog, "Explicit retry did not open upload review"); await ctx.loaded();
-  assert.equal(ctx.dialog().querySelectorAll('[type="checkbox"]').length, 0);
-  assert.match(ctx.dialog().textContent, /Visualizing Linen blind/);
-  ctx.dialog().querySelector("form").dispatchEvent(new ctx.window.Event("submit", {bubbles: true, cancelable: true}));
-  await until(() => [...ctx.container.querySelectorAll(".roman-local-media button")].some((button) => button.textContent === "Check status"), "Lost acknowledgement did not retain a recoverable draft");
-  const start = ctx.calls.find((call) => call.path.endsWith("/start"));
-  assert.equal(start.body.windowId, windowId);
-  assert.equal(start.body.productPath, "/products/linen");
-  assert.equal(start.body.cleanup, true);
+  await ctx.selectTab("Chat");
+  const retry = () => [...ctx.container.querySelectorAll(".roman-inline-media button")].find((button) => button.textContent === "Try again");
+  const requests = () => ctx.calls.filter((call) => call.path.endsWith("/retry"));
+  await until(retry, "Retry is available in the original chat even without a selected blind");
+  const button = retry();
+  button.click(); button.click();
+  await until(() => ctx.container.querySelector(".roman-inline-media [role='alert']"), "Uncertain retry did not show a recoverable error");
+  assert.equal(requests().length, 1);
+  assert.equal(requests()[0].body.jobId, jobId);
+  assert.equal(requests()[0].body.conversationId, original.id);
+  assert.equal(ctx.dialog(), null);
+  await until(retry, "Uncertain retry did not allow checking the same request");
+  retry().click();
+  await until(() => ctx.container.querySelectorAll(".roman-inline-media .roman-visualization-card").length === 2, "The new preview did not appear alongside the original card");
+  assert.equal(requests().length, 2);
+  assert.equal(requests()[1].body.requestId, requests()[0].body.requestId);
+  assert.equal(ctx.calls.filter((call) => call.path.endsWith("/start")).length, 0);
   assert.equal(ctx.calls.filter((call) => call.path.endsWith("/rename")).length, 1);
   assert.equal(ctx.xhrs.length, 0);
-  [...ctx.container.querySelectorAll(".roman-local-media button")].find((button) => button.textContent === "Check status").click();
-  await until(() => !ctx.container.querySelector(".roman-local-media"), "Accepted original job did not recover");
-  assert.equal(ctx.calls.filter((call) => call.path.endsWith("/start")).length, 1, "Status recovery never starts another generation");
-  assert.equal(ctx.calls.filter((call) => call.path.endsWith("/rename")).length, 1);
   assert.deepEqual(ctx.sent, []);
-  assert.ok(ctx.calls.some((call) => call.path.endsWith("/request-status") && call.query.get("requestId") === start.body.requestId));
-  await until(() => ctx.container.querySelector(".roman-inline-media .roman-visualization-card"), "Recovered job did not hydrate its persisted inline widget");
+  assert.ok(ctx.calls.some((call) => call.path.endsWith("/request-status") && call.query.get("requestId") === requests()[0].body.requestId));
+  await endChat(ctx);
+  await ctx.selectTab("Gallery");
+  await until(() => ctx.container.querySelector(".roman-gallery .roman-visualization-card"), "The in-flight preview should still show after End Chat");
+  assert.equal(ctx.container.querySelectorAll(".roman-gallery .roman-visualization-card").length, 1);
+  assert.doesNotMatch(ctx.container.querySelector(".roman-gallery").textContent, /Try again|could not create/);
 });
 
 test("lost upload acknowledgements keep the original file and request identity until status recovery without reuploading", async (t) => {
@@ -819,8 +844,7 @@ test("late selection acknowledgement after End Chat cannot clear a new review of
   let finishSelection;
   const selected = new Promise((resolve) => { finishSelection = resolve; });
   const original = conversation({parts: [{type: "media", version: 1, kind: "window", windowId, customerIntent: true}]});
-  const failed = {...job(), status: "failed", error: "Generation failed"};
-  const ctx = await setup(t, {saved: true, jobs: [failed], conversation: original, onSelect: () => selected});
+  const ctx = await setup(t, {saved: true, conversation: original, onSelect: () => selected});
   const documentChoice = () => ctx.container.querySelector('.roman-inline-window [aria-label="Use Kitchen window"]');
   await until(documentChoice, "Inline saved image did not appear");
   documentChoice().click();
@@ -830,18 +854,15 @@ test("late selection acknowledgement after End Chat cannot clear a new review of
   await until(() => ctx.calls.some((call) => call.path.endsWith("/select")), "Selection did not start");
   await endChat(ctx);
   await until(() => ctx.container.querySelector(".roman-welcome"), "End Chat did not clear chat");
-  await ctx.selectTab("Gallery");
-  const retry = () => [...ctx.container.querySelectorAll(".roman-visualization-card button")].find((button) => button.textContent === "Try again");
-  await until(retry, "Saved preview retry did not appear");
-  retry().click();
-  await until(ctx.dialog, "Saved-window retry review did not open");
+  ctx.update({conversation: {...original, id: "next-conversation"}});
+  await until(documentChoice, "Saved image did not appear in the new chat");
+  documentChoice().click();
+  await until(ctx.dialog, "Saved-window review did not open in the new chat");
   await ctx.loaded();
-  await ctx.setText(ctx.dialog().querySelector('[type="text"]'), "Next room");
   finishSelection(); await delay(40);
   assert.ok(ctx.dialog().querySelector(".roman-photo-preview img"), "Old selection completion must not clear the new window review");
-  assert.equal(ctx.dialog().querySelector('[type="text"]').value, "Next room");
   assert.deepEqual(ctx.sent, [], "Old selection must not start discovery after End Chat");
-  assert.equal(ctx.session.getSnapshot().conversation, null);
+  assert.equal(ctx.session.getSnapshot().conversation.id, "next-conversation");
 });
 
 test("inline visualization, quick answers and full screen comparison appear before text reveal, with no implicit customer turn", async (t) => {

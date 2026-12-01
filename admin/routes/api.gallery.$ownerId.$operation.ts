@@ -70,9 +70,13 @@ export function action({ request, params }: ActionFunctionArgs) {
       case "rename": return renameWindow(owner.id, string(body, "windowId"), string(body, "title"), body.revision as number);
       case "delete-window": await deleteWindow(owner.id, string(body, "windowId")); return { deleted: true };
       case "delete-job": await deleteVisualization(owner.id, string(body, "jobId")); return { deleted: true };
-      case "start": {
+      case "start":
+      case "retry": {
         const conversationId = await linkGalleryConversation(owner, string(body, "conversationId"), string(body, "conversationToken"));
-        return startVisualization(owner, conversationId, { requestId: string(body, "requestId"), windowId: string(body, "windowId"), productPath: string(body, "productPath"), cleanup: true, targetDescription: body.targetDescription as string | undefined });
+        const requestId = string(body, "requestId");
+        return startVisualization(owner, conversationId, params.operation === "retry"
+          ? { requestId, retryJobId: string(body, "jobId") }
+          : { requestId, windowId: string(body, "windowId"), productPath: string(body, "productPath"), cleanup: true, targetDescription: body.targetDescription as string | undefined });
       }
       case "claim": return claimPreparation(owner.id, string(body, "jobId"), string(body, "clientId"));
       case "prepare": return completePreparation(owner, string(body, "jobId"), string(body, "claimToken"), body.preparation as VisualizationPreparation | undefined, body.error as string | undefined);

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { VisualizationJobDto, VisualizationStatus } from "../../../shared/visualizations";
 import type { ImageSource } from "../../../shared/visualizations/ImageComparison";
 import { PrivateImage } from "./PrivateImage";
@@ -29,7 +29,7 @@ export function VisualizationCard({ job, source, result, uploadProgress, analysi
   uploadProgress?: number;
   analysisProgress?: number | null;
   onOpen?: (job: VisualizationJobDto) => void;
-  onRetry?: (job: VisualizationJobDto) => void;
+  onRetry?: (job: VisualizationJobDto, requestId: string) => Promise<void>;
   onCheck?: (job: VisualizationJobDto) => void;
   onDelete?: (job: VisualizationJobDto) => Promise<void> | void;
 }) {
@@ -38,6 +38,9 @@ export function VisualizationCard({ job, source, result, uploadProgress, analysi
   const [deleting, setDeleting] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [retryStatus, setRetryStatus] = useState<"idle" | "starting" | "started">("idle");
+  const [retryError, setRetryError] = useState<string | null>(null);
+  const retryRequest = useRef<{id: string; locked: boolean} | null>(null);
   const analyzing = analysisProgress !== undefined && analysisProgress !== null;
   const hasProduct = !!job.productPath;
   const estimating = (job.status === "generating" || job.status === "saving") && uploadProgress === undefined && !analyzing;
@@ -66,8 +69,21 @@ export function VisualizationCard({ job, source, result, uploadProgress, analysi
   const label = analyzing ? "Analyzing your room" : uploadProgress !== undefined ? "Uploading your image" : hasProduct ? statusCopy[job.status] : pending ? "Saving your image" : "Checking your upload";
   const complete = job.status === "completed" && job.resultAvailable;
   const open = complete && onOpen ? () => onOpen(job) : undefined;
-  const retry = job.status === "failed" && onRetry ? () => onRetry(job) : undefined;
+  const canRetry = job.status === "failed" && onRetry && retryStatus !== "started";
   const image = complete ? result : source;
+  const retry = async () => {
+    if (!onRetry || retryRequest.current?.locked) return;
+    const request = retryRequest.current ??= {id: crypto.randomUUID(), locked: false};
+    request.locked = true;
+    setRetryStatus("starting"); setRetryError(null);
+    try { await onRetry(job, request.id); setRetryStatus("started"); }
+    catch (reason) {
+      // Reuse the ID if acceptance was uncertain. It identifies this new preview.
+      request.locked = false;
+      setRetryStatus("idle");
+      setRetryError(reason instanceof Error ? reason.message : "We could not start another preview.");
+    }
+  };
   const remove = async () => {
     if (!onDelete || deleting) return;
     setDeleting(true); setDeleteError(null);
@@ -87,8 +103,10 @@ export function VisualizationCard({ job, source, result, uploadProgress, analysi
             <span style={{ width: `${progress.value}%` }} />
           </span>}
           {pending && <small>You can keep chatting while your image is prepared.</small>}
-          {retry ? <button type="button" className="roman-media-button" onClick={retry}>Try again</button>
+          {canRetry ? <button type="button" className="roman-media-button" disabled={retryStatus === "starting"} onClick={() => { void retry(); }}>{retryStatus === "starting" ? "Starting…" : "Try again"}</button>
+            : retryStatus === "started" ? <small>New preview started.</small>
             : !pending && job.error && <small>{job.error}</small>}
+          {retryError && <small role="alert">{retryError}</small>}
         </span>}
         {open && <span className="roman-window-use" aria-hidden="true">View visualization →</span>}
       </span>

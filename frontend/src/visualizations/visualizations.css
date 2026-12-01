@@ -25,7 +25,6 @@
 .roman-photo-picker-actions { position: absolute; bottom: 16px; width: 100%; display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; padding: 0 12px; }
 .roman-photo-picker-actions button { background: #fdfbf6ed; }
 .roman-photo-options { display: flex; flex-direction: column; justify-content: center; min-width: 0; }
-.roman-photo-name { display: block; margin: 0 0 8px; font-family: DMSansSite, "DM Sans", sans-serif; font-size: 15px; line-height: 1.5; }
 .roman-photo-option { display: flex; align-items: flex-start; gap: 10px; margin: 18px 0; font-family: DMSansSite, "DM Sans", sans-serif; font-size: 15px; line-height: 1.6; color: #402b2b; }
 .roman-photo-option input { width: 17px; height: 17px; margin: 3px 0 0; accent-color: #4e0e0e; flex-shrink: 0; }
 .roman-photo-option small { display: block; color: #716b60; font-size: 13px; }

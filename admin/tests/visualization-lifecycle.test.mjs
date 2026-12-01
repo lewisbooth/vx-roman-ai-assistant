@@ -25,6 +25,7 @@ const bundle = await build({
       export * from './admin/visualizations/jobs.server';
       export * from './admin/visualizations/auth.server';
       export * from './admin/visualizations/storage.server';
+      export { getCurrentContext } from './admin/conversations/repository.server';
       export { ProductImageError } from './admin/visualizations/product-images.server';
       export { MODEL_PRICES } from './admin/pricing/rates.server';`,
     resolveDir: process.cwd(),
@@ -263,6 +264,17 @@ async function prepare(fixture, overrides = {}) {
     ...overrides,
   });
   return job;
+}
+
+async function failPreparation(f, input = f.input) {
+  const job = await api.startVisualization(f.owner, f.conversation.id, input);
+  const { claim } = await api.claimPreparation(f.owner.id, job.id, randomUUID());
+  assert.ok(claim);
+  const failed = await api.completePreparation(
+    f.owner, job.id, claim.token, undefined, "Fixture product images could not be prepared.",
+  );
+  assert.equal(failed.status, "failed");
+  return failed;
 }
 
 before(async () => {
@@ -554,6 +566,89 @@ test("generation needs an actively selected blind, admission is idempotent, and 
     }),
     errorStatus(409),
   );
+  assert.equal(calls.length, 0);
+});
+
+test("retry admits one new preview for the failed job's blind and opening without changing the current selections", async () => {
+  const f = await fixture();
+  const targetDescription = "Replace the blind in the left opening.";
+  const failed = await failPreparation(f, { ...f.input, targetDescription });
+  const otherPhoto = await api.saveWindow(f.owner, f.conversation.id, {
+    ...f.upload, requestId: randomUUID(), title: "Alcove",
+  });
+  const otherProduct = { path: "/products/other-blind", title: "Other Blind" };
+  await database.$transaction(async (tx) => {
+    const chat = await tx.conversation.update({
+      where: { id: f.conversation.id }, data: { nextSequence: { increment: 1 } },
+    });
+    await tx.conversationMessage.create({ data: {
+      id: randomUUID(), requestId: randomUUID(), conversationId: chat.id,
+      sequence: chat.nextSequence - 1, status: "complete", role: "context",
+      partsJson: JSON.stringify([{
+        type: "navigation", version: 1, invocationId: randomUUID(), ...otherProduct,
+      }]),
+    } });
+  });
+  const selectedProduct = async () => (await api.getCurrentContext(f.conversation.id)).current.activeProduct;
+  assert.deepEqual(await selectedProduct(), otherProduct);
+
+  const input = { requestId: randomUUID(), retryJobId: failed.id };
+  const retried = await api.startVisualization(f.owner, f.conversation.id, input);
+  assert.notEqual(retried.id, failed.id);
+  assert.equal(retried.status, "awaiting_product");
+  assert.equal(retried.windowId, f.photo.id);
+  assert.equal(retried.productPath, failed.productPath);
+  assert.equal(retried.productTitle, failed.productTitle);
+  const stored = await database.visualizationJob.findUniqueOrThrow({ where: { id: retried.id } });
+  assert.equal(stored.targetDescription, targetDescription);
+  assert.equal(stored.conversationId, f.conversation.id);
+  assert.equal((await api.ownedJob(f.owner.id, failed.id)).status, "failed");
+  assert.equal((await database.conversation.findUniqueOrThrow({
+    where: { id: f.conversation.id },
+  })).selectedWindowPhotoId, otherPhoto.id);
+  assert.deepEqual(await selectedProduct(), otherProduct);
+
+  assert.deepEqual(await api.startVisualization(f.owner, f.conversation.id, input), retried);
+  await assert.rejects(api.startVisualization(f.owner, f.conversation.id, {
+    requestId: input.requestId, retryJobId: retried.id,
+  }), errorStatus(409));
+  await assert.rejects(api.startVisualization(f.owner, f.conversation.id, {
+    ...f.input, requestId: input.requestId,
+  }), errorStatus(409));
+  const { claim } = await api.claimPreparation(f.owner.id, retried.id, randomUUID());
+  assert.equal(claim?.productPath, failed.productPath);
+  assert.equal(await database.visualizationJob.count(), 2);
+  assert.equal(await database.conversationMessage.count({ where: { id: retried.id } }), 1);
+  assert.equal(calls.length, 0);
+});
+
+test("retry requires the original active chat, a failed job, and its live consented upload", async () => {
+  const f = await fixture();
+  const failed = await failPreparation(f);
+  const retry = (owner = f.owner, conversationId = f.conversation.id) =>
+    api.startVisualization(owner, conversationId, { requestId: randomUUID(), retryJobId: failed.id });
+  const sameOwnerChat = await database.conversation.create({ data: {
+    id: randomUUID(), shop, origin, galleryOwnerId: f.owner.id,
+    credentialHash: randomBytes(32).toString("hex"), credentialExpiresAt: f.conversation.credentialExpiresAt,
+  } });
+  await assert.rejects(retry(f.owner, sameOwnerChat.id), errorStatus(409));
+  const unrelated = await fixture();
+  await assert.rejects(retry(unrelated.owner, unrelated.conversation.id), errorStatus(409));
+
+  await database.visualizationJob.update({ where: { id: failed.id }, data: { status: "unknown" } });
+  await assert.rejects(retry(), errorStatus(409));
+  await database.visualizationJob.update({ where: { id: failed.id }, data: { status: "failed" } });
+  await database.conversation.update({ where: { id: f.conversation.id }, data: { status: "ended" } });
+  await assert.rejects(retry(), errorStatus(409));
+  await database.conversation.update({ where: { id: f.conversation.id }, data: { status: "active" } });
+
+  const source = await database.windowPhoto.findUniqueOrThrow({ where: { id: f.photo.id } });
+  await database.windowPhoto.update({ where: { id: source.id }, data: { consentVersion: "fixture-unsupported" } });
+  await assert.rejects(retry(), errorStatus(409));
+  await database.windowPhoto.update({ where: { id: source.id }, data: { consentVersion: source.consentVersion } });
+  await api.deleteWindow(f.owner.id, source.id);
+  await assert.rejects(retry(), errorStatus(404));
+  assert.equal(await database.visualizationJob.count(), 1);
   assert.equal(calls.length, 0);
 });
 

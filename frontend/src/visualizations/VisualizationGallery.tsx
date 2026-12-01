@@ -5,8 +5,8 @@ import { VisualizationCard } from "./VisualizationCard";
 import { WindowCard } from "./WindowCard";
 
 export function VisualizationGallery({ windows, visualizations, windowSource, beforeSource, resultSource, selectedWindowId,
-  onViewWindow, onRenameWindow, onDeleteWindow, onOpenVisualization, onDeleteVisualization, onRetry, onCheck,
-  loading = false, error, hasMoreWindows = false, hasMoreVisualizations = false, onLoadMoreWindows, onLoadMoreVisualizations }: {
+  onViewWindow, onRenameWindow, onDeleteWindow, onOpenVisualization, onDeleteVisualization, onCheck,
+  loading = false, error, hasMoreWindows = false, nextVisualizationsCursor, onLoadMoreWindows, onLoadMoreVisualizations }: {
   windows: readonly WindowPhotoDto[];
   visualizations: readonly VisualizationJobDto[];
   windowSource: (photo: WindowPhotoDto) => ImageSource;
@@ -18,15 +18,16 @@ export function VisualizationGallery({ windows, visualizations, windowSource, be
   onDeleteWindow: (photo: WindowPhotoDto) => Promise<void> | void;
   onOpenVisualization: (job: VisualizationJobDto) => void;
   onDeleteVisualization: (job: VisualizationJobDto) => Promise<void> | void;
-  onRetry?: (job: VisualizationJobDto) => void;
   onCheck?: (job: VisualizationJobDto) => void;
   loading?: boolean;
   error?: string | null;
   hasMoreWindows?: boolean;
-  hasMoreVisualizations?: boolean;
+  nextVisualizationsCursor?: string | null;
   onLoadMoreWindows?: () => void;
   onLoadMoreVisualizations?: () => void;
 }) {
+  // The shared client still resolves failed jobs for their chat receipts.
+  const visiblePreviews = visualizations.filter((job) => job.status !== "failed");
   return <div className="roman-gallery roman-visualization-gallery" aria-label="Your gallery" aria-busy={loading}>
     {error && <p role="alert" className="roman-media-error">{error}</p>}
     <section aria-labelledby="roman-gallery-uploads">
@@ -38,13 +39,12 @@ export function VisualizationGallery({ windows, visualizations, windowSource, be
     </section>
     <section aria-labelledby="roman-gallery-visualizations">
       <div className="roman-gallery-section-heading"><h2 id="roman-gallery-visualizations">Your Visualizations</h2></div>
-      {visualizations.length ? <ul className="roman-media-grid">{visualizations.map((job) => <li key={job.id}><VisualizationCard job={job}
+      {visiblePreviews.length ? <ul className="roman-media-grid">{visiblePreviews.map((job) => <li key={job.id}><VisualizationCard job={job}
         source={() => beforeSource(job)}
         result={() => resultSource(job)} onOpen={onOpenVisualization}
-        onRetry={windows.some((photo) => photo.id === job.windowId) ? onRetry : undefined}
         onCheck={onCheck} onDelete={onDeleteVisualization} /></li>)}</ul>
         : <p className="roman-media-empty">{loading ? "Loading your visualizations…" : "Your room previews will appear here."}</p>}
-      <LoadMoreSentinel key={visualizations.at(-1)?.id} enabled={hasMoreVisualizations && !loading} onLoadMore={onLoadMoreVisualizations} />
+      <LoadMoreSentinel key={nextVisualizationsCursor} enabled={!!nextVisualizationsCursor && !loading} onLoadMore={onLoadMoreVisualizations} />
     </section>
   </div>;
 }

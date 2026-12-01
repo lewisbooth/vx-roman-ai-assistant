@@ -90,6 +90,19 @@ export function createGalleryClient(session: ConversationClient) {
     schedule();
     return value;
   }
+  async function requestGeneration(operation: "start" | "retry", input: {requestId: string} & Record<string, unknown>, onAccepted?: (job: VisualizationJobDto) => void) {
+    let result;
+    try { result = await api(operation, input); }
+    catch (error) {
+      const status = await api(`request-status?requestId=${input.requestId}`);
+      if (!record(status) || !job(status.job)) throw error;
+      result = status.job;
+    }
+    const accepted = acceptJob(result);
+    onAccepted?.(accepted);
+    await session.refreshMediaContext();
+    return accepted;
+  }
   function schedule() {
     window.clearTimeout(timer);
     if (disposed) return;
@@ -260,13 +273,14 @@ export function createGalleryClient(session: ConversationClient) {
     },
     async start(item: WindowPhotoDto, productPath: string, requestId: string = crypto.randomUUID(), onAccepted?: (job: VisualizationJobDto) => void) {
       const conversation = await link();
-      let result;
-      try { result = await api("start", { ...conversation, requestId, windowId: item.id, productPath, cleanup: true }); }
-      catch (error) { const status = await api(`request-status?requestId=${requestId}`); if (!record(status) || !job(status.job)) throw error; result = status.job; }
-      const accepted = acceptJob(result);
-      onAccepted?.(accepted);
-      await session.refreshMediaContext();
-      return accepted;
+      return requestGeneration("start", { ...conversation, requestId, windowId: item.id, productPath, cleanup: true }, onAccepted);
+    },
+    async retry(item: VisualizationJobDto, conversationId: string, requestId: string) {
+      const current = session.getSnapshot().conversation;
+      if (current?.id !== conversationId || current.status !== "active") throw new Error("This chat has ended.");
+      const conversation = await session.ensureMediaConversation();
+      if (conversation.conversationId !== conversationId) throw new Error("This chat has ended.");
+      return requestGeneration("retry", { ...conversation, requestId, jobId: item.id });
     },
     async check(item: VisualizationJobDto) { failedPreparations.delete(item.id); return acceptJob(await api(`job?id=${item.id}`)); },
     async recoverStart(requestId: string) {

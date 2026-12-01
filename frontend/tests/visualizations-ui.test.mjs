@@ -72,11 +72,14 @@ function pointer(window, element, type, values) {
 
 const completedPreview = {id: "preview", windowId: "room", windowTitle: "Kitchen", productPath: "/products/linen", productTitle: "Linen blind", status: "completed", width: 800, height: 600, createdAt: "2026-10-08T12:00:00Z", startedAt: null, completedAt: "2026-10-08T12:00:20Z", error: null, resultAvailable: true};
 
-test("failed previews show a single retry in the overlay and retain detail when retry is unavailable", (t) => {
+test("failed previews show a single retry in the overlay and retain detail when retry is unavailable", async (t) => {
   const {mount, api} = setup(t, "visualization");
   const job = {...completedPreview, status: "failed", resultAvailable: false, error: "The product images could not be prepared. Please try again."};
+  api.render({job});
+  assert.equal(mount.querySelector("button"), null);
+  assert.equal(mount.querySelector(".roman-generation-content small").textContent, job.error);
   const retried = [];
-  api.render({job, onRetry: (item) => retried.push(item.id)});
+  api.render({job, onRetry: async (item, requestId) => retried.push({id: item.id, requestId})});
   const overlay = mount.querySelector(".roman-generation-content");
   const retry = overlay.querySelector("button");
   assert.equal(retry.textContent, "Try again");
@@ -85,11 +88,12 @@ test("failed previews show a single retry in the overlay and retain detail when 
   assert.doesNotMatch(overlay.textContent, /could not be prepared/);
   assert.equal(mount.querySelector(".roman-window-choice"), null);
   retry.click();
-  assert.deepEqual(retried, [job.id]);
-
-  api.render({job});
+  await delay(0);
+  assert.equal(retried.length, 1);
+  assert.equal(retried[0].id, job.id);
+  assert.match(retried[0].requestId, /^[a-f0-9-]{36}$/);
   assert.equal(mount.querySelector("button"), null);
-  assert.equal(mount.querySelector(".roman-generation-content small").textContent, job.error);
+  assert.match(mount.textContent, /New preview started/);
 });
 
 test("visualization deletion requires confirmation and blocks repeated or cancelled pending requests", async (t) => {
@@ -382,41 +386,41 @@ test("ordinary upload asks only for consent and uses a provisional name until Ro
   assert.equal(window.document.activeElement.getAttribute("data-roman-upload"), "");
 });
 
-test("Gallery upload retains an editable name and validates it together with consent", async (t) => {
+test("new uploads require consent and use the default name", async (t) => {
   const {window, mount, api} = setup(t, "upload");
   const submitted = [];
   const props = {
-    editableName: true,
-    draft: {file: new window.File(["jpeg"], "mood-board.jpg", {type: "image/jpeg"}), window: null, preview: "/board.jpg", title: "", consent: true},
+    draft: {file: new window.File(["jpeg"], "mood-board.jpg", {type: "image/jpeg"}), window: null, preview: "/board.jpg", title: "", consent: false},
     onDraftChange() {}, onFile() {}, onSubmit: (draft) => submitted.push(draft), onClose() {},
   };
   api.render(props);
   await delay(10);
   mount.querySelector("img").dispatchEvent(new window.Event("load"));
   await delay(5);
-  assert.equal(mount.querySelector('[type="text"]').value, "");
+  assert.equal(mount.querySelector('[type="text"]'), null);
   assert.equal(mount.querySelector("button[type='submit']").disabled, true);
-  api.render({...props, draft: {...props.draft, title: "  Bedroom inspiration  "}});
+  api.render({...props, draft: {...props.draft, consent: true}});
   await delay(5);
   assert.equal(mount.querySelector("button[type='submit']").disabled, false);
   mount.querySelector("form").dispatchEvent(new window.Event("submit", {bubbles: true, cancelable: true}));
-  assert.equal(submitted[0].title, "Bedroom inspiration");
+  assert.equal(submitted[0].title, "Uploaded image");
 });
 
-test("saved-image review reuses consent and identity while Gallery keeps the title editable", async (t) => {
+test("saved-image review reuses consent, title and identity", async (t) => {
   const {window, mount, api} = setup(t, "upload");
   const photo = {id: "window-1", title: "Kitchen", revision: 3, width: 600, height: 800, cleanup: true, createdAt: "2026-10-06"};
   const submitted = [];
-  api.render({draft: {file: null, window: photo, preview: "/saved.jpg", title: "Breakfast room", consent: true},
-    editableName: true, onDraftChange() {}, onFile() {}, onSubmit: (draft) => submitted.push(draft), onClose() {}});
+  api.render({draft: {file: null, window: photo, preview: "/saved.jpg", title: photo.title, consent: true},
+    onDraftChange() {}, onFile() {}, onSubmit: (draft) => submitted.push(draft), onClose() {}});
   await delay(10);
   mount.querySelector("img").dispatchEvent(new window.Event("load"));
   await delay(5);
   assert.equal(mount.querySelectorAll("input[type='checkbox']").length, 0);
-  assert.equal(mount.querySelector('[type="text"]').value, "Breakfast room");
+  assert.equal(mount.querySelector('[type="text"]'), null);
   assert.equal(mount.querySelector("button[type='submit']").textContent, "Use image");
   mount.querySelector("form").dispatchEvent(new window.Event("submit", {bubbles: true, cancelable: true}));
   assert.equal(submitted[0].window.id, "window-1");
+  assert.equal(submitted[0].title, "Kitchen");
   assert.equal(submitted[0].file, null);
 });
 

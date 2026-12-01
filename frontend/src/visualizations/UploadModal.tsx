@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { DEFAULT_UPLOAD_TITLE, windowTitle, type WindowPhotoDto } from "../../../shared/visualizations";
 import type { ImageResolver } from "../../../shared/visualizations/ImageComparison";
 import { PrivateImage } from "./PrivateImage";
@@ -15,7 +15,7 @@ export interface UploadDraft {
 }
 
 export function UploadModal({ draft, productTitle, onDraftChange, onFile,
-  onSubmit, onClose, error, busy = false, awaitingProduct = false, editableName = false }: {
+  onSubmit, onClose, error, busy = false, awaitingProduct = false }: {
   draft: UploadDraft;
   productTitle?: string | null;
   onDraftChange: (patch: Partial<UploadDraft>) => void;
@@ -25,9 +25,7 @@ export function UploadModal({ draft, productTitle, onDraftChange, onFile,
   error?: string | null;
   busy?: boolean;
   awaitingProduct?: boolean;
-  editableName?: boolean;
 }) {
-  const id = useId();
   const picker = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
   const [validation, setValidation] = useState<string | null>(null);
@@ -39,7 +37,7 @@ export function UploadModal({ draft, productTitle, onDraftChange, onFile,
   const submit = (event: FormEvent) => {
     event.preventDefault();
     try {
-      const title = windowTitle(editableName ? draft.title : draft.title || DEFAULT_UPLOAD_TITLE);
+      const title = windowTitle(draft.title || DEFAULT_UPLOAD_TITLE);
       if (!readable || !reviewing) throw new Error("Choose a readable image.");
       if (!draft.consent) throw new Error("Please consent to processing and storing this image.");
       if (awaitingProduct) throw new Error("The selected blind must be open in Roman before starting this preview.");
@@ -67,16 +65,13 @@ export function UploadModal({ draft, productTitle, onDraftChange, onFile,
           </div>
         </div>
         <div className="roman-photo-options">
-          {editableName && <><label className="roman-photo-name" htmlFor={`${id}-name`}>Image name</label>
-          <input id={`${id}-name`} className="roman-media-input" type="text" required maxLength={100} value={draft.title} disabled={busy}
-            placeholder="e.g. Kitchen or bedroom mood board" onChange={(event) => onDraftChange({ title: event.currentTarget.value })} /></>}
           {!draft.window && <label className="roman-photo-option">
             <input type="checkbox" checked={draft.consent} disabled={busy} required onChange={(event) => onDraftChange({ consent: event.currentTarget.checked })} />
             <span>I consent to processing and storing this image <small>(required)</small><small>We will use your image to understand your room and style, personalize blind advice and visualize our products. Your image will not be shared publicly.</small></span>
           </label>}
           {productTitle && <p className="roman-photo-product">Visualizing {productTitle}</p>}
           {awaitingProduct && <p role="status" className="roman-photo-product">Open the selected blind in Roman to start its preview. You can prepare your photo now.</p>}
-          <button type="submit" className="roman-media-button roman-media-primary" disabled={busy || awaitingProduct || (editableName && !draft.title.trim()) || !draft.consent || !readable}>
+          <button type="submit" className="roman-media-button roman-media-primary" disabled={busy || awaitingProduct || !draft.consent || !readable}>
             {productTitle ? "Visualize in your room" : draft.window ? "Use image" : "Upload image"}
           </button>
           {productTitle && <p className="roman-media-disclaimer">AI preview only. Colour, fit and scale may differ from the finished product.</p>}

@@ -52,7 +52,6 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
   const analysisNow = usePhotoAnalysisClock(gallery.windows.map((photo) => photo.analysis));
   const [modal, setModal] = useState(false);
   const [modalProduct, setModalProduct] = useState<{path: string; title: string} | undefined>();
-  const [editableName, setEditableName] = useState(false);
   const [draft, setDraft] = useState<UploadDraft>(emptyDraft);
   const [draftError, setDraftError] = useState<string | null>(null);
   const [mediaError, setMediaError] = useState<string | null>(null);
@@ -150,7 +149,6 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
     setDraftError(null); setMediaError(null);
     if (suggestedTitle) setDraft((current) => ({...current, title: current.title || suggestedTitle}));
     setModalProduct(product);
-    setEditableName(false);
     setModal(true);
   };
   const release = (value: UploadDraft) => {
@@ -164,12 +162,11 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
       return value;
     });
   };
-  const selectForReview = (photo: WindowPhotoDto, product?: {path: string; title: string}, allowNaming = false) => {
+  const selectForReview = (photo: WindowPhotoDto) => {
     activity(); fileVersion.current++; setDraftError(null);
     setDraft((current) => { if (!attempts.some((attempt) => attempt.draft.file === current.file && current.file)) release(current); return {file: null, window: photo, preview: () => client.windowSource(photo), title: photo.title, consent: true, width: photo.width, height: photo.height}; });
     setModal(true);
-    setModalProduct(product);
-    setEditableName(allowNaming);
+    setModalProduct(undefined);
   };
   const selectFile = async (file: File) => {
     activity(); const version = ++fileVersion.current;
@@ -215,11 +212,6 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
       if (!photo && recover) photo = await client.recoverUpload(attempt.requestId);
       if (!photo && attempt.draft.file) photo = await client.upload({file: attempt.draft.file, title: attempt.draft.title, requestId: attempt.requestId}, (progress) => patchAttempt(attempt.requestId, {progress}), (saved) => patchAttempt(attempt.requestId, {photo: saved, stage: "preparing", progress: 100}));
       if (!photo) throw new Error("Choose an uploaded image or upload a room photo or mood board.");
-      if (!continuing()) { release(attempt.draft); return; }
-      // Only an intentional saved-image review edit can rename here. A file
-      // upload already submitted its title; recovery must retain later names.
-      if (attempt.draft.window && attempt.draft.title !== attempt.draft.window.title && photo.title !== attempt.draft.title)
-        photo = await client.rename(photo, attempt.draft.title);
       if (!continuing()) { release(attempt.draft); return; }
       patchAttempt(attempt.requestId, {photo, stage: "preparing", progress: 100});
       if (attempt.product) {
@@ -339,9 +331,9 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
       return photo ? <div className="roman-inline-window"><WindowCard photo={photo} source={() => client.windowSource(photo)} analysisProgress={photoAnalysisProgress(photo.analysis, analysisNow)} onSelect={() => selectForReview(photo)} /></div> : <p className="roman-inline-event">{missing("Uploaded image")}</p>;
     }
     const job = gallery.visualizations.find((item) => item.id === part.jobId);
-    const photo = job?.status === "failed" ? gallery.windows.find((row) => row.id === job.windowId) : undefined;
+    const retryConversation = gallery.enabled && conversation?.status === "active" && job && gallery.liveWindowIds.includes(job.windowId) ? conversation.id : null;
     return job ? <VisualizationCard job={job} source={() => client.beforeSource(job)} result={() => client.resultSource(job)} onOpen={openViewer} onCheck={(item) => { void checkJob(item); }}
-      onRetry={photo && ((item) => selectForReview(photo, {path: item.productPath, title: item.productTitle}))} /> : <p className="roman-inline-event">{missing("Visualization")}</p>;
+      onRetry={retryConversation ? async (item, requestId) => { activity(); await client.retry(item, retryConversation, requestId); } : undefined} /> : <p className="roman-inline-event">{missing("Visualization")}</p>;
   };
   return {
     enabled: gallery.enabled, openUpload, renderMedia, productPreviews,
@@ -351,9 +343,8 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
       onRenameWindow={async (photo, title) => { activity(); await client.rename(photo, title); }}
       onDeleteWindow={async (photo) => { activity(); await client.deleteWindow(photo); if (selectedWindow === photo.id) setSelectedWindow(null); }}
       onOpenVisualization={openViewer} onDeleteVisualization={async (job) => { activity(); await client.deleteVisualization(job); }}
-      onRetry={(job) => { const photo = gallery.windows.find((item) => item.id === job.windowId); if (photo) selectForReview(photo, {path: job.productPath, title: job.productTitle}, true); }}
       onCheck={(job) => { void checkJob(job); }}
-      hasMoreWindows={!!gallery.nextWindowsCursor} hasMoreVisualizations={!!gallery.nextVisualizationsCursor}
+      hasMoreWindows={!!gallery.nextWindowsCursor}
       onLoadMoreWindows={() => { void client.loadWindows().catch(() => undefined); }} onLoadMoreVisualizations={() => { void client.loadVisualizations().catch(() => undefined); }} />,
     localCards: [mediaError && <p key="media-error" role="alert" className="roman-media-error">{mediaError}</p>, ...attempts.map((attempt) => {
       if (attempt.jobId && conversation?.messages.some((message) => message.parts.some((part) => part.type === "media" && part.kind === "visualization" && part.jobId === attempt.jobId))) return null;
@@ -363,7 +354,7 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
       const currentPhoto = gallery.windows.find((photo) => photo.id === attempt.photo?.id) ?? attempt.photo;
       return <div key={attempt.requestId} className="roman-local-media"><VisualizationCard job={accepted ?? job} source={attempt.draft.preview} uploadProgress={attempt.stage === "uploading" ? attempt.progress : undefined} analysisProgress={attempt.stage === "preparing" ? photoAnalysisProgress(currentPhoto?.analysis, analysisNow) : undefined} onCheck={() => { void execute(attempt, true); }} /></div>;
     })],
-    dialogs: <>{modal && <UploadModal draft={draft} productTitle={modalProduct?.title} editableName={editableName}
+    dialogs: <>{modal && <UploadModal draft={draft} productTitle={modalProduct?.title}
       awaitingProduct={!!modalProduct && (selectedProductPath !== modalProduct.path || !isCurrentProduct(modalProduct.path))}
       onDraftChange={changeDraft} onFile={(file) => { void selectFile(file); }} onSubmit={submit} onClose={closeUpload}
       error={draftError} />}

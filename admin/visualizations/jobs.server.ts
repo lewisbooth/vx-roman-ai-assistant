@@ -97,7 +97,7 @@ export async function recoverImageJobs() {
 export async function startVisualization(
   owner: GalleryIdentity,
   conversationId: string,
-  input: {
+  input: { requestId: string; retryJobId: string } | {
     requestId: string;
     windowId: string;
     productPath: string;
@@ -111,21 +111,24 @@ export async function startVisualization(
       503,
       "Visualizations are currently unavailable.",
     );
+  const retry = "retryJobId" in input;
   if (
     !isMediaId(input.requestId) ||
-    !isMediaId(input.windowId) ||
-    typeof input.cleanup !== "boolean" ||
-    (input.targetDescription !== undefined &&
-      (typeof input.targetDescription !== "string" ||
-        input.targetDescription.length > 300 ||
-        /\p{Cc}/u.test(input.targetDescription)))
+    (retry ? !isMediaId(input.retryJobId) : (
+      !isMediaId(input.windowId) ||
+      typeof input.cleanup !== "boolean" ||
+      (input.targetDescription !== undefined &&
+        (typeof input.targetDescription !== "string" ||
+          input.targetDescription.length > 300 ||
+          /\p{Cc}/u.test(input.targetDescription)))
+    ))
   )
     throw new ConversationError(
       400,
       "Send a valid window and visualization request.",
     );
-  const productPath = parseProductPath(input.productPath);
-  const hashForCleanup = (cleanup: boolean) => requestHash({
+  const productPath = retry ? null : parseProductPath(input.productPath);
+  const hashForCleanup = (cleanup: boolean) => requestHash(retry ? { retryJobId: input.retryJobId } : {
     windowId: input.windowId,
     productPath,
     cleanup,
@@ -140,7 +143,7 @@ export async function startVisualization(
   if (existing) {
     // Replaying a historical request keeps its recorded cleanup policy; only
     // newly created jobs adopt the current always-on policy.
-    if (existing.requestHash !== hashForCleanup(existing.cleanup) || existing.deletedAt)
+    if (existing.requestHash !== hashForCleanup(existing.cleanup) || existing.deletedAt || (retry && existing.conversationId !== conversationId))
       throw new ConversationError(
         409,
         "This request was already used for a different visualization.",
@@ -167,21 +170,27 @@ export async function startVisualization(
       },
     });
     if (duplicate) {
-      if (duplicate.requestHash !== hashForCleanup(duplicate.cleanup) || duplicate.deletedAt)
+      if (duplicate.requestHash !== hashForCleanup(duplicate.cleanup) || duplicate.deletedAt || (retry && duplicate.conversationId !== conversationId))
         throw new ConversationError(
           409,
           "This request was already used for a different visualization.",
         );
       return jobDto(duplicate);
     }
-    const context = await getCurrentContext(conversationId, tx);
-    const product = context.current.activeProduct;
-    if (!product || product.path !== productPath)
+    const previous = retry ? await tx.visualizationJob.findFirst({
+      where: { id: input.retryJobId, ownerId: owner.id, conversationId, status: "failed", deletedAt: null },
+    }) : null;
+    if (retry && !previous)
+      throw new ConversationError(409, "This preview can only be retried in its original chat after it has failed.");
+    const product = previous
+      ? { path: previous.productPath, title: previous.productTitle }
+      : (await getCurrentContext(conversationId, tx)).current.activeProduct;
+    if (!product || (!retry && product.path !== productPath))
       throw new ConversationError(
         409,
         "Choose this blind before visualizing it.",
       );
-    const photo = await ownedPhoto(owner.id, input.windowId, tx);
+    const photo = await ownedPhoto(owner.id, retry ? previous!.windowId : input.windowId, tx);
     if (!VISUALIZATION_CONSENT_VERSIONS.includes(photo.consentVersion))
       throw new ConversationError(
         409,
@@ -226,18 +235,18 @@ export async function startVisualization(
         windowRevision: photo.revision,
         windowTitle: photo.title,
         sourceAssetKey: photo.assetKey,
-        productPath,
+        productPath: product.path,
         productTitle: product.title,
-        productJson: JSON.stringify(product),
+        productJson: previous?.productJson ?? JSON.stringify(product),
         cleanup: true,
-        targetDescription: input.targetDescription?.trim() || null,
+        targetDescription: retry ? previous!.targetDescription : input.targetDescription?.trim() || null,
         promptVersion: VISUALIZATION_PROMPT_VERSION,
         width: photo.width,
         height: photo.height,
         deadlineAt: new Date(Date.now() + JOB_DEADLINE_MS),
       },
     });
-    await tx.conversation.update({
+    if (!retry) await tx.conversation.update({
       where: { id: conversationId },
       data: { selectedWindowPhotoId: photo.id },
     });
