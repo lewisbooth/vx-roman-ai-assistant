@@ -1,3 +1,5 @@
+import { ROMAN_LOGO_ALT } from "../brand-logo";
+
 const tiles = [
   {
     title: "Measure windows",
@@ -49,7 +51,7 @@ export function Welcome({
     <section className="roman-welcome" aria-labelledby="roman-welcome-title">
       <img
         src={logoUrl}
-        alt="Roman by SelectBlinds"
+        alt={ROMAN_LOGO_ALT}
         width={121}
         height={50}
         className="roman-welcome-logo"

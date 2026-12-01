@@ -36,7 +36,7 @@ test("logo palette selection preserves Shopify cache identity and switches back"
 });
 
 test("generated ivory logos preserve every path and the original gold star", async () => {
-  for (const name of ["roman-logo", "roman-wordmark"]) {
+  for (const name of ["roman-logo-blinds2go", "roman-logo-selectblinds", "roman-wordmark"]) {
     const source = await readFile(
       new URL(`../src/assets/${name}.svg`, import.meta.url),
       "utf8",
@@ -65,4 +65,21 @@ test("generated ivory logos preserve every path and the original gold star", asy
     original.window.close();
     generated.window.close();
   }
+});
+
+test("both storefront lockups use Roman's original canvas, lettering and star", async () => {
+  const variants = await Promise.all(["blinds2go", "selectblinds"].map(async (storefront) => {
+    const source = await readFile(new URL(`../src/assets/roman-logo-${storefront}.svg`, import.meta.url), "utf8");
+    const { window } = new JSDOM(source, { contentType: "image/svg+xml" });
+    try {
+      const svg = window.document.documentElement;
+      return {
+        frame: ["viewBox", "width", "height"].map((name) => svg.getAttribute(name)),
+        romanPaths: [...svg.querySelectorAll("path")].slice(0, 3).map((path) => path.outerHTML).sort(),
+      };
+    } finally {
+      window.close();
+    }
+  }));
+  assert.deepEqual(variants[0], variants[1]);
 });

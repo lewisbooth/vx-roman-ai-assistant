@@ -5,7 +5,7 @@ import layoutCss from "./storefront.css?inline";
 import { attachHeaderLauncher } from "./header-launcher";
 import type { AssistantRuntime } from "./runtime";
 import { readWelcomeState } from "./welcome-state";
-import { brandLogoUrl } from "./brand-logo";
+import { brandLogoUrl, ROMAN_LOGO_ALT } from "./brand-logo";
 
 type RuntimeModule = {
   mountAssistant: (
@@ -181,10 +181,8 @@ class RomanAssistant extends HTMLElement {
     panel.ariaModal = "true";
     panel.className = "roman-panel";
     // Static markup only. Theme-provided URLs are assigned as DOM properties.
-    panel.innerHTML = `
-<div class=roman-frame hidden></div>
-<div class=r-loading>
-<img class=r-brand alt="Roman by SelectBlinds">
+    panel.innerHTML = `<div class=roman-frame hidden></div>
+<div class=r-loading><img class=r-brand alt="${ROMAN_LOGO_ALT}">
 <div class=r-track role=progressbar aria-label="Loading Roman"><div class=r-progress></div></div>
 <p class=r-error role=alert hidden></p>
 <button class=r-retry hidden>Retry</button>

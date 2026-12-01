@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { NavLink } from "react-router";
 import type { ReactNode } from "react";
-import { brandLogoUrl } from "../brand-logo";
+import { brandLogoUrl, ROMAN_LOGO_ALT } from "../brand-logo";
 
 export function AssistantHeader({
   logoUrl,
@@ -85,7 +85,7 @@ export function AssistantHeader({
   }, [menuVisible]);
 
   const logo = (
-    <img src={brandLogoUrl(logoUrl, welcomeTheme)} alt="Roman by SelectBlinds" width={121} height={50} />
+    <img src={brandLogoUrl(logoUrl, welcomeTheme)} alt={ROMAN_LOGO_ALT} width={121} height={50} />
   );
   const endButton = hasConversation && (
     <button

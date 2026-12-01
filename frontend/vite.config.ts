@@ -2,7 +2,10 @@ import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
 import tailwindcss from "@tailwindcss/vite";
 import { defineConfig } from "vite";
-import { ivoryLogo } from "./brand-assets";
+import { activeRomanLogo, ivoryLogo } from "./brand-assets";
+
+const designAssetUrl = (fileName: string) =>
+  new URL(`./src/assets/${fileName === "roman-logo.svg" ? activeRomanLogo : fileName}`, import.meta.url);
 
 const previewPages = [
   { label: "Home", path: "/" },
@@ -30,15 +33,15 @@ export default defineConfig(({ mode }) => ({
       configureServer(server) {
         server.middlewares.use((request, response, next) => {
           const match = request.url?.match(
-            /^\/src\/assets\/(roman-(?:logo|wordmark))-ivory\.svg(?:\?|$)/,
+            /^\/src\/assets\/(roman-(?:logo|wordmark))(-ivory)?\.svg(?:\?|$)/,
           );
           if (!match) return next();
           const source = readFileSync(
-            new URL(`./src/assets/${match[1]}.svg`, import.meta.url),
+            designAssetUrl(`${match[1]}.svg`),
             "utf8",
           );
           response.setHeader("Content-Type", "image/svg+xml");
-          response.end(ivoryLogo(source));
+          response.end(match[2] ? ivoryLogo(source) : source);
         });
       },
       buildStart() {
@@ -52,9 +55,7 @@ export default defineConfig(({ mode }) => ({
           "roman-tile-style.png",
           "roman-tile-no-drill.png",
         ]) {
-          const path = fileURLToPath(
-            new URL(`./src/assets/${fileName}`, import.meta.url),
-          );
+          const path = fileURLToPath(designAssetUrl(fileName));
           this.addWatchFile(path);
           const source = readFileSync(path);
           this.emitFile({
