@@ -201,7 +201,8 @@ export function Question({
             }}
           >
             <div className="roman-action-buttons roman-measurement-entry">
-              <div className="roman-measurement-field">
+              <div className="roman-measurement-field roman-text-entry">
+                <div className="roman-text-entry-glow" aria-hidden="true" />
                 <input
                   id={`${id}-measurement`}
                   type="text"

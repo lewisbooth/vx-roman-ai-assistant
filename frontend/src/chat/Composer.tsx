@@ -115,11 +115,12 @@ export function Composer({
         </p>
       )}
       <form
+        className="roman-text-entry"
         onSubmit={(event) => void submit(event)}
         aria-busy={sending}
         data-unavailable={unavailable || undefined}
       >
-        <span className="roman-composer-glow" aria-hidden="true" />
+        <span className="roman-text-entry-glow" aria-hidden="true" />
         {unavailable ? (
           <div
             className="roman-composer-unavailable"

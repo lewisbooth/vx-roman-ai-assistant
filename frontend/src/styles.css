@@ -968,17 +968,13 @@
   }
 
   .roman-measurement-field {
-    @apply flex min-w-0 flex-[1_1_120px] items-center gap-[8px] rounded-[12px] border border-solid border-[#4e0e0e66] bg-white pr-[12px];
+    @apply flex min-w-0 flex-[1_1_120px] items-center gap-[8px] rounded-[12px] border border-solid bg-white pr-[12px];
+    border-color: var(--roman-input-border, #4e0e0e66);
   }
 
   .roman-measurement-field input {
     @apply min-h-[44px] min-w-0 w-full rounded-[12px] border-0 bg-transparent px-[12px] py-[9px] text-[16px] text-[#4e0e0e] outline-none disabled:opacity-50;
     font-family: inherit;
-  }
-
-  .roman-measurement-field input:focus-visible {
-    outline: 2px solid #797366;
-    outline-offset: 3px;
   }
 
   .roman-measurement-field span {
@@ -1176,28 +1172,34 @@
   }
 
   .roman-composer form {
-    @apply relative isolate flex items-center gap-[6px] rounded-[26px] border border-solid bg-white p-[3px] font-sans;
-    border-color: var(--roman-composer-border, #e3e0d8);
-    box-shadow: var(--roman-composer-shadow, none);
+    @apply flex items-center gap-[6px] rounded-[26px] border border-solid bg-white p-[3px] font-sans;
+    --roman-input-glow-radius: 999px;
+    border-color: var(--roman-input-border, #e3e0d8);
+    box-shadow: var(--roman-input-shadow, none);
   }
 
-  .roman-composer form:has(textarea[data-roman-composer]:focus) {
-    --roman-composer-border: transparent;
-    --roman-composer-shadow: none;
+  .roman-text-entry {
+    position: relative;
+    isolation: isolate;
   }
 
-  .roman-composer-glow {
+  .roman-text-entry:has(:is(textarea, input[type="text"]):focus) {
+    --roman-input-border: transparent;
+    --roman-input-shadow: none;
+  }
+
+  .roman-text-entry-glow {
     position: absolute;
-    inset: var(--roman-composer-glow-inset, -3px);
+    inset: var(--roman-input-glow-inset, -3px);
     z-index: -2;
     overflow: hidden;
-    border-radius: 999px;
+    border-radius: var(--roman-input-glow-radius, inherit);
     pointer-events: none;
-    filter: blur(var(--roman-composer-glow-blur, 8px));
+    filter: blur(var(--roman-input-glow-blur, 8px));
     opacity: 0;
   }
 
-  .roman-composer-glow::before {
+  .roman-text-entry-glow::before {
     content: "";
     position: absolute;
     top: 50%;
@@ -1209,7 +1211,7 @@
     transform: translate(-50%, -50%);
   }
 
-  .roman-composer form:has(textarea[data-roman-composer]:focus)::after {
+  .roman-text-entry:has(:is(textarea, input[type="text"]):focus)::after {
     content: "";
     position: absolute;
     inset: 0;
@@ -1220,24 +1222,24 @@
     pointer-events: none;
   }
 
-  .roman-composer form:has(textarea[data-roman-composer]:focus) .roman-composer-glow {
-    opacity: var(--roman-composer-glow-opacity, 0.45);
+  .roman-text-entry:has(:is(textarea, input[type="text"]):focus) > .roman-text-entry-glow {
+    opacity: var(--roman-input-glow-opacity, 0.45);
   }
 
-  .roman-composer form:has(textarea[data-roman-composer]:focus) .roman-composer-glow::before {
-    animation: roman-composer-focus-glow 4.8s linear infinite;
+  .roman-text-entry:has(:is(textarea, input[type="text"]):focus) > .roman-text-entry-glow::before {
+    animation: roman-text-entry-focus-glow 4.8s linear infinite;
   }
 
-  @keyframes roman-composer-focus-glow {
+  @keyframes roman-text-entry-focus-glow {
     from { transform: translate(-50%, -50%) rotate(0turn); }
     to { transform: translate(-50%, -50%) rotate(1turn); }
   }
 
   @media (forced-colors: active) {
-    .roman-composer-glow {
+    .roman-text-entry-glow {
       display: none;
     }
-    .roman-composer form:has(textarea[data-roman-composer]:focus) {
+    .roman-text-entry:has(:is(textarea, input[type="text"]):focus) {
       outline: 2px solid Highlight;
       outline-offset: 2px;
     }

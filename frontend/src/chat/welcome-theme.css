@@ -144,12 +144,12 @@
 }
 
 .roman-chat[data-welcome-theme] .roman-composer form:not([data-unavailable]) {
-  --roman-composer-glow-inset: -6px;
-  --roman-composer-glow-blur: 12px;
-  --roman-composer-glow-opacity: 1;
+  --roman-input-glow-inset: -6px;
+  --roman-input-glow-blur: 12px;
+  --roman-input-glow-opacity: 1;
   background: #f7f5ef;
-  border-color: var(--roman-composer-border, #f7f5ef80);
-  box-shadow: var(--roman-composer-shadow, 0 6px 30px #19030320);
+  border-color: var(--roman-input-border, #f7f5ef80);
+  box-shadow: var(--roman-input-shadow, 0 6px 30px #19030320);
 }
 
 .roman-chat[data-welcome-theme] .roman-composer > .roman-chat-error,
