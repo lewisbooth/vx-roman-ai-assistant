@@ -96,51 +96,54 @@ test("failed previews show a single retry in the overlay and retain detail when 
   assert.match(mount.textContent, /New preview started/);
 });
 
-test("visualization deletion requires confirmation and blocks repeated or cancelled pending requests", async (t) => {
-  const {window, mount, api} = setup(t, "visualization");
-  let calls = 0, finish;
-  api.render({job: completedPreview, onDelete: () => { calls++; return new Promise((resolve) => { finish = resolve; }); }});
+test("fullscreen image deletion requires confirmation and blocks repeated or cancelled pending requests", async (t) => {
+  const {window, mount, api} = setup(t, "viewer");
+  let calls = 0, closed = 0, finish;
+  api.render({title: "Kitchen", width: 600, height: 800, loadImage: async () => null, filename: "kitchen.jpg",
+    onDelete: () => { calls++; return new Promise((resolve) => { finish = resolve; }); }, onClose: () => { closed++; }});
+  const remove = [...mount.querySelectorAll("button")].find((button) => button.textContent === "Delete this image");
+  const confirmation = () => mount.querySelector(".roman-image-delete-confirmation");
   const open = async () => {
-    const actions = mount.querySelector(".roman-media-card-actions");
-    if (!actions.open) actions.querySelector("summary").click();
-    actions.querySelector("button").click();
+    remove.focus(); remove.click();
     await delay(5);
-    return mount.querySelector("dialog");
+    return confirmation();
   };
   let dialog = await open();
   assert.equal(calls, 0);
-  assert.match(dialog.textContent, /Linen blind.*Kitchen/);
+  assert.equal(dialog.querySelector("h2").textContent, "Delete this image?");
   assert.equal(window.document.activeElement.textContent, "Cancel");
-  dialog.querySelector(".roman-dialog-secondary").click(); await delay(5);
-  assert.equal(mount.querySelector("dialog"), null);
+  dialog.querySelector("button").click(); await delay(5);
+  assert.equal(confirmation(), null);
+  assert.equal(window.document.activeElement, remove);
   assert.equal(calls, 0);
   dialog = await open();
   dialog.dispatchEvent(new window.Event("cancel", {cancelable: true})); await delay(5);
-  assert.equal(mount.querySelector("dialog"), null);
+  assert.equal(confirmation(), null);
   dialog = await open();
-  dialog.querySelector("[data-roman-confirm-delete-visualization]").click(); await delay(5);
+  const confirm = dialog.querySelector("[data-roman-confirm-delete-image]");
+  confirm.click(); confirm.click(); await delay(5);
   assert.equal(calls, 1);
   assert.equal(dialog.getAttribute("aria-busy"), "true");
   assert.ok([...dialog.querySelectorAll("button")].every((button) => button.disabled));
   dialog.dispatchEvent(new window.Event("cancel", {cancelable: true})); await delay(5);
-  assert.equal(mount.querySelector("dialog"), dialog);
+  assert.equal(confirmation(), dialog);
   finish(); await delay(5);
-  assert.equal(mount.querySelector("dialog"), null);
+  assert.equal(closed, 1);
   assert.equal(calls, 1);
 });
 
-test("failed visualization deletion keeps the dialog and allows an explicit retry", async (t) => {
-  const {window, mount, api} = setup(t, "visualization");
-  let calls = 0;
-  api.render({job: completedPreview, onDelete: async () => { if (++calls === 1) throw new window.Error("Please retry."); }});
-  mount.querySelector(".roman-media-card-actions summary").click();
-  mount.querySelector(".roman-media-card-actions button").click(); await delay(5);
-  mount.querySelector("[data-roman-confirm-delete-visualization]").click(); await delay(5);
+test("failed full-size image deletion keeps the common confirmation open for retry", async (t) => {
+  const {window, mount, api} = setup(t, "viewer");
+  let calls = 0, closed = 0;
+  api.render({title: "Linen blind", roomName: "Kitchen", width: 600, height: 800, loadImage: async () => null,
+    filename: "preview.jpg", onClose: () => { closed++; }, onDelete: async () => { if (++calls === 1) throw new window.Error("Please retry."); }});
+  [...mount.querySelectorAll("button")].find((button) => button.textContent === "Delete this image").click(); await delay(5);
+  mount.querySelector("[data-roman-confirm-delete-image]").click(); await delay(5);
   assert.equal(mount.querySelector('[role="alert"]').textContent, "Please retry.");
-  assert.equal(mount.querySelector("[data-roman-confirm-delete-visualization]").disabled, false);
-  mount.querySelector("[data-roman-confirm-delete-visualization]").click(); await delay(5);
+  assert.equal(mount.querySelector("[data-roman-confirm-delete-image]").disabled, false);
+  mount.querySelector("[data-roman-confirm-delete-image]").click(); await delay(5);
   assert.equal(calls, 2);
-  assert.equal(mount.querySelector("dialog"), null);
+  assert.equal(closed, 1);
 });
 
 test("image picker offers one upload card before named images and keeps upload and selection separate", (t) => {
@@ -313,27 +316,30 @@ test("closing a comparison releases its loaded half without waiting for the othe
   assert.equal(active.size, 0, "late response must release without being rendered");
 });
 
-test("fullscreen viewer owns image and download leases and releases them when replaced", async (t) => {
+test("fullscreen viewer shares one display and download lease and releases both comparison images when replaced", async (t) => {
   const {window, mount, api} = setup(t, "viewer");
   const active = new Set(); let count = 0;
   const source = () => { const url = `/private-${++count}.jpg`; active.add(url); return {url, release: () => active.delete(url)}; };
   const result = () => Promise.resolve({...source(), blob: new window.Blob(["fixture"], {type: "image/jpeg"})});
-  const props = {title: "Kitchen", width: 600, height: 800, onClose() {}};
-  const filename = "kitchen.jpg";
-  api.render({...props, image: source, comparison: {before: source, resultAsset: result, filename}});
+  const props = {width: 600, height: 800, filename: "kitchen.jpg", onClose() {}};
+  api.render({...props, title: "Linen blind", roomName: "Kitchen", loadImage: result, before: source});
   await delay(25);
-  assert.equal(active.size, 3);
+  assert.equal(active.size, 2);
+  assert.equal(mount.querySelector("h2").textContent, "Linen blind");
+  assert.equal(mount.querySelector(".roman-visualization-dialog-subtitle").textContent, "Shown in 'Kitchen'");
   assert.equal(mount.querySelector(".roman-visualization-save").disabled, false);
-  api.render({...props, image: "/after.jpg", comparison: {before: "/before.jpg", resultAsset: Promise.resolve(null), filename}});
+  api.render({...props, title: "Unavailable", loadImage: async () => null});
   await delay(25);
   assert.equal(active.size, 0);
   assert.equal(mount.querySelector(".roman-visualization-save").disabled, true);
-  api.render({...props, image: source});
+  api.render({...props, title: "Kitchen", loadImage: result});
   await delay(25);
   assert.equal(active.size, 1);
   assert.equal(mount.querySelector("img").alt, "Kitchen");
-  assert.equal(mount.querySelector(".roman-visualization-viewer-footer"), null);
-  api.render({...props, image: null});
+  assert.ok(mount.querySelector(".roman-visualization-viewer-footer"));
+  assert.doesNotMatch(mount.textContent, /AI preview only/);
+  assert.equal(mount.querySelector(".roman-visualization-save").disabled, false);
+  api.render({...props, title: "Unavailable", loadImage: async () => null});
   await delay(25);
   assert.equal(active.size, 0);
 });

@@ -43,6 +43,27 @@ async function endChat(ctx) {
   await until(() => !ctx.container.querySelector("[data-roman-confirm-end]") && !ctx.container.querySelector(".roman-end-chat")?.disabled, "End Chat did not finish");
 }
 
+const fullscreenViewer = (ctx) => ctx.container.querySelector("dialog.roman-visualization-fullscreen[open]");
+const buttonWithText = (element, label) => [...element.querySelectorAll("button")].find((button) => button.textContent.trim() === label);
+const downloadButton = (viewer) => [...viewer.querySelectorAll("footer button")].find((button) => button.textContent.includes("Download"));
+const deletedImages = (ctx) => [...ctx.container.querySelectorAll("p")].filter((element) => element.textContent === "This image was deleted");
+
+async function openImageDeletion(ctx) {
+  const viewer = fullscreenViewer(ctx);
+  const remove = buttonWithText(viewer, "Delete this image");
+  assert.ok(remove, "The viewer should offer a delete button");
+  remove.focus();
+  remove.click();
+  const confirm = () => ctx.container.querySelector("[data-roman-confirm-delete-image]");
+  await until(confirm, "The shared deletion confirmation did not open");
+  const dialog = confirm().closest("dialog");
+  assert.equal(dialog.querySelector("h2").textContent, "Delete this image?");
+  assert.equal(confirm().textContent.trim(), "Delete image");
+  const cancel = buttonWithText(dialog, "Cancel");
+  assert.ok(cancel);
+  return {cancel, confirm: confirm(), dialog};
+}
+
 async function setup(t, options = {}) {
   const nativeProduct = options.nativeProduct ?? (options.active ? {path: "/products/linen", title: "Linen blind"} : null);
   const nativeMarkup = nativeProduct ? `<app-provider><main id="main"><main-product update-url="true" product-url="${nativeProduct.path}"><h1>${nativeProduct.title}</h1><dynamic-pricing><form data-dynamic-pricing-form></form></dynamic-pricing></main-product></main></app-provider>` : "";
@@ -93,17 +114,15 @@ async function setup(t, options = {}) {
       const productPath = parsed.searchParams.get("productPath");
       return respond({productPath, visualizations: [...new Map([...historicalJobs, ...visualizations].map((item) => [item.id, item])).values()].filter((item) => item.productPath === productPath && item.status === "completed" && item.resultAvailable)});
     }
-    if (operation === "references") return respond({windows: windows.filter((item) => body.windowIds.includes(item.id)), visualizations: visualizations.filter((item) => body.jobIds.includes(item.id))});
+    if (operation === "references") {
+      const references = {windows: windows.filter((item) => body.windowIds.includes(item.id)), visualizations: visualizations.filter((item) => body.jobIds.includes(item.id))};
+      await options.onReferencesRead?.();
+      return respond(references);
+    }
     if (operation === "select") {
       update({conversation: {...state.conversation, current: {...state.conversation.current, selectedWindow: windows.find((item) => item.id === body.windowId)}}});
       await options.onSelect?.();
       return respond(windows.find((item) => item.id === body.windowId));
-    }
-    if (operation === "rename") {
-      assert.equal(body.revision, windows[0].revision);
-      windows = [{...windows[0], title: body.title, revision: body.revision + 1}];
-      pendingParts.push({type: "media", version: 1, kind: "renamed", windowId, previousTitle: "Kitchen window", title: body.title});
-      return respond(windows[0]);
     }
     if (operation === "start") {
       visualizations = [job(windows[0])];
@@ -133,8 +152,16 @@ async function setup(t, options = {}) {
       return respond(windows.length ? {status: "saved", window: windows[0]} : {status: "not_found"});
     }
     if (operation === "job") return respond(visualizations[0]);
-    if (operation === "delete-window") { windows = windows.filter((item) => item.id !== body.windowId); return respond({}); }
-    if (operation === "delete-job") { visualizations = visualizations.filter((item) => item.id !== body.jobId); historicalJobs = historicalJobs.filter((item) => item.id !== body.jobId); return respond({}); }
+    if (operation === "delete-window") {
+      windows = windows.filter((item) => item.id !== body.windowId);
+      await options.onWindowDeleted?.();
+      return respond({deleted: true});
+    }
+    if (operation === "delete-job") {
+      await options.onDeleteJob?.();
+      visualizations = visualizations.filter((item) => item.id !== body.jobId); historicalJobs = historicalJobs.filter((item) => item.id !== body.jobId);
+      return respond({deleted: true});
+    }
     if (path.includes("/media/")) return new Response(new Uint8Array([1, 2]), {headers: {"Content-Type": "image/jpeg"}});
     assert.fail(`Unexpected media operation: ${path}`);
   };
@@ -193,7 +220,8 @@ test("restored product previews include previous Gallery pages and remain readab
   assert.deepEqual(ctx.sent, []);
   ctx.container.querySelector('.roman-gallery-enlarge').click();
   await until(() => ctx.dialog()?.classList.contains("roman-visualization-fullscreen"), "Private preview did not open the A/B viewer");
-  assert.match(ctx.dialog().querySelector("h2").textContent, /Kitchen window.*Linen blind/);
+  assert.equal(ctx.dialog().querySelector("h2").textContent, "Linen blind");
+  assert.ok([...ctx.dialog().querySelectorAll("p")].some((item) => item.textContent === "Shown in 'Kitchen window'"));
   ctx.dialog().querySelector('[aria-label="Close"]').click();
   await delay(0);
   assert.equal(ctx.dialog(), null);
@@ -211,13 +239,13 @@ test("newly completed and removed previews update the selected gallery without a
   assert.equal(ctx.calls.filter((call) => call.path.endsWith("/product-visualizations")).length, 1);
   assert.deepEqual(ctx.session.getSnapshot().conversation.current.activeProduct, active);
   await ctx.selectTab("Gallery");
-  const actions = ctx.container.querySelector(".roman-gallery .roman-visualization-card .roman-media-card-actions");
-  actions.querySelector("summary").click();
-  actions.querySelector("button").click();
-  await until(() => ctx.container.querySelector("[data-roman-confirm-delete-visualization]"), "Deletion confirmation did not open");
+  assert.equal(ctx.container.querySelector(".roman-gallery details"), null, "Gallery cards no longer have an overflow menu");
+  ctx.container.querySelector('.roman-gallery [aria-label="View Linen blind in Kitchen window"]').click();
+  await until(() => fullscreenViewer(ctx), "The saved preview did not open its viewer");
+  const {confirm} = await openImageDeletion(ctx);
   assert.equal(ctx.calls.filter((call) => call.path.endsWith("/delete-job")).length, 0);
-  ctx.container.querySelector("[data-roman-confirm-delete-visualization]").click();
-  await until(() => !ctx.container.querySelector(".roman-gallery .roman-visualization-card"), "Deleted preview stayed in Gallery");
+  confirm.click();
+  await until(() => !fullscreenViewer(ctx) && !ctx.container.querySelector(".roman-gallery .roman-visualization-card"), "The viewer or the deleted preview stayed in Gallery");
   assert.ok(ctx.container.querySelector('.roman-gallery [aria-label="View Kitchen window"]'));
   await ctx.selectTab("Chat");
   assert.equal(ctx.container.querySelector('.roman-gallery-thumbnails [aria-label*="AI preview"]'), null);
@@ -227,32 +255,61 @@ test("newly completed and removed previews update the selected gallery without a
 test("deleting an upload keeps linked visualizations viewable and individually removable", async (t) => {
   const completed = {...job(), status: "completed", completedAt: "2026-10-06T12:00:01Z", resultAvailable: true};
   const sibling = {...completed, id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", productTitle: "Oak blind"};
-  const ctx = await setup(t, {saved: true, jobs: [completed, sibling]});
+  const parts = [
+    {type: "media", version: 1, kind: "window", windowId, title: "Kitchen window", customerIntent: true},
+    {type: "media", version: 1, kind: "visualization", jobId, customerIntent: true},
+  ];
+  let galleryDeletes = 0;
+  let holdReferences = false, staleReferencesPending = false, finishStaleReferences;
+  const staleReferences = new Promise((resolve) => { finishStaleReferences = resolve; });
+  const ctx = await setup(t, {saved: true, jobs: [completed, sibling], conversation: conversation({parts}),
+    onWindowDeleted: () => { throw new Error("Upload deletion acknowledgement lost"); },
+    onDeleteJob: () => { if (++galleryDeletes === 1) throw new Error("Deletion temporarily unavailable"); },
+    onReferencesRead: () => {
+      if (holdReferences) { holdReferences = false; staleReferencesPending = true; return staleReferences; }
+    },
+  });
+  await until(() => ctx.container.querySelector('.roman-inline-window [aria-label="Use Kitchen window"]'), "The saved image did not appear in Chat");
+  holdReferences = true;
   await ctx.selectTab("Gallery");
+  await until(() => staleReferencesPending, "References did not refresh when Gallery opened");
   const upload = ctx.container.querySelector(".roman-gallery .roman-window-card");
-  const deleteImage = [...upload.querySelectorAll(".roman-media-card-actions button")].find((button) => button.textContent === "Delete image");
-  upload.querySelector("summary").click();
-  deleteImage.click();
-  await until(() => !ctx.container.querySelector(".roman-gallery .roman-window-card"), "Deleted upload stayed in Gallery");
+  upload.querySelector('[aria-label="View Kitchen window"]').click();
+  await until(() => fullscreenViewer(ctx), "The upload did not open its viewer");
+  const {confirm: deleteUpload} = await openImageDeletion(ctx);
+  assert.equal(ctx.calls.filter((call) => call.path.endsWith("/delete-window")).length, 0);
+  deleteUpload.click();
+  await until(() => !fullscreenViewer(ctx) && !ctx.container.querySelector(".roman-gallery .roman-window-card"), "The upload deletion acknowledgement was not recovered");
   assert.deepEqual(ctx.calls.find((call) => call.path.endsWith("/delete-window")).body, {windowId});
+  assert.equal(ctx.calls.filter((call) => call.path.endsWith("/delete-window")).length, 1);
   assert.equal(ctx.container.querySelectorAll(".roman-gallery .roman-visualization-card").length, 2);
+  finishStaleReferences();
+  await delay(0);
+  assert.equal(ctx.container.querySelector(".roman-gallery .roman-window-card"), null, "An earlier reference response resurrected the deleted upload");
+  await ctx.selectTab("Chat");
+  await until(() => deletedImages(ctx).length === 1, "Chat did not show the upload deletion");
+  assert.equal(ctx.container.querySelector('.roman-inline-window [aria-label="Use Kitchen window"]'), null);
+  assert.ok(ctx.container.querySelector('.roman-inline-media [aria-label="View Linen blind in Kitchen window"]'));
+  await ctx.selectTab("Gallery");
 
   const preview = ctx.container.querySelector('.roman-gallery [aria-label="View Linen blind in Kitchen window"]');
   preview.click();
-  await until(() => ctx.dialog()?.querySelector('[role="slider"]'), "The retained preview lost its before image");
-  assert.equal(ctx.dialog().querySelectorAll("img").length, 2);
+  await until(() => fullscreenViewer(ctx)?.querySelector('[role="slider"]'), "The retained preview lost its before image");
+  assert.equal(fullscreenViewer(ctx).querySelectorAll("img").length, 2);
   assert.ok(ctx.calls.some((call) => call.path.endsWith(`/media/before/${jobId}`)));
-  ctx.dialog().querySelector('[aria-label="Close"]').click();
-  await until(() => !ctx.dialog(), "The comparison viewer did not close");
-  const actions = preview.closest("article").querySelector(".roman-media-card-actions");
-  actions.querySelector("summary").click();
-  assert.equal(actions.querySelector("button").textContent, "Delete visualization");
-  actions.querySelector("button").click();
-  await until(() => ctx.container.querySelector("[data-roman-confirm-delete-visualization]"), "Preview confirmation did not open");
-  ctx.container.querySelector("[data-roman-confirm-delete-visualization]").click();
-  await until(() => !preview.isConnected, "Deleted visualization stayed in Gallery");
+  const {dialog, confirm} = await openImageDeletion(ctx);
+  confirm.click(); confirm.click();
+  await until(() => dialog.querySelector('[role="alert"]'), "The deletion error did not stay in the confirmation");
+  assert.equal(galleryDeletes, 1, "A pending confirmation should submit only one deletion");
+  assert.ok(fullscreenViewer(ctx));
+  assert.ok(preview.isConnected);
+  confirm.click();
+  await until(() => !fullscreenViewer(ctx) && !preview.isConnected, "Deleted visualization stayed in Gallery");
   assert.deepEqual(ctx.calls.find((call) => call.path.endsWith("/delete-job")).body, {jobId});
   assert.ok(ctx.container.querySelector('.roman-gallery [aria-label="View Oak blind in Kitchen window"]'));
+  await ctx.selectTab("Chat");
+  await until(() => deletedImages(ctx).length === 2, "Chat did not show both deleted image cards");
+  assert.equal(ctx.container.querySelector('.roman-inline-media [aria-label="View Linen blind in Kitchen window"]'), null);
   assert.deepEqual(ctx.sent, []);
 });
 
@@ -453,7 +510,9 @@ test("restored upload pickers retain only their persisted IDs, resolve older Gal
   assert.equal(carousel().querySelector('[aria-label="Use Kitchen window"]'), null);
   ctx.setWindows([newer]);
   await ctx.selectTab("Gallery"); await ctx.selectTab("Chat");
-  await until(() => carousel()?.querySelectorAll("li").length === 1, "Deleted picker images remained selectable");
+  await until(() => carousel()?.textContent.includes("This image was deleted"), "The persisted picker did not show the deleted image");
+  assert.equal(carousel().querySelectorAll("li").length, 2);
+  assert.equal(carousel().querySelector('[aria-label="Use Breakfast window"]'), null);
   assert.equal(carousel().querySelector("img"), null);
   assert.deepEqual(ctx.sent, []);
 });
@@ -471,12 +530,26 @@ test("legacy upload pickers exclude photos saved after the historical message ev
   assert.equal(ctx.container.querySelectorAll(".roman-window-carousel li").length, 2);
 });
 
-test("a deleted historical photo picker remains a tombstone rather than pretending its photo is available", async (t) => {
-  const ctx = await setup(t, {conversation: conversation({parts: [{type: "media", version: 1, kind: "windows", windowIds: [windowId], purpose: "selection"}]})});
-  await until(() => ctx.container.textContent.includes("Uploaded images removed."), "Deleted photo state did not settle");
-  assert.equal(ctx.container.querySelector(".roman-window-carousel"), null);
+test("a historical photo picker marks deleted entries after references load and keeps surviving choices", async (t) => {
+  const saved = {...photo(), id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", title: "Living room"};
+  const parts = [{type: "media", version: 1, kind: "windows", windowIds: [windowId, saved.id], purpose: "selection"}];
+  const ctx = await setup(t, {windows: [saved], conversation: conversation({parts})});
+  const carousel = () => ctx.container.querySelector(".roman-window-carousel");
+  await until(() => carousel()?.textContent.includes("This image was deleted"), "Deleted photo state did not settle");
+  assert.ok(carousel().querySelector('[aria-label="Use Living room"]'));
+  assert.equal(carousel().querySelector('[aria-label="Use Kitchen window"]'), null);
+  assert.equal(carousel().querySelectorAll("img").length, 1);
   assert.equal(ctx.container.querySelector(".roman-question"), null);
   assert.deepEqual(ctx.sent, []);
+});
+
+test("missing Chat media is not marked deleted when its reference lookup fails", async (t) => {
+  const parts = [{type: "media", version: 1, kind: "window", windowId, title: "Kitchen window", customerIntent: true}];
+  const ctx = await setup(t, {conversation: conversation({parts}),
+    onReferencesRead: () => { throw new Error("Media lookup temporarily unavailable"); },
+  });
+  await until(() => /could not load/i.test(ctx.container.textContent), "A failed lookup did not show a load error");
+  assert.equal(deletedImages(ctx).length, 0);
 });
 
 test("read-only Gallery keeps saved photo choices visible while disabling the new upload card", async (t) => {
@@ -698,7 +771,7 @@ test("a new caption extending the same customer voice bubble suppresses the stal
   assert.equal(ctx.session.getSnapshot().voice.status, "active");
 });
 
-test("opening a Gallery upload shows a single fullscreen image without editing or selecting it", async (t) => {
+test("opening a Gallery upload shows a single fullscreen image with download and deletion controls", async (t) => {
   const ctx = await setup(t, {active: true, saved: true});
   await ctx.selectTab("Gallery");
   const choice = ctx.container.querySelector('.roman-gallery [aria-label="View Kitchen window"]');
@@ -710,12 +783,27 @@ test("opening a Gallery upload shows a single fullscreen image without editing o
   assert.equal(ctx.dialog().querySelector("h2").textContent, "Kitchen window");
   assert.equal(ctx.dialog().querySelectorAll("img").length, 1);
   assert.equal(ctx.dialog().querySelector("img").alt, "Kitchen window");
-  assert.equal(ctx.dialog().querySelector('input, form, [role="slider"], footer'), null);
+  assert.equal(ctx.dialog().querySelector('input, form, [role="slider"]'), null);
   assert.ok(!ctx.dialog().textContent.includes("AI preview only"));
+  const downloads = [];
+  ctx.window.HTMLAnchorElement.prototype.click = function () { downloads.push({name: this.download, href: this.href}); };
+  const download = downloadButton(fullscreenViewer(ctx));
+  assert.ok(download);
+  assert.equal(download.disabled, false);
+  assert.equal(download.nextElementSibling?.textContent.trim(), "Delete this image");
+  download.click();
+  await until(() => downloads.length === 1, "Download did not save the displayed image");
+  assert.match(downloads[0].name, /\.jpg$/i);
+  assert.equal(downloads[0].href, fullscreenViewer(ctx).querySelector("img").src);
+  const {cancel} = await openImageDeletion(ctx);
+  cancel.click();
+  await until(() => !ctx.container.querySelector("[data-roman-confirm-delete-image]"), "The delete confirmation did not close");
+  assert.ok(fullscreenViewer(ctx));
+  assert.equal(ctx.calls.some((call) => call.path.endsWith("/delete-window")), false);
   ctx.dialog().dispatchEvent(new ctx.window.Event("cancel", {cancelable: true}));
   await until(() => !ctx.dialog(), "Cancelling did not close the viewer");
   assert.equal(ctx.container.activeElement, choice);
-  assert.ok(ctx.container.querySelector('.roman-gallery .roman-media-card-actions [aria-label="Actions for Kitchen window"]'));
+  assert.equal(ctx.container.querySelector(".roman-gallery details"), null);
   assert.ok(!ctx.calls.some((call) => /\/(?:rename|select|start)$/.test(call.path)));
   assert.deepEqual(ctx.sent, []);
   assert.equal(ctx.xhrs.length, 0);
@@ -738,12 +826,7 @@ test("Gallery hides failed previews and Chat starts an idempotent fresh preview 
   await ctx.selectTab("Gallery");
   assert.equal(ctx.container.querySelector(".roman-gallery .roman-visualization-card"), null);
   assert.match(ctx.container.querySelector(".roman-gallery").textContent, /Your room previews will appear here/);
-  await until(() => ctx.container.querySelector(".roman-window-card .roman-media-card-actions button"), "Saved image actions did not load");
-  [...ctx.container.querySelectorAll(".roman-window-card .roman-media-card-actions button")].find((button) => button.textContent === "Rename image").click();
-  await until(() => ctx.container.querySelector('.roman-window-rename [type="text"]'), "Gallery title editor did not open");
-  await ctx.setText(ctx.container.querySelector('.roman-window-rename [type="text"]'), "Breakfast window");
-  ctx.container.querySelector(".roman-window-rename").dispatchEvent(new ctx.window.Event("submit", {bubbles: true, cancelable: true}));
-  await until(() => ctx.calls.some((call) => call.path.endsWith("/rename")) && !ctx.container.querySelector(".roman-window-rename"), "Gallery rename did not finish");
+  assert.equal(ctx.container.querySelector(".roman-gallery details"), null);
   await ctx.selectTab("Chat");
   const retry = () => [...ctx.container.querySelectorAll(".roman-inline-media button")].find((button) => button.textContent === "Try again");
   const requests = () => ctx.calls.filter((call) => call.path.endsWith("/retry"));
@@ -761,7 +844,6 @@ test("Gallery hides failed previews and Chat starts an idempotent fresh preview 
   assert.equal(requests().length, 2);
   assert.equal(requests()[1].body.requestId, requests()[0].body.requestId);
   assert.equal(ctx.calls.filter((call) => call.path.endsWith("/start")).length, 0);
-  assert.equal(ctx.calls.filter((call) => call.path.endsWith("/rename")).length, 1);
   assert.equal(ctx.xhrs.length, 0);
   assert.deepEqual(ctx.sent, []);
   assert.ok(ctx.calls.some((call) => call.path.endsWith("/request-status") && call.query.get("requestId") === requests()[0].body.requestId));
@@ -802,16 +884,12 @@ test("lost upload acknowledgement recovery preserves a later saved-image name in
   await until(() => [...ctx.container.querySelectorAll(".roman-local-media button")].some((button) => button.textContent === "Check status"), "Interrupted upload did not retain its recoverable attempt");
   await ctx.selectTab("Gallery");
   await until(() => ctx.container.querySelector('.roman-gallery [aria-label="View Uploaded image"]'), "Saved upload did not appear in Gallery");
-  [...ctx.container.querySelectorAll(".roman-window-card .roman-media-card-actions button")].find((button) => button.textContent === "Rename image").click();
-  await until(() => ctx.container.querySelector('.roman-window-rename [type="text"]'), "Gallery title editor did not open");
-  await ctx.setText(ctx.container.querySelector('.roman-window-rename [type="text"]'), "Daughter's bedroom");
-  ctx.container.querySelector(".roman-window-rename").dispatchEvent(new ctx.window.Event("submit", {bubbles: true, cancelable: true}));
-  await until(() => !ctx.container.querySelector(".roman-window-rename") && ctx.calls.some((call) => call.path.endsWith("/rename")), "Saved image rename did not finish");
+  ctx.setWindows([{...photo(), createdAt: new Date().toISOString(), title: "Daughter's bedroom", revision: 2}]);
   await ctx.selectTab("Chat");
   [...ctx.container.querySelectorAll(".roman-local-media button")].find((button) => button.textContent === "Check status").click();
   await until(() => !ctx.container.querySelector(".roman-local-media") && ctx.sent.length === 1, "Renamed upload did not recover");
   assert.equal(ctx.xhrs.length, 1, "A recovered upload is never submitted twice");
-  assert.equal(ctx.calls.filter((call) => call.path.endsWith("/rename")).length, 1, "Recovery must not undo a later user or Roman name");
+  assert.equal(ctx.calls.filter((call) => call.path.endsWith("/rename")).length, 0, "Recovery must not undo a later Roman name");
   assert.equal(ctx.sent[0], "My image “Daughter's bedroom” is saved.");
   assert.ok(ctx.calls.filter((call) => call.path.endsWith("/upload-status")).every((call) => call.query.get("requestId") === requestId));
   assert.equal(ctx.calls.filter((call) => call.path.endsWith("/start")).length, 0);
@@ -891,6 +969,9 @@ test("inline visualization, quick answers and full screen comparison appear befo
   productName.click();
   await until(() => ctx.container.querySelector('.roman-visualization-fullscreen [role="slider"]'), "Full screen comparison did not resolve its private assets");
   assert.equal(ctx.container.querySelector('.roman-visualization-fullscreen input[type="file"]'), null);
+  assert.equal(fullscreenViewer(ctx).querySelector("h2").textContent, "Linen blind");
+  assert.ok([...fullscreenViewer(ctx).querySelectorAll("p")].some((item) => item.textContent === "Shown in 'Kitchen window'"));
+  assert.equal(downloadButton(fullscreenViewer(ctx)).nextElementSibling?.textContent.trim(), "Delete this image");
   assert.match(ctx.dialog().textContent, /AI preview only/);
   assert.deepEqual(ctx.sent, []);
   assert.ok(ctx.calls.filter((call) => call.path.includes("/media/")).every((call) => !call.query.size), "Private URLs must not expose capability tokens");

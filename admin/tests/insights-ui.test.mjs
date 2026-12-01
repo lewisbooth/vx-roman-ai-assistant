@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { cwd } from "node:process";
 import { test } from "node:test";
+import { setTimeout as wait } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 import { build } from "esbuild";
 import { JSDOM } from "jsdom";
@@ -225,7 +226,8 @@ test("inspection resolves current photo names and tombstones without leaking sto
     container.querySelector("img").getAttribute("src"),
     `/app/conversations/${ID}/media/window/${windowId}`,
   );
-  assert.equal(container.querySelector("s-button").textContent, "Delete photo");
+  assert.equal(container.querySelector("button").textContent.trim(), "View image");
+  assert.doesNotMatch(container.textContent, /Delete (photo|this image)/);
   render("ConversationTimeline", {
     origin: ORIGIN,
     conversationId: ID,
@@ -246,6 +248,99 @@ test("inspection resolves current photo names and tombstones without leaking sto
   });
   assert.equal(container.querySelector("img"), null);
   assert.match(container.textContent, /unavailable|deleted/i);
+});
+
+test("inspection opens fullscreen media and confirms deletion only for this conversation's images", async (t) => {
+  const { render, container, api } = setupView(t);
+  const { defaultView: window } = container.ownerDocument;
+  window.HTMLDialogElement.prototype.showModal = function () { this.setAttribute("open", ""); };
+  window.HTMLDialogElement.prototype.close = function () { this.removeAttribute("open"); };
+  window.HTMLImageElement.prototype.decode = async function () {};
+  Object.defineProperty(window.HTMLImageElement.prototype, "naturalWidth", { get: () => 1000 });
+  const requests = [];
+  let nextUrl = 0;
+  window.URL.createObjectURL = () => `blob:https://roman.example/${++nextUrl}`;
+  window.URL.revokeObjectURL = () => {};
+  window.fetch = async (url, { method = "GET", credentials, cache }) => {
+    requests.push({ method, url, credentials, cache });
+    return method === "DELETE"
+      ? new Response(null, { status: 204 })
+      : new Response("fixture", { headers: { "Content-Type": "image/jpeg" } });
+  };
+  const photo = (id, title, deletable) => ({ id, title, deletable, width: 1000, height: 800, available: true });
+  const reused = photo("reuse-photo", "Dining room", false);
+  const owned = photo("owned-photo", "Nursery", true);
+  const job = { id: "preview", productTitle: "Thermal blind", windowTitle: owned.title, width: 1000, height: 800, status: "completed", error: null, available: true, deleted: false };
+  let removals = 0;
+  render("ConversationTimeline", {
+    origin: ORIGIN,
+    conversationId: ID,
+    messages: [{
+      id: "media",
+      role: "context",
+      status: "complete",
+      createdAt: NOW,
+      parts: [reused, owned].map(({ id: windowId, title }) => ({ type: "media", version: 1, kind: "window", windowId, title, customerIntent: true }))
+        .concat({ type: "media", version: 1, kind: "visualization", jobId: job.id }),
+    }],
+    media: { windows: [reused, owned], visualizations: [job] },
+    onMediaRemoved: () => { removals += 1; },
+  });
+  const click = (button) => {
+    assert.ok(button);
+    api.dispatch(button, new window.MouseEvent("click", { bubbles: true }));
+  };
+  const buttonNamed = (scope, label) => [...scope.querySelectorAll("button")].find((button) =>
+    (button.getAttribute("aria-label") ?? button.textContent.trim()) === label);
+  const viewer = () => container.querySelector("dialog.roman-visualization-fullscreen[open]");
+  const confirm = () => [...container.querySelectorAll("dialog[open]")].find((dialog) =>
+    dialog !== viewer() && /Delete this image/i.test(dialog.querySelector("h2")?.textContent ?? ""));
+  const expectEventually = async (ready, reason) => {
+    for (let attempt = 0; attempt < 20 && !ready(); attempt++) await wait(5);
+    assert.ok(ready(), reason);
+  };
+  const open = (alt) => click([...container.querySelectorAll("img")].find((image) => image.alt === alt)?.closest("button"));
+  const deletedUrls = () => requests.filter(({ method }) => method === "DELETE").map(({ url }) => url);
+  assert.equal(buttonNamed(container, "Delete this image"), undefined);
+  assert.deepEqual(requests, []);
+
+  open(reused.title);
+  assert.equal(viewer().querySelector("h2").textContent, reused.title);
+  assert.equal(buttonNamed(viewer(), "Delete this image"), undefined);
+  await expectEventually(() => viewer()?.querySelector("img"), "Reused image did not render");
+  assert.match(viewer().textContent, /Download/);
+  assert.equal(viewer().querySelector('[role="slider"]'), null);
+  click(buttonNamed(viewer(), "Close"));
+
+  open(owned.title);
+  click(buttonNamed(viewer(), "Delete this image"));
+  assert.ok(confirm());
+  assert.deepEqual(deletedUrls(), []);
+  click(buttonNamed(confirm(), "Cancel"));
+  assert.equal(confirm(), undefined);
+  assert.ok(viewer());
+  click(buttonNamed(viewer(), "Delete this image"));
+  const confirmDeletion = () => [...confirm().querySelectorAll("button")].find((button) => /^Delete\b/.test(button.textContent.trim()));
+  click(confirmDeletion());
+  await expectEventually(() => !viewer(), "Successful deletion did not close the photo viewer");
+  assert.equal(removals, 1);
+
+  open(`${job.productTitle} in ${job.windowTitle}`);
+  assert.equal(viewer().querySelector("h2").textContent, job.productTitle);
+  assert.match(viewer().textContent, /Shown in ['’]?Nursery/);
+  await expectEventually(() => viewer()?.querySelector('[role="slider"]'), "Comparison did not load both images");
+  assert.match(viewer().textContent, /Download/);
+  click(buttonNamed(viewer(), "Delete this image"));
+  click(confirmDeletion());
+  await expectEventually(() => !viewer(), "Successful deletion did not close the comparison viewer");
+  assert.equal(removals, 2);
+
+  const base = `/app/conversations/${ID}/media/`;
+  assert.deepEqual(deletedUrls(), [`${base}window/${owned.id}`, `${base}result/${job.id}`]);
+  for (const { credentials, cache } of requests) assert.deepEqual([credentials, cache], ["same-origin", "no-store"]);
+  assert.deepEqual(requests.filter(({ method }) => method === "GET").map(({ url }) => url).sort(), [
+    `${base}window/${reused.id}`, `${base}window/${owned.id}`, `${base}before/${job.id}`, `${base}result/${job.id}`,
+  ].sort());
 });
 
 test("inspection shows the same verified guide selection using safe PDF links", (t) => {

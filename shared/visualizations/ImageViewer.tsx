@@ -3,61 +3,92 @@ import { ImageComparison, type ImageResolver } from "./ImageComparison";
 import { VisualizationDialog } from "./VisualizationDialog";
 import { saveVisualization, type VisualizationAsset } from "./save-visualization";
 
-type Comparison = {
-  before: ImageResolver;
-  resultAsset: Promise<VisualizationAsset | null> | (() => Promise<VisualizationAsset | null>);
-  filename: string;
-};
+type LoadImage = () => Promise<VisualizationAsset | null>;
 
-/** Fullscreen viewer for an image or a before/after result. The caller supplies authorized media. */
-export function ImageViewer({ title, image, width, height, comparison, onClose }: {
+/** Fullscreen viewer for an authorized saved image, with an optional before/after comparison. */
+export function ImageViewer({ title, roomName, loadImage, filename, width, height, before, onDelete, onClose }: {
   title: string;
-  image: ImageResolver;
+  roomName?: string;
+  loadImage: LoadImage;
+  filename: string;
   width: number;
   height: number;
-  comparison?: Comparison;
+  before?: ImageResolver;
+  onDelete?: () => Promise<void>;
   onClose: () => void;
 }) {
-  return <VisualizationDialog title={title} fullscreen onClose={onClose}>
-    <div className="roman-visualization-viewer-image">
-      <ImageComparison before={comparison?.before} image={image} alt={comparison ? "After visualization" : title} width={width} height={height} />
-    </div>
-    {comparison && <ComparisonFooter resultAsset={comparison.resultAsset} filename={comparison.filename} />}
-  </VisualizationDialog>;
-}
-
-function ComparisonFooter({ resultAsset, filename }: Pick<Comparison, "resultAsset" | "filename">) {
-  const [loaded, setLoaded] = useState<{ request: typeof resultAsset; asset: VisualizationAsset } | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [request, setRequest] = useState<{ load: LoadImage; source: Promise<string | null>; asset?: VisualizationAsset | null } | null>(null);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState(false);
   const mounted = useRef(false);
   useEffect(() => {
     mounted.current = true;
-    setLoaded(null); setError(null);
+    setSaveError(null);
     let disposed = false;
     let held: VisualizationAsset | null = null;
-    void (typeof resultAsset === "function" ? resultAsset() : resultAsset).then((value) => {
-      if (disposed) { value?.release?.(); return; }
-      held = value;
-      setLoaded(value ? { request: resultAsset, asset: value } : null);
-      if (!value) setError("The image is unavailable. Please close and try again.");
-    }).catch(() => { if (!disposed) setError("The image is unavailable. Please close and try again."); });
+    // Display and download borrow the same object URL from this viewer.
+    const source = loadImage().catch(() => null).then((asset) => {
+      if (disposed) { asset?.release?.(); return null; }
+      held = asset;
+      setRequest({ load: loadImage, source, asset });
+      return asset?.url ?? null;
+    });
+    setRequest({ load: loadImage, source });
     return () => { disposed = true; mounted.current = false; held?.release?.(); };
-  }, [resultAsset]);
-  const asset = loaded?.request === resultAsset ? loaded.asset : null;
+  }, [loadImage]);
+  const current = request?.load === loadImage ? request : null;
+  const asset = current?.asset;
   const download = async () => {
     if (!asset || saving) return;
-    setSaving(true); setError(null);
+    setSaving(true); setSaveError(null);
     try { await saveVisualization(asset, filename); }
-    catch { if (mounted.current) setError("Unable to save this image. Please try again."); }
+    catch { if (mounted.current) setSaveError("Unable to save this image. Please try again."); }
     finally { if (mounted.current) setSaving(false); }
   };
-  return <footer className="roman-visualization-viewer-footer">
-    <p>AI preview only. Colour, fit and scale may differ from the finished product.</p>
-    <button type="button" className="roman-visualization-save" disabled={!asset || saving} onClick={() => { void download(); }}>
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 17v3h16v-3" /></svg>
-      <span className="roman-visualization-save-desktop">Download</span><span className="roman-visualization-save-mobile">Save Image</span>
-    </button>
-    {error && <p role="status" className="roman-visualization-viewer-error">{error}</p>}
-  </footer>;
+  return <>
+    <VisualizationDialog title={title} subtitle={roomName ? `Shown in '${roomName}'` : undefined} fullscreen onClose={onClose}>
+      <div className="roman-visualization-viewer-image">
+        {current && <ImageComparison before={before} image={current.source} alt={before === undefined ? title : "After visualization"} width={width} height={height} />}
+      </div>
+      <footer className="roman-visualization-viewer-footer">
+        {before !== undefined && <p>AI preview only. Colour, fit and scale may differ from the finished product.</p>}
+        <div className="roman-visualization-viewer-actions">
+          <button type="button" className="roman-visualization-viewer-button roman-visualization-save" disabled={!asset || saving} onClick={() => { void download(); }}>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 17v3h16v-3" /></svg>
+            <span className="roman-visualization-save-desktop">Download</span><span className="roman-visualization-save-mobile">Save Image</span>
+          </button>
+          {onDelete && <button type="button" className="roman-visualization-viewer-button" onClick={() => setConfirming(true)}>Delete this image</button>}
+        </div>
+        {saveError && <p role="status" className="roman-visualization-viewer-error">{saveError}</p>}
+      </footer>
+    </VisualizationDialog>
+    {confirming && onDelete && <DeleteImageDialog onDelete={onDelete} onCancel={() => setConfirming(false)} onDeleted={onClose} />}
+  </>;
+}
+
+function DeleteImageDialog({ onDelete, onCancel, onDeleted }: { onDelete: () => Promise<void>; onCancel: () => void; onDeleted: () => void }) {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const locked = useRef(false);
+  const remove = async () => {
+    if (locked.current) return;
+    locked.current = true;
+    setPending(true); setError(null);
+    try {
+      await onDelete();
+      onDeleted();
+    } catch (reason) {
+      locked.current = false;
+      setPending(false);
+      setError(reason instanceof Error ? reason.message : "Unable to delete this image. Please try again.");
+    }
+  };
+  return <VisualizationDialog title="Delete this image?" description="This action is permanent." className="roman-image-delete-confirmation" showClose={false} pending={pending} onClose={onCancel}>
+    <div className="roman-visualization-viewer-actions">
+      <button type="button" className="roman-visualization-viewer-button" onClick={onCancel} disabled={pending}>Cancel</button>
+      <button type="button" className="roman-visualization-viewer-button roman-image-delete-confirm" data-roman-confirm-delete-image onClick={() => { void remove(); }} disabled={pending}>{pending ? "Deleting…" : "Delete image"}</button>
+    </div>
+    {error && <p role="alert" className="roman-visualization-viewer-error">{error}</p>}
+  </VisualizationDialog>;
 }

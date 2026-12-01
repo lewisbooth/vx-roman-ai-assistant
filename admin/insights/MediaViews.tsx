@@ -1,13 +1,9 @@
 import "../../shared/visualizations/image-comparison.css";
 import "../../shared/visualizations/visualization-dialog.css";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { MediaPart } from "../../shared/visualizations";
 import { ImageViewer } from "../../shared/visualizations/ImageViewer";
-import type { VisualizationAsset } from "../../shared/visualizations/save-visualization";
-import type {
-  ConversationInspection,
-  InspectedVisualization,
-} from "./contracts";
+import type { ConversationInspection } from "./contracts";
 
 function mediaUrl(
   conversationId: string,
@@ -17,30 +13,43 @@ function mediaUrl(
   return `/app/conversations/${encodeURIComponent(conversationId)}/media/${type}/${encodeURIComponent(id)}`;
 }
 
-function InspectedViewer({
-  job,
+function InspectedMediaImage({
+  id,
+  type,
+  title,
+  roomName,
+  width,
+  height,
+  deletable,
   conversationId,
-  onClose,
+  onRemoved,
 }: {
-  job: InspectedVisualization;
+  id: string;
+  type: "window" | "result";
+  title: string;
+  roomName?: string;
+  width: number;
+  height: number;
+  deletable: boolean;
   conversationId: string;
-  onClose: () => void;
+  onRemoved?: () => void;
 }) {
-  const [assets, setAssets] = useState<{
-    key: string;
-    before: Promise<string | null>;
-    after: Promise<string | null>;
-    result: Promise<VisualizationAsset | null>;
-  } | null>(null);
-  const key = `${conversationId}:${job.id}`;
+  const [opened, setOpened] = useState(false);
+  const requests = useRef(new Set<AbortController>());
   useEffect(() => {
-    const abort = new AbortController();
-    const urls: string[] = [];
-    const load = async (
-      type: "before" | "result",
-    ): Promise<VisualizationAsset | null> => {
+    if (!opened) return;
+    const pending = requests.current;
+    return () => {
+      for (const request of pending) request.abort();
+      pending.clear();
+    };
+  }, [opened]);
+  const load = useCallback(
+    async (assetType: "window" | "before" | "result") => {
+      const abort = new AbortController();
+      requests.current.add(abort);
       try {
-        const response = await fetch(mediaUrl(conversationId, type, job.id), {
+        const response = await fetch(mediaUrl(conversationId, assetType, id), {
           signal: abort.signal,
           credentials: "same-origin",
           cache: "no-store",
@@ -53,90 +62,60 @@ function InspectedViewer({
         const blob = await response.blob();
         if (abort.signal.aborted) return null;
         const url = URL.createObjectURL(blob);
-        urls.push(url);
-        return { url, blob };
+        return { url, blob, release: () => URL.revokeObjectURL(url) };
       } catch {
         return null;
+      } finally {
+        requests.current.delete(abort);
       }
-    };
-    const before = load("before"),
-      result = load("result");
-    setAssets({
-      key,
-      before: before.then((asset) => asset?.url ?? null),
-      after: result.then((asset) => asset?.url ?? null),
-      result,
-    });
-    return () => {
-      abort.abort();
-      urls.forEach((url) => URL.revokeObjectURL(url));
-    };
-  }, [conversationId, job.id, key]);
-  if (!assets || assets.key !== key) return null;
-  return (
-    <ImageViewer
-      title={`${job.windowTitle} · ${job.productTitle}`}
-      image={assets.after}
-      width={job.width}
-      height={job.height}
-      comparison={{
-        before: assets.before,
-        resultAsset: assets.result,
-        filename: `roman-${job.id.slice(0, 8)}.jpg`,
-      }}
-      onClose={onClose}
-    />
+    },
+    [conversationId, id],
   );
-}
-
-function RemoveImage({
-  conversationId,
-  type,
-  id,
-  onRemoved,
-}: {
-  conversationId: string;
-  type: "window" | "result";
-  id: string;
-  onRemoved?: () => void;
-}) {
-  const [pending, setPending] = useState(false),
-    [error, setError] = useState<string | null>(null);
+  const loadImage = useCallback(() => load(type), [load, type]);
+  const loadBefore = useCallback(() => load("before"), [load]);
+  const url = mediaUrl(conversationId, type, id);
   const remove = async () => {
-    if (pending) return;
-    setPending(true);
-    setError(null);
-    try {
-      const response = await fetch(mediaUrl(conversationId, type, id), {
-        method: "DELETE",
-        credentials: "same-origin",
-        cache: "no-store",
-      });
-      if (!response.ok && response.status !== 404) throw new Error();
-      onRemoved?.();
-    } catch {
-      setError("Unable to delete this image. Please try again.");
-    } finally {
-      setPending(false);
-    }
+    const response = await fetch(url, {
+      method: "DELETE",
+      credentials: "same-origin",
+      cache: "no-store",
+    }).catch(() => null);
+    if (!response || (!response.ok && response.status !== 404))
+      throw new Error("Unable to delete this image. Please try again.");
+    onRemoved?.();
   };
   return (
-    <div>
-      <s-button
-        disabled={pending}
-        loading={pending}
-        onClick={() => {
-          void remove();
-        }}
+    <>
+      <button
+        type="button"
+        onClick={() => setOpened(true)}
+        className="block w-full overflow-hidden rounded border border-gray-200 text-left"
       >
-        {type === "window" ? "Delete photo" : "Delete visualization"}
-      </s-button>
-      {error && (
-        <p role="alert" className="text-sm text-red-700">
-          {error}
-        </p>
+        <img
+          src={url}
+          alt={roomName ? `${title} in ${roomName}` : title}
+          className="max-h-64 w-full object-contain"
+          loading="lazy"
+          decoding="async"
+        />
+        <span className="block p-2 text-sm underline">
+          {type === "window" ? "View image" : "Compare and download"}
+        </span>
+      </button>
+      {opened && (
+        <ImageViewer
+          title={title}
+          roomName={roomName}
+          loadImage={loadImage}
+          before={type === "result" ? loadBefore : undefined}
+          filename={`roman-${type === "window" ? "photo-" : ""}${id.slice(0, 8)}.jpg`}
+          width={width}
+          height={height}
+          onDelete={deletable ? remove : undefined}
+          onClose={() => setOpened(false)}
+        />
       )}
-    </div>
+    </>
   );
 }
 
@@ -151,7 +130,6 @@ export function InspectedMedia({
   conversationId: string;
   onRemoved?: () => void;
 }) {
-  const [opened, setOpened] = useState(false);
   if (part.kind === "renamed")
     return (
       <p>
@@ -188,23 +166,13 @@ export function InspectedMedia({
           Window photo: {photo?.title ?? part.title}
         </p>
         {photo?.available ? (
-          <>
-            <img
-              src={mediaUrl(conversationId, "window", photo.id)}
-              alt={photo.title}
-              className="max-h-64 w-full rounded border border-gray-200 object-contain"
-              loading="lazy"
-              decoding="async"
-            />
-            {photo.deletable && (
-              <RemoveImage
-                conversationId={conversationId}
-                type="window"
-                id={photo.id}
-                onRemoved={onRemoved}
-              />
-            )}
-          </>
+          <InspectedMediaImage
+            key={mediaUrl(conversationId, "window", photo.id)}
+            {...photo}
+            type="window"
+            conversationId={conversationId}
+            onRemoved={onRemoved}
+          />
         ) : (
           <p className="text-sm text-gray-600">Photo deleted or unavailable.</p>
         )}
@@ -218,30 +186,18 @@ export function InspectedMedia({
         {job ? `${job.windowTitle} · ${job.productTitle}` : "Visualization"}
       </p>
       {job?.available ? (
-        <>
-          <button
-            type="button"
-            onClick={() => setOpened(true)}
-            className="block w-full overflow-hidden rounded border border-gray-200 text-left"
-          >
-            <img
-              src={mediaUrl(conversationId, "result", job.id)}
-              alt={`${job.productTitle} in ${job.windowTitle}`}
-              className="max-h-64 w-full object-contain"
-              loading="lazy"
-              decoding="async"
-            />
-            <span className="block p-2 text-sm underline">
-              Compare and download
-            </span>
-          </button>
-          <RemoveImage
-            conversationId={conversationId}
-            type="result"
-            id={job.id}
-            onRemoved={onRemoved}
-          />
-        </>
+        <InspectedMediaImage
+          key={mediaUrl(conversationId, "result", job.id)}
+          id={job.id}
+          type="result"
+          title={job.productTitle}
+          roomName={job.windowTitle}
+          width={job.width}
+          height={job.height}
+          deletable
+          conversationId={conversationId}
+          onRemoved={onRemoved}
+        />
       ) : (
         <p className="text-sm text-gray-600">
           {job?.deleted
@@ -250,13 +206,6 @@ export function InspectedMedia({
               ? job.error || `Visualization ${job.status.replaceAll("_", " ")}.`
               : "Visualization unavailable."}
         </p>
-      )}
-      {opened && job?.available && (
-        <InspectedViewer
-          job={job}
-          conversationId={conversationId}
-          onClose={() => setOpened(false)}
-        />
       )}
     </div>
   );

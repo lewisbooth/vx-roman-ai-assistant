@@ -2,8 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import type { VisualizationJobDto, VisualizationStatus } from "../../../shared/visualizations";
 import type { ImageSource } from "../../../shared/visualizations/ImageComparison";
 import { PrivateImage } from "./PrivateImage";
-import { BrandedDialog } from "../chat/BrandedDialog";
-import { MediaCardActions } from "./MediaCardActions";
 import { MediaCardTarget } from "./MediaCardTarget";
 
 const statusCopy: Record<VisualizationStatus, string> = {
@@ -22,7 +20,7 @@ export function estimatedGenerationProgress(startedAt: number, now = Date.now())
   return Number.isFinite(startedAt) ? Math.min(95, Math.max(0, (now - startedAt) / 15_000 * 95)) : 0;
 }
 
-export function VisualizationCard({ job, source, result, uploadProgress, analysisProgress, onOpen, onRetry, onCheck, onDelete }: {
+export function VisualizationCard({ job, source, result, uploadProgress, analysisProgress, onOpen, onRetry, onCheck }: {
   job: VisualizationJobDto;
   source?: ImageSource | (() => ImageSource);
   result?: ImageSource | (() => ImageSource);
@@ -31,13 +29,9 @@ export function VisualizationCard({ job, source, result, uploadProgress, analysi
   onOpen?: (job: VisualizationJobDto) => void;
   onRetry?: (job: VisualizationJobDto, requestId: string) => Promise<void>;
   onCheck?: (job: VisualizationJobDto) => void;
-  onDelete?: (job: VisualizationJobDto) => Promise<void> | void;
 }) {
   const pending = ["awaiting_product", "preparing_assets", "generating", "saving"].includes(job.status);
   const [tick, setTick] = useState(Date.now);
-  const [deleting, setDeleting] = useState(false);
-  const [confirmingDelete, setConfirmingDelete] = useState(false);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [retryStatus, setRetryStatus] = useState<"idle" | "starting" | "started">("idle");
   const [retryError, setRetryError] = useState<string | null>(null);
   const retryRequest = useRef<{id: string; locked: boolean} | null>(null);
@@ -84,14 +78,7 @@ export function VisualizationCard({ job, source, result, uploadProgress, analysi
       setRetryError(reason instanceof Error ? reason.message : "We could not start another preview.");
     }
   };
-  const remove = async () => {
-    if (!onDelete || deleting) return;
-    setDeleting(true); setDeleteError(null);
-    try { await onDelete(job); setConfirmingDelete(false); }
-    catch (reason) { setDeleteError(reason instanceof Error ? reason.message : "We could not delete this visualization."); }
-    finally { setDeleting(false); }
-  };
-  return <article className="roman-media-card roman-visualization-card" data-pending={pending} aria-busy={deleting}>
+  return <article className="roman-media-card roman-visualization-card" data-pending={pending}>
     <MediaCardTarget label={`View ${job.productTitle} in ${job.windowTitle}`} onActivate={open}>
       <span className="roman-visualization-card-image" style={{ aspectRatio: `${job.width || 1} / ${job.height || 1}` }}>
         {image && <PrivateImage source={image} sourceKey={`${job.id}/${complete ? "result" : "source"}`} alt={complete ? `${job.productTitle} in ${job.windowTitle}` : ""} />}
@@ -116,14 +103,5 @@ export function VisualizationCard({ job, source, result, uploadProgress, analysi
         {job.status === "unknown" && onCheck && <button type="button" className="roman-media-button" onClick={() => onCheck(job)}>Check status</button>}
       </span>
     </MediaCardTarget>
-    {onDelete && <MediaCardActions title={`${job.productTitle} in ${job.windowTitle}`}>
-      <button type="button" disabled={deleting} onClick={() => { setDeleteError(null); setConfirmingDelete(true); }}>Delete visualization</button>
-    </MediaCardActions>}
-    {confirmingDelete && <BrandedDialog title="Delete this visualization?"
-      description={`The preview of ${job.productTitle} in “${job.windowTitle}” will be permanently deleted.`}
-      pending={deleting} error={deleteError} onClose={() => setConfirmingDelete(false)}>
-      <button type="button" className="roman-dialog-secondary" disabled={deleting} onClick={() => setConfirmingDelete(false)}>Cancel</button>
-      <button type="button" className="roman-dialog-primary" data-roman-confirm-delete-visualization disabled={deleting} onClick={() => { void remove(); }}>{deleting ? "Deleting…" : "Delete visualization"}</button>
-    </BrandedDialog>}
   </article>;
 }

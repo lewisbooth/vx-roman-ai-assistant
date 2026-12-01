@@ -9,7 +9,7 @@ import { createGalleryClient } from "./client";
 import { UploadModal, type UploadDraft } from "./UploadModal";
 import { VisualizationGallery } from "./VisualizationGallery";
 import { VisualizationCard } from "./VisualizationCard";
-import { WindowCard, WindowCarousel } from "./WindowCard";
+import { WindowCard, WindowCarousel, deletedImageText, type WindowCarouselItem } from "./WindowCard";
 import type { ProductGalleryPreview } from "../chat/product-gallery-media";
 import { isCurrentProduct } from "../tools/product-controls";
 import { photoAnalysisProgress, usePhotoAnalysisClock } from "./photo-analysis-progress";
@@ -296,33 +296,41 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
     if (!viewer) return null;
     if (viewer.kind === "upload") {
       const {photo} = viewer;
-      return {title: photo.title, width: photo.width, height: photo.height, image: () => client.windowSource(photo)};
+      return {title: photo.title, width: photo.width, height: photo.height, loadImage: () => client.windowSource(photo), filename: `${photo.title}.jpg`};
     }
     const {job} = viewer;
     return {
-      title: `${job.windowTitle} · ${job.productTitle}`, width: job.width, height: job.height,
-      image: () => client.resultSource(job),
-      comparison: {
-        before: () => client.beforeSource(job),
-        resultAsset: () => client.resultAsset(job),
-        filename: `roman-${job.id}.jpg`,
-      },
+      title: job.productTitle, roomName: job.windowTitle, width: job.width, height: job.height,
+      loadImage: () => client.resultSource(job), before: () => client.beforeSource(job), filename: `roman-${job.id}.jpg`,
     };
   }, [client, viewer]);
+  const removeViewedImage = async () => {
+    if (!viewer) return;
+    activity();
+    if (viewer.kind === "upload") {
+      await client.deleteWindow(viewer.photo);
+      setSelectedWindow((current) => current === viewer.photo.id ? null : current);
+    } else await client.deleteVisualization(viewer.job);
+  };
+  const referencedWindows = (ids: readonly string[]) => ids.flatMap<WindowCarouselItem>((id) => {
+    const photo = gallery.windows.find((item) => item.id === id);
+    if (photo) return [photo];
+    return loadedReferences === sourceVersion && referenceError !== sourceVersion ? [{id, deleted: true}] : [];
+  });
   const renderMedia = (part: MediaPart, messageCreatedAt: string): ReactNode => {
-    const missing = (label: string) => referenceError === sourceVersion ? `${label} could not load. Open Gallery to retry.` : loadedReferences !== sourceVersion ? `Loading your ${label.toLowerCase()}…` : `${label} removed.`;
+    const missing = (label: string) => referenceError === sourceVersion ? `${label} could not load. Open Gallery to retry.` : loadedReferences !== sourceVersion ? `Loading your ${label.toLowerCase()}…` : deletedImageText;
     if (part.kind === "renamed" || part.kind === "outcome") return null;
     if (part.kind === "upload") {
       // Each saved picker owns the uploads offered at that moment. Keep current
       // names/deletions authoritative without adding later uploads to history.
       const windows = part.windowIds
-        ? part.windowIds.flatMap((id) => gallery.windows.find((photo) => photo.id === id) ?? [])
+        ? referencedWindows(part.windowIds)
         : gallery.windows.filter((photo) => Date.parse(photo.createdAt) <= Date.parse(messageCreatedAt));
       return <WindowCarousel windows={windows} windowSource={client.windowSource}
         onUpload={() => openUpload(part.suggestedTitle)} uploadDisabled={!gallery.enabled} onSelect={(photo) => { void chooseWindow(photo); }} />;
     }
     if (part.kind === "windows") {
-      const windows = part.windowIds.flatMap((id) => gallery.windows.find((photo) => photo.id === id) ?? []);
+      const windows = referencedWindows(part.windowIds);
       return windows.length ? <WindowCarousel windows={windows} windowSource={client.windowSource} referenceOnly={part.purpose === "reference"}
         onUpload={() => openUpload()} uploadDisabled={!gallery.enabled} onSelect={(photo) => { void chooseWindow(photo); }} /> : <p className="roman-inline-event">{missing("Uploaded images")}</p>;
     }
@@ -340,9 +348,7 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
     analyzingRoom: conversation?.status === "active" && gallery.windows.some((photo) => photoAnalysisProgress(photo.analysis, analysisNow) !== null && (attempts.some((attempt) => attempt.conversationId === conversation.id && attempt.photo?.id === photo.id) || conversation.messages.some((message) => message.parts.some((part) => part.type === "media" && part.kind === "window" && part.customerIntent && part.windowId === photo.id)))),
     galleryView: <VisualizationGallery {...gallery} error={mediaError ?? gallery.error} selectedWindowId={selectedWindow} windowSource={client.windowSource} beforeSource={client.beforeSource} resultSource={client.resultSource}
       onViewWindow={(photo) => { activity(); setViewer({kind: "upload", photo}); }}
-      onRenameWindow={async (photo, title) => { activity(); await client.rename(photo, title); }}
-      onDeleteWindow={async (photo) => { activity(); await client.deleteWindow(photo); if (selectedWindow === photo.id) setSelectedWindow(null); }}
-      onOpenVisualization={openViewer} onDeleteVisualization={async (job) => { activity(); await client.deleteVisualization(job); }}
+      onOpenVisualization={openViewer}
       onCheck={(job) => { void checkJob(job); }}
       hasMoreWindows={!!gallery.nextWindowsCursor}
       onLoadMoreWindows={() => { void client.loadWindows().catch(() => undefined); }} onLoadMoreVisualizations={() => { void client.loadVisualizations().catch(() => undefined); }} />,
@@ -358,7 +364,8 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
       awaitingProduct={!!modalProduct && (selectedProductPath !== modalProduct.path || !isCurrentProduct(modalProduct.path))}
       onDraftChange={changeDraft} onFile={(file) => { void selectFile(file); }} onSubmit={submit} onClose={closeUpload}
       error={draftError} />}
-      {viewerMedia && <ImageViewer {...viewerMedia} onClose={() => setViewer(null)} />}</>,
+      {viewerMedia && <ImageViewer {...viewerMedia} onDelete={removeViewedImage}
+        onClose={() => setViewer((current) => current === viewer ? null : current)} />}</>,
   };
 }
 

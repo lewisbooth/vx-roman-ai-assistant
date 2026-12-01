@@ -5,6 +5,8 @@ import { parseProductPath } from "../../../shared/product-path";
 import { photoAnalysisProgress } from "./photo-analysis-progress";
 
 type State = GallerySnapshot & { loading: boolean; error: string | null; persistent: boolean };
+type MediaKind = "window" | "visualization";
+type MediaReadExclusions = Record<MediaKind, Set<string>>;
 const STORAGE_KEY = GALLERY_STORAGE_KEY;
 const pending = (job: VisualizationJobDto) => ["awaiting_product", "preparing_assets", "generating", "saving"].includes(job.status);
 const merge = <T extends { id: string }>(previous: readonly T[], incoming: readonly T[]) => [...new Map([...previous, ...incoming].map((item) => [item.id, item])).values()];
@@ -33,7 +35,8 @@ export function createGalleryClient(session: ConversationClient) {
   const leases = new Map<string, ImageLease & { key: string; blob: Blob }>();
   let timer: number | undefined;
   let refreshing: Promise<void> | undefined;
-  let productRead: { path: string; promise: Promise<void>; controller: AbortController; excluded: Set<string> } | undefined;
+  let productRead: { path: string; promise: Promise<void>; controller: AbortController } | undefined;
+  const mediaReads = new Set<MediaReadExclusions>();
   const clientId = crypto.randomUUID();
   const update = (patch: Partial<State>) => { if (!disposed) { state = { ...state, ...patch }; listeners.forEach((listener) => listener()); } };
   function saved() { try { const value: unknown = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null"); return credential(value) ? value : null; } catch { update({ persistent: false }); return null; } }
@@ -76,6 +79,12 @@ export function createGalleryClient(session: ConversationClient) {
     if (disposed) throw new Error("Roman has been removed.");
     if (!access) throw new Error("Your gallery is unavailable.");
     return readJson(`${access.apiBaseUrl}/${access.ownerId}/${operation}`, { method: body === undefined ? "GET" : "POST", mode: "cors", credentials: "omit", signal, headers: { Authorization: `Bearer ${access.token}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  }
+  async function readMedia(operation: string, body: unknown, apply: (value: unknown, excluded: MediaReadExclusions) => void, signal?: AbortSignal) {
+    const excluded = { window: new Set<string>(), visualization: new Set<string>() };
+    mediaReads.add(excluded);
+    try { apply(await api(operation, body, signal), excluded); }
+    finally { mediaReads.delete(excluded); }
   }
   async function link() {
     if (disposed) throw new Error("Roman has been removed.");
@@ -136,27 +145,55 @@ export function createGalleryClient(session: ConversationClient) {
       const query = new URLSearchParams();
       if (windowsCursor) query.set("windowsCursor", windowsCursor);
       if (jobsCursor) query.set("jobsCursor", jobsCursor);
-      const value = await api(`list${query.size ? `?${query}` : ""}`);
-      if (!snapshot(value)) throw new Error("Roman received an invalid gallery response.");
-      const windowIds = new Set(value.liveWindowIds), jobIds = new Set(value.liveVisualizationIds);
-      invalidate([...state.windows.filter((item) => !windowIds.has(item.id)), ...state.visualizations.filter((item) => !jobIds.has(item.id))].map((item) => item.id));
-      update({ ...value, windows: merge(state.windows, value.windows).filter((item) => windowIds.has(item.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)), visualizations: merge(state.visualizations, value.visualizations).filter((item) => jobIds.has(item.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)), ...(windowsCursor ? { nextVisualizationsCursor: state.nextVisualizationsCursor } : {}), ...(jobsCursor ? { nextWindowsCursor: state.nextWindowsCursor } : {}), error: null });
+      const windowsAtStart = new Set([...state.liveWindowIds, ...state.windows.map(({id}) => id)]);
+      const jobsAtStart = new Set([...state.liveVisualizationIds, ...state.visualizations.map(({id}) => id)]);
+      await readMedia(`list${query.size ? `?${query}` : ""}`, undefined, (value, excluded) => {
+        if (!snapshot(value)) throw new Error("Roman received an invalid gallery response.");
+        const windowIds = new Set(value.liveWindowIds.filter((id) => !excluded.window.has(id)));
+        const jobIds = new Set(value.liveVisualizationIds.filter((id) => !excluded.visualization.has(id)));
+        // A list response can precede a newly acknowledged upload or preview.
+        for (const {id} of state.windows) if (!windowsAtStart.has(id)) windowIds.add(id);
+        for (const {id} of state.visualizations) if (!jobsAtStart.has(id)) jobIds.add(id);
+        invalidate("window", [...windowsAtStart].filter((id) => !windowIds.has(id)));
+        invalidate("visualization", [...jobsAtStart].filter((id) => !jobIds.has(id)));
+        update({ ...value, liveWindowIds: [...windowIds], liveVisualizationIds: [...jobIds],
+          windows: merge(state.windows, value.windows).filter((item) => windowIds.has(item.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+          visualizations: merge(state.visualizations, value.visualizations).filter((item) => jobIds.has(item.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+          ...(windowsCursor ? { nextVisualizationsCursor: state.nextVisualizationsCursor } : {}), ...(jobsCursor ? { nextWindowsCursor: state.nextWindowsCursor } : {}), error: null });
+      });
       schedule();
     };
     const promise = operation().catch((error: unknown) => { update({ error: error instanceof Error ? error.message : "Your gallery could not be loaded." }); schedule(); throw error; }).finally(() => { if (refreshing === promise) refreshing = undefined; });
     if (!windowsCursor && !jobsCursor) refreshing = promise;
     return promise;
   }
-  const invalidate = (ids: string[]) => {
-    if (productRead) for (const id of ids) {
-      // This set belongs only to the one in-flight read, not durable history.
-      if (productRead.excluded.size >= 600) productRead.controller.abort();
-      else productRead.excluded.add(id);
+  function invalidate(kind: MediaKind, ids: string[]) {
+    if (!ids.length) return;
+    const removed = new Set(ids);
+    // Keep exclusions only for reads that might already hold the deleted rows.
+    for (const excluded of mediaReads) for (const id of removed) excluded[kind].add(id);
+    const matches = (key: string) => key.startsWith("window/") === (kind === "window") && removed.has(key.slice(key.indexOf("/") + 1));
+    for (const [key, request] of assetRequests) if (matches(key)) request.controller.abort();
+    for (const key of assets.keys()) if (matches(key)) assets.delete(key);
+    for (const lease of leases.values()) if (matches(lease.key)) lease.release();
+  }
+  async function deleteMedia(kind: MediaKind, id: string) {
+    const isWindow = kind === "window";
+    try { await api(isWindow ? "delete-window" : "delete-job", isWindow ? { windowId: id } : { jobId: id }); }
+    catch (error) {
+      // An acknowledgement can be lost after the server commits the deletion.
+      const status = await api("list").catch(() => null);
+      if (!snapshot(status) || (isWindow ? status.liveWindowIds : status.liveVisualizationIds).includes(id)) throw error;
     }
-    for (const [key, request] of assetRequests) if (ids.some((id) => key.endsWith(`/${id}`))) request.controller.abort();
-    for (const key of assets.keys()) if (ids.some((id) => key.endsWith(`/${id}`))) assets.delete(key);
-    for (const lease of leases.values()) if (ids.some((id) => lease.key.endsWith(`/${id}`))) lease.release();
-  };
+    invalidate(kind, [id]);
+    if (isWindow) {
+      update({ windows: state.windows.filter((row) => row.id !== id), liveWindowIds: state.liveWindowIds.filter((value) => value !== id) });
+      void session.refreshMediaContext().catch(() => undefined);
+    } else {
+      update({ visualizations: state.visualizations.filter((row) => row.id !== id), liveVisualizationIds: state.liveVisualizationIds.filter((value) => value !== id) });
+    }
+    schedule();
+  }
   async function asset(type: "window" | "before" | "result", id: string) {
     await initialize();
     if (!isMediaId(id) || !access || disposed) return null;
@@ -206,34 +243,30 @@ export function createGalleryClient(session: ConversationClient) {
       if (productRead?.path === productPath) return productRead.promise;
       productRead?.controller.abort();
       const controller = new AbortController();
-      const excluded = new Set<string>();
       const operation = async () => {
         await initialize();
         if (controller.signal.aborted) return;
         const known = new Map(state.visualizations.filter((item) => item.productPath === productPath && item.status === "completed").map((item) => [item.id, item]));
-        const liveAtStart = new Set(state.liveVisualizationIds);
-        const value = await api(`product-visualizations?${new URLSearchParams({ productPath })}`, undefined, controller.signal);
-        if (!record(value) || value.productPath !== productPath || !Array.isArray(value.visualizations) || value.visualizations.length > 500 || !value.visualizations.every((item) => job(item) && item.productPath === productPath && item.status === "completed" && item.resultAvailable) || new Set(value.visualizations.map((item) => item.id)).size !== value.visualizations.length) throw new Error("Roman received invalid product previews.");
-        // A replacement selection cancels this read; scoped exclusions prevent
-        // restoring images from responses captured before their deletion.
-        if (disposed || controller.signal.aborted) return;
-        const live = new Set(state.liveVisualizationIds);
-        const incoming = (value.visualizations as VisualizationJobDto[]).filter((item) => !excluded.has(item.id) && !excluded.has(item.windowId) && (!liveAtStart.has(item.id) || live.has(item.id)));
-        const ids = new Set(incoming.map((item) => item.id));
-        const stale = state.visualizations.filter((item) => known.get(item.id) === item && !ids.has(item.id));
-        invalidate(stale.map((item) => item.id));
-        // Preserve pending jobs and completions published while this read was
-        // in flight. This read never prepares products or schedules polling.
-        const staleIds = new Set(stale.map((item) => item.id));
-        const completedWhileReading = state.visualizations.filter((item) => item.productPath === productPath && item.status === "completed" && known.get(item.id) !== item);
-        update({ visualizations: merge(merge(state.visualizations.filter((item) => !staleIds.has(item.id)), incoming), completedWhileReading).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 500), error: null });
+        await readMedia(`product-visualizations?${new URLSearchParams({ productPath })}`, undefined, (value, excluded) => {
+          if (!record(value) || value.productPath !== productPath || !Array.isArray(value.visualizations) || value.visualizations.length > 500 || !value.visualizations.every((item) => job(item) && item.productPath === productPath && item.status === "completed" && item.resultAvailable) || new Set(value.visualizations.map((item) => item.id)).size !== value.visualizations.length) throw new Error("Roman received invalid product previews.");
+          if (disposed || controller.signal.aborted) return;
+          const incoming = (value.visualizations as VisualizationJobDto[]).filter((item) => !excluded.visualization.has(item.id));
+          const ids = new Set(incoming.map((item) => item.id));
+          const staleIds = new Set(state.visualizations.filter((item) => known.get(item.id) === item && !ids.has(item.id)).map((item) => item.id));
+          invalidate("visualization", [...staleIds]);
+          // Preserve pending jobs and completions published while this read was
+          // in flight. This read never prepares products or schedules polling.
+          const completedWhileReading = state.visualizations.filter((item) => item.productPath === productPath && item.status === "completed" && known.get(item.id) !== item);
+          update({ visualizations: merge(merge(state.visualizations.filter((item) => !staleIds.has(item.id)), incoming), completedWhileReading).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 500),
+            liveVisualizationIds: state.liveVisualizationIds.filter((id) => !staleIds.has(id)), error: null });
+        }, controller.signal);
       };
       const promise = operation().catch((error: unknown) => {
         if (controller.signal.aborted || disposed) return;
         update({ error: error instanceof Error ? error.message : "Your product previews could not be loaded." });
         throw error;
       }).finally(() => { if (productRead?.promise === promise) productRead = undefined; });
-      productRead = { path: productPath, promise, controller, excluded };
+      productRead = { path: productPath, promise, controller };
       return promise;
     },
     async loadReferences(parts: readonly MediaPart[]) {
@@ -241,36 +274,29 @@ export function createGalleryClient(session: ConversationClient) {
       const jobIds = [...new Set(parts.flatMap((part) => part.kind === "visualization" ? [part.jobId] : []))];
       for (let start = 0; start < Math.max(windowIds.length, jobIds.length); start += 24) {
         const requestedWindows = windowIds.slice(start, start + 24), requestedJobs = jobIds.slice(start, start + 24);
-        const value = await api("references", { windowIds: requestedWindows, jobIds: requestedJobs });
-        if (!record(value) || !Array.isArray(value.windows) || value.windows.length > 24 || !value.windows.every(photo) || !Array.isArray(value.visualizations) || value.visualizations.length > 24 || !value.visualizations.every(job)) throw new Error("Roman received invalid private media references.");
-        update({ windows: merge(state.windows.filter((item) => !requestedWindows.includes(item.id)), value.windows).sort((a, b) => b.createdAt.localeCompare(a.createdAt)), visualizations: merge(state.visualizations.filter((item) => !requestedJobs.includes(item.id)), value.visualizations).sort((a, b) => b.createdAt.localeCompare(a.createdAt)) });
+        await readMedia("references", { windowIds: requestedWindows, jobIds: requestedJobs }, (value, excluded) => {
+          if (!record(value) || !Array.isArray(value.windows) || value.windows.length > 24 || !value.windows.every(photo) || !Array.isArray(value.visualizations) || value.visualizations.length > 24 || !value.visualizations.every(job)) throw new Error("Roman received invalid private media references.");
+          const windows = value.windows.filter((item) => !excluded.window.has(item.id));
+          const visualizations = value.visualizations.filter((item) => !excluded.visualization.has(item.id));
+          const missingWindows = new Set(requestedWindows.filter((id) => !windows.some((item) => item.id === id)));
+          const missingJobs = new Set(requestedJobs.filter((id) => !visualizations.some((item) => item.id === id)));
+          invalidate("window", [...missingWindows]);
+          invalidate("visualization", [...missingJobs]);
+          update({ windows: merge(state.windows.filter((item) => !requestedWindows.includes(item.id)), windows).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+            visualizations: merge(state.visualizations.filter((item) => !requestedJobs.includes(item.id)), visualizations).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+            liveWindowIds: state.liveWindowIds.filter((id) => !missingWindows.has(id)), liveVisualizationIds: state.liveVisualizationIds.filter((id) => !missingJobs.has(id)) });
+        });
       }
       schedule();
     },
     windowSource: (item: WindowPhotoDto) => acquire("window", item.id),
     resultSource: (item: VisualizationJobDto) => acquire("result", item.id),
     beforeSource: (item: VisualizationJobDto) => acquire("before", item.id),
-    resultAsset: (item: VisualizationJobDto) => acquire("result", item.id),
     async loadWindows() { if (state.nextWindowsCursor) await refresh(state.nextWindowsCursor); },
     async loadVisualizations() { if (state.nextVisualizationsCursor) await refresh(undefined, state.nextVisualizationsCursor); },
     async select(item: WindowPhotoDto) { const conversation = await link(); const value = await api("select", { ...conversation, windowId: item.id }); if (!photo(value)) throw new Error("The window could not be selected."); await session.refreshMediaContext(); return value; },
-    async rename(item: WindowPhotoDto, title: string) { const value = await api("rename", { windowId: item.id, title, revision: item.revision }); if (!photo(value)) throw new Error("The name could not be saved."); update({ windows: state.windows.map((row) => row.id === value.id ? value : row) }); await session.refreshMediaContext(); return value; },
-    async deleteWindow(item: WindowPhotoDto) {
-      await api("delete-window", { windowId: item.id });
-      invalidate([item.id]);
-      update({ windows: state.windows.filter((row) => row.id !== item.id) });
-      await session.refreshMediaContext();
-    },
-    async deleteVisualization(item: VisualizationJobDto) {
-      try { await api("delete-job", { jobId: item.id }); }
-      catch (error) {
-        // A lost acknowledgement must not leave a deleted preview stuck in its
-        // confirmation dialog. Verify the owner's live IDs without replaying it.
-        const status = await api("list").catch(() => null);
-        if (!snapshot(status) || status.liveVisualizationIds.includes(item.id)) throw error;
-      }
-      invalidate([item.id]); update({ visualizations: state.visualizations.filter((row) => row.id !== item.id) });
-    },
+    deleteWindow: (item: WindowPhotoDto) => deleteMedia("window", item.id),
+    deleteVisualization: (item: VisualizationJobDto) => deleteMedia("visualization", item.id),
     async start(item: WindowPhotoDto, productPath: string, requestId: string = crypto.randomUUID(), onAccepted?: (job: VisualizationJobDto) => void) {
       const conversation = await link();
       return requestGeneration("start", { ...conversation, requestId, windowId: item.id, productPath, cleanup: true }, onAccepted);
