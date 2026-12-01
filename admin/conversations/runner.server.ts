@@ -40,6 +40,8 @@ import {
   readLibraryInventory,
   readCachedLibraryDiscovery,
   readBoundLibrarySource,
+  readBoundLibraryNotes,
+  saveBoundLibraryNotes,
   saveLibraryDiscovery,
   readLibraryGuides,
   bindLibrarySource,
@@ -348,6 +350,7 @@ async function completeTurn(
       {
         inventory: readLibraryInventory(id, origin),
         bound: boundLibrary,
+        notes: (bound) => readBoundLibraryNotes(id, origin, bound),
         recall: (library, refresh) => readCachedLibraryDiscovery(id, origin, library, refresh),
         discover: (sourceCallId, result) => {
           signal.throwIfAborted();
@@ -437,19 +440,19 @@ async function completeTurn(
       outcome = "complete";
       metrics.ready(!!reply.presentation, !!turn.voiceId);
       libraryFinished = true;
-      if (readGuides && !signal.aborted && active.get(id) === turn) {
+      const guideNotes = reply.guideNotes ?? [];
+      if ((readGuides || guideNotes.length) && !signal.aborted && active.get(id) === turn) {
         const page = await getGuideProductPage(id);
+        if (signal.aborted || active.get(id) !== turn || !page) return reply;
+        if (guideNotes.length) saveBoundLibraryNotes(id, origin, page, guideNotes);
         const expiresAt =
-          cached?.productPath === readGuides.productPath &&
-          cached.pageId === page?.pageId
+          cached?.productPath === page.productPath && cached.pageId === page.pageId
             ? cached.expiresAt
             : Date.now() + GUIDE_SESSION_TTL_MS;
         // A fresh destination read can establish its own episode after
         // navigation; leaving that episode still invalidates the source.
         if (
-          !signal.aborted &&
-          active.get(id) === turn &&
-          page?.productPath === readGuides.productPath &&
+          readGuides && page.productPath === readGuides.productPath &&
           page.pageId === readGuides.pageId &&
           expiresAt > Date.now()
         )
@@ -460,7 +463,17 @@ async function completeTurn(
             sourceAssistantId: assistantId,
             kinds: readGuides.sources.map(({ kind }) => kind),
             expiresAt,
+            ...(guideNotes.length ? { notes: guideNotes } : {}),
           });
+        else if (guideNotes.length) {
+          const prior = readGuideSession(id, origin, page);
+          const selected = guideNotes.filter(({ url }) => prior?.sources.some((source) => source.url === url));
+          if (prior && selected.length)
+            saveGuideSession(id, {
+              ...prior,
+              notes: [...selected, ...(prior.notes ?? []).filter(({ url }) => !selected.some((note) => note.url === url))],
+            });
+        }
       }
       return reply;
     }

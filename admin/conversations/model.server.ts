@@ -80,6 +80,7 @@ import {
 import { guideLibraryToolDefinition } from "../../shared/guide-library";
 import { storeSupportToolDefinition } from "../../shared/store-support";
 import { readLibraryGuidesToolDefinition } from "../guides/library.server";
+import { guideNotesSchema, type GuideNote } from "../guides/notes.server";
 import {
   createGuideTurn,
   isGuideTool,
@@ -245,6 +246,7 @@ export interface ModelReply {
   questionPresentation?: QuestionPresentation;
   photoPresentation?: WindowPresentation;
   cachedGuideSource?: CachedGuideSource;
+  guideNotes?: GuideNote[];
   memoryUpdate?: MemoryUpdate;
   memoCheckpoint?: number;
   contextCheckpoint?: ContextCheckpoint;
@@ -515,6 +517,16 @@ export async function generateReply(
         (tool) => isGuideTool(tool.name) || tool.name === resumePresentation,
       )
     : allTools;
+  const toolsWithGuideNotes = stableTools.map((tool) => isTerminalTool(tool.name)
+    ? {
+        ...tool,
+        parameters: {
+          ...tool.parameters,
+          properties: { ...tool.parameters.properties, guideNotes: guideNotesSchema },
+          required: [...tool.parameters.required, "guideNotes"],
+        },
+      }
+    : tool);
   const prefix: ResponseInput = [
     {
       role: "developer",
@@ -606,12 +618,11 @@ export async function generateReply(
         if (round === 0 && initialRequestFailure && deadlineAtMonotonicMs !== undefined &&
             performance.now() >= deadlineAtMonotonicMs)
           throw initialRequestFailure;
-        const guideInput = guides.context();
-        // Compaction covers the whole request. Keep ephemeral originals out of
-        // its checkpoint; durable text can compact on a later guide-free round.
+        const { input: guideInput, carriesNotes } = guides.context();
+        // Guide files and notes expire with their source binding. Keep both
+        // out of checkpoints that could outlive it.
         const compactionEnabled = !!memory && (memory.memoThroughSequence ?? -1) < 0 &&
-          !guideInput.some((item) => "content" in item && Array.isArray(item.content) &&
-            item.content.some((part) => part.type === "input_file")) &&
+          !guides.hasOriginals() && !carriesNotes &&
           shouldCompactContext(durableInput);
         onDiagnostic?.({
           type: "request", ordinal, model,
@@ -663,7 +674,7 @@ export async function generateReply(
             include: ["reasoning.encrypted_content"],
             ...(stableTools.length
               ? {
-                  tools: stableTools,
+                  tools: guides.hasOriginals() ? toolsWithGuideNotes : stableTools,
                   parallel_tool_calls: false,
                   tool_choice: tools.length
                     ? {
@@ -856,8 +867,23 @@ export async function generateReply(
       continue;
     }
     if (!completed) throw new ModelResponseError("stream_ended");
-    appendOutput(completed.output);
-    const toolCalls = completed.output.filter(
+    let guideNotes: GuideNote[] = [];
+    const output = completed.output.map((item) => {
+      if (item.type !== "function_call" || !isTerminalTool(item.name)) return item;
+      let args: unknown;
+      try {
+        args = JSON.parse(item.arguments);
+      } catch {
+        return item;
+      }
+      if (!args || typeof args !== "object" || !Object.hasOwn(args, "guideNotes")) return item;
+      const { guideNotes: raw, ...answer } = args as Record<string, unknown>;
+      guideNotes = guides.captureNotes(raw);
+      // Retained model checkpoints must not carry guide notes outside their binding.
+      return { ...item, arguments: JSON.stringify(answer) };
+    });
+    appendOutput(output);
+    const toolCalls = output.filter(
       (item) => item.type === "function_call",
     );
     if (toolCalls.length !== 1 || toolCalls[0].name !== "ask_question" || toolCalls[0].call_id !== streamedQuestion?.callId)
@@ -1009,6 +1035,7 @@ export async function generateReply(
               model: completed.model,
               serviceTier: completed.service_tier ?? undefined,
               photoPresentation: { ...photoSelection, callId: call.call_id },
+              ...(guideNotes.length ? { guideNotes } : {}),
               ...(questionPresentation ? { questionPresentation } : {}),
               ...(memoryUpdate ? { memoryUpdate } : {}),
               ...(memory && !resumeQuestion && !memoCapacityExceeded ? { memoCheckpoint: memory.throughSequence } : {}),
@@ -1088,6 +1115,7 @@ export async function generateReply(
             ...(presentation ? { presentation } : {}),
             questionPresentation,
             ...(cachedGuideSource ? { cachedGuideSource } : {}),
+            ...(guideNotes.length ? { guideNotes } : {}),
             ...(memoryUpdate ? { memoryUpdate } : {}),
             ...(memory && !resumeQuestion && !memoCapacityExceeded ? { memoCheckpoint: memory.throughSequence } : {}),
             ...(contextCheckpoint

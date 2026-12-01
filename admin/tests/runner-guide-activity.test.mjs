@@ -38,6 +38,8 @@ const bundle = await build({
               : path.endsWith("library.server")
                 ? `export const readLibraryInventory=(...args)=>{mock.libraryReads.push(args);return []};
                  export const readBoundLibrarySource=()=>undefined;
+                 export const readBoundLibraryNotes=()=>[];
+                 export const saveBoundLibraryNotes=()=>{throw Error('Unexpected library notes')};
                  export const readCachedLibraryDiscovery=()=>undefined;
                  export const discardLibraryTurn=(...args)=>mock.libraryDiscards.push(args);
                  export const saveLibraryDiscovery=()=>{throw Error('Unexpected library discovery')};

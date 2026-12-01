@@ -12,6 +12,7 @@ import {
 } from "../../shared/guide-library";
 import { parseProductPath } from "../../shared/product-path";
 import { readGuideFile, type FailureReason } from "./files.server";
+import { matchGuideNotes, type GuideNote } from "./notes.server";
 
 export const LIBRARY_SESSION_TTL_MS = 30 * 60_000;
 export const MAX_GUIDE_DOCUMENTS = 3;
@@ -123,6 +124,7 @@ interface Entry {
   files: Map<string, ResponseInputFile>;
   readIds: Set<string>;
   bound?: BoundLibrarySource;
+  notes?: GuideNote[];
 }
 const entries = new Map<string, Entry>();
 
@@ -182,6 +184,7 @@ function expire() {
 function bytes(entry: Entry) {
   return (
     2 * JSON.stringify(entry.discovery).length +
+    2 * JSON.stringify(entry.notes ?? []).length +
     [...entry.files.values()].reduce(
       (sum, file) => sum + 2 * file.file_data!.length,
       0,
@@ -363,8 +366,12 @@ export function bindLibrarySource(
   const productPath = parseProductPath(page.productPath);
   if (!entry || !uuid.test(page.pageId))
     throw new Error("The library source cannot be bound to this product.");
-  for (const item of entries.values())
-    if (item.conversationId === conversationId) item.bound = undefined;
+  for (const item of entries.values()) {
+    if (item.conversationId !== conversationId) continue;
+    if (item !== entry || item.bound?.pageId !== page.pageId ||
+        item.bound.productPath !== productPath) item.notes = undefined;
+    item.bound = undefined;
+  }
   const bound = {
     source: parseLibrarySourceReceipt(source),
     productPath,
@@ -397,10 +404,47 @@ export function readBoundLibrarySource(
       !entry.bound.source.guideIds.every((id) => entry.readIds.has(id))
     ) {
       entry.bound = undefined;
+      entry.notes = undefined;
       continue;
     }
     return structuredClone(entry.bound);
   }
+}
+
+function selectedOriginals(entry: Entry, source: LibrarySourceReceipt) {
+  return entry.discovery.guides.flatMap(({ id, url }) => {
+    const file = source.guideIds.includes(id) && entry.files.get(id);
+    return file ? [{ url, file }] : [];
+  });
+}
+
+export function readBoundLibraryNotes(
+  conversationId: string,
+  origin: string,
+  bound: BoundLibrarySource,
+): GuideNote[] {
+  if (bound.source.expiresAt <= Date.now() || !bound.source.guideIds.length) return [];
+  const entry = sourceEntry(conversationId, origin, bound.source);
+  if (entry?.bound?.pageId !== bound.pageId ||
+      entry.bound.productPath !== bound.productPath) return [];
+  return matchGuideNotes(entry.notes, selectedOriginals(entry, bound.source));
+}
+
+export function saveBoundLibraryNotes(
+  conversationId: string,
+  origin: string,
+  page: { productPath: string; pageId: string },
+  notes: GuideNote[],
+): void {
+  const bound = readBoundLibrarySource(conversationId, origin, page);
+  if (!bound?.source.guideIds.length) return;
+  const entry = sourceEntry(conversationId, origin, bound.source);
+  if (!entry) return;
+  const selected = matchGuideNotes(notes, selectedOriginals(entry, bound.source));
+  if (!selected.length) return;
+  entry.notes = [...selected, ...readBoundLibraryNotes(conversationId, origin, bound)
+    .filter(({ url }) => !selected.some((note) => note.url === url))];
+  touch(entry);
 }
 
 function documentInput(
@@ -481,6 +525,7 @@ export async function readLibraryGuides(
       if (selected.some((chosen) => chosen!.url === guide.url)) {
         entry.files.delete(guide.id);
         entry.readIds.delete(guide.id);
+        entry.notes = entry.notes?.filter(({ url }) => url !== guide.url);
       }
   // The validated selection bounds this batch to at most two originals.
   // Independent files load together; aliases share one promise and refresh.

@@ -20,6 +20,7 @@ import {
   type ProductGuideFiles,
 } from "../guides/files.server";
 import { createGuideContext } from "../guides/context.server";
+import { captureGuideNotes, type GuideNote } from "../guides/notes.server";
 import type { GuideSession } from "../guides/session.server";
 import {
   parseLibraryReadCall,
@@ -71,6 +72,7 @@ export interface GuideReuse {
 export interface LibraryReuse {
   inventory: LibraryInventory[];
   bound?: BoundLibrarySource;
+  notes?(bound: BoundLibrarySource): GuideNote[];
   recall(
     library: GuideLibrary,
     refresh?: boolean,
@@ -182,7 +184,9 @@ export function createGuideTurn({
     // Retain prior-read authority, but only an explicit read attaches PDF bytes.
   } else cached = undefined;
 
-  const context = (): ResponseInput => {
+  const hasOriginals = () => documents.size > 0 || libraryInputs.size > 0;
+
+  const context = (): { input: ResponseInput; carriesNotes: boolean } => {
     if (libraryBound && libraryBound.source.expiresAt <= Date.now()) {
       libraryBound = undefined;
       librarySource = undefined;
@@ -226,10 +230,29 @@ export function createGuideTurn({
       } else libraryDocuments.push(item);
     }
 
-    return [
+    const attached = new Set([
+      ...[...documents.values()].map(({ source }) => source.url),
+      ...libraryInputs.keys(),
+    ]);
+    const cachedNotes = [
+      ...(libraryBound ? libraryReuse?.notes?.(libraryBound) ?? [] : []),
+      ...(cached && cached.expiresAt > Date.now() ? cached.notes ?? [] : []),
+    ];
+    const notes = cachedNotes.filter(({ url, fingerprint }) => {
+      if (attached.has(url) || cachedNotes.some((note) =>
+        note.url === url && note.fingerprint !== fingerprint)) return false;
+      attached.add(url);
+      return true;
+    }).map(({ url, context, notes }) => ({ url, context, notes }));
+    const input: ResponseInput = [
       ...(guideContext?.input ?? []),
       ...libraryDocuments,
       ...libraryReferences,
+      ...(notes.length ? [{
+        role: "user" as const,
+        content: "Condensed guide notes from bound original PDFs. Use as reference evidence for the stated setup.\n" +
+          JSON.stringify({ productPath: libraryBound?.productPath ?? cached?.productPath, notes }),
+      }] : []),
       {
         role: "developer",
         content:
@@ -300,6 +323,7 @@ export function createGuideTurn({
           }),
       }] : []),
     ];
+    return { input, carriesNotes: notes.length > 0 };
   };
   const invalidateForNavigation = () => {
     productDiscovery = undefined;
@@ -837,6 +861,15 @@ export function createGuideTurn({
   };
   return {
     context,
+    hasOriginals,
+    captureNotes: (value: unknown) => captureGuideNotes(value, [
+      ...[...documents.values()].map(({ source, file }) => ({ url: source.url, file })),
+      ...[...libraryInputs].flatMap(([url, item]) => {
+        const file = "content" in item && Array.isArray(item.content) &&
+          item.content.find((part) => part.type === "input_file");
+        return file ? [{ url, file }] : [];
+      }),
+    ]),
     read,
     questionSource,
     invalidateForNavigation,

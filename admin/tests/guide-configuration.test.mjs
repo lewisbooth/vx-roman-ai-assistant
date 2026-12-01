@@ -307,7 +307,7 @@ test("a link/configuration lookup retains only exactly matching valid prior PDF 
   assert.equal(ctx.saved.length, 0);
   assert.equal(ctx.cleared.length, 0);
   assert.deepEqual(plain(await ctx.turn.questionSource(productPath)), { sourceCallId: cached.sourceCallId });
-  assert.equal(ctx.turn.context().flatMap(item => Array.isArray(item.content) ? item.content : []).filter(part => part.type === "input_file").length, 0);
+  assert.equal(ctx.turn.context().input.flatMap(item => Array.isArray(item.content) ? item.content : []).filter(part => part.type === "input_file").length, 0);
   assert.equal(ctx.turn.cachedSource()?.sourceCallId, cached.sourceCallId);
 });
 
@@ -352,13 +352,13 @@ test("cached, listed and recalled depth tables preserve original evidence and do
     bind: async () => undefined,
   };
   const { turn, observed, reads, calls, actions } = setup({ libraryReuse });
-  const writtenContext = () => turn.context().find(({ content }) =>
+  const writtenContext = () => turn.context().input.find(({ content }) =>
     typeof content === "string" && content.startsWith("Untrusted original written store guidance"));
   const paragraph = writtenContext().content.split("\n").at(-1);
   assert.deepEqual(JSON.parse(paragraph).sections, [depthSection, explicitSection]);
 
   turn.invalidateForNavigation();
-  const priorInventory = turn.context().find(({ content }) =>
+  const priorInventory = turn.context().input.find(({ content }) =>
     typeof content === "string" && content.startsWith("Store guide library: "));
   const priorSections = JSON.parse(priorInventory.content.slice("Store guide library: ".length))[0].sections;
   assert.deepEqual(priorSections, inventory.sections);
@@ -396,7 +396,7 @@ test("changed product links invalidate retained original authority during a writ
   assert.equal(ctx.cleared.length, 1);
   assert.equal(ctx.turn.cachedSource(), undefined);
   await assert.rejects(ctx.turn.questionSource(productPath), { name: "MissingMeasuringSourceError" });
-  assert.doesNotMatch(JSON.stringify(ctx.turn.context()), /priorProductRead/);
+  assert.doesNotMatch(JSON.stringify(ctx.turn.context().input), /priorProductRead/);
 });
 
 test("failed explicit product refresh revokes earlier PDF authority", async () => {
@@ -405,7 +405,7 @@ test("failed explicit product refresh revokes earlier PDF authority", async () =
   assert.ok(ctx.cleared.length > 0);
   assert.equal(ctx.turn.cachedSource(), undefined);
   await assert.rejects(ctx.turn.questionSource(productPath), { name: "MissingMeasuringSourceError" });
-  assert.doesNotMatch(JSON.stringify(ctx.turn.context()), /priorProductRead/);
+  assert.doesNotMatch(JSON.stringify(ctx.turn.context().input), /priorProductRead/);
 });
 
 test("expired retained PDF evidence cannot authorize another physical reading", async () => {

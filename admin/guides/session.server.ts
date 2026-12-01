@@ -2,12 +2,14 @@ import type { ResponseInputFile } from "openai/resources/responses/responses";
 import type { ProductGuide } from "../../shared/product-guides";
 import type { CachedGuideSource } from "../conversations/presentation.server";
 import { createGuideContext } from "./context.server";
+import { matchGuideNotes, type GuideNote } from "./notes.server";
 
 export interface GuideSession extends CachedGuideSource {
   origin: string;
   pageId: string;
   sources: ProductGuide[];
   files: ResponseInputFile[];
+  notes?: readonly GuideNote[];
 }
 
 export const GUIDE_SESSION_TTL_MS = 30 * 60_000;
@@ -63,7 +65,7 @@ export function saveGuideSession(
     !session ||
     typeof session !== "object" ||
     Array.isArray(session) ||
-    Object.keys(session).length !== 9 ||
+    Object.keys(session).length !== (Object.hasOwn(session, "notes") ? 10 : 9) ||
     typeof session.sourceCallId !== "string" ||
     !session.sourceCallId ||
     session.sourceCallId.length > 200 ||
@@ -120,7 +122,14 @@ export function saveGuideSession(
       file_data,
     })),
   };
-  const bytes = value.files.reduce(
+  const notes = matchGuideNotes(session.notes, value.sources.map(({ url }, index) => ({
+    url, file: value.files[index],
+  }))).map((note) => ({ ...note }));
+  if (notes.length) {
+    notes.forEach(Object.freeze);
+    value.notes = Object.freeze(notes);
+  }
+  const bytes = 2 * JSON.stringify(notes).length + value.files.reduce(
     (sum, file) => sum + 2 * file.file_data!.length,
     0,
   );

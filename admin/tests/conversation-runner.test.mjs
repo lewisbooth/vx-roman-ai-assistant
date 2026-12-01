@@ -7778,7 +7778,21 @@ test("original guide PDFs defer compaction even when durable text is eligible", 
     assert.deepEqual(guideFiles(env.calls.requests[1].input)[0].prompt_cache_breakpoint, { mode: "explicit" });
     assert.equal(!!env.calls.requests[0].input.context_management, longHistory);
     assert.equal(env.calls.requests[1].input.context_management, undefined);
-    assert.deepEqual(env.calls.requests[1].input.tools, env.calls.requests[0].input.tools);
+    const initialTools = env.calls.requests[0].input.tools;
+    const toolsWithOriginal = env.calls.requests[1].input.tools;
+    assert.deepEqual(toolsWithOriginal.map(({ name }) => name), initialTools.map(({ name }) => name));
+    for (const [index, initialTool] of initialTools.entries()) {
+      const tool = toolsWithOriginal[index];
+      if (tool.name !== "ask_question" && tool.name !== "ask_measurement") {
+        assert.deepEqual(tool, initialTool);
+        continue;
+      }
+      const { guideNotes, ...publicProperties } = tool.parameters.properties;
+      assert.equal(initialTool.parameters.properties.guideNotes, undefined);
+      assert.deepEqual(guideNotes.type, ["array", "null"]);
+      assert.deepEqual(publicProperties, initialTool.parameters.properties);
+      assert.ok(tool.parameters.required.includes("guideNotes"));
+    }
     assert.equal(env.calls.guideReads.length, 1);
   }
 });
