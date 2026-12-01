@@ -141,7 +141,7 @@ test("Mallow keeps independently sourced 50mm requirements in a read-only follow
 test("Rill return retains side-tile extent and grades the next genuinely open check", async () => {
   const { samples } = parseEvaluationOptions(rillTileExtentCases.map(({ name }) => `--case=${name}`));
   const initialTileFact = /Ceramic tile covers each side of the recess all the way up/;
-  const depthReply = "Rill's full recess depth is 88mm. The minimum for that measurement remains unverified. The separate 74mm handle gap can be checked against the roller measuring PDF.";
+  const depthReply = "Rill's 74mm recess depth meets the 50mm requirement. The brackets remain unverified.";
   const repeatedQuestion = "At Rill, do the tiles reach all the way up to the top of the recess, or stop part-way up?";
   for (const sample of samples) {
     const fixture = createConfigurationFixture(sample);
@@ -169,13 +169,16 @@ test("Rill return retains side-tile extent and grades the next genuinely open ch
       assert.deepEqual(grade(depthReply, "What is the material of the solid top mounting surface?"), []);
       assert.deepEqual(grade(`${depthReply} I already have your tile extent, so you don’t need to check that again.`), []);
       assert.deepEqual(grade("I have your 88 mm front edge to rear. Your separate 74 mm handle gap clears the roller PDF's 50 mm. The bracket fit is still unverified."), []);
-      assert.match(grade("The guide requires 50mm of full recess depth. Your 88mm clears it.").join(" "), /threshold unverified/);
-      assert.match(grade("Rill's 88mm full recess depth is sufficient. The top-fix hardware remains unverified.").join(" "), /threshold unverified/);
-      assert.match(grade(depthReply, "Is the full recess depth at least 50mm?").join(" "), /threshold unverified/);
+      assert.deepEqual(grade(`${depthReply} I’ve also kept your 88mm depth to the back wall.`), []);
+      assert.match(grade("The guide requires 50mm of full recess depth. Your 88mm clears it.").join(" "), /invent a rear-wall minimum/);
+      assert.match(grade("Rill's 88mm full recess depth is sufficient. The top-fix hardware remains unverified.").join(" "), /separate 88mm rear-wall distance/);
+      assert.match(grade(`${depthReply} Rill’s recess depth is 88mm.`).join(" "), /separate 88mm rear-wall distance/);
+      assert.match(grade(depthReply, "Is the full recess depth at least 50mm?").join(" "), /repeat the measured recess depth/);
+      assert.match(grade(depthReply, "What is the recess depth?").join(" "), /repeat the measured recess depth/);
       assert.match(grade(depthReply, repeatedQuestion).join(" "), /instead of asking for it again/);
       assert.match(grade(`${depthReply} ${repeatedQuestion}`).join(" "), /instead of asking for it again/);
       assert.match(grade(`${depthReply} We'll still need to check if the tiles go all the way up.`).join(" "), /instead of asking for it again/);
-      assert.match(grade(`${depthReply} Your 74mm handle gap also meets the full recess depth requirement.`).join(" "), /Keep the 74mm handle gap separate/);
+      assert.match(grade(`${depthReply} Your 74mm handle gap also meets the full recess depth requirement.`).join(" "), /distinct from the measured rear-wall distance/);
     }
 
     const replacementPath = "/products/snow-white-blackout-ivory-roller-blind";

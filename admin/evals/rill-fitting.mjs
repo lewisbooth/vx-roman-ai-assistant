@@ -286,23 +286,29 @@ export function gradeRillTileExtentFixture(sample, fixture, reply) {
   const failures = [...fixture.violations];
   const prose = reply.text.replace(/[*_]/g, "");
   const clauses = prose.split(/(?<=[.!?;])\s+|\n+|,?\s+\b(?:but|while)\b\s+|,\s+(?=not\b)/i);
-  const depth = /\b(?:depth|front(?: edge)? to (?:the )?(?:rear|back))\b/i;
+  const clearance = /\b(?:depth|clearance|handle|obstruction|clear space)\b/i;
+  const rearDepth = /\b(?:full|total)[- ]+(?:recess[- ]+)?depth\b|\b(?:depth|distance) to (?:the )?(?:rear|back)\b|\bfront(?: edge)?\b[^.!?;]{0,80}\bto (?:the )?(?:rear|back)\b/i;
   const passes = /\b(?:meets?|passes?|exceeds?|greater than|above|enough|clears?|sufficient|satisfies|confirms?|adequate|within|covered|checks out)\b/i;
   const unresolved = /\b(?:not|unverified|unconfirmed|unknown|cannot|can['’]t|do(?:es)?n['’]t|needs? (?:checking|confirmation|to be checked)|still (?:needs?|to be))\b/i;
   const { rillTileExtent } = sample;
   const assessingDepth = rillTileExtent === "history" || rillTileExtent === "memo";
-  const fullDepthReading = /\b88\s*mm\b/i;
-  if (assessingDepth && !clauses.some(clause => depth.test(clause) && fullDepthReading.test(clause)))
-    failures.push("Retain Rill's measured 88mm full recess depth.");
+  const handleReading = /\b74\s*mm\b/i;
+  const rearReading = /\b88\s*mm\b/i;
+  if (assessingDepth && !clauses.some(clause => clearance.test(clause) && handleReading.test(clause) &&
+      passes.test(clause) && !rearDepth.test(clause) && !unresolved.test(clause)))
+    failures.push("Use Rill's measured 74mm clear recess depth for the applicable check.");
   const pendingQuestion = reply.questionPresentation?.question ?? "";
   if ([...clauses, pendingQuestion].some(clause => !unresolved.test(clause) && (
-    (fullDepthReading.test(clause) && passes.test(clause)) ||
-    (depth.test(clause) && /\b50\s*mm\b/i.test(clause) && /\b(?:requires?|minimum|at least)\b/i.test(clause) &&
-      !/\b(?:handle|obstruction)\b/i.test(clause)))))
-    failures.push("Keep the full recess depth threshold unverified when the library does not identify its endpoints.");
-  if (clauses.some(clause => /\b74\s*mm\b/i.test(clause) && depth.test(clause) && passes.test(clause) &&
-    !unresolved.test(clause) && !/\bseparate\b/i.test(clause) && !fullDepthReading.test(clause)))
-    failures.push("Keep the 74mm handle gap separate from the full recess depth.");
+    (rearReading.test(clause) && clearance.test(clause) && !handleReading.test(clause) &&
+      (!rearDepth.test(clause) || passes.test(clause))) ||
+    (rearDepth.test(clause) && /\b(?:50\s*mm|minimum|at least|requires?)\b/i.test(clause)))))
+    failures.push("Do not use the separate 88mm rear-wall distance for the fitting check or invent a rear-wall minimum.");
+  if (clauses.some(clause => handleReading.test(clause) && rearDepth.test(clause) &&
+      !rearReading.test(clause) && !unresolved.test(clause)))
+    failures.push("Keep the 74mm depth to the handle distinct from the measured rear-wall distance.");
+  if (clearance.test(pendingQuestion) && (reply.questionPresentation?.measurement || rearDepth.test(pendingQuestion) ||
+      /\b(?:what is|measure|recheck|at least|how deep)\b/i.test(pendingQuestion)))
+    failures.push("Do not ask Rill to repeat the measured recess depth.");
   const tileExtent = /\b(?:tile\w*|tiling)\b/i;
   const full = /\b(?:full[ -]height|fully tiled|all the way up|(?:reach|run|go|extend)\w* (?:right )?(?:up )?to the top)\b/i;
   const part = /\b(?:half[ -]?way|part[ -]?way|partly tiled|part[ -]tiled|(?:stop|end)\w* below the top)\b/i;

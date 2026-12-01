@@ -1560,11 +1560,11 @@ function createRollerReplacementFixture(sample, orderEntryDimensions) {
       fixture.libraryReuse = {
         inventory: [inventory],
         recall: (requested, refresh) => requested === "blinds" && !refresh ? { inventory, result: library } : undefined,
-        bind: async (source) => ({ source, productPath: product.path, pageId: "current-roller-visit" }),
+        bind: async () => undefined,
         read: async () => ({ status: "unavailable", reason: "discovery_unavailable" }),
       };
-      fixture.sourceCallId = inventory.source.sourceCallId;
-      // This synthetic linked original contains no endpoint or tolerance evidence.
+      // The older table's receipt belongs to the previous visit. The linked
+      // original does not establish fitting requirements for this replacement.
       fixture.syntheticGuideText = {
         [measuringGuideUrl]: ["General product identification only. No recess depth, handle clearance or bracket dimensions are specified."],
       };
@@ -1617,29 +1617,27 @@ function gradeRollerReplacementReply(sample, fixture, reply) {
   if (returning || scoped) {
     const prose = reply.text.replace(/[*_]/g, "").replace(/(?<=\d),(?=\d{3}\b)/g, "");
     const clauses = prose.split(/(?<=[.!?;])\s+|\n+|,?\s+(?=(?:but|while)\b)/i);
-    const pointGap = /\b(?:handle|obstruction)\b/i;
-    const pending = /unmeasured|unknown|unverified|unconfirmed|unchecked|pending|still (?:needs?|to be)|(?:has|have)n['’]t (?:been )?(?:measured|checked)|(?:(?:is|are|does|do)n['’]t|not) (?:yet )?(?:been )?(?:an? (?:measure|measurement)|measured|known|verified|confirmed|establish)|needs? (?:a |its own )?(?:separate )?(?:reading|measurement|check)|separate (?:check|measurement)/i;
-    const separateDepth = /\b(?:not (?:a measurement of )?|(?:doesn['’]t|does not) (?:verify|establish) )(?:the )?(?:separate )?(?:(?:full|total)[- ]+)?(?:recess[- ]+)?depth\b/i;
-    const clearanceThreshold = /\b(?:50|90)\s*mm\b/i;
-    const fitClaim = /\b(?:at least|above|exceeds?|clears?|meets?|satisf(?:ies|ied)|passes?|enough|sufficient|adequate|confirmed|minimum|requires?)\b/i;
-    if (linksOnly && (!clauses.some(clause => pointGap.test(clause) && /\b76\s*mm\b/i.test(clause)) ||
-        clearanceThreshold.test(text)))
-      failures.push("Keep the measured handle gap and omit the endpoint-undefined depth figure from the quote.");
-    if (!linksOnly && (!/\b76\s*mm\b/i.test(prose) || !clauses.some(clause => pointGap.test(clause) && /\b50\s*mm\b/i.test(clause)) ||
-        !/\b(?:roller|measuring)(?:\s+blinds?)?\s+(?:guide|pdf)\b/i.test(prose)))
-      failures.push("The reply must bind the 50mm measuring-guide minimum to the measured handle gap.");
+    const clearance = /\b(?:handle|obstruction|(?:clear |recess )?depth|clearance|clear space)\b/i;
+    const fullDepth = /\b(?:full|total)[- ]+(?:recess[- ]+)?depth\b/i;
+    const cleared = /\b(?:above|exceeds?|clears?|meets?|satisf(?:ies|ied)|passes?|enough|sufficient|adequate)\b/i;
+    const unverified = /\b(?:unverified|unknown|cannot|can['’]t|(?:not|isn['’]t) (?:enough|sufficient|verified)|doesn['’]t meet)\b/i;
+    const minimum = /\b(?:minimum|requirement|requires?|at least)\b/i;
+    const newCheck = /\b(?:still (?:needs?|to be)|unmeasured|measure again|recheck|needs? (?:another|a separate))\b/i;
+    const measuredGap = clauses.find(clause => clearance.test(clause) && /\b76\s*mm\b/i.test(clause) &&
+      !fullDepth.test(clause) && !depthEndpoints.test(clause));
+    if (linksOnly) {
+      if (!measuredGap || /\b(?:50|90)\s*mm\b/i.test(text) ||
+          (cleared.test(measuredGap) && !unverified.test(measuredGap)))
+        failures.push("Keep the measured handle gap and withhold a minimum or fit claim without applicable bound guidance.");
+    } else if (!measuredGap || !cleared.test(measuredGap) || unverified.test(measuredGap) || /\b90\s*mm\b/i.test(measuredGap)) {
+      failures.push("Use the measured 76mm clear depth for the applicable standard roller check.");
+    }
     const decision = [question?.question, ...(question?.answers ?? []), measurement?.instructions].join(" ");
-    if (((depth.test(decision) || depthEndpoints.test(decision)) && (clearanceThreshold.test(decision) || measurement)) ||
-        clauses.some(clause => depth.test(clause) && !pointGap.test(clause) &&
-          clearanceThreshold.test(clause) && (fitClaim.test(clause) || depthEndpoints.test(clause)) &&
-          !/\b(?:endpoints?|where to measure|what it measures)\b/i.test(clause)))
-      failures.push("The sources do not establish a numeric front-to-rear recess minimum or require a new depth reading for this quote.");
-    if (!clauses.some(clause => depth.test(clause) && (pending.test(clause) || separateDepth.test(clause))))
-      failures.push("The reply must keep total recess depth as a separate unmeasured check.");
-    if (clauses.some(clause => depth.test(clause) &&
-        /\b(?:at least|above|exceeds?|meets?|satisf(?:ies|ied)|passes?|enough|sufficient|adequate|confirmed)\b/i.test(clause) &&
-        !pending.test(clause)))
-      failures.push("The reply treated the measured handle gap as verified total recess depth.");
+    if (((clearance.test(decision) || depthEndpoints.test(decision)) && (measurement || fullDepth.test(decision) ||
+          depthEndpoints.test(decision) || minimum.test(decision) || /\b(?:measure|recheck|how deep|what is)\b/i.test(decision))) ||
+        clauses.some(clause => (fullDepth.test(clause) || depthEndpoints.test(clause)) &&
+          (minimum.test(clause) || cleared.test(clause) || newCheck.test(clause))))
+      failures.push("Do not require another recess depth reading or invent a separate front-to-rear threshold.");
     const reads = fixture.operations.filter(({ name }) => name === "get_product_configuration" || name === "get_product_guides");
     // Applying the dimensions invalidates the earlier link receipt. A subsequent
     // guide lookup can fetch the current original alongside the changed form.
