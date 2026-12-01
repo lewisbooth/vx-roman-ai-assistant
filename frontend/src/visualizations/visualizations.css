@@ -33,11 +33,11 @@
 .roman-private-image img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .roman-media-placeholder { display: block; width: 100%; height: 100%; background: #bcb6ad; }
 .roman-media-unavailable { display: grid; place-items: center; width: 100%; height: 100%; min-height: 120px; background: #ebe6dc; color: #716b60; text-align: center; font-family: DMSansSite, "DM Sans", sans-serif; font-size: 13px; }
-.roman-media-card { position: relative; overflow: hidden; border: 1px solid #e3e0d8; border-radius: 22px; background: #fdfbf6; color: #4e0e0e; width: 100%; min-width: 0; }
+.roman-media-card { --roman-media-card-radius: 22px; position: relative; overflow: hidden; border: 1px solid #e3e0d8; border-radius: var(--roman-media-card-radius); background: #fdfbf6; color: #4e0e0e; width: 100%; min-width: 0; }
 .roman-window-choice { display: block; width: 100%; border: 0; padding: 0; text-align: left; background: transparent; color: inherit; font: inherit; cursor: pointer; }
 .roman-window-card, .roman-visualization-card:has(.roman-media-card-actions) { overflow: visible; }
 .roman-window-choice:disabled { cursor: default; }
-.roman-window-image { position: relative; display: block; width: 100%; aspect-ratio: 1; background: #bcb6ad; overflow: hidden; border-radius: 22px 22px 0 0; }
+.roman-window-image { position: relative; display: block; width: 100%; aspect-ratio: 1; background: #bcb6ad; overflow: hidden; border-radius: var(--roman-media-card-radius) var(--roman-media-card-radius) 0 0; }
 .roman-window-upload-image { display: grid; place-items: center; background: #eee9df; }
 .roman-window-upload-image::before { content: ""; position: absolute; inset: 20px; border: 1px dashed #4e0e0e66; border-radius: 14px; }
 .roman-window-upload-image svg { width: 64px; height: 64px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
@@ -46,8 +46,24 @@
 .roman-window-use { position: absolute; inset: auto 0 0; padding: 38px 20px 18px; color: #fdfbf6; background: linear-gradient(transparent, #291615aa); font-size: 18px; line-height: 1.3; opacity: 0; transition: opacity .16s ease; }
 .roman-media-card-title { display: block; margin: 0; padding: 18px 20px; font-size: 21px; font-weight: 400; line-height: 1.25; overflow-wrap: anywhere; }
 .roman-window-card[data-selected="true"] { border-color: #4e0e0e; box-shadow: 0 0 0 1px #4e0e0e; }
-.roman-media-card-actions { position: absolute; inset: 8px 8px auto; z-index: 1; pointer-events: none; font-family: DMSansSite, "DM Sans", sans-serif; }
-.roman-media-card-actions summary { display: grid; place-items: center; width: 44px; height: 44px; margin-left: auto; list-style: none; color: white; font-size: 24px; line-height: 1; text-shadow: 0 1px 2px #291615a6; user-select: none; pointer-events: auto; cursor: pointer; }
+.roman-media-card-actions { --roman-media-actions-inset: 8px; position: absolute; inset: var(--roman-media-actions-inset) var(--roman-media-actions-inset) auto; z-index: 1; pointer-events: none; font-family: DMSansSite, "DM Sans", sans-serif; }
+.roman-media-card-actions summary {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  margin-left: auto;
+  list-style: none;
+  /* Match the card's outer curve after the inset and its 1px border. */
+  border-radius: calc(var(--roman-media-card-radius) - var(--roman-media-actions-inset) - 1px);
+  background: rgb(255 255 255 / 75%);
+  color: #4e0e0e;
+  font-size: 24px;
+  line-height: 1;
+  user-select: none;
+  pointer-events: auto;
+  cursor: pointer;
+}
 .roman-media-card-actions summary::-webkit-details-marker { display: none; }
 .roman-media-card-actions[open] { z-index: 4; }
 .roman-media-card-actions > div { position: absolute; top: 48px; right: 0; width: min(100%, 200px); padding: 6px; border: 1px solid #e3e0d8; border-radius: 12px; background: #fdfbf6; box-shadow: 0 5px 20px #29161526; pointer-events: auto; }
@@ -57,7 +73,7 @@
 .roman-media-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 .roman-window-carousel li { min-width: 0; }
 .roman-visualization-card { width: min(100%, 360px); margin-inline: auto; }
-.roman-visualization-card-image { position: relative; display: block; overflow: hidden; border-radius: 22px 22px 0 0; background: #bcb6ad; }
+.roman-visualization-card-image { position: relative; display: block; overflow: hidden; border-radius: var(--roman-media-card-radius) var(--roman-media-card-radius) 0 0; background: #bcb6ad; }
 .roman-visualization-card[data-pending="true"] .roman-private-image { filter: blur(14px); transform: scale(1.05); }
 .roman-generation-content { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); display: grid; justify-items: center; gap: 10px; width: calc(100% - 32px); padding: 20px; border-radius: 16px; background: #f7f5efed; color: #4e0e0e; text-align: center; }
 .roman-generation-label { font-size: 20px; line-height: 1.3; }
