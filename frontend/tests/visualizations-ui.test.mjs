@@ -15,7 +15,7 @@ const bundle = await build({
       import {UploadModal} from './frontend/src/visualizations/UploadModal';
       import {WindowCard,WindowCarousel} from './frontend/src/visualizations/WindowCard';
       import {PrivateImage} from './frontend/src/visualizations/PrivateImage';
-      import {VisualizationViewer} from './shared/visualizations/VisualizationViewer';
+      import {ImageViewer} from './shared/visualizations/ImageViewer';
       import {VisualizationCard,estimatedGenerationProgress} from './frontend/src/visualizations/VisualizationCard';
       import {photoAnalysisProgress,usePhotoAnalysisClock} from './frontend/src/visualizations/photo-analysis-progress';
       export {saveVisualization, estimatedGenerationProgress, photoAnalysisProgress, flushSync};
@@ -25,7 +25,7 @@ const bundle = await build({
       }
       export function mount(target, kind) {
         const root=createRoot(target);
-        const Component={comparison:ImageComparison,upload:UploadModal,window:WindowCard,windows:WindowCarousel,image:PrivateImage,viewer:VisualizationViewer,visualization:VisualizationCard,analysisClock:PhotoAnalysisClock}[kind];
+        const Component={comparison:ImageComparison,upload:UploadModal,window:WindowCard,windows:WindowCarousel,image:PrivateImage,viewer:ImageViewer,visualization:VisualizationCard,analysisClock:PhotoAnalysisClock}[kind];
         return {render(props){flushSync(()=>root.render(<Component {...props}/>));},dispose(){flushSync(()=>root.unmount());}};
       }
     `,
@@ -220,7 +220,7 @@ test("a saved upload card reserves the same image while analysis starts and fini
 
 test("comparison preserves vertical touch scroll, supports horizontal dragging and keyboard bounds", async (t) => {
   const {window, mount, api} = setup(t, "comparison");
-  api.render({before: "/before.jpg", after: "/after.jpg", width: 600, height: 800});
+  api.render({before: "/before.jpg", image: "/after.jpg", alt: "After visualization", width: 600, height: 800});
   await delay(25);
   const slider = mount.querySelector('[role="slider"]');
   assert.ok(slider);
@@ -244,7 +244,7 @@ test("comparison preserves vertical touch scroll, supports horizontal dragging a
 
 test("comparison keeps its reserved canvas and disables the slider if either image is unavailable", async (t) => {
   const {mount, api} = setup(t, "comparison");
-  api.render({before: "/before.jpg", after: "/unavailable.jpg", width: 800, height: 600});
+  api.render({before: "/before.jpg", image: "/unavailable.jpg", alt: "After visualization", width: 800, height: 600});
   await delay(25);
   assert.equal(mount.querySelector('[role="slider"]'), null);
   assert.match(mount.textContent, /unavailable/);
@@ -255,11 +255,11 @@ test("comparison releases replaced private image leases while retaining the disp
   const {mount, api} = setup(t, "comparison");
   const active = new Set(); let count = 0;
   const source = () => { const url = `/private-${++count}.jpg`; active.add(url); return {url, release: () => active.delete(url)}; };
-  api.render({before: source, after: source});
+  api.render({before: source, image: source, alt: "After visualization"});
   await delay(25);
   assert.equal(active.size, 2);
   for (const image of mount.querySelectorAll("img")) assert.ok(active.has(image.getAttribute("src")));
-  api.render({before: "/borrowed-before.jpg", after: "/borrowed-after.jpg"});
+  api.render({before: "/borrowed-before.jpg", image: "/borrowed-after.jpg", alt: "After visualization"});
   await delay(25);
   assert.equal(active.size, 0);
   assert.equal(mount.querySelector('[role="slider"]').getAttribute("aria-valuenow"), "50");
@@ -271,10 +271,10 @@ test("closing a comparison releases its loaded half without waiting for the othe
   const lease = (url) => { active.add(url); return {url, release: () => active.delete(url)}; };
   let resolve;
   const pending = new Promise((done) => { resolve = done; });
-  api.render({before: () => lease("/before.jpg"), after: () => pending});
+  api.render({before: () => lease("/before.jpg"), image: () => pending, alt: "After visualization"});
   await delay(15);
   assert.equal(active.size, 1);
-  api.render({before: "/replacement-before.jpg", after: "/replacement-after.jpg"});
+  api.render({before: "/replacement-before.jpg", image: "/replacement-after.jpg", alt: "After visualization"});
   await delay(15);
   assert.equal(active.size, 0, "loaded half should release even while the other request is pending");
   resolve(lease("/late-after.jpg"));
@@ -287,15 +287,24 @@ test("fullscreen viewer owns image and download leases and releases them when re
   const active = new Set(); let count = 0;
   const source = () => { const url = `/private-${++count}.jpg`; active.add(url); return {url, release: () => active.delete(url)}; };
   const result = () => Promise.resolve({...source(), blob: new window.Blob(["fixture"], {type: "image/jpeg"})});
-  const props = {title: "Kitchen", width: 600, height: 800, filename: "kitchen.jpg", onClose() {}};
-  api.render({...props, before: source, after: source, resultAsset: result});
+  const props = {title: "Kitchen", width: 600, height: 800, onClose() {}};
+  const filename = "kitchen.jpg";
+  api.render({...props, image: source, comparison: {before: source, resultAsset: result, filename}});
   await delay(25);
   assert.equal(active.size, 3);
   assert.equal(mount.querySelector(".roman-visualization-save").disabled, false);
-  api.render({...props, before: "/before.jpg", after: "/after.jpg", resultAsset: Promise.resolve(null)});
+  api.render({...props, image: "/after.jpg", comparison: {before: "/before.jpg", resultAsset: Promise.resolve(null), filename}});
   await delay(25);
   assert.equal(active.size, 0);
   assert.equal(mount.querySelector(".roman-visualization-save").disabled, true);
+  api.render({...props, image: source});
+  await delay(25);
+  assert.equal(active.size, 1);
+  assert.equal(mount.querySelector("img").alt, "Kitchen");
+  assert.equal(mount.querySelector(".roman-visualization-viewer-footer"), null);
+  api.render({...props, image: null});
+  await delay(25);
+  assert.equal(active.size, 0);
 });
 
 test("private Gallery images resolve only near view and release decoded pixels offscreen", async (t) => {

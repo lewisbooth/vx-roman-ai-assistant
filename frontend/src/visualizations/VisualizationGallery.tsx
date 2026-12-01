@@ -5,14 +5,14 @@ import { VisualizationCard } from "./VisualizationCard";
 import { WindowCard } from "./WindowCard";
 
 export function VisualizationGallery({ windows, visualizations, windowSource, resultSource, selectedWindowId,
-  onSelectWindow, onRenameWindow, onDeleteWindow, onOpenVisualization, onDeleteVisualization, onRetry, onCheck,
+  onViewWindow, onRenameWindow, onDeleteWindow, onOpenVisualization, onDeleteVisualization, onRetry, onCheck,
   loading = false, error, hasMoreWindows = false, hasMoreVisualizations = false, onLoadMoreWindows, onLoadMoreVisualizations }: {
   windows: readonly WindowPhotoDto[];
   visualizations: readonly VisualizationJobDto[];
   windowSource: (photo: WindowPhotoDto) => ImageSource;
   resultSource: (job: VisualizationJobDto) => ImageSource;
   selectedWindowId?: string | null;
-  onSelectWindow: (photo: WindowPhotoDto) => void;
+  onViewWindow: (photo: WindowPhotoDto) => void;
   onRenameWindow: (photo: WindowPhotoDto, title: string) => Promise<void> | void;
   onDeleteWindow: (photo: WindowPhotoDto) => Promise<void> | void;
   onOpenVisualization: (job: VisualizationJobDto) => void;
@@ -31,7 +31,7 @@ export function VisualizationGallery({ windows, visualizations, windowSource, re
     <section aria-labelledby="roman-gallery-uploads">
       <div className="roman-gallery-section-heading"><h2 id="roman-gallery-uploads">Your Uploads</h2></div>
       {windows.length ? <ul className="roman-media-grid">{windows.map((photo) => <li key={photo.id}><WindowCard photo={photo} source={() => windowSource(photo)} selected={selectedWindowId === photo.id}
-        onSelect={() => onSelectWindow(photo)} onRename={onRenameWindow} onDelete={onDeleteWindow} /></li>)}</ul>
+        onView={() => onViewWindow(photo)} onRename={onRenameWindow} onDelete={onDeleteWindow} /></li>)}</ul>
         : <p className="roman-media-empty">{loading ? "Loading your uploads…" : "Save a room photo or mood board to help Roman understand your space and style."}</p>}
       <LoadMoreSentinel key={windows.at(-1)?.id} enabled={hasMoreWindows && !loading} onLoadMore={onLoadMoreWindows} />
     </section>

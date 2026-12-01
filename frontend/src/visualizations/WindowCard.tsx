@@ -6,7 +6,7 @@ import { PrivateImage } from "./PrivateImage";
 import { PhotoAnalysisProgress } from "./PhotoAnalysisProgress";
 
 export function WindowCard({ photo, source, selected = false, disabled = false, visualizationCount, analysisProgress,
-  onSelect, onRename, onDelete }: {
+  onSelect, onView, onRename, onDelete }: {
   photo: WindowPhotoDto;
   source: ImageSource | (() => ImageSource);
   selected?: boolean;
@@ -14,6 +14,7 @@ export function WindowCard({ photo, source, selected = false, disabled = false, 
   visualizationCount?: number;
   analysisProgress?: number | null;
   onSelect?: () => void;
+  onView?: () => void;
   onRename?: (photo: WindowPhotoDto, title: string) => Promise<void> | void;
   onDelete?: (photo: WindowPhotoDto) => Promise<void> | void;
 }) {
@@ -42,10 +43,11 @@ export function WindowCard({ photo, source, selected = false, disabled = false, 
     finally { setPending(false); }
   };
   const analyzing = analysisProgress !== undefined && analysisProgress !== null;
+  const activate = onView ?? onSelect;
   const image = <><PrivateImage source={source} sourceKey={photo.id} alt={photo.title} />{analyzing && <PhotoAnalysisProgress progress={analysisProgress} />}</>;
   return <article className="roman-media-card roman-window-card" data-selected={selected} aria-busy={pending}>
-    {onSelect ? <button type="button" className="roman-window-choice" disabled={disabled || pending} onClick={onSelect} aria-label={`Use ${photo.title}`}>
-      <span className="roman-window-image">{image}{!analyzing && <span className="roman-window-use" aria-hidden="true">Use this image →</span>}</span>
+    {activate ? <button type="button" className="roman-window-choice" disabled={disabled || pending} onClick={activate} aria-label={`${onView ? "View" : "Use"} ${photo.title}`}>
+      <span className="roman-window-image">{image}{!analyzing && <span className="roman-window-use" aria-hidden="true">{onView ? "View image" : "Use this image"} →</span>}</span>
       {!editing && <span className="roman-media-card-title">{photo.title}</span>}
     </button> : <><span className="roman-window-image">{image}</span>{!editing && <h3 className="roman-media-card-title">{photo.title}</h3>}</>}
     {editing && <form className="roman-window-rename" onSubmit={(event) => { void rename(event); }}>

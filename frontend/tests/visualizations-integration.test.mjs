@@ -42,15 +42,6 @@ async function endChat(ctx) {
   await until(() => !ctx.container.querySelector("[data-roman-confirm-end]") && !ctx.container.querySelector(".roman-end-chat")?.disabled, "End Chat did not finish");
 }
 
-async function reviewSavedWindow(ctx) {
-  await ctx.selectTab("Gallery");
-  const choice = () => ctx.container.querySelector('.roman-gallery [aria-label="Use Kitchen window"]');
-  await until(choice, "Saved window missing from Gallery");
-  choice().click();
-  await until(ctx.dialog, "Saved-window review did not open");
-  await ctx.loaded();
-}
-
 async function setup(t, options = {}) {
   const nativeProduct = options.nativeProduct ?? (options.active ? {path: "/products/linen", title: "Linen blind"} : null);
   const nativeMarkup = nativeProduct ? `<app-provider><main id="main"><main-product update-url="true" product-url="${nativeProduct.path}"><h1>${nativeProduct.title}</h1><dynamic-pricing><form data-dynamic-pricing-form></form></dynamic-pricing></main-product></main></app-provider>` : "";
@@ -244,7 +235,7 @@ test("camera opens a neutral upload without changing voice, pending chat or the 
   assert.equal(ctx.calls.filter((call) => call.path === "/apps/roman/gallery").length, 1, "StrictMode must not duplicate bootstrap");
   await ctx.selectTab("Gallery");
   assert.equal(ctx.container.querySelector("#roman-gallery-uploads").textContent, "Your Uploads");
-  assert.ok(ctx.container.querySelector('.roman-gallery [aria-label="Use Kitchen window"]'));
+  assert.ok(ctx.container.querySelector('.roman-gallery [aria-label="View Kitchen window"]'));
   assert.equal(ctx.container.querySelector(".roman-voice-bar"), voice);
   assert.deepEqual(ctx.sent, []);
 });
@@ -392,7 +383,7 @@ test("an empty upload picker remains upload-only after its new photo is saved", 
   assert.equal(carousel.querySelector("img"), null);
   assert.equal(ctx.container.querySelectorAll(".roman-inline-window").length, 1);
   await ctx.selectTab("Gallery");
-  assert.ok(ctx.container.querySelector('.roman-gallery [aria-label="Use Uploaded image"]'), "The upload still joins the live Gallery");
+  assert.ok(ctx.container.querySelector('.roman-gallery [aria-label="View Uploaded image"]'), "The upload still joins the live Gallery");
   await ctx.selectTab("Chat");
   assert.equal(carousel.querySelectorAll("li").length, 1, "Gallery refresh does not rewrite the earlier picker");
 });
@@ -425,7 +416,7 @@ test("legacy upload pickers exclude photos saved after the historical message ev
   assert.equal(ctx.container.querySelectorAll(".roman-window-carousel li").length, 2);
   assert.equal(ctx.container.querySelector('.roman-window-carousel [aria-label="Use Living room"]'), null);
   await ctx.selectTab("Gallery");
-  assert.ok(ctx.container.querySelector('.roman-gallery [aria-label="Use Living room"]'));
+  assert.ok(ctx.container.querySelector('.roman-gallery [aria-label="View Living room"]'));
   await ctx.selectTab("Chat");
   assert.equal(ctx.container.querySelectorAll(".roman-window-carousel li").length, 2);
 });
@@ -657,17 +648,26 @@ test("a new caption extending the same customer voice bubble suppresses the stal
   assert.equal(ctx.session.getSnapshot().voice.status, "active");
 });
 
-test("Gallery image review edits its title once and selects without creating a preview", async (t) => {
+test("opening a Gallery upload shows a single fullscreen image without editing or selecting it", async (t) => {
   const ctx = await setup(t, {active: true, saved: true});
-  await reviewSavedWindow(ctx);
-  await ctx.setText(ctx.dialog().querySelector('[type="text"]'), "Breakfast window");
-  assert.equal(ctx.dialog().querySelectorAll('[type="checkbox"]').length, 0, "Saved consent must not be requested again and cleanup is not a choice");
-  ctx.dialog().querySelector("form").dispatchEvent(new ctx.window.Event("submit", {bubbles: true, cancelable: true}));
-  await until(() => !ctx.dialog() && ctx.sent.length === 1, "Image review did not finish");
-  assert.equal(ctx.calls.filter((call) => call.path.endsWith("/rename")).length, 1);
-  assert.equal(ctx.calls.filter((call) => call.path.endsWith("/select")).length, 1);
-  assert.equal(ctx.calls.filter((call) => call.path.endsWith("/start")).length, 0);
-  assert.equal(ctx.sent[0], 'Use my uploaded image “Breakfast window”.');
+  await ctx.selectTab("Gallery");
+  const choice = ctx.container.querySelector('.roman-gallery [aria-label="View Kitchen window"]');
+  assert.equal(choice.querySelector(".roman-window-use").textContent, "View image →");
+  choice.focus();
+  choice.click();
+  await until(() => ctx.dialog()?.querySelector("img"), "Fullscreen upload image did not load");
+  assert.ok(ctx.dialog().classList.contains("roman-visualization-fullscreen"));
+  assert.equal(ctx.dialog().querySelector("h2").textContent, "Kitchen window");
+  assert.equal(ctx.dialog().querySelectorAll("img").length, 1);
+  assert.equal(ctx.dialog().querySelector("img").alt, "Kitchen window");
+  assert.equal(ctx.dialog().querySelector('input, form, [role="slider"], footer'), null);
+  assert.ok(!ctx.dialog().textContent.includes("AI preview only"));
+  ctx.dialog().dispatchEvent(new ctx.window.Event("cancel", {cancelable: true}));
+  await until(() => !ctx.dialog(), "Cancelling did not close the viewer");
+  assert.equal(ctx.container.activeElement, choice);
+  assert.ok(ctx.container.querySelector('.roman-gallery .roman-window-actions [aria-label="Actions for Kitchen window"]'));
+  assert.ok(!ctx.calls.some((call) => /\/(?:rename|select|start)$/.test(call.path)));
+  assert.deepEqual(ctx.sent, []);
   assert.equal(ctx.xhrs.length, 0);
 });
 
@@ -741,7 +741,7 @@ test("lost upload acknowledgement recovery preserves a later saved-image name in
   ctx.completeUpload(true);
   await until(() => [...ctx.container.querySelectorAll(".roman-local-media button")].some((button) => button.textContent === "Check status"), "Interrupted upload did not retain its recoverable attempt");
   await ctx.selectTab("Gallery");
-  await until(() => ctx.container.querySelector('.roman-gallery [aria-label="Use Uploaded image"]'), "Saved upload did not appear in Gallery");
+  await until(() => ctx.container.querySelector('.roman-gallery [aria-label="View Uploaded image"]'), "Saved upload did not appear in Gallery");
   [...ctx.container.querySelectorAll(".roman-window-actions button")].find((button) => button.textContent === "Rename image").click();
   await until(() => ctx.container.querySelector('.roman-window-rename [type="text"]'), "Gallery title editor did not open");
   await ctx.setText(ctx.container.querySelector('.roman-window-rename [type="text"]'), "Daughter's bedroom");
@@ -756,8 +756,8 @@ test("lost upload acknowledgement recovery preserves a later saved-image name in
   assert.ok(ctx.calls.filter((call) => call.path.endsWith("/upload-status")).every((call) => call.query.get("requestId") === requestId));
   assert.equal(ctx.calls.filter((call) => call.path.endsWith("/start")).length, 0);
   await ctx.selectTab("Gallery");
-  assert.ok(ctx.container.querySelector('.roman-gallery [aria-label="Use Daughter\'s bedroom"]'));
-  assert.equal(ctx.container.querySelector('.roman-gallery [aria-label="Use Uploaded image"]'), null);
+  assert.ok(ctx.container.querySelector('.roman-gallery [aria-label="View Daughter\'s bedroom"]'));
+  assert.equal(ctx.container.querySelector('.roman-gallery [aria-label="View Uploaded image"]'), null);
 });
 
 test("End Chat during an accepted photo upload preserves the photo without silently creating another chat or discovery turn", async (t) => {
@@ -783,13 +783,24 @@ test("End Chat during an accepted photo upload preserves the photo without silen
 test("late selection acknowledgement after End Chat cannot clear a new review of the same saved window", async (t) => {
   let finishSelection;
   const selected = new Promise((resolve) => { finishSelection = resolve; });
-  const ctx = await setup(t, {saved: true, onSelect: () => selected});
-  await reviewSavedWindow(ctx);
+  const original = conversation({parts: [{type: "media", version: 1, kind: "window", windowId, customerIntent: true}]});
+  const failed = {...job(), status: "failed", error: "Generation failed"};
+  const ctx = await setup(t, {saved: true, jobs: [failed], conversation: original, onSelect: () => selected});
+  const documentChoice = () => ctx.container.querySelector('.roman-inline-window [aria-label="Use Kitchen window"]');
+  await until(documentChoice, "Inline saved image did not appear");
+  documentChoice().click();
+  await until(ctx.dialog, "Saved-window review did not open");
+  await ctx.loaded();
   ctx.dialog().querySelector("form").dispatchEvent(new ctx.window.Event("submit", {bubbles: true, cancelable: true}));
   await until(() => ctx.calls.some((call) => call.path.endsWith("/select")), "Selection did not start");
   await endChat(ctx);
   await until(() => ctx.container.querySelector(".roman-welcome"), "End Chat did not clear chat");
-  await reviewSavedWindow(ctx);
+  await ctx.selectTab("Gallery");
+  const retry = () => [...ctx.container.querySelectorAll(".roman-visualization-card button")].find((button) => button.textContent === "Try again");
+  await until(retry, "Saved preview retry did not appear");
+  retry().click();
+  await until(ctx.dialog, "Saved-window retry review did not open");
+  await ctx.loaded();
   await ctx.setText(ctx.dialog().querySelector('[type="text"]'), "Next room");
   finishSelection(); await delay(40);
   assert.ok(ctx.dialog().querySelector(".roman-photo-preview img"), "Old selection completion must not clear the new window review");

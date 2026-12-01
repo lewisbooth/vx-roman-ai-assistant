@@ -2,7 +2,7 @@ import "../../shared/visualizations/image-comparison.css";
 import "../../shared/visualizations/visualization-dialog.css";
 import { useEffect, useState } from "react";
 import type { MediaPart } from "../../shared/visualizations";
-import { VisualizationViewer } from "../../shared/visualizations/VisualizationViewer";
+import { ImageViewer } from "../../shared/visualizations/ImageViewer";
 import type { VisualizationAsset } from "../../shared/visualizations/save-visualization";
 import type {
   ConversationInspection,
@@ -74,14 +74,16 @@ function InspectedViewer({
   }, [conversationId, job.id, key]);
   if (!assets || assets.key !== key) return null;
   return (
-    <VisualizationViewer
+    <ImageViewer
       title={`${job.windowTitle} · ${job.productTitle}`}
-      before={assets.before}
-      after={assets.after}
+      image={assets.after}
       width={job.width}
       height={job.height}
-      resultAsset={assets.result}
-      filename={`roman-${job.id.slice(0, 8)}.jpg`}
+      comparison={{
+        before: assets.before,
+        resultAsset: assets.result,
+        filename: `roman-${job.id.slice(0, 8)}.jpg`,
+      }}
       onClose={onClose}
     />
   );

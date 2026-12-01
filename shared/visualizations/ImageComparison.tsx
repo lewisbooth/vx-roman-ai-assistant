@@ -35,14 +35,15 @@ export async function preloadImage(source: ImageResolver, signal: AbortSignal): 
   }
 }
 
-/** Shared customer/admin comparison, preserving source framing and touch scroll. */
-export function ImageComparison({ before, after, width = 1, height = 1 }: {
-  before: ImageResolver;
-  after: ImageResolver;
+/** Shared image surface, with a comparison slider when an original is supplied. */
+export function ImageComparison({ before, image, alt, width = 1, height = 1 }: {
+  before?: ImageResolver;
+  image: ImageResolver;
+  alt: string;
   width?: number;
   height?: number;
 }) {
-  const [images, setImages] = useState<{ before: string | null; after: string | null; beforeSource: ImageResolver; afterSource: ImageResolver } | null>(null);
+  const [images, setImages] = useState<{ before: string | null; image: string | null; beforeSource?: ImageResolver; imageSource: ImageResolver } | null>(null);
   const [split, setSplit] = useState(50);
   const drag = useRef<{ id: number; x: number; y: number; touch: boolean } | null>(null);
   useEffect(() => {
@@ -50,14 +51,14 @@ export function ImageComparison({ before, after, width = 1, height = 1 }: {
     let held: ImageValue[] = [];
     setImages(null);
     setSplit(50);
-    void Promise.all([preloadImage(before, abort.signal), preloadImage(after, abort.signal)])
+    void Promise.all([before === undefined ? null : preloadImage(before, abort.signal), preloadImage(image, abort.signal)])
       .then(([original, result]) => {
         if (abort.signal.aborted) { releaseImage(original); releaseImage(result); return; }
         held = [original, result];
-        setImages({ before: imageUrl(original), after: imageUrl(result), beforeSource: before, afterSource: after });
+        setImages({ before: imageUrl(original), image: imageUrl(result), beforeSource: before, imageSource: image });
       });
     return () => { abort.abort(); held.forEach(releaseImage); };
-  }, [before, after]);
+  }, [before, image]);
   const move = (event: PointerEvent<HTMLDivElement>) => {
     const bounds = event.currentTarget.getBoundingClientRect();
     if (bounds.width) setSplit(Math.max(0, Math.min(100, Math.round((event.clientX - bounds.left) / bounds.width * 100))));
@@ -67,13 +68,17 @@ export function ImageComparison({ before, after, width = 1, height = 1 }: {
     if (pointer && element.hasPointerCapture?.(pointer.id)) element.releasePointerCapture(pointer.id);
     drag.current = null;
   };
-  const current = images?.beforeSource === before && images.afterSource === after;
-  const complete = current && !!images?.before && !!images.after;
+  const comparing = before !== undefined;
+  const current = images?.imageSource === image && images.beforeSource === before;
+  const complete = current && !!images.image && (!comparing || !!images.before);
+  const status = comparing
+    ? current ? "The comparison images are unavailable. Please close and try again." : "Loading your visualization…"
+    : current ? "The image is unavailable. Please close and try again." : "Loading your image…";
   return (
     <div className="roman-image-comparison" data-ready={complete} aria-busy={!current}
       style={{ aspectRatio: `${width > 0 ? width : 1} / ${height > 0 ? height : 1}`, "--roman-comparison-ratio": width > 0 && height > 0 ? width / height : 1, "--roman-comparison-split": `${split}%` } as CSSProperties}>
-      {complete ? <>
-        <div className="roman-comparison-layer roman-comparison-after"><img src={images.after!} alt="After visualization" draggable={false} /></div>
+      {complete && <div className="roman-comparison-layer"><img src={images.image!} alt={alt} draggable={false} /></div>}
+      {complete && comparing && <>
         <div className="roman-comparison-layer roman-comparison-before"><img src={images.before!} alt="Original window" draggable={false} /></div>
         <div className="roman-comparison-labels" aria-hidden="true"><span>Before</span><span>After</span></div>
         <div className="roman-comparison-handle" aria-hidden="true"><span>↔</span></div>
@@ -110,7 +115,8 @@ export function ImageComparison({ before, after, width = 1, height = 1 }: {
                   : event.key === "PageDown" ? split - 10 : event.key === "PageUp" ? split + 10 : null;
             if (next !== null) { event.preventDefault(); setSplit(Math.max(0, Math.min(100, next))); }
           }} />
-      </> : <p className="roman-comparison-missing" role="status">{current ? "The comparison images are unavailable. Please close and try again." : "Loading your visualization…"}</p>}
+      </>}
+      {!complete && <p className="roman-comparison-missing" role="status">{status}</p>}
     </div>
   );
 }

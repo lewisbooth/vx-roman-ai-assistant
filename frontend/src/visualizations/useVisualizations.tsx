@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import type { ConversationMessage, ConversationSnapshot } from "../../../shared/conversation";
 import { activeProduct } from "../../../shared/active-product";
 import { DEFAULT_UPLOAD_TITLE, isCustomerMediaIntent, windowTitle, type MediaPart, type VisualizationJobDto, type WindowPhotoDto } from "../../../shared/visualizations";
 import { imageCanvasForPhoto } from "../../../shared/visualizations/image-canvas";
-import { VisualizationViewer } from "../../../shared/visualizations/VisualizationViewer";
+import { ImageViewer } from "../../../shared/visualizations/ImageViewer";
 import type { ConversationClient } from "../session/types";
 import { createGalleryClient } from "./client";
 import { UploadModal, type UploadDraft } from "./UploadModal";
@@ -15,6 +15,7 @@ import { isCurrentProduct } from "../tools/product-controls";
 import { photoAnalysisProgress, usePhotoAnalysisClock } from "./photo-analysis-progress";
 
 const emptyDraft = (): UploadDraft => ({file: null, window: null, preview: null, title: "", consent: false});
+type OpenImage = {kind: "upload"; photo: WindowPhotoDto} | {kind: "visualization"; job: VisualizationJobDto};
 const customerSequence = (message: ConversationMessage) => message.sourceEndSequence ?? message.sourceSequence ?? message.endSequence ?? message.sequence ?? 0;
 const customerInputVersion = (conversation: ConversationSnapshot | null) => {
   const latest = conversation?.messages.filter((message) => message.role === "user").reduce<ConversationMessage | undefined>(
@@ -56,7 +57,7 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
   const [draftError, setDraftError] = useState<string | null>(null);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [attempts, setAttempts] = useState<UploadAttempt[]>([]);
-  const [viewer, setViewer] = useState<VisualizationJobDto | null>(null);
+  const [viewer, setViewer] = useState<OpenImage | null>(null);
   const [selectedWindow, setSelectedWindow] = useState<string | null>(null);
   const currentWindowId = conversation?.current?.selectedWindow?.id ?? null;
   const selectedProductPath = activeProduct(conversation)?.path ?? null;
@@ -137,8 +138,12 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
     return () => { disposed = true; };
   }, [client, selectedProductPath]);
   useEffect(() => {
-    if (viewer && !gallery.loading && !gallery.visualizations.some((job) => job.id === viewer.id)) setViewer(null);
-  }, [gallery.loading, gallery.visualizations, viewer]);
+    if (!viewer || gallery.loading) return;
+    const exists = viewer.kind === "upload"
+      ? gallery.windows.some((photo) => photo.id === viewer.photo.id)
+      : gallery.visualizations.some((job) => job.id === viewer.job.id);
+    if (!exists) setViewer(null);
+  }, [gallery.loading, gallery.windows, gallery.visualizations, viewer]);
   const activity = () => session.noteMediaActivity?.();
   const openUpload = (suggestedTitle?: string | null, product?: {path: string; title: string}) => {
     activity();
@@ -288,11 +293,30 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
     try { await client.check(job); }
     catch (error) { setMediaError(error instanceof Error ? error.message : "Your visualization status could not be checked."); }
   };
-  const openViewer = (job: VisualizationJobDto) => { activity(); setViewer(job); };
+  const openViewer = useCallback((job: VisualizationJobDto) => {
+    session.noteMediaActivity?.();
+    setViewer({kind: "visualization", job});
+  }, [session]);
   const productPreviews = useMemo<ProductGalleryPreview[]>(() => gallery.visualizations
     .filter((job) => job.productPath === selectedProductPath && job.status === "completed" && job.resultAvailable)
-    .map((job) => ({kind: "visualization", id: `visualization:${job.id}`, alt: `AI preview for ${job.windowTitle}`, width: job.width, height: job.height, sourceKey: `${job.id}:result`, source: () => client.resultSource(job), onOpen: () => { session.noteMediaActivity?.(); setViewer(job); }})), [client, gallery.visualizations, selectedProductPath, session]);
-  const viewerMedia = useMemo(() => viewer ? {before: () => client.beforeSource(viewer), after: () => client.resultSource(viewer), resultAsset: () => client.resultAsset(viewer)} : null, [client, viewer]);
+    .map((job) => ({kind: "visualization", id: `visualization:${job.id}`, alt: `AI preview for ${job.windowTitle}`, width: job.width, height: job.height, sourceKey: `${job.id}:result`, source: () => client.resultSource(job), onOpen: () => openViewer(job)})), [client, gallery.visualizations, selectedProductPath, openViewer]);
+  const viewerMedia = useMemo(() => {
+    if (!viewer) return null;
+    if (viewer.kind === "upload") {
+      const {photo} = viewer;
+      return {title: photo.title, width: photo.width, height: photo.height, image: () => client.windowSource(photo)};
+    }
+    const {job} = viewer;
+    return {
+      title: `${job.windowTitle} · ${job.productTitle}`, width: job.width, height: job.height,
+      image: () => client.resultSource(job),
+      comparison: {
+        before: () => client.beforeSource(job),
+        resultAsset: () => client.resultAsset(job),
+        filename: `roman-${job.id}.jpg`,
+      },
+    };
+  }, [client, viewer]);
   const renderMedia = (part: MediaPart, messageCreatedAt: string): ReactNode => {
     const missing = (label: string) => referenceError === sourceVersion ? `${label} could not load. Open Gallery to retry.` : loadedReferences !== sourceVersion ? `Loading your ${label.toLowerCase()}…` : `${label} removed.`;
     if (part.kind === "renamed" || part.kind === "outcome") return null;
@@ -322,10 +346,10 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
     enabled: gallery.enabled, openUpload, renderMedia, productPreviews,
     analyzingRoom: conversation?.status === "active" && gallery.windows.some((photo) => photoAnalysisProgress(photo.analysis, analysisNow) !== null && (attempts.some((attempt) => attempt.conversationId === conversation.id && attempt.photo?.id === photo.id) || conversation.messages.some((message) => message.parts.some((part) => part.type === "media" && part.kind === "window" && part.customerIntent && part.windowId === photo.id)))),
     galleryView: <VisualizationGallery {...gallery} error={mediaError ?? gallery.error} selectedWindowId={selectedWindow} windowSource={client.windowSource} resultSource={client.resultSource}
-      onSelectWindow={(photo) => selectForReview(photo, undefined, true)}
+      onViewWindow={(photo) => { activity(); setViewer({kind: "upload", photo}); }}
       onRenameWindow={async (photo, title) => { activity(); await client.rename(photo, title); }}
-      onDeleteWindow={async (photo) => { activity(); await client.deleteWindow(photo); if (selectedWindow === photo.id) setSelectedWindow(null); if (viewer?.windowId === photo.id) setViewer(null); }}
-      onOpenVisualization={openViewer} onDeleteVisualization={async (job) => { activity(); await client.deleteVisualization(job); if (viewer?.id === job.id) setViewer(null); }}
+      onDeleteWindow={async (photo) => { activity(); await client.deleteWindow(photo); if (selectedWindow === photo.id) setSelectedWindow(null); }}
+      onOpenVisualization={openViewer} onDeleteVisualization={async (job) => { activity(); await client.deleteVisualization(job); }}
       onRetry={(job) => { const photo = gallery.windows.find((item) => item.id === job.windowId); if (photo) selectForReview(photo, {path: job.productPath, title: job.productTitle}, true); }}
       onCheck={(job) => { void checkJob(job); }}
       hasMoreWindows={!!gallery.nextWindowsCursor} hasMoreVisualizations={!!gallery.nextVisualizationsCursor}
@@ -342,7 +366,7 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
       awaitingProduct={!!modalProduct && (selectedProductPath !== modalProduct.path || !isCurrentProduct(modalProduct.path))}
       onDraftChange={changeDraft} onFile={(file) => { void selectFile(file); }} onSubmit={submit} onClose={closeUpload}
       error={draftError} />}
-      {viewer && viewerMedia && <VisualizationViewer key={viewer.id} title={`${viewer.windowTitle} · ${viewer.productTitle}`} {...viewerMedia} width={viewer.width} height={viewer.height} filename={`roman-${viewer.id}.jpg`} onClose={() => setViewer(null)} />}</>,
+      {viewerMedia && <ImageViewer {...viewerMedia} onClose={() => setViewer(null)} />}</>,
   };
 }
 
