@@ -699,7 +699,7 @@ function Assistant({
           }}
         />
         <div className="roman-conversation">
-          <div className="roman-workspace">
+          <div className="roman-workspace" data-view={view}>
             {selectedProduct && (
               <ProductStage
                 key={selectedProduct.path}

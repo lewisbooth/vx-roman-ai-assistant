@@ -88,8 +88,9 @@ export function VisualizationCard({ job, source, result, uploadProgress, analysi
   };
   return <article className="roman-media-card roman-visualization-card" data-pending={pending} aria-busy={deleting}>
     {complete && onOpen ? <button type="button" className="roman-window-choice" onClick={() => onOpen(job)} aria-label={`View ${job.productTitle} in ${job.windowTitle}`}>{preview}</button> : preview}
-    <div className="roman-visualization-card-copy"><h3 className="roman-media-card-title">{job.windowTitle}</h3><p>{job.productTitle}</p>
-      {hasProduct && <p className="roman-media-disclaimer">AI preview only. Colour, fit and scale may differ from the finished product.</p>}
+    <div className="roman-visualization-card-copy">
+      <h3 className="roman-product-title">{hasProduct ? job.productTitle : job.windowTitle}</h3>
+      {hasProduct && <p className="roman-product-price">{job.windowTitle}</p>}
       {job.status === "failed" && onRetry && <button type="button" className="roman-media-button" onClick={() => onRetry(job)}>Try again</button>}
       {job.status === "unknown" && onCheck && <button type="button" className="roman-media-button" onClick={() => onCheck(job)}>Check status</button>}
     </div>

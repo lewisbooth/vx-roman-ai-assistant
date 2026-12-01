@@ -48,7 +48,7 @@
 .roman-media-card-title { display: block; margin: 0; padding: 18px 20px; font-size: 21px; font-weight: 400; line-height: 1.25; overflow-wrap: anywhere; }
 .roman-window-card[data-selected="true"] { border-color: #4e0e0e; box-shadow: 0 0 0 1px #4e0e0e; }
 .roman-media-card-actions { position: absolute; inset: 8px 8px auto; z-index: 1; pointer-events: none; font-family: DMSansSite, "DM Sans", sans-serif; }
-.roman-media-card-actions summary { display: grid; place-items: center; width: 44px; height: 44px; margin-left: auto; list-style: none; border-radius: 50%; background: #fdfbf6e8; pointer-events: auto; cursor: pointer; }
+.roman-media-card-actions summary { display: grid; place-items: center; width: 44px; height: 44px; margin-left: auto; list-style: none; color: white; font-size: 24px; line-height: 1; text-shadow: 0 1px 2px #291615a6; user-select: none; pointer-events: auto; cursor: pointer; }
 .roman-media-card-actions summary::-webkit-details-marker { display: none; }
 .roman-media-card-actions[open] { z-index: 4; }
 .roman-media-card-actions > div { position: absolute; top: 48px; right: 0; width: min(100%, 200px); padding: 6px; border: 1px solid #e3e0d8; border-radius: 12px; background: #fdfbf6; box-shadow: 0 5px 20px #29161526; pointer-events: auto; }
@@ -66,12 +66,11 @@
 .roman-generation-content small { font-family: DMSansSite, "DM Sans", sans-serif; font-size: 12px; line-height: 1.5; color: #716b60; }
 .roman-generation-progress { height: 6px; width: 100%; overflow: hidden; border-radius: 999px; background: #e3e0d8; }
 .roman-generation-progress span { display: block; height: 100%; border-radius: inherit; background: #4e0e0e; transition: width .2s linear; }
-.roman-visualization-card-copy { padding: 18px 20px; }
-.roman-visualization-card-copy .roman-media-card-title { padding: 0; }
-.roman-visualization-card-copy > p:not(.roman-media-disclaimer) { margin: 8px 0 0; font-size: 15px; line-height: 1.4; }
-.roman-visualization-card-copy .roman-media-button { margin-top: 14px; }
+.roman-visualization-card-copy { padding-bottom: 20px; color: #402b2b; text-align: left; }
+.roman-visualization-card-copy :is(.roman-product-title, .roman-product-price) { margin: 0; font-weight: inherit; overflow-wrap: anywhere; }
+.roman-visualization-card-copy .roman-media-button { margin: 14px 18px 0; }
 .roman-visualization-gallery { display: flex; flex-direction: column; gap: 42px; }
-.roman-gallery-section-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
+.roman-gallery-section-heading { margin-bottom: 20px; text-align: center; }
 .roman-gallery-section-heading h2 { margin: 0; }
 .roman-media-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 20px; list-style: none; margin: 0; padding: 0; }
 .roman-media-grid .roman-visualization-card { width: 100%; }
@@ -80,6 +79,10 @@
 .roman-inline-window { width: min(100%, 360px); margin-inline: auto; }
 .roman-inline-media, .roman-local-media { margin-block: 20px; }
 @media (hover: hover) { .roman-media-button:not(:disabled):hover { background: #eee9df; } .roman-media-primary:not(:disabled):hover { background: #681c1c; } .roman-window-card:hover .roman-window-use, .roman-visualization-card:hover .roman-window-use { opacity: 1; } .roman-media-card-actions button:not(:disabled):hover { background: #4e0e0e0d; } }
+@media (hover: hover) and (pointer: fine) {
+  .roman-media-card-actions:not([open]) summary { opacity: 0; pointer-events: none; }
+  .roman-media-card:is(:hover, :focus-within) .roman-media-card-actions summary { opacity: 1; pointer-events: auto; }
+}
 .roman-window-choice:focus-visible .roman-window-use { opacity: 1; }
 @media (hover: none) { .roman-window-use { opacity: 1; } }
 @media (max-width: 639px) {
@@ -88,7 +91,6 @@
   .roman-photo-preview { min-height: 260px; }
   .roman-media-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
   .roman-media-card-title { padding: 14px; font-size: 18px; }
-  .roman-visualization-card-copy { padding: 14px; }
   .roman-generation-content { width: calc(100% - 20px); padding: 14px 10px; gap: 8px; }
   .roman-generation-content p { font-size: 16px; }
   .roman-analysis-label { font-size: 16px; }

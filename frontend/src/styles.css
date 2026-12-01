@@ -194,10 +194,6 @@
     flex: 1 0 auto;
     padding: 24px;
   }
-  .roman-gallery {
-    max-width: 700px;
-  }
-
   .roman-workspace {
     display: flex;
     flex: 1;
@@ -206,6 +202,9 @@
     width: 100%;
     max-width: 1760px;
     margin: 0 auto;
+  }
+  .roman-workspace[data-view="gallery"] {
+    max-width: none;
   }
   .roman-dialogue {
     position: relative;

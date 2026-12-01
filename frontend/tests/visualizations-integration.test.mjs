@@ -857,12 +857,17 @@ test("inline visualization, quick answers and full screen comparison appear befo
   next.messages = [...next.messages, reply];
   ctx.update({conversation: historySnapshot(next)});
   await until(() => ctx.container.querySelector(".roman-inline-media .roman-visualization-card"), "Inline result waited for typewriter text");
+  const previewCard = ctx.container.querySelector(".roman-inline-media .roman-visualization-card");
+  assert.equal(previewCard.querySelector("h3.roman-product-title").textContent, "Linen blind");
+  assert.equal(previewCard.querySelector("p.roman-product-price").textContent, "Kitchen window");
+  assert.doesNotMatch(previewCard.textContent, /AI preview only/);
   const offered = ctx.container.querySelector(".roman-question");
   assert.ok(offered, "Quick answers appear with the visualization before prose finishes");
   assert.equal(offered.closest('[aria-hidden="true"], [inert]'), null);
-  ctx.container.querySelector(".roman-inline-media .roman-window-choice").click();
+  previewCard.querySelector(".roman-window-choice").click();
   await until(() => ctx.container.querySelector('.roman-visualization-fullscreen [role="slider"]'), "Full screen comparison did not resolve its private assets");
   assert.equal(ctx.container.querySelector('.roman-visualization-fullscreen input[type="file"]'), null);
+  assert.match(ctx.dialog().textContent, /AI preview only/);
   assert.deepEqual(ctx.sent, []);
   assert.ok(ctx.calls.filter((call) => call.path.includes("/media/")).every((call) => !call.query.size), "Private URLs must not expose capability tokens");
 });
