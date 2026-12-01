@@ -76,7 +76,13 @@ test("visualization deletion requires confirmation and blocks repeated or cancel
   const {window, mount, api} = setup(t, "visualization");
   let calls = 0, finish;
   api.render({job: completedPreview, onDelete: () => { calls++; return new Promise((resolve) => { finish = resolve; }); }});
-  const open = async () => { mount.querySelector(".roman-media-delete").click(); await delay(5); return mount.querySelector("dialog"); };
+  const open = async () => {
+    const actions = mount.querySelector(".roman-media-card-actions");
+    if (!actions.open) actions.querySelector("summary").click();
+    actions.querySelector("button").click();
+    await delay(5);
+    return mount.querySelector("dialog");
+  };
   let dialog = await open();
   assert.equal(calls, 0);
   assert.match(dialog.textContent, /Linen blind.*Kitchen/);
@@ -103,7 +109,8 @@ test("failed visualization deletion keeps the dialog and allows an explicit retr
   const {window, mount, api} = setup(t, "visualization");
   let calls = 0;
   api.render({job: completedPreview, onDelete: async () => { if (++calls === 1) throw new window.Error("Please retry."); }});
-  mount.querySelector(".roman-media-delete").click(); await delay(5);
+  mount.querySelector(".roman-media-card-actions summary").click();
+  mount.querySelector(".roman-media-card-actions button").click(); await delay(5);
   mount.querySelector("[data-roman-confirm-delete-visualization]").click(); await delay(5);
   assert.equal(mount.querySelector('[role="alert"]').textContent, "Please retry.");
   assert.equal(mount.querySelector("[data-roman-confirm-delete-visualization]").disabled, false);

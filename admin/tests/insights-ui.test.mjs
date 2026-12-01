@@ -225,7 +225,7 @@ test("inspection resolves current photo names and tombstones without leaking sto
     container.querySelector("img").getAttribute("src"),
     `/app/conversations/${ID}/media/window/${windowId}`,
   );
-  assert.match(container.textContent, /Delete photo and visualizations/);
+  assert.equal(container.querySelector("s-button").textContent, "Delete photo");
   render("ConversationTimeline", {
     origin: ORIGIN,
     conversationId: ID,

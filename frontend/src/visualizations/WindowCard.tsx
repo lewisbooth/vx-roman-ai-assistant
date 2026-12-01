@@ -4,14 +4,14 @@ import type { ImageSource } from "../../../shared/visualizations/ImageComparison
 import { ProductCarousel } from "../chat/ProductCarousel";
 import { PrivateImage } from "./PrivateImage";
 import { PhotoAnalysisProgress } from "./PhotoAnalysisProgress";
+import { MediaCardActions } from "./MediaCardActions";
 
-export function WindowCard({ photo, source, selected = false, disabled = false, visualizationCount, analysisProgress,
+export function WindowCard({ photo, source, selected = false, disabled = false, analysisProgress,
   onSelect, onView, onRename, onDelete }: {
   photo: WindowPhotoDto;
   source: ImageSource | (() => ImageSource);
   selected?: boolean;
   disabled?: boolean;
-  visualizationCount?: number;
   analysisProgress?: number | null;
   onSelect?: () => void;
   onView?: () => void;
@@ -59,13 +59,10 @@ export function WindowCard({ photo, source, selected = false, disabled = false, 
       <div className="roman-media-actions"><button type="submit" className="roman-media-button" disabled={pending || !title.trim()}>Save</button>
         <button type="button" className="roman-media-button" disabled={pending} onClick={() => { setTitle(photo.title); setEditing(false); setError(null); }}>Cancel</button></div>
     </form>}
-    {!editing && (onRename || onDelete) && <details className="roman-window-actions">
-      <summary aria-label={`Actions for ${photo.title}`}>•••</summary>
-      <div>{onRename && <button type="button" disabled={disabled || pending} onClick={() => { setTitle(photo.title); setError(null); setEditing(true); }}>Rename image</button>}
-        {onDelete && <button type="button" disabled={disabled || pending} onClick={() => { void remove(); }}>
-          {visualizationCount === undefined ? "Delete image and its visualizations" : visualizationCount ? `Delete image and its ${visualizationCount} visualization${visualizationCount === 1 ? "" : "s"}` : "Delete image"}
-        </button>}</div>
-    </details>}
+    {!editing && (onRename || onDelete) && <MediaCardActions title={photo.title}>
+      {onRename && <button type="button" disabled={disabled || pending} onClick={() => { setTitle(photo.title); setError(null); setEditing(true); }}>Rename image</button>}
+      {onDelete && <button type="button" disabled={disabled || pending} onClick={() => { void remove(); }}>Delete image</button>}
+    </MediaCardActions>}
     {error && <p role="alert" className="roman-media-error">{error}</p>}
   </article>;
 }

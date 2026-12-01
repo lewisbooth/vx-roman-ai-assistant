@@ -184,14 +184,13 @@ export async function gallerySnapshot(
       where: {
         ownerId,
         deletedAt: null,
-        window: { deletedAt: null },
         ...cursor(jobsCursor),
       },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       take: 25,
     }),
     prisma.windowPhoto.findMany({ where: { ownerId, deletedAt: null, uploadStatus: "ready" }, select: { id: true }, take: MAX_GALLERY_PHOTOS }),
-    prisma.visualizationJob.findMany({ where: { ownerId, deletedAt: null, window: { deletedAt: null } }, select: { id: true }, take: 500 }),
+    prisma.visualizationJob.findMany({ where: { ownerId, deletedAt: null }, select: { id: true }, take: 500 }),
   ]);
   return {
     enabled: visualizationsEnabled(owner.shop),
@@ -215,7 +214,6 @@ export async function productVisualizations(ownerId: string, input: unknown) {
       status: "completed",
       resultKey: { not: null },
       deletedAt: null,
-      window: { ownerId, deletedAt: null, uploadStatus: "ready" },
     },
     orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     // The existing owner quota bounds metadata; image bytes are fetched on view.
@@ -532,18 +530,6 @@ export async function deleteWindow(ownerId: string, id: string) {
       deletedAt: now, analysisJson: null,
       analysisStatus: "failed", analysisCompletedAt: now,
     } });
-    await tx.visualizationJob.updateMany({
-      where: { ownerId, windowId: id },
-      data: { deletedAt: now },
-    });
-    await tx.visualizationJob.updateMany({
-      where: {
-        ownerId,
-        windowId: id,
-        status: { notIn: ["preparing_assets", "generating", "saving"] },
-      },
-      data: { status: "cancelled", reservedBytes: 0, completedAt: now },
-    });
     await tx.conversation.updateMany({
       where: { galleryOwnerId: ownerId, selectedWindowPhotoId: id },
       data: { selectedWindowPhotoId: null, revision: { increment: 1 } },
@@ -552,18 +538,21 @@ export async function deleteWindow(ownerId: string, id: string) {
   await cleanupDeletedMedia();
 }
 export async function deleteVisualization(ownerId: string, id: string) {
-  const job = await prisma.visualizationJob.findFirst({
-    where: { ownerId, id, deletedAt: null },
-  });
-  if (!job) throw notFound();
-  await prisma.visualizationJob.update({
-    where: { id },
-    data: {
-      deletedAt: new Date(),
-      ...(!["preparing_assets", "generating", "saving"].includes(job.status)
-        ? { status: "cancelled", completedAt: new Date(), reservedBytes: 0 }
-        : {}),
-    },
+  await prisma.$transaction(async (tx) => {
+    const job = await tx.visualizationJob.findFirst({
+      where: { ownerId, id, deletedAt: null },
+    });
+    if (!job) throw notFound();
+    const now = new Date();
+    await tx.visualizationJob.update({
+      where: { id },
+      data: {
+        deletedAt: now,
+        ...(!["preparing_assets", "generating", "saving"].includes(job.status)
+          ? { status: "cancelled", completedAt: now, reservedBytes: 0 }
+          : {}),
+      },
+    });
   });
   await cleanupDeletedMedia();
 }
@@ -578,16 +567,14 @@ export async function readGalleryAsset(
     await ownedPhoto(ownerId, id);
     return { bytes, width: photo.width, height: photo.height };
   }
-  const job = await prisma.visualizationJob.findFirst({
-    where: { ownerId, id, deletedAt: null, window: { deletedAt: null } },
-  });
+  const job = await ownedJob(ownerId, id);
   const key =
     assetType === "before"
-      ? job?.sourceAssetKey
-      : assetType === "result" && job?.status === "completed"
+      ? job.sourceAssetKey
+      : assetType === "result" && job.status === "completed"
         ? job.resultKey
         : null;
-  if (!job || !key) throw notFound();
+  if (!key) throw notFound();
   const bytes = await readAsset(key);
   await ownedJob(ownerId, id);
   return { bytes, width: job.width, height: job.height };
@@ -661,7 +648,7 @@ async function adminWindowReference(
 }
 export async function ownedJob(ownerId: string, id: string) {
   const job = await prisma.visualizationJob.findFirst({
-    where: { ownerId, id, deletedAt: null, window: { deletedAt: null } },
+    where: { ownerId, id, deletedAt: null },
   });
   if (!job) throw notFound();
   return job;
@@ -683,7 +670,12 @@ export async function expirePreparations() {
 export async function cleanupDeletedMedia() {
   const [photos, jobs] = await Promise.all([
     prisma.windowPhoto.findMany({
-      where: { deletedAt: { not: null }, bytes: { gt: 0 } },
+      // A live visualization still owns access to its original for Before/After.
+      where: {
+        deletedAt: { not: null },
+        bytes: { gt: 0 },
+        jobs: { none: { deletedAt: null } },
+      },
       orderBy: { deletedAt: "asc" },
       take: 20,
     }),

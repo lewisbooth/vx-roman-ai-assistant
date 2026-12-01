@@ -252,7 +252,6 @@ export async function getConversationInspection(
             error: true,
             resultKey: true,
             deletedAt: true,
-            window: { select: { deletedAt: true } },
           },
         },
       },
@@ -368,9 +367,8 @@ export async function getConversationInspection(
         available:
           job.status === "completed" &&
           !!job.resultKey &&
-          !job.deletedAt &&
-          !job.window.deletedAt,
-        deleted: !!job.deletedAt || !!job.window.deletedAt,
+          !job.deletedAt,
+        deleted: !!job.deletedAt,
       })),
       usage: await usageSummary(transaction, shop, id),
       cost,

@@ -587,7 +587,7 @@ test("new uploads and previews include cleanup while historical false records re
   assert.equal(calls.length, 0, "a replay never dispatches another image request");
 });
 
-test("one paid receipt, one immutable result, no repeat generation and linked deletion", async () => {
+test("independent upload and preview deletion preserve the immutable result and its original until the preview is removed", async () => {
   const f = await fixture();
   const job = await prepare(f);
   const completed = await settled(job.id);
@@ -613,11 +613,37 @@ test("one paid receipt, one immutable result, no repeat generation and linked de
     "completed",
   );
   assert.equal(calls.length, 1);
+  const original = await api.readGalleryAsset(f.owner.id, "window", f.photo.id);
   await api.deleteWindow(f.owner.id, f.photo.id);
+  const gallery = await api.gallerySnapshot(f.owner.id);
+  assert.deepEqual(gallery.liveWindowIds, []);
+  assert.deepEqual(gallery.liveVisualizationIds, [job.id]);
+  assert.equal(gallery.visualizations[0].resultAvailable, true);
+  await assert.rejects(api.readGalleryAsset(f.owner.id, "window", f.photo.id), errorStatus(404));
+  await assert.rejects(api.selectWindow(f.owner.id, f.conversation.id, f.photo.id), errorStatus(404));
+  await assert.rejects(
+    api.startVisualization(f.owner, f.conversation.id, { ...f.input, requestId: randomUUID() }),
+    errorStatus(404),
+  );
+  assert.deepEqual(await api.readGalleryAsset(f.owner.id, "before", job.id), original);
+  assert.deepEqual(await api.readGalleryAsset(f.owner.id, "result", job.id), result);
+  assert.deepEqual(await api.readAdminAsset(shop, f.conversation.id, "before", job.id), original);
+  await assert.rejects(api.readGalleryAsset(randomUUID(), "before", job.id), errorStatus(404));
+  assert.equal(
+    (await database.conversation.findUniqueOrThrow({ where: { id: f.conversation.id } })).selectedWindowPhotoId,
+    null,
+  );
+  assert.equal(
+    (await database.windowPhoto.findUniqueOrThrow({ where: { id: f.photo.id } })).bytes,
+    original.bytes.length,
+  );
+
+  await api.deleteVisualization(f.owner.id, job.id);
   await assert.rejects(
     api.readGalleryAsset(f.owner.id, "result", job.id),
     errorStatus(404),
   );
+  await assert.rejects(api.readGalleryAsset(f.owner.id, "before", job.id), errorStatus(404));
   assert.equal(
     (
       await database.windowPhoto.findUniqueOrThrow({
@@ -712,7 +738,7 @@ test("two temporary provider failures end the preview with two unknown billing r
   const job = await prepare(f);
   const final = await settled(job.id);
   assert.equal(final.status, "failed");
-  assert.match(final.error, /Your window photo is saved/);
+  assert.match(final.error, /Your preview could not finish/);
   assert.equal(calls.length, 2);
   assert.equal(await database.imageGenerationAttempt.count({
     where: { jobId: job.id, status: "unknown", costEvidence: "unknown" },
@@ -758,7 +784,23 @@ test("missing configured pricing rejects dispatch before creating a provider att
   }
 });
 
-test("deletion while the provider is running cannot publish late pixels or release in-flight capacity", async () => {
+test("an accepted preview can prepare and complete after deleting its upload", async () => {
+  const f = await fixture();
+  const job = await api.startVisualization(f.owner, f.conversation.id, f.input);
+  await api.deleteWindow(f.owner.id, f.photo.id);
+  const pending = await api.ownedJob(f.owner.id, job.id);
+  assert.equal(pending.status, "awaiting_product");
+  assert.equal(pending.deletedAt, null);
+  const before = await api.readGalleryAsset(f.owner.id, "before", job.id);
+  const { claim } = await api.claimPreparation(f.owner.id, job.id, randomUUID());
+  assert.ok(claim);
+  await api.completePreparation(f.owner, job.id, claim.token, { productPath, references });
+  assert.equal((await settled(job.id)).status, "completed");
+  assert.deepEqual(await api.readGalleryAsset(f.owner.id, "before", job.id), before);
+  assert.equal(calls.length, 1);
+});
+
+test("deleting the preview while the provider is running cannot publish late pixels or release in-flight capacity", async () => {
   const f = await fixture();
   const dispatched = gate(),
     release = gate();
@@ -770,7 +812,7 @@ test("deletion while the provider is running cannot publish late pixels or relea
   };
   const job = await prepare(f);
   await dispatched.promise;
-  await api.deleteWindow(f.owner.id, f.photo.id);
+  await api.deleteVisualization(f.owner.id, job.id);
   const deleted = await database.visualizationJob.findUniqueOrThrow({
     where: { id: job.id },
   });
@@ -793,6 +835,7 @@ test("deletion while the provider is running cannot publish late pixels or relea
     (await api.gallerySnapshot(f.owner.id)).visualizations.length,
     0,
   );
+  assert.deepEqual((await api.gallerySnapshot(f.owner.id)).liveWindowIds, [f.photo.id]);
 });
 
 test("selected-product previews include older results and exclude other owners, products and unavailable images", async () => {
@@ -828,8 +871,17 @@ test("selected-product previews include older results and exclude other owners, 
   assert.ok(!JSON.stringify(selected).includes("resultKey"));
   for (const invalid of [null, "https://other.example/products/test-roman-blind", "/products/test-roman-blind?x=1", "/products/" + "a".repeat(256)])
     await assert.rejects(api.productVisualizations(f.owner.id, invalid), errorStatus(400));
-  await database.windowPhoto.update({ where: { id: f.photo.id }, data: { deletedAt: new Date() } });
-  assert.deepEqual((await api.productVisualizations(f.owner.id, productPath)).visualizations, []);
+  await api.deleteWindow(f.owner.id, f.photo.id);
+  assert.deepEqual(
+    (await api.productVisualizations(f.owner.id, productPath)).visualizations.map((job) => job.id),
+    [newer.id, older.id],
+  );
+  await api.deleteVisualization(f.owner.id, newer.id);
+  assert.deepEqual(
+    (await api.productVisualizations(f.owner.id, productPath)).visualizations.map((job) => job.id),
+    [older.id],
+  );
+  assert.ok((await api.readGalleryAsset(f.owner.id, "before", older.id)).bytes.length > 0);
   assert.equal(calls.length, 0);
 });
 

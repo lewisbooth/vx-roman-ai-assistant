@@ -58,7 +58,7 @@ export function action({ request, params }: ActionFunctionArgs) {
         };
         const [windows, jobs] = await Promise.all([
           prisma.windowPhoto.findMany({ where: { ownerId: owner.id, id: { in: ids("windowIds") }, deletedAt: null, uploadStatus: "ready" } }),
-          prisma.visualizationJob.findMany({ where: { ownerId: owner.id, id: { in: ids("jobIds") }, deletedAt: null, window: { deletedAt: null } } }),
+          prisma.visualizationJob.findMany({ where: { ownerId: owner.id, id: { in: ids("jobIds") }, deletedAt: null } }),
         ]);
         return { windows: windows.map(photoDto), visualizations: jobs.map(jobDto) };
       }

@@ -129,9 +129,7 @@ function RemoveImage({
           void remove();
         }}
       >
-        {type === "window"
-          ? "Delete photo and visualizations"
-          : "Delete visualization"}
+        {type === "window" ? "Delete photo" : "Delete visualization"}
       </s-button>
       {error && (
         <p role="alert" className="text-sm text-red-700">

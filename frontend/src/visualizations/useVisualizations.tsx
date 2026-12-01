@@ -339,13 +339,14 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
       return photo ? <div className="roman-inline-window"><WindowCard photo={photo} source={() => client.windowSource(photo)} analysisProgress={photoAnalysisProgress(photo.analysis, analysisNow)} onSelect={() => selectForReview(photo)} /></div> : <p className="roman-inline-event">{missing("Uploaded image")}</p>;
     }
     const job = gallery.visualizations.find((item) => item.id === part.jobId);
+    const photo = job?.status === "failed" ? gallery.windows.find((row) => row.id === job.windowId) : undefined;
     return job ? <VisualizationCard job={job} source={() => client.beforeSource(job)} result={() => client.resultSource(job)} onOpen={openViewer} onCheck={(item) => { void checkJob(item); }}
-      onRetry={(item) => { const photo = gallery.windows.find((row) => row.id === item.windowId); if (photo) selectForReview(photo, {path: item.productPath, title: item.productTitle}); }} /> : <p className="roman-inline-event">{missing("Visualization")}</p>;
+      onRetry={photo && ((item) => selectForReview(photo, {path: item.productPath, title: item.productTitle}))} /> : <p className="roman-inline-event">{missing("Visualization")}</p>;
   };
   return {
     enabled: gallery.enabled, openUpload, renderMedia, productPreviews,
     analyzingRoom: conversation?.status === "active" && gallery.windows.some((photo) => photoAnalysisProgress(photo.analysis, analysisNow) !== null && (attempts.some((attempt) => attempt.conversationId === conversation.id && attempt.photo?.id === photo.id) || conversation.messages.some((message) => message.parts.some((part) => part.type === "media" && part.kind === "window" && part.customerIntent && part.windowId === photo.id)))),
-    galleryView: <VisualizationGallery {...gallery} error={mediaError ?? gallery.error} selectedWindowId={selectedWindow} windowSource={client.windowSource} resultSource={client.resultSource}
+    galleryView: <VisualizationGallery {...gallery} error={mediaError ?? gallery.error} selectedWindowId={selectedWindow} windowSource={client.windowSource} beforeSource={client.beforeSource} resultSource={client.resultSource}
       onViewWindow={(photo) => { activity(); setViewer({kind: "upload", photo}); }}
       onRenameWindow={async (photo, title) => { activity(); await client.rename(photo, title); }}
       onDeleteWindow={async (photo) => { activity(); await client.deleteWindow(photo); if (selectedWindow === photo.id) setSelectedWindow(null); }}

@@ -283,7 +283,6 @@ export async function claimPreparation(
       id: jobId,
       ownerId,
       deletedAt: null,
-      window: { deletedAt: null },
       status: "awaiting_product",
       deadlineAt: { gt: now },
       OR: [
@@ -344,7 +343,6 @@ export async function completePreparation(
         id: jobId,
         ownerId: owner.id,
         deletedAt: null,
-        window: { deletedAt: null },
         status: "awaiting_product",
         claimTokenHash: job.claimTokenHash,
         claimExpiresAt: { gt: new Date() },
@@ -392,7 +390,6 @@ export async function completePreparation(
       id: jobId,
       ownerId: owner.id,
       deletedAt: null,
-      window: { deletedAt: null },
       status: "awaiting_product",
       claimTokenHash: job.claimTokenHash,
       claimExpiresAt: { gt: new Date() },
@@ -466,12 +463,9 @@ async function finishJob(
   resultBytes?: number,
 ) {
   const published = await prisma.$transaction(async (tx) => {
-    const job = await tx.visualizationJob.findUnique({
-      where: { id },
-      include: { window: { select: { deletedAt: true } } },
-    });
+    const job = await tx.visualizationJob.findUnique({ where: { id } });
     if (!job) return false;
-    if (job.deletedAt || job.window.deletedAt) {
+    if (job.deletedAt) {
       await tx.visualizationJob.update({
         where: { id },
         data: {
@@ -508,7 +502,14 @@ async function finishJob(
 async function executeJob(id: string, origin: string) {
   const job = await prisma.visualizationJob.findUniqueOrThrow({
     where: { id },
-    include: { owner: { select: { shop: true } } },
+    include: {
+      owner: { select: { shop: true } },
+      window: {
+        select: {
+          ownerId: true, uploadStatus: true, assetKey: true, width: true, height: true, sha256: true,
+        },
+      },
+    },
   });
   if (job.deletedAt) {
     await finishJob(id, "failed", "This visualization was cancelled.");
@@ -519,7 +520,7 @@ async function executeJob(id: string, origin: string) {
     await finishJob(
       id,
       "failed",
-      "Visualizations are currently unavailable. Your window photo is saved.",
+      "Visualizations are currently unavailable.",
     );
     return;
   }
@@ -532,8 +533,11 @@ async function executeJob(id: string, origin: string) {
     );
     return;
   }
-  const photo = await ownedPhoto(job.ownerId, job.windowId);
+  // The accepted job owns a frozen reference even if the upload was removed.
+  const photo = job.window;
   if (
+    photo.ownerId !== job.ownerId ||
+    photo.uploadStatus !== "ready" ||
     photo.assetKey !== job.sourceAssetKey ||
     photo.width !== job.width ||
     photo.height !== job.height
@@ -580,12 +584,12 @@ async function executeJob(id: string, origin: string) {
       await finishJob(
         id,
         "failed",
-        "Visualizations are currently unavailable. Your window photo is saved.",
+        "Visualizations are currently unavailable.",
       );
       return;
     }
     const active = await prisma.visualizationJob.findFirst({
-      where: { id, deletedAt: null, window: { deletedAt: null } },
+      where: { id, deletedAt: null },
     });
     if (!active) {
       await finishJob(id, "failed", "This visualization was cancelled.");
@@ -597,7 +601,7 @@ async function executeJob(id: string, origin: string) {
       await finishJob(
         id,
         "failed",
-        "Visualizations are temporarily unavailable. Your window photo is saved.",
+        "Visualizations are temporarily unavailable.",
       );
       return;
     }
@@ -610,7 +614,6 @@ async function executeJob(id: string, origin: string) {
           deadlineAt: {
             gt: new Date(Date.now() + (index === 0 ? 0 : MINIMUM_FALLBACK_TIME_MS)),
           },
-          window: { deletedAt: null },
         },
         data: {
           status: "generating",
@@ -631,7 +634,7 @@ async function executeJob(id: string, origin: string) {
       });
     });
     if (!attempt) {
-      await finishJob(id, "failed", "Your preview could not finish. Your window photo is saved.");
+      await finishJob(id, "failed", "Your preview could not finish.");
       return;
     }
     if (!visualizationsEnabled(job.owner.shop)) {
@@ -646,7 +649,7 @@ async function executeJob(id: string, origin: string) {
       await finishJob(
         id,
         "failed",
-        "Visualizations are currently unavailable. Your window photo is saved.",
+        "Visualizations are currently unavailable.",
       );
       return;
     }
@@ -698,7 +701,6 @@ async function executeJob(id: string, origin: string) {
         where: {
           id,
           deletedAt: null,
-          window: { deletedAt: null },
           status: "generating",
         },
         data: {
@@ -731,7 +733,7 @@ async function executeJob(id: string, origin: string) {
       ambiguous ? "unknown" : "failed",
       result.imageErrorCode
         ? "The returned image could not be saved. Please try a new preview."
-        : "Your preview could not finish. Your window photo is saved.",
+        : "Your preview could not finish.",
     );
     return;
   }

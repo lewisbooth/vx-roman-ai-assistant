@@ -4,12 +4,13 @@ import { LoadMoreSentinel } from "./LoadMoreSentinel";
 import { VisualizationCard } from "./VisualizationCard";
 import { WindowCard } from "./WindowCard";
 
-export function VisualizationGallery({ windows, visualizations, windowSource, resultSource, selectedWindowId,
+export function VisualizationGallery({ windows, visualizations, windowSource, beforeSource, resultSource, selectedWindowId,
   onViewWindow, onRenameWindow, onDeleteWindow, onOpenVisualization, onDeleteVisualization, onRetry, onCheck,
   loading = false, error, hasMoreWindows = false, hasMoreVisualizations = false, onLoadMoreWindows, onLoadMoreVisualizations }: {
   windows: readonly WindowPhotoDto[];
   visualizations: readonly VisualizationJobDto[];
   windowSource: (photo: WindowPhotoDto) => ImageSource;
+  beforeSource: (job: VisualizationJobDto) => ImageSource;
   resultSource: (job: VisualizationJobDto) => ImageSource;
   selectedWindowId?: string | null;
   onViewWindow: (photo: WindowPhotoDto) => void;
@@ -38,8 +39,10 @@ export function VisualizationGallery({ windows, visualizations, windowSource, re
     <section aria-labelledby="roman-gallery-visualizations">
       <div className="roman-gallery-section-heading"><h2 id="roman-gallery-visualizations">Your Visualizations</h2></div>
       {visualizations.length ? <ul className="roman-media-grid">{visualizations.map((job) => <li key={job.id}><VisualizationCard job={job}
-        source={() => { const photo = windows.find((item) => item.id === job.windowId); return photo ? windowSource(photo) : null; }}
-        result={() => resultSource(job)} onOpen={onOpenVisualization} onRetry={onRetry} onCheck={onCheck} onDelete={onDeleteVisualization} /></li>)}</ul>
+        source={() => beforeSource(job)}
+        result={() => resultSource(job)} onOpen={onOpenVisualization}
+        onRetry={windows.some((photo) => photo.id === job.windowId) ? onRetry : undefined}
+        onCheck={onCheck} onDelete={onDeleteVisualization} /></li>)}</ul>
         : <p className="roman-media-empty">{loading ? "Loading your visualizations…" : "Your room previews will appear here."}</p>}
       <LoadMoreSentinel key={visualizations.at(-1)?.id} enabled={hasMoreVisualizations && !loading} onLoadMore={onLoadMoreVisualizations} />
     </section>

@@ -3,6 +3,7 @@ import type { VisualizationJobDto, VisualizationStatus } from "../../../shared/v
 import type { ImageSource } from "../../../shared/visualizations/ImageComparison";
 import { PrivateImage } from "./PrivateImage";
 import { BrandedDialog } from "../chat/BrandedDialog";
+import { MediaCardActions } from "./MediaCardActions";
 
 const statusCopy: Record<VisualizationStatus, string> = {
   awaiting_product: "Preparing your visualization",
@@ -91,10 +92,12 @@ export function VisualizationCard({ job, source, result, uploadProgress, analysi
       {hasProduct && <p className="roman-media-disclaimer">AI preview only. Colour, fit and scale may differ from the finished product.</p>}
       {job.status === "failed" && onRetry && <button type="button" className="roman-media-button" onClick={() => onRetry(job)}>Try again</button>}
       {job.status === "unknown" && onCheck && <button type="button" className="roman-media-button" onClick={() => onCheck(job)}>Check status</button>}
-      {onDelete && <button type="button" className="roman-media-delete" disabled={deleting} onClick={() => { setDeleteError(null); setConfirmingDelete(true); }}>Delete visualization</button>}
     </div>
+    {onDelete && <MediaCardActions title={`${job.productTitle} in ${job.windowTitle}`}>
+      <button type="button" disabled={deleting} onClick={() => { setDeleteError(null); setConfirmingDelete(true); }}>Delete visualization</button>
+    </MediaCardActions>}
     {confirmingDelete && <BrandedDialog title="Delete this visualization?"
-      description={`The preview of ${job.productTitle} in “${job.windowTitle}” will be permanently deleted. Your uploaded image will remain.`}
+      description={`The preview of ${job.productTitle} in “${job.windowTitle}” will be permanently deleted.`}
       pending={deleting} error={deleteError} onClose={() => setConfirmingDelete(false)}>
       <button type="button" className="roman-dialog-secondary" disabled={deleting} onClick={() => setConfirmingDelete(false)}>Cancel</button>
       <button type="button" className="roman-dialog-primary" data-roman-confirm-delete-visualization disabled={deleting} onClick={() => { void remove(); }}>{deleting ? "Deleting…" : "Delete visualization"}</button>
