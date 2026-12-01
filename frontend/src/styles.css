@@ -1426,6 +1426,17 @@
     @apply mt-[28px] grid w-full max-w-[1000px] grid-cols-4 gap-[18px];
   }
 
+  .roman-welcome-privacy {
+    @apply mt-[20px] mb-0 text-center font-sans text-[13px] leading-[20px];
+  }
+
+  .roman-welcome-privacy a {
+    color: inherit;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    white-space: nowrap;
+  }
+
   .roman-welcome-tile {
     @apply flex min-h-[200px] min-w-0 cursor-pointer flex-col items-center overflow-hidden rounded-[22px] border border-solid border-[#e3e0d8] bg-[#fffdf8] px-[10px] pt-[20px] pb-[24px] text-[#402b2b] opacity-100 disabled:cursor-default [box-shadow:0_6px_30px_#4e0e0e06];
     font: inherit;
@@ -1461,7 +1472,7 @@
     .roman-chat[data-welcome-theme] .roman-dialogue {
       display: grid;
       grid-template-columns: minmax(0, 1fr);
-      grid-template-rows: minmax(24px, 1fr) max-content max-content max-content minmax(24px, 1fr);
+      grid-template-rows: minmax(24px, 1fr) max-content max-content max-content minmax(min-content, 1fr) auto;
       justify-items: center;
       padding: 0 32px;
       overflow-y: auto;
@@ -1487,6 +1498,12 @@
     .roman-chat[data-welcome-theme] .roman-welcome-tiles {
       grid-row: 4;
       margin: 0;
+    }
+
+    .roman-chat[data-welcome-theme] .roman-welcome-privacy {
+      grid-row: 6;
+      margin: 0;
+      padding: 24px 0 40px;
     }
 
     .roman-chat[data-welcome-theme] .roman-voice-idle-warning {

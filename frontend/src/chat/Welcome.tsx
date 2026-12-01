@@ -89,6 +89,13 @@ export function Welcome({
           </button>
         ))}
       </div>
+      <p className="roman-welcome-privacy">
+        By using Roman, you agree to the terms in our{" "}
+        <a href="/pages/privacy-policy" target="_blank" rel="noopener noreferrer">
+          Privacy Policy
+        </a>
+        .
+      </p>
     </section>
   );
 }

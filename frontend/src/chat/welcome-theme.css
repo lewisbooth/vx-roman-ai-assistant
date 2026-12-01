@@ -129,6 +129,12 @@
   box-shadow: 0 10px 28px #19030366, 0 0 0 3px #ea9a49;
 }
 
+.roman-chat[data-welcome-theme] .roman-welcome-privacy a:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
+  box-shadow: none;
+}
+
 .roman-chat[data-welcome-theme] .roman-composer {
   background: transparent;
 }
