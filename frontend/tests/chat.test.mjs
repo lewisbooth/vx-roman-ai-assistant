@@ -1464,10 +1464,14 @@ test("a fresh long text reply hands off to ready controls after reveal and keeps
   );
 });
 
-test("a streamed opening keeps its viewport position when the complete reply and quick answers arrive", async (t) => {
-  for (const reduced of [false, true]) {
-    await t.test(reduced ? "reduced motion" : "animated reveal", async (t) => {
+test("a streamed reply brings settled quick answers into view", async (t) => {
+  for (const name of ["animated reveal", "fully streamed reply", "reduced motion"]) {
+    await t.test(name, async (t) => {
+      const reduced = name === "reduced motion";
+      const fullyStreamed = name === "fully streamed reply";
       const customer = message("customer", "user", "Help me choose");
+      const finalText = fullyStreamed ? "Choose a blind." : "Choose a blind. ".repeat(3);
+      const opening = fullyStreamed ? finalText : "Choose a";
       let panelTop = 900;
       let resizeTranscript;
       const ctx = await setup(t, {
@@ -1511,27 +1515,29 @@ test("a streamed opening keeps its viewport position when the complete reply and
       });
       ctx.update({
         conversation: engagedConversation([customer, message("reply", "assistant", "", "pending")]),
-        replyDraft: { assistantId: "reply", attempt: 1, question: "", answers: [], productIds: [], text: "Choose a " },
+        replyDraft: { assistantId: "reply", attempt: 1, question: "", answers: [], productIds: [], text: `${opening} ` },
       });
-      await until(() => ctx.container.querySelector("[data-reply-draft]")?.textContent === "Choose a", "No opening");
+      await until(() => ctx.container.querySelector("[data-reply-draft]")?.textContent === opening, "No opening");
       const top = ctx.container.querySelector("[data-reply-draft]").getBoundingClientRect().top;
       assert.equal(top, 250);
       height = 1200;
-      const finalRows = [customer, message("reply", "assistant", "Choose a blind. ".repeat(3)), questionMessage()];
+      const finalRows = [customer, message("reply", "assistant", finalText), questionMessage()];
       ctx.update({
         conversation: engagedConversation(finalRows),
         replyDraft: null,
       });
       await until(() => ctx.container.querySelector(".roman-question"), "No committed controls");
-      const reply = ctx.container.querySelector(".roman-reply-layout");
-      assert.equal(reply.getBoundingClientRect().top, top);
-      assert.equal(!!ctx.container.querySelector(".roman-reply-reservation"), !reduced);
-      await delay(60);
-      assert.equal(reply.getBoundingClientRect().top, top);
+      assert.equal(!!ctx.container.querySelector(".roman-reply-reservation"), !reduced && !fullyStreamed);
       if (reduced) {
-        assert.equal(frames.size, 0);
+        const panel = ctx.container.querySelector(".roman-question");
+        assert.equal(panel.getBoundingClientRect().bottom, flow.getBoundingClientRect().bottom - 16);
+        assert.equal(frames.size, 0, "Reduced motion must bring the controls into view without animation");
         return;
       }
+      const reply = ctx.container.querySelector(".roman-reply-layout");
+      assert.equal(reply.getBoundingClientRect().top, top);
+      await delay(60);
+      assert.equal(reply.getBoundingClientRect().top, top);
       await until(() => frames.size === 1, "Settled quick answers were not brought into view");
       assert.equal(flow.scrollTop, 0, "The handoff must not jump to the target in the settlement frame");
       const [id, step] = [...frames][0];

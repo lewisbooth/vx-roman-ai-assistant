@@ -118,7 +118,6 @@ function Assistant({
     messageId?: string;
     released: boolean;
     previewInset?: number;
-    finalRevealStarted?: boolean;
   } | null>(null);
   const scrollPositions = useRef({ chat: 0, cart: 0, gallery: 0 });
   const following = useRef(true);
@@ -511,13 +510,8 @@ function Assistant({
       const control = panel?.querySelector<HTMLElement>(
         "input:not(:disabled), button:not(:disabled)",
       );
-      if (textReplyAnchor.current && anchor?.querySelector(".roman-reply-reservation"))
-        textReplyAnchor.current.finalRevealStarted = true;
       if (
         anchor && control && panel?.getAttribute("aria-busy") !== "true" &&
-        // An immediately complete answer (including reduced motion) has no
-        // reading interval before the controls appear. Keep its opening in view.
-        (textReplyAnchor.current?.previewInset === undefined || textReplyAnchor.current.finalRevealStarted) &&
         !scroll.querySelector(
           ".roman-message-assistant[data-current-turn][aria-busy=true], " +
           ".roman-message-assistant[data-current-turn] .roman-reply-reservation",
