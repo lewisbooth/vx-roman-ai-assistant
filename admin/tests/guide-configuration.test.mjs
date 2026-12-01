@@ -122,12 +122,24 @@ test("failed PDFs retain native limits/options for the fallback guide without cl
   assert.equal(ctx.saved.length, 0);
 });
 
-test("a fresh written guide lookup returns product description even without matching links", async () => {
-  const ctx = setup({ result: { status: "unavailable", productPath, guides: [], configuration } });
-  const result = await ctx.turn.read(writtenCall());
-  assert.equal(result.output.documentStatus, "not_requested");
-  assert.equal(result.output.configuration.productDescription, configuration.productDescription);
-  assert.equal(ctx.reads.length, 0);
+test("a fresh written guide lookup returns distinct PDP text without matching guide links or a usable form", async () => {
+  const pageEvidence = {
+    ...configuration,
+    status: "unavailable", configurationId: null, controls: [], measurements: null,
+    productDescription: "Decorative tapes, 25mm wide.",
+    productSpecifications: "At least 70mm is needed to fit 50mm slat wooden blinds in the recess.",
+  };
+  for (const result of [
+    { status: "unavailable", guides: [] },
+    { status: "found", guides: [{ kind: "fitting", url: `${origin}/cdn/shop/files/fitting.pdf` }] },
+  ]) {
+    const ctx = setup({ result: { ...result, productPath, configuration: pageEvidence } });
+    const response = await ctx.turn.read(writtenCall());
+    assert.equal(response.output.documentStatus, "not_requested");
+    assert.deepEqual(plain(response.output.configuration), pageEvidence);
+    assert.equal(ctx.actions.allows("configure_product"), false);
+    assert.equal(ctx.reads.length, 0);
+  }
 });
 
 test("cached originals and resumed guide reads do not reuse a stale product capability or fetch the browser", async () => {

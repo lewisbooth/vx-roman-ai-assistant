@@ -1,5 +1,5 @@
 import {
-  MAX_PRODUCT_DESCRIPTION_LENGTH,
+  MAX_PRODUCT_PAGE_TEXT_LENGTH,
   dispatchEstimatePattern,
   parseProductConfigurationCall,
   parseProductConfigurationResult,
@@ -10,6 +10,7 @@ import {
 } from "../../../shared/product-configuration";
 import { readProductMeasurements } from "./measurements";
 import { isSampleAvailable } from "./product-sample";
+import { productAccordionRegion } from "./product-guides";
 import {
   measurementGuaranteeSelected,
   readMeasurementGuarantee,
@@ -79,39 +80,12 @@ function controlEnabled(control: NativeControl) {
   );
 }
 
-function readProductPageEvidence(
-  productPath: string,
-): Pick<ProductConfiguration, "dispatchEstimate" | "productDescription"> {
-  if (!isCurrentProduct(productPath)) return {};
-  const roots = document.querySelectorAll(
-    'app-provider > main#main main-product[update-url="true"]:not([data-product-card]):not([section-id="product-card"])',
-  );
-  if (roots.length !== 1 || roots[0].getAttribute("product-url") !== productPath) return {};
+function readProductAccordionText(region: Element | null | undefined) {
+  if (!region || region.closest('[hidden],[inert],[aria-hidden="true"]')) return;
 
-  const estimates = new Set<string>();
-  // The theme prints the dispatch notice in its own block below the primary gallery.
-  for (const notice of roots[0].querySelectorAll('[after-media="true"] > div > span')) {
-    if (notice.closest("main-product") !== roots[0] || notice.childElementCount) continue;
-    const estimate = notice.textContent?.replace(/\s+/g, " ").trim();
-    if (estimate && dispatchEstimatePattern.test(estimate) && controlVisible(notice))
-      estimates.add(estimate);
-  }
-  const [dispatchEstimate] = estimates;
-  const evidence = estimates.size === 1 ? { dispatchEstimate } : {};
-  const descriptions = [
-    ...roots[0].querySelectorAll(
-      '[id="accordion-content-description"][role="region"][aria-labelledby="accordion-title-description"]',
-    ),
-  ].filter((region) => region.closest("main-product") === roots[0]);
-  if (
-    descriptions.length !== 1 ||
-    descriptions[0].closest('[hidden],[inert],[aria-hidden="true"]')
-  )
-    return evidence;
-
-  // The theme's description accordion retains its copy while collapsed.
+  // The theme retains the authored copy while the accordion is collapsed.
   const walker = document.createTreeWalker(
-    descriptions[0],
+    region,
     NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
     {
       acceptNode(node) {
@@ -123,20 +97,59 @@ function readProductPageEvidence(
     },
   );
   // Bound authored whitespace as well as the normalized receipt. An oversize
-  // description is omitted so its qualifiers cannot be lost to truncation.
-  const maxSourceLength = MAX_PRODUCT_DESCRIPTION_LENGTH * 4;
+  // section is omitted so its qualifiers cannot be lost to truncation.
+  const maxSourceLength = MAX_PRODUCT_PAGE_TEXT_LENGTH * 4;
   let source = "";
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     const part = node.nodeType === Node.TEXT_NODE
       ? node.textContent ?? ""
       : node instanceof Element && node.matches("p,li,br") ? " " : "";
-    if (source.length + part.length > maxSourceLength) return evidence;
+    if (source.length + part.length > maxSourceLength) return;
     source += part;
   }
-  const productDescription = source.replace(/\s+/gu, " ").trim();
-  return productDescription && productDescription.length <= MAX_PRODUCT_DESCRIPTION_LENGTH
-    ? { ...evidence, productDescription }
-    : evidence;
+  const text = source.replace(/\s+/gu, " ").trim();
+  if (text && text.length <= MAX_PRODUCT_PAGE_TEXT_LENGTH) return text;
+}
+
+function readProductPageEvidence(
+  productPath: string,
+): Pick<ProductConfiguration, "dispatchEstimate" | "productDescription" | "productSpecifications"> {
+  if (!isCurrentProduct(productPath)) return {};
+  const roots = document.querySelectorAll(
+    'app-provider > main#main main-product[update-url="true"]:not([data-product-card]):not([section-id="product-card"])',
+  );
+  const root = roots[0];
+  if (roots.length !== 1 || root.getAttribute("product-url") !== productPath) return {};
+
+  const estimates = new Set<string>();
+  // The theme prints the dispatch notice in its own block below the primary gallery.
+  for (const notice of root.querySelectorAll('[after-media="true"] > div > span')) {
+    if (notice.closest("main-product") !== root || notice.childElementCount) continue;
+    const estimate = notice.textContent?.replace(/\s+/g, " ").trim();
+    if (estimate && dispatchEstimatePattern.test(estimate) && controlVisible(notice))
+      estimates.add(estimate);
+  }
+  const [dispatchEstimate] = estimates;
+  const descriptions = [...root.querySelectorAll(
+    '[id="accordion-content-description"][role="region"][aria-labelledby="accordion-title-description"]',
+  )].filter((region) => region.closest("main-product") === root);
+  const productDescription = descriptions.length === 1
+    ? readProductAccordionText(descriptions[0])
+    : undefined;
+  const specificationsHeading = /^specifications$/i;
+  let specifications = productAccordionRegion(root, specificationsHeading);
+  if (specifications === null) {
+    const standalone = [...document.querySelectorAll("app-provider > main#main product-accordions")]
+      .filter((accordion) => !accordion.closest("main-product"));
+    if (standalone.length === 1)
+      specifications = productAccordionRegion(standalone[0], specificationsHeading);
+  }
+  const productSpecifications = readProductAccordionText(specifications);
+  return {
+    ...(estimates.size === 1 ? { dispatchEstimate } : {}),
+    ...(productDescription ? { productDescription } : {}),
+    ...(productSpecifications ? { productSpecifications } : {}),
+  };
 }
 
 function inspect(productPath: string): Inspection {

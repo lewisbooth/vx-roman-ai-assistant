@@ -22,13 +22,16 @@ function label(element: Element): string {
   return element.textContent?.replace(/\s+/g, " ").trim() ?? "";
 }
 
-/** null means absent; an empty list means present but not safely selectable. */
-function primaryGuideAnchors(
+/** null means absent; undefined means present but ambiguous. */
+export function productAccordionRegion(
   root: Element,
-  kind: ProductGuideKind,
-): HTMLAnchorElement[] | null {
+  heading: RegExp,
+): Element | null | undefined {
+  const ownerSelector = root.matches("main-product")
+    ? "main-product"
+    : "main-product,product-accordions";
   const panels = [...root.querySelectorAll('[role="region"][aria-labelledby]')]
-    .filter((region) => region.closest("main-product") === root)
+    .filter((region) => region.closest(ownerSelector) === root)
     .map((region) => {
       const ids = region.getAttribute("aria-labelledby")!.trim().split(/\s+/);
       // Resolve only inside this accordion, never another page section's title.
@@ -36,17 +39,24 @@ function primaryGuideAnchors(
         (title) =>
           ids.includes(title.id) &&
           !region.contains(title) &&
-          title.closest("main-product") === root,
+          title.closest(ownerSelector) === root,
       );
       return { region, titles, ids };
     })
     .filter(({ titles }) =>
-      titles.some((title) => headings[kind].test(label(title))),
+      titles.some((title) => heading.test(label(title))),
     );
   if (!panels.length) return null;
-  if (panels.length !== 1) return [];
+  if (panels.length !== 1) return;
   const { region, titles, ids } = panels[0];
-  if (titles.length !== 1 || ids.length !== 1) return [];
+  if (titles.length === 1 && ids.length === 1) return region;
+}
+
+/** null means absent; an empty list means present but not safely selectable. */
+function primaryGuideAnchors(root: Element, kind: ProductGuideKind): HTMLAnchorElement[] | null {
+  const region = productAccordionRegion(root, headings[kind]);
+  if (region === null) return null;
+  if (!region) return [];
   return [...region.querySelectorAll<HTMLAnchorElement>("a[href]")].filter(
     (anchor) =>
       anchor.closest("main-product") === root &&

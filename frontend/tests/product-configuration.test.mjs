@@ -1202,7 +1202,7 @@ test("only the matching primary PDP supplies a visible dispatch window", (t) => 
   assert.deepEqual(ctx.events, []);
 });
 
-test("configuration reads only the current primary PDP's description accordion", (t) => {
+test("configuration reads the current PDP's Description and Specifications independently", (t) => {
   const ctx = setup(t);
   const main = ctx.window.document.querySelector("main");
   const product = ctx.window.document.createElement("main-product");
@@ -1210,35 +1210,55 @@ test("configuration reads only the current primary PDP's description accordion",
   product.setAttribute("product-url", productPath);
   main.append(product);
   product.append(ctx.form.parentElement);
-  const accordion = (content) =>
-    `<div id="accordion-content-description" role="region" aria-labelledby="accordion-title-description" style="visibility: hidden">${content}</div>`;
-  product.insertAdjacentHTML("beforeend", accordion(
-    '<p>Ideal for large windows.</p><p>Easy to operate <strong>rotating blackout louvres</strong>.</p><span hidden>Hidden copy</span><script>script text</script>',
+  const accordion = (section, content) =>
+    `<div id="Details-${section}"><h2 id="accordion-title-${section}">${section}</h2><section id="accordion-content-${section}" role="region" aria-labelledby="accordion-title-${section}" style="visibility: hidden">${content}</section></div>`;
+  product.insertAdjacentHTML("beforeend", accordion("description",
+    '<p>Decorative <strong>tapes</strong>, 25mm wide.</p><span hidden>Hidden copy</span><script>script text</script>',
   ));
-  const secondary = accordion("<p>Another blind is light filtering.</p>");
+  product.insertAdjacentHTML("beforeend", accordion("specifications",
+    '<ul><li>Decorative tapes for a sleek, contemporary look, 25mm wide</li><li>Please note: At least 70mm is needed to fit 50mm slat wooden blinds in the recess</li><li hidden>Draft 64mm slats</li></ul>',
+  ));
+  const secondary = accordion("description", "<p>Description of another blind.</p>") +
+    accordion("specifications", "<p>Specifications of another blind.</p>");
   product.insertAdjacentHTML("beforeend", `<main-product data-product-card>${secondary}</main-product>`);
   main.insertAdjacentHTML("beforeend", secondary);
 
-  const description = "Ideal for large windows. Easy to operate rotating blackout louvres.";
+  const description = "Decorative tapes, 25mm wide.";
+  const specs = "Decorative tapes for a sleek, contemporary look, 25mm wide Please note: At least 70mm is needed to fit 50mm slat wooden blinds in the recess";
   const configuration = ctx.read();
   assert.equal(configuration.productDescription, description);
+  assert.equal(configuration.productSpecifications, specs);
   assert.equal(
-    ctx.tools.getProductConfiguration("/products/other", ctx.signal).productDescription,
+    ctx.tools.getProductConfiguration("/products/other", ctx.signal).productSpecifications,
     undefined,
   );
   assert.throws(() => ctx.parseProductConfigurationResult("get_product_configuration", {
     ...configuration,
-    productDescription: "a".repeat(ctx.MAX_PRODUCT_DESCRIPTION_LENGTH + 1),
+    productSpecifications: "a".repeat(ctx.MAX_PRODUCT_PAGE_TEXT_LENGTH + 1),
   }), /configuration text/i);
 
-  const primaryDescription = product.querySelector(":scope > [role=region]");
-  primaryDescription.textContent = "a".repeat(ctx.MAX_PRODUCT_DESCRIPTION_LENGTH + 1);
+  const primaryDescription = product.querySelector("#accordion-content-description");
+  primaryDescription.textContent = "a".repeat(ctx.MAX_PRODUCT_PAGE_TEXT_LENGTH + 1);
   assert.equal(ctx.read().productDescription, undefined);
+  assert.equal(ctx.read().productSpecifications, specs);
   primaryDescription.textContent = description;
+  ctx.form.parentElement.remove();
+  const withoutForm = ctx.read();
+  assert.equal(withoutForm.status, "unavailable");
+  assert.equal(withoutForm.productSpecifications, specs);
+  const standalone = ctx.window.document.createElement("product-accordions");
+  main.append(standalone);
+  const primarySpecifications = product.querySelector("#Details-specifications");
+  standalone.append(primarySpecifications);
+  assert.equal(ctx.read().productSpecifications, specs);
+  product.insertAdjacentHTML("beforeend", accordion("specifications", "<p>Primary slat evidence.</p>"));
+  assert.equal(ctx.read().productSpecifications, "Primary slat evidence.");
   product.setAttribute("product-url", "/products/other");
   assert.equal(ctx.read().productDescription, undefined);
+  assert.equal(ctx.read().productSpecifications, undefined);
   product.setAttribute("product-url", productPath);
   product.insertAdjacentHTML("beforeend", secondary);
   assert.equal(ctx.read().productDescription, undefined);
+  assert.equal(ctx.read().productSpecifications, undefined);
   assert.deepEqual(ctx.events, []);
 });

@@ -148,7 +148,7 @@ The active voice bar includes **Mute microphone / Unmute microphone**. Start voi
 | `get_cart`           | `{}`                                     | Current cart totals, line keys and Shopify's applied discount names and savings    |
 | `add_to_cart`        | `{ quantity }`                           | Add that many copies of the configured current PDP through its native quantity control and theme form |
 | `add_sample_to_cart` | `{ productPath? }` | Use the current PDP?s separate sample control; never submit the full blind |
-| `get_product_configuration` | `{ productPath? }` | Read current units, dimensions, supported native choices and the product page’s displayed dispatch window when available |
+| `get_product_configuration` | `{ productPath? }` | Read current units, dimensions, supported native choices, dispatch estimates and the exact product page’s Description and Specifications when available |
 | `configure_product` | `{ productPath?, configurationId, controlId, optionId }` | Apply one available choice from a fresh configuration read |
 | `remove_from_cart`   | `{ lineKeys }`                           | Remove the requested exact cart lines through the theme's native cart owner        |
 | `set_cart_quantity`  | `{ lineKey, quantity }`                  | Set a positive whole-number quantity through the theme                             |

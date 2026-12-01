@@ -71,6 +71,8 @@ export interface ProductConfiguration {
   dispatchEstimate?: string;
   /** The matching PDP's own product-description accordion text. */
   productDescription?: string;
+  /** The matching PDP's own Specifications accordion text. */
+  productSpecifications?: string;
   message: string;
 }
 export interface ConfigureProductResult {
@@ -103,7 +105,7 @@ const optionId = /^o(?:[0-9]|[12][0-9]|3[01])$/;
 const units = ["mm", "cm", "in"] as const;
 export const dispatchEstimatePattern =
   /^(?:usually )?(?:dispatch(?:es|ed)?|despatch(?:es|ed)?|ships?) (?:in|within) (?:up to )?\d{1,3}(?:\s*(?:[-–—]|to)\s*\d{1,3})? (?:working |business )?(?:days?|weeks?|hours?)\.?$/i;
-export const MAX_PRODUCT_DESCRIPTION_LENGTH = 2_000;
+export const MAX_PRODUCT_PAGE_TEXT_LENGTH = 2_000;
 
 // One native display amount, without currency conversion or combined sale prices.
 export const displayedAmountPattern =
@@ -114,7 +116,7 @@ export const productConfigurationToolDefinitions = [
     type: "function",
     name: "get_product_configuration",
     description:
-      "Read native options, dependencies, dimensions, limits, settled configuredPrice, dispatchEstimate and productDescription from the verified loaded productPath. Use productDescription as product evidence. IDs are single-use. available means selectable now. visible records current display state when supplied. parent IDs identify prerequisites. priceLabel is the displayed option surcharge. A missing label leaves its cost unknown. configuredPrice excludes separate measurement guarantees. Null means the total is unknown.",
+      "Read native options, dependencies, dimensions, limits, settled configuredPrice, dispatchEstimate, productDescription and productSpecifications from the verified loaded productPath. IDs are single-use. available means selectable now. visible records current display state when supplied. parent IDs identify prerequisites. priceLabel is the displayed option surcharge. A missing label leaves its cost unknown. configuredPrice excludes separate measurement guarantees. Null means the total is unknown.",
     strict: true,
     parameters: {
       type: "object",
@@ -355,6 +357,7 @@ export function parseProductConfigurationResult(
     ...(value.configuredPrice !== undefined ? ["configuredPrice"] : []),
     ...(value.dispatchEstimate !== undefined ? ["dispatchEstimate"] : []),
     ...(value.productDescription !== undefined ? ["productDescription"] : []),
+    ...(value.productSpecifications !== undefined ? ["productSpecifications"] : []),
   ]);
   const dispatchEstimate = value.dispatchEstimate === undefined
     ? undefined
@@ -363,7 +366,10 @@ export function parseProductConfigurationResult(
     throw new Error("Invalid product dispatch estimate.");
   const productDescription = value.productDescription === undefined
     ? undefined
-    : text(value.productDescription, MAX_PRODUCT_DESCRIPTION_LENGTH);
+    : text(value.productDescription, MAX_PRODUCT_PAGE_TEXT_LENGTH);
+  const productSpecifications = value.productSpecifications === undefined
+    ? undefined
+    : text(value.productSpecifications, MAX_PRODUCT_PAGE_TEXT_LENGTH);
   const configuredPrice =
     value.configuredPrice === undefined || value.configuredPrice === null
       ? value.configuredPrice
@@ -576,6 +582,7 @@ export function parseProductConfigurationResult(
     ...(configuredPrice !== undefined ? { configuredPrice } : {}),
     ...(dispatchEstimate ? { dispatchEstimate } : {}),
     ...(productDescription ? { productDescription } : {}),
+    ...(productSpecifications ? { productSpecifications } : {}),
     message,
   };
 }
