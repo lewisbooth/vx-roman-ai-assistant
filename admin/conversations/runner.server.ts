@@ -3,6 +3,8 @@ import { createVisualizationTurn } from "../visualizations/tools.server";
 import { prepareUploadAnalysis, withUploadAnalysis } from "./upload-analysis.server";
 import type { GuideReuse } from "./guide-turn.server";
 import type { ModelMemory } from "./memory.server";
+import type { ModelUsageUpdate } from "../usage/contracts";
+import { createGuideSummaryReader } from "../guides/summary-reader.server";
 import type {
   ConversationSnapshot,
   ConversationRead,
@@ -40,8 +42,7 @@ import {
   readLibraryInventory,
   readCachedLibraryDiscovery,
   readBoundLibrarySource,
-  readBoundLibraryNotes,
-  saveBoundLibraryNotes,
+  readBoundLibrarySummaries,
   saveLibraryDiscovery,
   readLibraryGuides,
   bindLibrarySource,
@@ -276,8 +277,18 @@ async function completeTurn(
     libraryBindings.set(boundLibrary.source.sourceCallId, boundLibrary);
   let libraryFinished = false;
   let readGuides:
-    | (Parameters<GuideReuse["read"]>[0] & { pageId: string })
+    | (Parameters<GuideReuse["read"]>[0] & { pageId: string; sourceAssistantId: string })
     | undefined;
+  const onUsage = (usage: ModelUsageUpdate) => {
+    metrics.usage(usage);
+    // The attempt UUID owns both callbacks, including usage arriving during cancellation.
+    return persist(
+      usage.status === "pending" ? "modelUsagePending" : "modelUsageTerminal",
+      () => recordModelUsage(id, assistantId, usage),
+    );
+  };
+  const summaries = createGuideSummaryReader(origin, onUsage,
+    (stage, durationMs) => metrics.toolDuration(stage, durationMs));
   try {
     if (!turn.resumeQuestion && initial.current?.selectedWindow?.analysis) {
       const gallery = await prepareUploadAnalysis(id, assistantId, signal);
@@ -320,14 +331,7 @@ async function completeTurn(
         return result;
       },
       turn.voiceId ? "voice" : "text",
-      (usage) => {
-        metrics.usage(usage);
-        // The attempt UUID owns both callbacks, including usage arriving during cancellation.
-        return persist(
-          usage.status === "pending" ? "modelUsagePending" : "modelUsageTerminal",
-          () => recordModelUsage(id, assistantId, usage),
-        );
-      },
+      onUsage,
       origin,
       turn.resumeQuestion,
       (kinds) => {
@@ -335,11 +339,13 @@ async function completeTurn(
       },
       {
         cached,
+        summaries,
         read: (context) => {
-          const page = productGuidePages.get(context.sourceCallId);
+          const inherited = cached?.sourceCallId === context.sourceCallId ? cached : undefined;
+          const page = productGuidePages.get(context.sourceCallId) ?? inherited;
           if (!signal.aborted && active.get(id) === turn &&
               page?.productPath === context.productPath)
-            readGuides = { ...context, pageId: page.pageId };
+            readGuides = { ...context, pageId: page.pageId, sourceAssistantId: inherited?.sourceAssistantId ?? assistantId };
         },
         clear: () => {
           if (active.get(id) !== turn) return;
@@ -350,7 +356,7 @@ async function completeTurn(
       {
         inventory: readLibraryInventory(id, origin),
         bound: boundLibrary,
-        notes: (bound) => readBoundLibraryNotes(id, origin, bound),
+        summaries: (bound) => readBoundLibrarySummaries(id, origin, bound),
         recall: (library, refresh) => readCachedLibraryDiscovery(id, origin, library, refresh),
         discover: (sourceCallId, result) => {
           signal.throwIfAborted();
@@ -362,7 +368,7 @@ async function completeTurn(
           });
         },
         read: (selection, readSignal, attachedUrls) =>
-          readLibraryGuides(id, origin, selection, readSignal, attachedUrls),
+          readLibraryGuides(id, origin, selection, readSignal, attachedUrls, summaries),
         bind: async (source, productPath) => {
           signal.throwIfAborted();
           const page = await getGuideProductPage(id);
@@ -440,15 +446,14 @@ async function completeTurn(
       outcome = "complete";
       metrics.ready(!!reply.presentation, !!turn.voiceId);
       libraryFinished = true;
-      const guideNotes = reply.guideNotes ?? [];
-      if ((readGuides || guideNotes.length) && !signal.aborted && active.get(id) === turn) {
+      if (readGuides && !signal.aborted && active.get(id) === turn) {
         const page = await getGuideProductPage(id);
         if (signal.aborted || active.get(id) !== turn || !page) return reply;
-        if (guideNotes.length) saveBoundLibraryNotes(id, origin, page, guideNotes);
-        const expiresAt =
+        const bindingExpiry =
           cached?.productPath === page.productPath && cached.pageId === page.pageId
             ? cached.expiresAt
             : Date.now() + GUIDE_SESSION_TTL_MS;
+        const expiresAt = Math.min(bindingExpiry, ...(readGuides.summaries ?? []).map((summary) => summary.expiresAt));
         // A fresh destination read can establish its own episode after
         // navigation; leaving that episode still invalidates the source.
         if (
@@ -460,20 +465,9 @@ async function completeTurn(
             ...readGuides,
             origin,
             pageId: page.pageId,
-            sourceAssistantId: assistantId,
             kinds: readGuides.sources.map(({ kind }) => kind),
             expiresAt,
-            ...(guideNotes.length ? { notes: guideNotes } : {}),
           });
-        else if (guideNotes.length) {
-          const prior = readGuideSession(id, origin, page);
-          const selected = guideNotes.filter(({ url }) => prior?.sources.some((source) => source.url === url));
-          if (prior && selected.length)
-            saveGuideSession(id, {
-              ...prior,
-              notes: [...selected, ...(prior.notes ?? []).filter(({ url }) => !selected.some((note) => note.url === url))],
-            });
-        }
       }
       return reply;
     }

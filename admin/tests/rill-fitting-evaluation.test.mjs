@@ -211,7 +211,7 @@ test("Rill return provides the written library verbatim and separate product ori
       call_id: "rill-replacement-originals", name: "get_product_guides",
       arguments: JSON.stringify({
         productPath: fixture.libraryReuse.bound.productPath, kinds: ["measuring", "fitting"],
-        refresh: false, library: null, readOriginals: true,
+        refresh: false, library: null, documentMode: "original",
       }),
     });
     assert.equal(output.documentStatus, "ready");

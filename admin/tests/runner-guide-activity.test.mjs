@@ -26,7 +26,7 @@ const bundle = await build({
         build.onResolve(
           {
             filter:
-              /availability\.server$|repository\.server$|model\.server$|browser-tools\.server$|measurements\/service\.server$|guides\/library\.server$/,
+              /availability\.server$|repository\.server$|model\.server$|browser-tools\.server$|measurements\/service\.server$|guides\/(?:library|summary-reader)\.server$/,
           },
           (args) => ({ path: args.path, namespace: "stub" }),
         );
@@ -38,14 +38,15 @@ const bundle = await build({
               : path.endsWith("library.server")
                 ? `export const readLibraryInventory=(...args)=>{mock.libraryReads.push(args);return []};
                  export const readBoundLibrarySource=()=>undefined;
-                 export const readBoundLibraryNotes=()=>[];
-                 export const saveBoundLibraryNotes=()=>{throw Error('Unexpected library notes')};
+                 export const readBoundLibrarySummaries=()=>[];
                  export const readCachedLibraryDiscovery=()=>undefined;
                  export const discardLibraryTurn=(...args)=>mock.libraryDiscards.push(args);
                  export const saveLibraryDiscovery=()=>{throw Error('Unexpected library discovery')};
                  export const readLibraryGuides=()=>{throw Error('Unexpected library read')};
                  export const bindLibrarySource=()=>{throw Error('Unexpected library binding')};
                  export const clearLibrarySession=(id)=>mock.libraryClears.push(id);`
+                : path.endsWith("summary-reader.server")
+                  ? "export const createGuideSummaryReader=()=>undefined;"
                 : path.includes("usage")
                   ? "export const recordModelUsage=async()=>{};"
                   : path.endsWith("browser-tools.server")

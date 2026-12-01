@@ -12,7 +12,7 @@ import {
 } from "../../shared/guide-library";
 import { parseProductPath } from "../../shared/product-path";
 import { readGuideFile, type FailureReason } from "./files.server";
-import { matchGuideNotes, type GuideNote } from "./notes.server";
+import type { GuideSummaryEvidence, GuideSummaryReader } from "./summary-reader.server";
 
 export const LIBRARY_SESSION_TTL_MS = 30 * 60_000;
 export const MAX_GUIDE_DOCUMENTS = 3;
@@ -26,7 +26,7 @@ export const readLibraryGuidesToolDefinition = {
   type: "function",
   name: "read_library_guides",
   description:
-    "Read one or two original PDFs with diagrams using a valid discoveryId and guideIds from discover_guides. refresh:false reuses cached originals; true requests a fresh file. Files attach only for this turn with source provenance for later grounded reuse. A discovered link alone is not proof of suitability.",
+    "Read one or two selected library guides using discovered IDs. summary returns verified PDF guidance; original attaches the PDF when a needed detail or diagram is missing. refresh:true rechecks the file. Confirm suitability for this opening and fitting.",
   strict: true,
   parameters: {
     type: "object",
@@ -39,8 +39,9 @@ export const readLibraryGuidesToolDefinition = {
         maxItems: 2,
       },
       refresh: { type: "boolean" },
+      documentMode: { type: "string", enum: ["summary", "original"] },
     },
-    required: ["discoveryId", "guideIds", "refresh"],
+    required: ["discoveryId", "guideIds", "refresh", "documentMode"],
     additionalProperties: false,
   },
 } as const;
@@ -49,13 +50,15 @@ export function parseLibraryReadCall(input: unknown): {
   discoveryId: string;
   guideIds: string[];
   refresh: boolean;
+  documentMode: "summary" | "original";
 } {
   const value = object(input);
   if (
-    Object.keys(value).length !== 3 ||
+    Object.keys(value).length !== 4 ||
     typeof value.discoveryId !== "string" ||
     !uuid.test(value.discoveryId) ||
     typeof value.refresh !== "boolean" ||
+    (value.documentMode !== "summary" && value.documentMode !== "original") ||
     !Array.isArray(value.guideIds) ||
     value.guideIds.length < 1 ||
     value.guideIds.length > 2 ||
@@ -67,6 +70,7 @@ export function parseLibraryReadCall(input: unknown): {
     discoveryId: value.discoveryId,
     guideIds: [...value.guideIds],
     refresh: value.refresh,
+    documentMode: value.documentMode,
   };
 }
 
@@ -106,6 +110,7 @@ export type LibraryReadResult =
       guides: GuideLibraryResult["guides"];
       files: ResponseInputFile[];
       input: ResponseInput;
+      summaries?: { id: string; evidence: GuideSummaryEvidence }[];
       source: LibrarySourceReceipt;
       unavailable?: Unavailable[];
     }
@@ -124,7 +129,7 @@ interface Entry {
   files: Map<string, ResponseInputFile>;
   readIds: Set<string>;
   bound?: BoundLibrarySource;
-  notes?: GuideNote[];
+  summaries: Map<string, GuideSummaryEvidence>;
 }
 const entries = new Map<string, Entry>();
 
@@ -184,7 +189,7 @@ function expire() {
 function bytes(entry: Entry) {
   return (
     2 * JSON.stringify(entry.discovery).length +
-    2 * JSON.stringify(entry.notes ?? []).length +
+    2 * JSON.stringify([...entry.summaries.values()]).length +
     [...entry.files.values()].reduce(
       (sum, file) => sum + 2 * file.file_data!.length,
       0,
@@ -268,6 +273,7 @@ export function saveLibraryDiscovery(
     source,
     files: new Map(),
     readIds: new Set(),
+    summaries: new Map(),
   };
   touch(entry);
   return inventory(entry);
@@ -333,6 +339,10 @@ export function clearLibrarySession(conversationId: string): void {
     if (entry.conversationId === conversationId) entries.delete(id);
 }
 
+function hasReadEvidence(entry: Entry, id: string) {
+  return entry.readIds.has(id) || (entry.summaries.get(id)?.expiresAt ?? 0) > Date.now();
+}
+
 function sourceEntry(
   conversationId: string,
   origin: string,
@@ -350,7 +360,7 @@ function sourceEntry(
       entry.source.expiresAt === parsed.expiresAt &&
       (parsed.guideIds.length > 0 ||
         entry.discovery.sections.some((section) => section.text.trim())) &&
-      parsed.guideIds.every((id) => entry.readIds.has(id)),
+      parsed.guideIds.every((id) => hasReadEvidence(entry, id)),
   );
 }
 
@@ -366,12 +376,8 @@ export function bindLibrarySource(
   const productPath = parseProductPath(page.productPath);
   if (!entry || !uuid.test(page.pageId))
     throw new Error("The library source cannot be bound to this product.");
-  for (const item of entries.values()) {
-    if (item.conversationId !== conversationId) continue;
-    if (item !== entry || item.bound?.pageId !== page.pageId ||
-        item.bound.productPath !== productPath) item.notes = undefined;
-    item.bound = undefined;
-  }
+  for (const item of entries.values())
+    if (item.conversationId === conversationId) item.bound = undefined;
   const bound = {
     source: parseLibrarySourceReceipt(source),
     productPath,
@@ -401,50 +407,28 @@ export function readBoundLibrarySource(
       entry.bound.pageId !== page.pageId ||
       (!entry.bound.source.guideIds.length &&
         !entry.discovery.sections.some((section) => section.text.trim())) ||
-      !entry.bound.source.guideIds.every((id) => entry.readIds.has(id))
+      !entry.bound.source.guideIds.every((id) => hasReadEvidence(entry, id))
     ) {
       entry.bound = undefined;
-      entry.notes = undefined;
       continue;
     }
     return structuredClone(entry.bound);
   }
 }
 
-function selectedOriginals(entry: Entry, source: LibrarySourceReceipt) {
-  return entry.discovery.guides.flatMap(({ id, url }) => {
-    const file = source.guideIds.includes(id) && entry.files.get(id);
-    return file ? [{ url, file }] : [];
-  });
-}
-
-export function readBoundLibraryNotes(
+export function readBoundLibrarySummaries(
   conversationId: string,
   origin: string,
   bound: BoundLibrarySource,
-): GuideNote[] {
+): GuideSummaryEvidence[] {
   if (bound.source.expiresAt <= Date.now() || !bound.source.guideIds.length) return [];
   const entry = sourceEntry(conversationId, origin, bound.source);
   if (entry?.bound?.pageId !== bound.pageId ||
       entry.bound.productPath !== bound.productPath) return [];
-  return matchGuideNotes(entry.notes, selectedOriginals(entry, bound.source));
-}
-
-export function saveBoundLibraryNotes(
-  conversationId: string,
-  origin: string,
-  page: { productPath: string; pageId: string },
-  notes: GuideNote[],
-): void {
-  const bound = readBoundLibrarySource(conversationId, origin, page);
-  if (!bound?.source.guideIds.length) return;
-  const entry = sourceEntry(conversationId, origin, bound.source);
-  if (!entry) return;
-  const selected = matchGuideNotes(notes, selectedOriginals(entry, bound.source));
-  if (!selected.length) return;
-  entry.notes = [...selected, ...readBoundLibraryNotes(conversationId, origin, bound)
-    .filter(({ url }) => !selected.some((note) => note.url === url))];
-  touch(entry);
+  return bound.source.guideIds.flatMap((id) => {
+    const summary = entry.summaries.get(id);
+    return summary && summary.expiresAt > Date.now() ? [summary] : [];
+  });
 }
 
 function documentInput(
@@ -483,9 +467,10 @@ function documentInput(
 export async function readLibraryGuides(
   conversationId: string,
   origin: string,
-  input: { discoveryId: string; guideIds: string[]; refresh: boolean },
+  input: ReturnType<typeof parseLibraryReadCall>,
   signal: AbortSignal,
   attachedUrls: ReadonlySet<string> = new Set(),
+  reader?: GuideSummaryReader,
 ): Promise<LibraryReadResult> {
   signal.throwIfAborted();
   scope(conversationId, origin);
@@ -512,6 +497,8 @@ export async function readLibraryGuides(
     return { status: "unavailable", reason: "document_limit" };
   const guides: GuideLibraryResult["guides"] = [];
   const files: ResponseInputFile[] = [];
+  const originals: GuideLibraryResult["guides"] = [];
+  const summaries: NonNullable<Extract<LibraryReadResult, { status: "ready" }>["summaries"]> = [];
   const unavailable: Unavailable[] = [];
   // Keep selected hits through this bounded read, even when inserting the first
   // missing file evicts the second selected file from the two-entry cache.
@@ -525,22 +512,31 @@ export async function readLibraryGuides(
       if (selected.some((chosen) => chosen!.url === guide.url)) {
         entry.files.delete(guide.id);
         entry.readIds.delete(guide.id);
-        entry.notes = entry.notes?.filter(({ url }) => url !== guide.url);
+        entry.summaries.delete(guide.id);
       }
   // The validated selection bounds this batch to at most two originals.
   // Independent files load together; aliases share one promise and refresh.
-  const pendingByUrl = new Map<string, ReturnType<typeof readGuideFile>>();
+  const pendingByUrl = new Map<string, ReturnType<GuideSummaryReader["read"]>>();
+  const original = input.documentMode === "original";
+  if (!original && !input.refresh) await reader?.lookup(selected.map((guide) => guide!.url), signal);
   const loadedFiles = await Promise.all(
     selected.map((guide) => {
       const current = guide!;
       const cached = selectedFiles.get(current.id);
-      if (cached) return { status: "ready" as const, file: cached };
+      if (cached && original) return { status: "ready" as const, file: cached };
+      const summary = entry.summaries.get(current.id);
+      if (!original && !input.refresh && summary && summary.expiresAt > Date.now())
+        return { status: "summary" as const, evidence: summary };
       let pending = pendingByUrl.get(current.url);
       if (!pending) {
-        pending = readGuideFile(current.url, origin, signal, {
+        const options = {
+          original,
           filename: `${current.id}.pdf`,
           refresh: input.refresh,
-        });
+        };
+        pending = reader
+          ? reader.read(current.url, signal, options)
+          : readGuideFile(current.url, origin, signal, options);
         pendingByUrl.set(current.url, pending);
       }
       return pending;
@@ -559,6 +555,17 @@ export async function readLibraryGuides(
       unavailable.push({ id: current.id, reason: loaded.reason });
       continue;
     }
+    guides.push({ ...current });
+    if (loaded.status === "summary") {
+      entry.summaries.delete(current.id);
+      entry.summaries.set(current.id, loaded.evidence);
+      while (entry.summaries.size > 2)
+        entry.summaries.delete(entry.summaries.keys().next().value!);
+      summaries.push({ id: current.id, evidence: loaded.evidence });
+      continue;
+    }
+    if ("revision" in loaded && entry.summaries.get(current.id)?.sha256 !== loaded.revision.sha256)
+      entry.summaries.delete(current.id);
     entry.files.delete(current.id);
     const file = { ...loaded.file, filename: `${current.id}.pdf` };
     entry.files.set(current.id, file);
@@ -566,12 +573,12 @@ export async function readLibraryGuides(
     while (entry.files.size > 2)
       entry.files.delete(entry.files.keys().next().value!);
     touch(entry);
-    guides.push({ ...current });
+    originals.push({ ...current });
     files.push({ ...file });
   }
   signal.throwIfAborted();
   touch(entry);
-  if (!files.length)
+  if (!guides.length)
     return {
       status: "unavailable",
       reason: unavailable[0].reason,
@@ -581,7 +588,8 @@ export async function readLibraryGuides(
     status: "ready",
     guides,
     files,
-    input: documentInput(entry, guides, files),
+    input: documentInput(entry, originals, files),
+    ...(summaries.length ? { summaries } : {}),
     source: receipt(
       entry,
       guides.map(({ id }) => id),

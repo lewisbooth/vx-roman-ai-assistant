@@ -80,7 +80,7 @@ import {
 import { guideLibraryToolDefinition } from "../../shared/guide-library";
 import { storeSupportToolDefinition } from "../../shared/store-support";
 import { readLibraryGuidesToolDefinition } from "../guides/library.server";
-import { guideNotesSchema, type GuideNote } from "../guides/notes.server";
+import { responseUsage } from "../usage/response.server";
 import {
   createGuideTurn,
   isGuideTool,
@@ -246,75 +246,12 @@ export interface ModelReply {
   questionPresentation?: QuestionPresentation;
   photoPresentation?: WindowPresentation;
   cachedGuideSource?: CachedGuideSource;
-  guideNotes?: GuideNote[];
   memoryUpdate?: MemoryUpdate;
   memoCheckpoint?: number;
   contextCheckpoint?: ContextCheckpoint;
 }
 
 let client: OpenAI | undefined;
-
-function reportedTokens(value: unknown): number | null {
-  return typeof value === "number" &&
-    Number.isInteger(value) &&
-    value >= 0 &&
-    value <= 2_147_483_647
-    ? value
-    : null;
-}
-
-function responseUsage(
-  id: string,
-  status: ModelUsageUpdate["status"],
-  response?: Response,
-  requestedModel = TEXT_MODEL,
-): ModelUsageUpdate {
-  const usage = response?.usage;
-  const inputTokens = reportedTokens(usage?.input_tokens);
-  const outputTokens = reportedTokens(usage?.output_tokens);
-  const cachedInputTokens = reportedTokens(
-    usage?.input_tokens_details?.cached_tokens,
-  );
-  const cacheWriteInputTokens = reportedTokens(
-    usage?.input_tokens_details?.cache_write_tokens,
-  );
-  const reasoningTokens = reportedTokens(
-    usage?.output_tokens_details?.reasoning_tokens,
-  );
-  return {
-    id,
-    status,
-    model:
-      response?.model && /^[a-zA-Z0-9._:-]{1,100}$/.test(response.model)
-        ? response.model
-        : requestedModel,
-    serviceTier:
-      response?.service_tier && /^[a-z0-9_-]{1,40}$/.test(response.service_tier)
-        ? response.service_tier
-        : null,
-    inputTokens,
-    cachedInputTokens:
-      cachedInputTokens !== null &&
-      inputTokens !== null &&
-      cachedInputTokens > inputTokens
-        ? null
-        : cachedInputTokens,
-    cacheWriteInputTokens:
-      cacheWriteInputTokens !== null &&
-      inputTokens !== null &&
-      cacheWriteInputTokens + (cachedInputTokens ?? 0) > inputTokens
-        ? null
-        : cacheWriteInputTokens,
-    outputTokens,
-    reasoningTokens:
-      reasoningTokens !== null &&
-      outputTokens !== null &&
-      reasoningTokens > outputTokens
-        ? null
-        : reasoningTokens,
-    totalTokens: reportedTokens(usage?.total_tokens),
-  };
-}
 
 function displayedProduct(
   { id, title, url }: CatalogProduct,
@@ -517,16 +454,6 @@ export async function generateReply(
         (tool) => isGuideTool(tool.name) || tool.name === resumePresentation,
       )
     : allTools;
-  const toolsWithGuideNotes = stableTools.map((tool) => isTerminalTool(tool.name)
-    ? {
-        ...tool,
-        parameters: {
-          ...tool.parameters,
-          properties: { ...tool.parameters.properties, guideNotes: guideNotesSchema },
-          required: [...tool.parameters.required, "guideNotes"],
-        },
-      }
-    : tool);
   const prefix: ResponseInput = [
     {
       role: "developer",
@@ -618,11 +545,11 @@ export async function generateReply(
         if (round === 0 && initialRequestFailure && deadlineAtMonotonicMs !== undefined &&
             performance.now() >= deadlineAtMonotonicMs)
           throw initialRequestFailure;
-        const { input: guideInput, carriesNotes } = guides.context();
+        const { input: guideInput, carriesSummaries } = guides.context();
         // Guide files and notes expire with their source binding. Keep both
         // out of checkpoints that could outlive it.
         const compactionEnabled = !!memory && (memory.memoThroughSequence ?? -1) < 0 &&
-          !guides.hasOriginals() && !carriesNotes &&
+          !guides.hasOriginals() && !carriesSummaries &&
           shouldCompactContext(durableInput);
         onDiagnostic?.({
           type: "request", ordinal, model,
@@ -674,7 +601,7 @@ export async function generateReply(
             include: ["reasoning.encrypted_content"],
             ...(stableTools.length
               ? {
-                  tools: guides.hasOriginals() ? toolsWithGuideNotes : stableTools,
+                  tools: stableTools,
                   parallel_tool_calls: false,
                   tool_choice: tools.length
                     ? {
@@ -867,23 +794,8 @@ export async function generateReply(
       continue;
     }
     if (!completed) throw new ModelResponseError("stream_ended");
-    let guideNotes: GuideNote[] = [];
-    const output = completed.output.map((item) => {
-      if (item.type !== "function_call" || !isTerminalTool(item.name)) return item;
-      let args: unknown;
-      try {
-        args = JSON.parse(item.arguments);
-      } catch {
-        return item;
-      }
-      if (!args || typeof args !== "object" || !Object.hasOwn(args, "guideNotes")) return item;
-      const { guideNotes: raw, ...answer } = args as Record<string, unknown>;
-      guideNotes = guides.captureNotes(raw);
-      // Retained model checkpoints must not carry guide notes outside their binding.
-      return { ...item, arguments: JSON.stringify(answer) };
-    });
-    appendOutput(output);
-    const toolCalls = output.filter(
+    appendOutput(completed.output);
+    const toolCalls = completed.output.filter(
       (item) => item.type === "function_call",
     );
     if (toolCalls.length !== 1 || toolCalls[0].name !== "ask_question" || toolCalls[0].call_id !== streamedQuestion?.callId)
@@ -1035,7 +947,6 @@ export async function generateReply(
               model: completed.model,
               serviceTier: completed.service_tier ?? undefined,
               photoPresentation: { ...photoSelection, callId: call.call_id },
-              ...(guideNotes.length ? { guideNotes } : {}),
               ...(questionPresentation ? { questionPresentation } : {}),
               ...(memoryUpdate ? { memoryUpdate } : {}),
               ...(memory && !resumeQuestion && !memoCapacityExceeded ? { memoCheckpoint: memory.throughSequence } : {}),
@@ -1115,7 +1026,6 @@ export async function generateReply(
             ...(presentation ? { presentation } : {}),
             questionPresentation,
             ...(cachedGuideSource ? { cachedGuideSource } : {}),
-            ...(guideNotes.length ? { guideNotes } : {}),
             ...(memoryUpdate ? { memoryUpdate } : {}),
             ...(memory && !resumeQuestion && !memoCapacityExceeded ? { memoCheckpoint: memory.throughSequence } : {}),
             ...(contextCheckpoint

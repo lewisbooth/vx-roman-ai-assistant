@@ -518,7 +518,7 @@ test("guide calls and selections reject invented URLs, duplicate kinds and nonca
 
 test("model guide lookup selects written libraries and demand PDFs without widening browser discovery", (t) => {
   const { api } = setup(t);
-  const selection = { productPath, kinds: ["measuring"], library: null, readOriginals: true };
+  const selection = { productPath, kinds: ["measuring"], library: null, documentMode: "original" };
   assert.throws(() => api.parseProductGuideRead(selection));
   for (const refresh of [true, false]) {
     assert.deepEqual(
@@ -539,14 +539,16 @@ test("model guide lookup selects written libraries and demand PDFs without widen
     "kinds",
     "refresh",
     "library",
-    "readOriginals",
+    "documentMode",
   ]);
   for (const library of ["blinds", "curtains", null])
-    assert.equal(api.parseProductGuideRead({ ...selection, refresh: false, library, readOriginals: false }).library, library);
+    assert.equal(api.parseProductGuideRead({ ...selection, refresh: false, library, documentMode: "available" }).library, library);
   for (const library of [undefined, "roller", 1, {}])
     assert.throws(() => api.parseProductGuideRead({ ...selection, refresh: false, library }));
-  for (const readOriginals of [undefined, null, "false", 0, {}])
-    assert.throws(() => api.parseProductGuideRead({ ...selection, refresh: false, readOriginals }));
+  for (const documentMode of ["available", "summary", "original"])
+    assert.equal(api.parseProductGuideRead({ ...selection, refresh: false, documentMode }).documentMode, documentMode);
+  for (const documentMode of [undefined, null, "cached", false, 0, {}])
+    assert.throws(() => api.parseProductGuideRead({ ...selection, refresh: false, documentMode }));
 });
 
 test("PDF URL validation requires an exact supported storefront or Shopify CDN path and clean version query", (t) => {

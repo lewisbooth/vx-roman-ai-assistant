@@ -54,9 +54,13 @@ export class TurnMetrics {
       const started = this.activeTools.get(name);
       if (started === undefined) return;
       this.activeTools.delete(name);
-      const previous = this.tools.get(name) ?? { calls: 0, durationMs: 0 };
-      this.tools.set(name, { calls: previous.calls + 1, durationMs: previous.durationMs + performance.now() - started });
+      this.toolDuration(name, performance.now() - started);
     }
+  }
+
+  toolDuration(name: string, durationMs: number) {
+    const previous = this.tools.get(name) ?? { calls: 0, durationMs: 0 };
+    this.tools.set(name, { calls: previous.calls + 1, durationMs: previous.durationMs + durationMs });
   }
 
   database(operation: TurnDatabaseOperation, durationMs: number, retried: boolean) {

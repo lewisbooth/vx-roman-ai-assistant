@@ -1709,7 +1709,7 @@ test("unreadable PDP guides preserve usage while the model chooses a supported n
             kinds: ["measuring"],
             refresh: false,
             library: null,
-            readOriginals: true,
+            documentMode: "original",
           }),
         },
       ]),

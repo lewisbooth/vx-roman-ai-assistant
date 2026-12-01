@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import process from "node:process";
 import { test } from "node:test";
@@ -11,7 +11,7 @@ import { build } from "esbuild";
 const require = createRequire(import.meta.url);
 const bundle = await build({
   stdin: {
-    contents: `export * from "./admin/conversations/model.server.ts"; export * from "./admin/guides/library.server.ts"; export * from "./admin/guides/session.server.ts";`,
+    contents: `export * from "./admin/conversations/model.server.ts"; export * from "./admin/guides/library.server.ts";`,
     resolveDir: process.cwd(),
   },
   bundle: true,
@@ -73,7 +73,7 @@ const runnerBundle = await build({
         build.onResolve(
           {
             filter:
-              /(?:availability|model|repository|browser-tools|service)\.server$/,
+              /(?:availability|model|repository|browser-tools|service|summary-reader)\.server$/,
           },
           (args) => ({ path: args.path, namespace: "stub" }),
         );
@@ -86,6 +86,8 @@ const runnerBundle = await build({
                  export const UNAVAILABLE_MESSAGE="Roman is currently unavailable";`
               : path.endsWith("browser-tools.server")
                 ? `export const requestBrowserTool=()=>{throw new Error("Unexpected browser call")};`
+                : path.endsWith("summary-reader.server")
+                  ? "export const createGuideSummaryReader=()=>undefined;"
                 : path.endsWith("service.server")
                   ? `export const executeMeasurementTool=()=>{throw new Error("Unexpected measurement call")};`
                   : path.includes("usage")
@@ -139,7 +141,8 @@ const call = (name, args, callId = `call_${randomUUID()}`) => ({
   type: "function_call",
   name,
   arguments: JSON.stringify(["ask_question", "ask_measurement"].includes(name) ? { productIds: [], ...args }
-    : name === "get_product_guides" ? { refresh: false, library: null, readOriginals: true, ...args } : args),
+    : name === "get_product_guides" ? { refresh: false, library: null, documentMode: "original", ...args }
+    : name === "read_library_guides" ? { documentMode: "original", ...args } : args),
   call_id: callId,
 });
 const narration = (text) => ({
@@ -160,15 +163,25 @@ const outputs = (request) =>
   request.input
     .filter((item) => item.type === "function_call_output")
     .map((item) => JSON.parse(item.output));
-const previousPdfNotes = (request) => request.input.find((item) =>
-  typeof item.content === "string" && item.content.startsWith("Condensed guide notes"),
+const guideSummaries = (request) => request.input.find(({ content }) =>
+  typeof content === "string" && content.startsWith("Document summaries from verified guide PDFs"),
 );
-const publicNoteFields = ({ fingerprint, ...note }) => {
-  assert.match(fingerprint, /^[a-f0-9]{64}$/);
-  return note;
-};
+const summaryEvidence = (url) => ({
+  url,
+  sha256: "c".repeat(64),
+  expiresAt: Date.now() + 60_000,
+  summary: {
+    document: "Guide to measuring recess blinds",
+    branches: [{
+      appliesTo: "Standard roller in a rectangular recess",
+      pages: [2],
+      steps: ["Measure the vertical drop at the left, centre and right and use the smallest reading."],
+    }],
+    limitations: ["Angled bays require the applicable diagram."],
+  },
+});
 
-function setup({ onExecute } = {}) {
+function setup({ onExecute, summaryReader } = {}) {
   const module = { exports: {} };
   const requests = [],
     browser = [],
@@ -256,7 +269,7 @@ function setup({ onExecute } = {}) {
   const reuse = () => ({
     inventory: inventory(),
     bound: api.readBoundLibrarySource(id, origin, currentPage),
-    notes: (bound) => api.readBoundLibraryNotes(id, origin, bound),
+    summaries: (bound) => api.readBoundLibrarySummaries(id, origin, bound),
     recall: (library, refresh) => api.readCachedLibraryDiscovery(id, origin, library, refresh),
     discover: (sourceCallId, result) =>
       api.saveLibraryDiscovery(id, origin, result, {
@@ -264,7 +277,7 @@ function setup({ onExecute } = {}) {
         sourceAssistantId: assistantId,
       }),
     read: (input, signal, attachedUrls) =>
-      api.readLibraryGuides(id, origin, input, signal, attachedUrls),
+      api.readLibraryGuides(id, origin, input, signal, attachedUrls, summaryReader),
     bind: async (source, requestedPath) => {
       if (
         !currentPage ||
@@ -312,6 +325,7 @@ function setup({ onExecute } = {}) {
                 discoveryId: saved.discoveryId,
                 guideIds: [guideId(1)],
                 refresh: false,
+                documentMode: "original",
               },
               new AbortController().signal,
             )
@@ -323,13 +337,6 @@ function setup({ onExecute } = {}) {
     async run(responses, options = {}) {
       plans = [...responses];
       assistantId = randomUUID();
-      const initialPage = currentPage;
-      let readProductSource;
-      const productReuse = options.guideReuse ?? (options.reuseProductSource ? {
-        cached: api.readGuideSession(id, origin, initialPage),
-        read: (source) => { readProductSource = source; },
-        clear: () => { api.clearGuideSession(id); },
-      } : undefined);
       const result = await api.generateReply(
         options.history ?? [
           { role: "user", text: "Help me measure this angled bay." },
@@ -342,25 +349,10 @@ function setup({ onExecute } = {}) {
         origin,
         options.resume,
         (value) => activity.push(plain(value ?? null)),
-        productReuse,
+        options.guideReuse,
         reuse(),
-        undefined,
-        "medium",
-        options.memory,
       );
       assert.equal(plans.length, 0, "Planned responses were unused");
-      if (currentPage === initialPage && initialPage) {
-        if (readProductSource) api.saveGuideSession(id, {
-          ...readProductSource,
-          origin,
-          pageId: initialPage.pageId,
-          sourceAssistantId: assistantId,
-          kinds: readProductSource.sources.map(({ kind }) => kind),
-          expiresAt: productReuse.cached?.expiresAt ?? Date.now() + api.GUIDE_SESSION_TTL_MS,
-          ...(result.guideNotes?.length ? { notes: result.guideNotes } : {}),
-        });
-        if (result.guideNotes?.length) api.saveBoundLibraryNotes(id, origin, initialPage, result.guideNotes);
-      }
       return result;
     },
   };
@@ -378,7 +370,7 @@ test("one model lookup returns written guidance and native configuration without
     kind: "measuring", url: `${origin}/cdn/shop/files/wrong-family.pdf?v=1`,
   }], configuration });
   const result = await state.run([
-    [call("get_product_guides", { productPath, kinds: ["measuring"], library: "blinds", readOriginals: false }, "combined_lookup")],
+    [call("get_product_guides", { productPath, kinds: ["measuring"], library: "blinds", documentMode: "available" }, "combined_lookup")],
     [call("ask_measurement", measurement())],
   ]);
   assert.equal(state.requests.length, 2);
@@ -420,7 +412,7 @@ test("a completed product and library request is reused after a verified priced 
     { kind: "fitting", url: library().guides[1].url },
   ] });
   state.appliedMeasurements({ status: "applied", productPath, configuration });
-  const lookup = { productPath, kinds: ["measuring", "fitting"], library: "blinds", readOriginals: false };
+  const lookup = { productPath, kinds: ["measuring", "fitting"], library: "blinds", documentMode: "available" };
   const result = await state.run([
     [call("get_product_guides", lookup)],
     [call("apply_measurements", { productPath })],
@@ -443,7 +435,7 @@ test("combined written lookup uses cached library, while explicit refresh obtain
   await state.seed({ read: false });
   const old = state.inventory()[0].source;
   await state.run([
-    [call("get_product_guides", { productPath, kinds: ["measuring"], library: "blinds", readOriginals: false })],
+    [call("get_product_guides", { productPath, kinds: ["measuring"], library: "blinds", documentMode: "available" })],
     [call("ask_measurement", measurement())],
   ]);
   assert.deepEqual(state.browser.map(({ name }) => name), ["get_product_guides"]);
@@ -451,7 +443,7 @@ test("combined written lookup uses cached library, while explicit refresh obtain
   assert.equal(state.inventory()[0].source.expiresAt, old.expiresAt);
   const before = state.browser.length;
   await state.run([
-    [call("get_product_guides", { productPath, kinds: ["measuring"], library: "blinds", readOriginals: false, refresh: true })],
+    [call("get_product_guides", { productPath, kinds: ["measuring"], library: "blinds", documentMode: "available", refresh: true })],
     [call("ask_measurement", measurement())],
   ]);
   assert.deepEqual(state.browser.slice(before).map(({ name }) => name), ["get_product_guides", "discover_guides"]);
@@ -467,12 +459,12 @@ test("an explicit original request still reads the selected PDF and preserves di
     kind: "measuring", url: `${origin}/cdn/shop/files/actual-measuring.pdf?v=1`,
   }] });
   await state.run([
-    [call("get_product_guides", { productPath, kinds: ["measuring"], library: "blinds", readOriginals: false })],
+    [call("get_product_guides", { productPath, kinds: ["measuring"], library: "blinds", documentMode: "available" })],
     [message("The written guide is available; no diagram has been read yet.")],
   ]);
   assert.equal(state.downloads.length, 0);
   await state.run([
-    [call("get_product_guides", { productPath, kinds: ["measuring"], library: null, readOriginals: true })],
+    [call("get_product_guides", { productPath, kinds: ["measuring"], library: null, documentMode: "original" })],
     [message("The original illustrated guide supports this requested detail.")],
   ]);
   assert.equal(state.downloads.length, 1);
@@ -489,8 +481,8 @@ test("a same-turn original request reuses links from the combined written lookup
       configuredPrice: null, message: "Native setup." },
   });
   await state.run([
-    [call("get_product_guides", { productPath, kinds: ["measuring"], library: "blinds", readOriginals: false }, "written-source")],
-    [call("get_product_guides", { productPath, kinds: ["measuring"], library: null, readOriginals: true }, "original-request")],
+    [call("get_product_guides", { productPath, kinds: ["measuring"], library: "blinds", documentMode: "available" }, "written-source")],
+    [call("get_product_guides", { productPath, kinds: ["measuring"], library: null, documentMode: "original" }, "original-request")],
     [call("ask_measurement", measurement())],
   ], { guideReuse: { read: (value) => saved.push(value), clear() {} } });
 
@@ -509,7 +501,7 @@ test("failed explicit written refresh removes earlier text and receipt instead o
   await state.seed({ read: false });
   state.library({ error: "Library read unavailable." });
   await state.run([
-    [call("get_product_guides", { productPath, kinds: ["measuring"], library: "blinds", readOriginals: false, refresh: true })],
+    [call("get_product_guides", { productPath, kinds: ["measuring"], library: "blinds", documentMode: "available", refresh: true })],
     [message("The refreshed source could not be verified.")],
   ]);
   assert.equal(state.inventory().length, 0);
@@ -526,7 +518,7 @@ test("aborting the combined lookup after its PDP read prevents discovery, source
     if (name === "get_product_guides") controller.abort();
   } });
   await assert.rejects(state.run([
-    [call("get_product_guides", { productPath, kinds: ["measuring"], library: "blinds", readOriginals: false })],
+    [call("get_product_guides", { productPath, kinds: ["measuring"], library: "blinds", documentMode: "available" })],
   ], { signal: controller.signal }), { name: "AbortError" });
   assert.deepEqual(state.browser.map(({ name }) => name), ["get_product_guides"]);
   assert.equal(state.inventory().length, 0);
@@ -539,7 +531,7 @@ test("navigation during a combined lookup cannot bind written guidance to its de
     if (name === "get_product_guides") state.page({ productPath: "/products/other-blind", pageId: randomUUID() });
   } });
   await state.run([
-    [call("get_product_guides", { productPath, kinds: ["measuring"], library: "blinds", readOriginals: false })],
+    [call("get_product_guides", { productPath, kinds: ["measuring"], library: "blinds", documentMode: "available" })],
     [message("The product changed; choose the current product before measuring.")],
   ]);
   assert.equal(outputs(state.requests.at(-1))[0].librarySource, undefined);
@@ -550,11 +542,11 @@ test("navigation during a combined lookup cannot bind written guidance to its de
 test("paired lookup consumes two physical allowances and cached library recall consumes only the fresh PDP allowance", async () => {
   const state = setup();
   const combined = () => call("get_product_guides", {
-    productPath, kinds: ["measuring"], library: "blinds", readOriginals: false,
+    productPath, kinds: ["measuring"], library: "blinds", documentMode: "available",
   });
   await state.run([
     [combined()],
-    [call("get_product_guides", { productPath, kinds: ["measuring"], library: null, readOriginals: false })],
+    [call("get_product_guides", { productPath, kinds: ["measuring"], library: null, documentMode: "available" })],
     [combined()],
     request => {
       assert.equal(request.tool_choice.tools.some(tool => tool.name === "get_product_guides"), false,
@@ -573,9 +565,9 @@ test("exhausted physical allowance retains the completed PDP result without disp
   const state = setup();
   await state.run([
     ...Array.from({ length: 3 }, () => [call("get_product_guides", {
-      productPath, kinds: ["measuring"], library: null, readOriginals: false,
+      productPath, kinds: ["measuring"], library: null, documentMode: "available",
     })]),
-    [call("get_product_guides", { productPath, kinds: ["measuring"], library: "blinds", readOriginals: false })],
+    [call("get_product_guides", { productPath, kinds: ["measuring"], library: "blinds", documentMode: "available" })],
     [message("The product was read, but the library could not be read within this reply.")],
   ]);
   assert.equal(state.browser.length, 4);
@@ -677,101 +669,106 @@ test("cached grounded numeric follow-up reuses original written text in one requ
   );
 });
 
-test("a bound product PDF's digest supports a later measuring step in one request", async () => {
-  const url = `${origin}/cdn/shop/files/actual-measuring.pdf?v=1`;
-  const note = { url, context: "Roller blind, ordinary window recess", notes:
-    "Measure the drop at the left, centre and right. Use the smallest reading." };
+test("available product guidance uses an exact saved PDF summary without loading the original", async () => {
+  const url = `${origin}/cdn/shop/files/available-measuring.pdf?v=1`;
+  const bytes = Buffer.from("%PDF-1.7\nExact source\n%%EOF");
+  const evidence = { ...summaryEvidence(url), sha256: createHash("sha256").update(bytes).digest("hex") };
+  const sources = [{ kind: "measuring", url }];
   const state = setup();
-  const options = { reuseProductSource: true };
-  const lookup = { productPath, kinds: ["measuring"] };
-  const earlierHistory = { role: "assistant", text: "Earlier guide-free conversation. ".repeat(1_500) };
-  const memory = { memo: {}, throughSequence: 10, checkpoints: [] };
-  state.productGuides({ status: "found", productPath, guides: [{ kind: "measuring", url }] });
+  const saved = [];
+  const originalReads = [];
+  const original = {
+    type: "input_file", detail: "high", filename: "measuring-guide.pdf",
+    file_data: `data:application/pdf;base64,${bytes.toString("base64")}`,
+  };
+  const summaryReader = {
+    lookup: async (urls) => {
+      assert.deepEqual(plain(urls), [url]);
+      return new Map([[url, evidence]]);
+    },
+    read: async (sourceUrl, _signal, options) => {
+      originalReads.push(sourceUrl);
+      assert.equal(options.original, true);
+      return {
+        status: "ready", file: original,
+        revision: { url: sourceUrl, sha256: evidence.sha256, verifiedAt: new Date(), lastModified: null, etag: null },
+      };
+    },
+  };
+  const guideReuse = { summaries: summaryReader, read: (source) => saved.push(source), clear() {} };
+  state.productGuides({ status: "found", productPath, guides: sources });
   const first = await state.run([
-    [
-      { type: "compaction", encrypted_content: "EARLIER_DURABLE_CONTEXT" },
-      call("get_product_guides", lookup, "known_product_pdf"),
-    ],
-    [call("ask_measurement", { ...measurement(), guideNotes: [note], memoryUpdate: null })],
-  ], { ...options, memory, history: [earlierHistory, { role: "user", text: "Help me measure." }] });
-  assert.ok(state.requests[0].context_management);
-  assert.equal(files(state.requests.at(-1)).length, 1);
-  assert.deepEqual(plain(first.guideNotes.map(publicNoteFields)), [note]);
-  assert.equal(first.questionPresentation.guideNotes, undefined);
-  assert.ok(!first.text.includes(note.notes));
-  assert.ok(first.contextCheckpoint);
-  assert.ok(!JSON.stringify(first.contextCheckpoint).includes(note.notes), "Unbound history must not carry private guide notes");
+    [call("get_product_guides", { productPath, kinds: ["measuring"], documentMode: "available" }, "available-source")],
+    [call("ask_measurement", measurement())],
+  ], { guideReuse });
+  assert.equal(first.questionPresentation.sourceCallId, "available-source");
+  assert.equal(state.requests.length, 2);
+  assert.equal(outputs(state.requests.at(-1)).at(-1).guides[0].evidence, "condensed_pdf");
+  assert.deepEqual(plain(saved), [{
+    productPath, sourceCallId: "available-source", sources, files: [null], summaries: [evidence],
+  }]);
+  assert.deepEqual(state.downloads, []);
+  assert.deepEqual(originalReads, []);
+  assert.ok(state.requests.every((request) => files(request).length === 0));
 
   const before = state.requests.length;
-  const result = await state.run([[call("ask_measurement", {
-    ...measurement(), question: "What is the drop?", label: "Drop",
-    instructions: "Measure at the left, centre and right and use the smallest reading.",
-    memoryUpdate: null,
-  })]], { ...options, memory, history: [earlierHistory, { role: "user", text: "The width is 500 mm." }] });
+  const cached = { ...saved[0], origin, pageId: randomUUID(),
+    sourceAssistantId: randomUUID(), kinds: ["measuring"], expiresAt: evidence.expiresAt };
+  const next = await state.run([[call("ask_measurement", { ...measurement(), label: "Drop" })]], {
+    guideReuse: { ...guideReuse, cached },
+    history: [{ role: "user", text: "The width is 500 mm." }],
+  });
   assert.equal(state.requests.length, before + 1);
+  const context = guideSummaries(state.requests.at(-1));
+  assert.equal(context?.role, "user");
+  assert.ok(context.content.includes(JSON.stringify({ productPath, summaries: [{ url, ...evidence.summary }] })));
+  assert.equal(next.questionPresentation.sourceCallId, "available-source");
+  assert.equal(next.questionPresentation.measurement.label, "Drop");
   assert.deepEqual(files(state.requests.at(-1)), []);
-  assert.deepEqual(state.downloads, [url]);
-  assert.deepEqual(state.browser.map(({ name }) => name), ["get_product_guides"]);
-  const evidence = previousPdfNotes(state.requests.at(-1));
-  assert.equal(evidence?.role, "user");
-  assert.ok(evidence.content.includes(JSON.stringify({ productPath, notes: [note] })));
-  assert.equal(state.requests.at(-1).context_management, undefined);
-  assert.equal(result.questionPresentation.measurement.label, "Drop");
-  assert.equal(result.questionPresentation.sourceCallId, "known_product_pdf");
 
-  // A genuinely missing diagram still uses the same original through its ordinary read path.
   await state.run([
-    [call("get_product_guides", lookup)],
-    [call("ask_question", {
-      message: "The original diagram confirms the fitting position.",
-      question: "Measure the blind?", answers: ["Yes", "Later"], guideNotes: null,
-    })],
-  ], options);
-  assert.equal(files(state.requests.at(-1)).length, 1);
-  assert.deepEqual(state.downloads, [url]);
-
-  // Even the same product cannot use notes from a prior visit.
-  state.page({ productPath, pageId: randomUUID() });
-  await state.run([[message("Choose the fitting method for this visit.")]], options);
-  assert.equal(previousPdfNotes(state.requests.at(-1)), undefined);
-  assert.deepEqual(files(state.requests.at(-1)), []);
+    [call("get_product_guides", { productPath, kinds: ["measuring"], documentMode: "original" })],
+    [message("The original shows the missing fitting diagram.")],
+  ], { guideReuse: { ...guideReuse, cached } });
+  assert.deepEqual(originalReads, [url]);
+  assert.equal(files(state.requests.at(-1))[0].file_data, original.file_data);
+  assert.equal(guideSummaries(state.requests.at(-1)), undefined);
+  assert.deepEqual(state.browser.map(({ name }) => name), ["get_product_guides"]);
 });
 
-test("only a selected library PDF supplies a digest on the bound product visit", async () => {
+test("selected library summaries survive a follow-up only in the same product visit", async () => {
   const [selected, unselected] = library().guides;
-  const note = { url: selected.url, context: "Angled bay, top fixing", notes:
-    "Mark the fitting projection at the join between the two bay sections." };
-  const unreadNote = { ...note, url: unselected.url, notes: "Unread guide text." };
-  const state = setup();
+  const evidence = summaryEvidence(selected.url);
+  const readUrls = [];
+  const state = setup({ summaryReader: {
+    lookup: async () => new Map(),
+    read: async (url, _signal, options) => {
+      assert.equal(options.original, false);
+      readUrls.push(url);
+      return { status: "summary", evidence };
+    },
+  } });
   const saved = await state.seed({ read: false });
-  const selection = { discoveryId: saved.discoveryId, guideIds: [selected.id], refresh: false };
+  const input = { discoveryId: saved.discoveryId, guideIds: [selected.id], refresh: false, documentMode: "summary" };
   const first = await state.run([
-    [call("read_library_guides", selection)],
-    [call("ask_measurement", { ...measurement(), guideNotes: [note, unreadNote] })],
+    [call("read_library_guides", input)],
+    [call("ask_measurement", measurement())],
   ]);
-  assert.equal(files(state.requests.at(-1)).length, 1);
-  assert.deepEqual(plain(first.guideNotes.map(publicNoteFields)), [note]);
-
+  assert.deepEqual(plain(first.questionPresentation.librarySource.source.guideIds), [selected.id]);
+  assert.deepEqual(readUrls, [selected.url]);
   const before = state.requests.length;
-  const result = await state.run([[call("ask_measurement", measurement())]]);
+  await state.run([[call("ask_measurement", { ...measurement(), label: "Drop" })]]);
   assert.equal(state.requests.length, before + 1);
-  assert.deepEqual(files(state.requests.at(-1)), []);
-  assert.deepEqual(state.downloads, [selected.url]);
+  const context = guideSummaries(state.requests.at(-1));
+  assert.ok(context.content.includes(evidence.summary.branches[0].steps[0]));
+  assert.ok(!context.content.includes(unselected.url));
+  assert.ok(state.requests.every((request) => files(request).length === 0));
+  assert.deepEqual(state.downloads, []);
   assert.deepEqual(state.browser, []);
-  const evidence = previousPdfNotes(state.requests.at(-1));
-  assert.equal(evidence?.role, "user");
-  assert.ok(evidence.content.includes(JSON.stringify({ productPath, notes: [note] })));
-  assert.ok(!evidence.content.includes(unselected.url));
-  assert.deepEqual(plain(result.questionPresentation.librarySource.source.guideIds), [selected.id]);
 
-  // A failed explicit refresh must remove stale original text as well as the original file.
-  state.download(async () => new Response(null, { status: 404 }));
-  await state.run([
-    [call("read_library_guides", { ...selection, refresh: true })],
-    [message("The refreshed original could not be verified.")],
-  ]);
-  assert.equal(previousPdfNotes(state.requests.at(-1)), undefined);
-  assert.deepEqual(files(state.requests.at(-1)), []);
+  state.page({ productPath, pageId: randomUUID() });
+  await state.run([[message("Choose the fitting method for this visit.")]]);
+  assert.equal(guideSummaries(state.requests.at(-1)), undefined);
 });
 
 test("a matching written library method survives a wrong product PDF and later measuring decisions without new storefront or PDF reads", async () => {
@@ -1131,7 +1128,7 @@ test("identical PDP and library originals attach once while both source referenc
   assert.equal(state.downloads.length, 3);
 });
 
-test("PDF deduplication and notes require an unambiguous URL and original bytes", async (t) => {
+test("PDF deduplication requires both the exact URL and original bytes", async (t) => {
   for (const sameUrl of [false, true])
     await t.test(sameUrl ? "changed original" : "different URL", async () => {
       const state = setup();
@@ -1140,11 +1137,6 @@ test("PDF deduplication and notes require an unambiguous URL and original bytes"
         new Response(Buffer.from(`%PDF-1.7\n${body}\n%%EOF`), {
           headers: { "content-type": "application/pdf" },
         });
-      const note = {
-        url: library().guides[0].url,
-        context: "Synthetic roller, recess",
-        notes: "Use the library's verified measuring positions.",
-      };
       state.download(async () => response("Original content"));
       state.productGuides({
         status: "found",
@@ -1158,7 +1150,7 @@ test("PDF deduplication and notes require an unambiguous URL and original bytes"
           },
         ],
       });
-      const reply = await state.run([
+      await state.run([
         [
           call("get_product_guides", {
             productPath,
@@ -1176,15 +1168,11 @@ test("PDF deduplication and notes require an unambiguous URL and original bytes"
             }),
           ];
         },
-        [call("ask_question", {
-          message: "Use only the original relevant to this step.",
-          question: "What next?", answers: ["Measure", "Pause"], guideNotes: [note],
-        })],
+        [message("Use only the original relevant to this step.")],
       ]);
       const originals = files(state.requests.at(-1));
       assert.equal(originals.length, 2);
       assert.equal(originals[0].file_data === originals[1].file_data, !sameUrl);
-      assert.deepEqual(plain((reply.guideNotes ?? []).map(publicNoteFields)), sameUrl ? [] : [note]);
     });
 });
 

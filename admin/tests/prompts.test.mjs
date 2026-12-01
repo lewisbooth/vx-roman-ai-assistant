@@ -299,14 +299,15 @@ test("guide tool exposes source retrieval rather than a second advisor workflow"
     "kinds",
     "refresh",
     "library",
-    "readOriginals",
+    "documentMode",
   ]);
   assert.equal(
     productGuidesToolDefinition.parameters.additionalProperties,
     false,
   );
-  assert.match(productGuidesToolDefinition.description, /refresh:false/);
-  assert.match(productGuidesToolDefinition.description, /source provenance/);
+  assert.match(productGuidesToolDefinition.description, /available.*without loading PDFs/);
+  assert.match(productGuidesToolDefinition.description, /original attaches the exact PDF/);
+  assert.match(productGuidesToolDefinition.description, /cached guidance never provides fresh configuration/i);
   assert.doesNotMatch(
     productGuidesToolDefinition.description,
     /ask_question|discover_guides|Show me everything/,

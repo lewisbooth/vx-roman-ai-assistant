@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { createHash } from "node:crypto";
 import type { ResponseInputFile } from "openai/resources/responses/responses";
 import {
   parseProductGuidesResult,
@@ -31,7 +32,14 @@ const MAX_CACHE_BYTES = 32 * 1024 * 1024;
 const MAX_CACHE_ENTRIES = 16;
 const CACHE_TTL_MS = 15 * 60_000;
 const PDF_SIGNATURE = Buffer.from("%PDF-");
-const cache = new Map<string, { bytes: Buffer; expiresAt: number }>();
+interface DownloadedGuide {
+  bytes: Buffer;
+  sha256: string;
+  verifiedAt: Date;
+  lastModified: Date | null;
+  etag: string | null;
+}
+const cache = new Map<string, DownloadedGuide & { expiresAt: number }>();
 let cachedBytes = 0;
 
 class GuideReadError extends Error {
@@ -55,10 +63,11 @@ function cachedFile(url: string) {
     cache.delete(url);
     cache.set(url, entry);
   }
-  return entry?.bytes;
+  return entry;
 }
 
-function cacheFile(url: string, bytes: Buffer) {
+function cacheFile(url: string, guide: DownloadedGuide) {
+  const { bytes } = guide;
   removeCached(url);
   while (
     cache.size >= MAX_CACHE_ENTRIES ||
@@ -68,11 +77,11 @@ function cacheFile(url: string, bytes: Buffer) {
     if (oldest === undefined) break;
     removeCached(oldest);
   }
-  cache.set(url, { bytes, expiresAt: Date.now() + CACHE_TTL_MS });
+  cache.set(url, { ...guide, expiresAt: Date.now() + CACHE_TTL_MS });
   cachedBytes += bytes.length;
 }
 
-async function download(url: string, signal: AbortSignal): Promise<Buffer> {
+async function download(url: string, signal: AbortSignal): Promise<DownloadedGuide> {
   signal.throwIfAborted();
   const cached = cachedFile(url);
   if (cached) return cached;
@@ -130,8 +139,17 @@ async function download(url: string, signal: AbortSignal): Promise<Buffer> {
     if (!bytes.subarray(0, PDF_SIGNATURE.length).equals(PDF_SIGNATURE))
       throw new GuideReadError("invalid_pdf");
     signal.throwIfAborted();
-    cacheFile(url, bytes);
-    return bytes;
+    const modified = Date.parse(response.headers.get("last-modified") ?? "");
+    const etag = response.headers.get("etag");
+    const guide = {
+      bytes,
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+      verifiedAt: new Date(),
+      lastModified: Number.isFinite(modified) ? new Date(modified) : null,
+      etag: etag && etag.length <= 512 ? etag : null,
+    };
+    cacheFile(url, guide);
+    return guide;
   } catch (error) {
     signal.throwIfAborted();
     if (timeout.signal.aborted) throw new GuideReadError("timeout");
@@ -153,7 +171,7 @@ export async function readGuideFile(
   signal: AbortSignal,
   options: { refresh?: boolean; filename?: string } = {},
 ): Promise<
-  | { status: "ready"; file: ResponseInputFile }
+  | { status: "ready"; file: ResponseInputFile; revision: Omit<DownloadedGuide, "bytes"> & { url: string } }
   | { status: "unavailable"; reason: FailureReason }
 > {
   signal.throwIfAborted();
@@ -167,10 +185,11 @@ export async function readGuideFile(
   }
   if (options.refresh) removeCached(verified);
   try {
-    const bytes = await download(verified, signal);
+    const { bytes, sha256, verifiedAt, lastModified, etag } = await download(verified, signal);
     signal.throwIfAborted();
     return {
       status: "ready",
+      revision: { url: verified, sha256, verifiedAt, lastModified, etag },
       file: {
         type: "input_file",
         filename,
@@ -210,7 +229,7 @@ export async function readProductGuideFiles(
   const unavailable: { kind: ProductGuideKind; reason: FailureReason }[] = [];
   for (const guide of verified.guides) {
     try {
-      const bytes = await download(guide.url, signal);
+      const { bytes } = await download(guide.url, signal);
       signal.throwIfAborted();
       files.push({
         type: "input_file",

@@ -42,7 +42,7 @@ const bundle = await build({
         build.onResolve(
           {
             filter:
-              /availability\.server$|repository\.server$|browser-tools\.server$|measurements\/service\.server$|guides\/(?:files|library)\.server$|^openai$/,
+              /availability\.server$|repository\.server$|browser-tools\.server$|measurements\/service\.server$|guides\/(?:files|library|summary-reader)\.server$|^openai$/,
           },
           (args) => {
             if (
@@ -83,6 +83,8 @@ const bundle = await build({
                     ? `export * from "./admin/guides/library.server.ts";
                       export const readLibraryInventory=(...args)=>mock.libraryInventory(...args);
                       export const readBoundLibrarySource=(...args)=>mock.libraryBound(...args);`
+                    : args.path.endsWith("guides/summary-reader.server")
+                      ? "export const createGuideSummaryReader=()=>undefined;"
                     : args.path.includes("guides")
                       ? `export const readProductGuideFiles=(...args)=>mock.guideFiles(...args);
                        export const readGuideFile=(...args)=>mock.guideFile(...args);`
@@ -1614,8 +1616,10 @@ function catalogCall(
             name === "ask_question" || name === "ask_measurement"
               ? { productIds: [], ...args }
               : name === "get_product_guides"
-                ? { refresh: false, library: null, readOriginals: true, ...args }
-              : args,
+                ? { refresh: false, library: null, documentMode: "original", ...args }
+                : name === "read_library_guides"
+                  ? { documentMode: "original", ...args }
+                  : args,
           ),
   };
 }
@@ -2572,7 +2576,7 @@ test("measurement-dependent choices supersede the earlier apply quote and allow 
   const env = setup();
   const productPath = guidePath;
   const steps = [
-    catalogCall("initial-guide", "get_product_guides", { productPath, kinds: ["fitting"], readOriginals: false }),
+    catalogCall("initial-guide", "get_product_guides", { productPath, kinds: ["fitting"], documentMode: "available" }),
     catalogCall("apply-priced", "apply_measurements", { productPath }),
     configWrite(2, productPath),
     configWrite(3, productPath),
@@ -3399,7 +3403,7 @@ test("failed PDP rereading drops old PDFs then discovers and attaches only the s
   );
   assert.deepEqual(
     dispatched.map(({ name }) => name),
-    ["get_product_guides", "get_product_guides", "discover_guides"],
+    ["get_product_guides", "discover_guides"],
   );
   assert.equal(guideFiles(env.calls.requests[1].input).length, 1);
   assert.deepEqual(guideFiles(env.calls.requests[2].input), []);
@@ -3413,6 +3417,7 @@ test("failed PDP rereading drops old PDFs then discovers and attaches only the s
       discoveryId: library.inventory.discoveryId,
       guideIds: selected,
       refresh: false,
+      documentMode: "original",
     },
   ]);
   assert.deepEqual(
@@ -5050,7 +5055,6 @@ test("only requested guide kinds are read and a later companion preserves the fi
   );
   assert.deepEqual(browser, [
     ["measure", "get_product_guides", { productPath: guidePath }],
-    ["fit", "get_product_guides", { productPath: guidePath }],
   ]);
   const first = env.calls.requests[1].input;
   const second = env.calls.requests[2].input;
@@ -5172,14 +5176,17 @@ test("a failed reread removes the old same-URL guide from the prefix, selection 
 
 test("a fourth distinct PDP guide is rejected before downloading and clears the old PDF prefix", async () => {
   const env = setup();
+  const refreshedGuide = (callId, kinds) => catalogCall(callId, "get_product_guides", {
+    productPath: guidePath, kinds, refresh: true,
+  });
   env.streams.push(
     events(completed("", { output: [guideLookup()] })),
     events(
-      completed("", { output: [guideLookup("third-document", ["fitting"])] }),
+      completed("", { output: [refreshedGuide("third-document", ["fitting"])] }),
     ),
     events(
       completed("", {
-        output: [guideLookup("fourth-document", ["measuring"])],
+        output: [refreshedGuide("fourth-document", ["measuring"])],
       }),
     ),
     events(
@@ -7193,7 +7200,8 @@ test("source recovery exhausts its read allowance and can finish with an honest 
   const reply = await env.api.generateReply([], () => {}, new AbortController().signal, async (id, name) => {
     executed.push(name); return guideResult(["fitting"]);
   }, "text", undefined, guideOrigin);
-  assert.deepEqual(executed, ["get_product_guides", "get_product_guides"]);
+  assert.deepEqual(executed, ["get_product_guides"]);
+  assert.equal(env.calls.guideReads.length, 2);
   assert.deepEqual(allowedToolNames(env.calls.requests[3].input), ["ask_question", "ask_measurement"]);
   assert.equal(reply.questionPresentation.measurement, undefined);
 });
@@ -7778,21 +7786,7 @@ test("original guide PDFs defer compaction even when durable text is eligible", 
     assert.deepEqual(guideFiles(env.calls.requests[1].input)[0].prompt_cache_breakpoint, { mode: "explicit" });
     assert.equal(!!env.calls.requests[0].input.context_management, longHistory);
     assert.equal(env.calls.requests[1].input.context_management, undefined);
-    const initialTools = env.calls.requests[0].input.tools;
-    const toolsWithOriginal = env.calls.requests[1].input.tools;
-    assert.deepEqual(toolsWithOriginal.map(({ name }) => name), initialTools.map(({ name }) => name));
-    for (const [index, initialTool] of initialTools.entries()) {
-      const tool = toolsWithOriginal[index];
-      if (tool.name !== "ask_question" && tool.name !== "ask_measurement") {
-        assert.deepEqual(tool, initialTool);
-        continue;
-      }
-      const { guideNotes, ...publicProperties } = tool.parameters.properties;
-      assert.equal(initialTool.parameters.properties.guideNotes, undefined);
-      assert.deepEqual(guideNotes.type, ["array", "null"]);
-      assert.deepEqual(publicProperties, initialTool.parameters.properties);
-      assert.ok(tool.parameters.required.includes("guideNotes"));
-    }
+    assert.deepEqual(env.calls.requests[1].input.tools, env.calls.requests[0].input.tools);
     assert.equal(env.calls.guideReads.length, 1);
   }
 });

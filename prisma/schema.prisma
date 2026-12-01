@@ -340,3 +340,23 @@ model ApiIncident {
   @@index([startedDayUtc, kind])
   @@index([startedAt])
 }
+
+model GuidePdfSource {
+  url          String    @id
+  sha256       String
+  verifiedAt   DateTime
+  lastModified DateTime?
+  etag         String?
+}
+
+model GuidePdfSummary {
+  sha256         String
+  formatVersion  Int
+  summaryJson    String?
+  model          String?
+  summarizedAt   DateTime?
+  leaseToken     String?
+  leaseExpiresAt DateTime?
+
+  @@id([sha256, formatVersion])
+}

@@ -1,15 +1,16 @@
 import type { ResponseInputFile } from "openai/resources/responses/responses";
-import type { ProductGuide } from "../../shared/product-guides";
+import { parseProductGuidesResult, type ProductGuide } from "../../shared/product-guides";
 import type { CachedGuideSource } from "../conversations/presentation.server";
 import { createGuideContext } from "./context.server";
-import { matchGuideNotes, type GuideNote } from "./notes.server";
+import type { GuideSummaryEvidence } from "./summary-reader.server";
+import { parseGuideSummary } from "./summary.server";
 
 export interface GuideSession extends CachedGuideSource {
   origin: string;
   pageId: string;
   sources: ProductGuide[];
-  files: ResponseInputFile[];
-  notes?: readonly GuideNote[];
+  files: (ResponseInputFile | null)[];
+  summaries?: readonly GuideSummaryEvidence[];
 }
 
 export const GUIDE_SESSION_TTL_MS = 30 * 60_000;
@@ -65,7 +66,7 @@ export function saveGuideSession(
     !session ||
     typeof session !== "object" ||
     Array.isArray(session) ||
-    Object.keys(session).length !== (Object.hasOwn(session, "notes") ? 10 : 9) ||
+    Object.keys(session).length !== (Object.hasOwn(session, "summaries") ? 10 : 9) ||
     typeof session.sourceCallId !== "string" ||
     !session.sourceCallId ||
     session.sourceCallId.length > 200 ||
@@ -81,19 +82,37 @@ export function saveGuideSession(
     session.kinds.length > 2 ||
     new Set(session.kinds).size !== session.kinds.length ||
     !Array.isArray(session.sources) ||
+    !Array.isArray(session.files) ||
+    session.sources.length !== session.files.length ||
     session.sources.length !== session.kinds.length ||
     !session.kinds.every((kind) =>
       session.sources.some((source) => source?.kind === kind),
     )
   )
     throw new Error("Invalid original-guide session receipt.");
-  const context = createGuideContext(
-    { status: "ready", sources: session.sources, files: session.files },
+  const { guides: sources, productPath } = parseProductGuidesResult({
+    status: "found", productPath: session.productPath, guides: session.sources,
+  }, session.origin);
+  if (productPath !== session.productPath)
+    throw new Error("Guide session requires a canonical product binding.");
+  const originals = sources.flatMap((source, index) => {
+    const file = session.files[index];
+    return file === null ? [] : [{ source, file }];
+  });
+  if (originals.length) createGuideContext(
+    { status: "ready", sources: originals.map(({ source }) => source), files: originals.map(({ file }) => file) },
     session.origin,
     session.productPath,
   );
-  if (context.productPath !== session.productPath)
-    throw new Error("Guide session requires a canonical product binding.");
+  const summaries = (session.summaries ?? [])
+    .filter(({ url, sha256, expiresAt }) => sources.some((source) => source.url === url) &&
+      /^[a-f0-9]{64}$/.test(sha256) && expiresAt > now)
+    .map(({ url, sha256, expiresAt, summary }) => ({
+      url, sha256, expiresAt, summary: parseGuideSummary(summary),
+    }));
+  if (sources.some(({ url }, index) => session.files[index] === null &&
+      !summaries.some((summary) => summary.url === url)))
+    throw new Error("Guide session requires verified evidence for each source.");
   const previous = sessions.get(conversationId)?.value;
   const expiresAt =
     previous?.sourceCallId === session.sourceCallId &&
@@ -107,30 +126,21 @@ export function saveGuideSession(
     sourceCallId: session.sourceCallId,
     sourceAssistantId: session.sourceAssistantId,
     productPath: session.productPath,
-    expiresAt,
+    expiresAt: Math.min(expiresAt, ...summaries.map((summary) => summary.expiresAt)),
     kinds: [...session.kinds],
     origin: session.origin,
     pageId: session.pageId,
-    sources: session.sources.map(({ kind, url }) => ({
-      kind,
-      url: new URL(url, session.origin).href,
+    sources,
+    files: session.files.map((file) => file && ({
+      type: file.type,
+      detail: file.detail,
+      filename: file.filename,
+      file_data: file.file_data,
     })),
-    files: session.files.map(({ type, detail, filename, file_data }) => ({
-      type,
-      detail,
-      filename,
-      file_data,
-    })),
+    ...(summaries.length ? { summaries: Object.freeze(summaries) } : {}),
   };
-  const notes = matchGuideNotes(session.notes, value.sources.map(({ url }, index) => ({
-    url, file: value.files[index],
-  }))).map((note) => ({ ...note }));
-  if (notes.length) {
-    notes.forEach(Object.freeze);
-    value.notes = Object.freeze(notes);
-  }
-  const bytes = 2 * JSON.stringify(notes).length + value.files.reduce(
-    (sum, file) => sum + 2 * file.file_data!.length,
+  const bytes = 2 * JSON.stringify(summaries).length + value.files.reduce(
+    (sum, file) => sum + 2 * (file?.file_data?.length ?? 0),
     0,
   );
   if (bytes > maxBytes)

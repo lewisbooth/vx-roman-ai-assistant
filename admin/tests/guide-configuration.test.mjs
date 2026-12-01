@@ -36,9 +36,9 @@ const configuration = {
   configuredPrice: null, productDescription: "Rotating blackout louvres.", message: "Native setup.",
 };
 const browserResult = { status: "found", productPath, guides: [source], configuration };
-const call = { name: "get_product_guides", call_id: "guide-read", arguments: JSON.stringify({ productPath, kinds: ["measuring"], refresh: false, library: null, readOriginals: true }) };
+const call = { name: "get_product_guides", call_id: "guide-read", arguments: JSON.stringify({ productPath, kinds: ["measuring"], refresh: false, library: null, documentMode: "original" }) };
 const plain = (value) => JSON.parse(JSON.stringify(value));
-function setup({ failed = false, cached, result = browserResult, libraryReuse, onExecute } = {}) {
+function setup({ failed = false, cached, result = browserResult, libraryReuse, summaries, onExecute } = {}) {
   const module = { exports: {} }, calls = [], reads = [], observed = [], saved = [], cleared = [], controller = new AbortController();
   const mock = { read: async (...args) => { reads.push(args); return failed
     ? { status: "unavailable", reason: "download_failed" }
@@ -53,7 +53,7 @@ function setup({ failed = false, cached, result = browserResult, libraryReuse, o
     trackTool: (_, action) => action(),
     onConfiguration: (value) => { observed.push(value); actions.observeConfiguration(value); },
     settledMeasurementProductPath: () => actions.settledMeasurementQuote?.productPath,
-    guideReuse: { cached, read: (value) => saved.push(value), clear() { cleared.push(true); } },
+    guideReuse: { cached, summaries, read: (value) => saved.push(value), clear() { cleared.push(true); } },
     libraryReuse,
   });
   return { turn, actions, calls, reads, observed, saved, cleared, controller,
@@ -178,7 +178,29 @@ const priorGuide = () => ({
   pageId: "current-visit", expiresAt: Date.now() + 10000, kinds: ["measuring"], sources: [source], files: [file],
 });
 const writtenCall = (refresh = false) => ({ ...call,
-  arguments: JSON.stringify({ productPath, kinds: ["measuring"], refresh, library: null, readOriginals: false }),
+  arguments: JSON.stringify({ productPath, kinds: ["measuring"], refresh, library: null, documentMode: "available" }),
+});
+
+test("product navigation removes a selected summary and its measuring authority", async () => {
+  const evidence = {
+    url: source.url, sha256: "c".repeat(64), expiresAt: Date.now() + 60_000,
+    summary: {
+      document: "Bifold measuring guide",
+      branches: [{ appliesTo: "Bifold with flat glazing", pages: [2], steps: ["Use the edge of the visible glass."] }],
+      limitations: [],
+    },
+  };
+  const ctx = setup({ summaries: {
+    lookup: async () => new Map([[source.url, evidence]]),
+    read: async () => assert.fail("Available mode must not load the source PDF"),
+  } });
+  await ctx.turn.read(writtenCall());
+  assert.equal(ctx.turn.context().carriesSummaries, true);
+  assert.equal((await ctx.turn.questionSource(productPath)).sourceCallId, call.call_id);
+  ctx.turn.invalidateForNavigation();
+  assert.equal(ctx.turn.context().carriesSummaries, false);
+  assert.doesNotMatch(JSON.stringify(ctx.turn.context().input), /edge of the visible glass/);
+  await assert.rejects(ctx.turn.questionSource(productPath), { name: "MissingMeasuringSourceError" });
 });
 
 function applyNativeMeasurements(ctx, configuredPrice = "\u00a389.69") {
@@ -259,7 +281,7 @@ test("operation, navigation and explicit refresh invalidate this turn's reusable
       if (invalidation === "navigation") ctx.turn.invalidateForNavigation();
       await ctx.turn.read({ ...call, call_id: "fresh-originals",
         arguments: JSON.stringify({ productPath, kinds: ["measuring"],
-          refresh: invalidation === "refresh", library: null, readOriginals: true }),
+          refresh: invalidation === "refresh", library: null, documentMode: "original" }),
       });
       assert.equal(ctx.calls.length, 2);
       assert.equal(ctx.observed.length, 2);

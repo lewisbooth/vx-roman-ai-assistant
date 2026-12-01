@@ -32,7 +32,7 @@ export const productGuidesToolDefinition = {
   type: "function",
   name: "get_product_guides",
   description:
-    "Look up guidance and native configuration for the verified current productPath. library selects original written blinds/curtains guidance in the same lookup, or null when unnecessary. Start readOriginals:false for routine measuring; true reads only the selected kinds of original PDFs when a missing detail or diagram requires them. refresh:false reuses valid source provenance; refresh:true refreshes requested sources. Cached files never provide fresh configuration. Written guidance retains its source provenance across follow-ups; links alone are not document content.",
+    "Look up guidance and native configuration for the verified current productPath. library selects written blinds/curtains guidance in the same lookup, or null when unnecessary. available returns written guidance and saved summaries without loading PDFs. summary obtains PDF guidance for the selected kinds when needed. original attaches the exact PDF for a missing or uncertain detail. refresh:true rechecks requested sources. Cached guidance never provides fresh configuration.",
   strict: true,
   parameters: {
     type: "object",
@@ -46,9 +46,9 @@ export const productGuidesToolDefinition = {
       },
       refresh: { type: "boolean" },
       library: { type: ["string", "null"], enum: ["blinds", "curtains", null] },
-      readOriginals: { type: "boolean" },
+      documentMode: { type: "string", enum: ["available", "summary", "original"] },
     },
-    required: ["productPath", "kinds", "refresh", "library", "readOriginals"],
+    required: ["productPath", "kinds", "refresh", "library", "documentMode"],
     additionalProperties: false,
   },
 } as const;
@@ -101,16 +101,17 @@ export function parseProductGuideRead(input: unknown): {
   kinds: ProductGuideKind[];
   refresh: boolean;
   library: "blinds" | "curtains" | null;
-  readOriginals: boolean;
+  documentMode: "available" | "summary" | "original";
 } {
   const value = object(input);
   exact(value, [
     "productPath",
     "kinds",
-    "refresh", "library", "readOriginals",
+    "refresh", "library", "documentMode",
   ]);
-  if (typeof value.refresh !== "boolean" || typeof value.readOriginals !== "boolean")
-    throw new Error("Guide refresh and original selection must be booleans.");
+  if (typeof value.refresh !== "boolean" ||
+      (value.documentMode !== "available" && value.documentMode !== "summary" && value.documentMode !== "original"))
+    throw new Error("Choose supported guide evidence and refresh settings.");
   if (value.library !== null && value.library !== "blinds" && value.library !== "curtains")
     throw new Error("Choose a supported guide library or null.");
   return {
@@ -120,7 +121,7 @@ export function parseProductGuideRead(input: unknown): {
     }),
     refresh: value.refresh === true,
     library: value.library,
-    readOriginals: value.readOriginals,
+    documentMode: value.documentMode,
   };
 }
 

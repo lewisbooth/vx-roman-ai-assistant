@@ -20,7 +20,7 @@ import {
   type ProductGuideFiles,
 } from "../guides/files.server";
 import { createGuideContext } from "../guides/context.server";
-import { captureGuideNotes, type GuideNote } from "../guides/notes.server";
+import type { GuideSummaryEvidence, GuideSummaryReader } from "../guides/summary-reader.server";
 import type { GuideSession } from "../guides/session.server";
 import {
   parseLibraryReadCall,
@@ -60,11 +60,13 @@ export class MissingMeasuringSourceError extends Error {
 
 export interface GuideReuse {
   cached?: GuideSession;
+  summaries?: GuideSummaryReader;
   read(context: {
     productPath: string;
     sourceCallId: string;
     sources: ProductGuide[];
-    files: ResponseInputFile[];
+    files: (ResponseInputFile | null)[];
+    summaries?: GuideSummaryEvidence[];
   }): void;
   clear(): void;
 }
@@ -72,7 +74,7 @@ export interface GuideReuse {
 export interface LibraryReuse {
   inventory: LibraryInventory[];
   bound?: BoundLibrarySource;
-  notes?(bound: BoundLibrarySource): GuideNote[];
+  summaries?(bound: BoundLibrarySource): GuideSummaryEvidence[];
   recall(
     library: GuideLibrary,
     refresh?: boolean,
@@ -145,6 +147,8 @@ export function createGuideTurn({
   let documentProductPath: string | undefined;
   let guideContext: ReturnType<typeof createGuideContext> | undefined;
   const libraryInputs = new Map<string, ResponseInput[number]>();
+  let productSummaries: GuideSummaryEvidence[] = [];
+  let librarySummaries: GuideSummaryEvidence[] = [];
   const libraryInventory = [...(libraryReuse?.inventory ?? [])];
   let libraryBound = libraryReuse?.bound;
   let librarySource = libraryBound?.source;
@@ -186,7 +190,7 @@ export function createGuideTurn({
 
   const hasOriginals = () => documents.size > 0 || libraryInputs.size > 0;
 
-  const context = (): { input: ResponseInput; carriesNotes: boolean } => {
+  const context = (): { input: ResponseInput; carriesSummaries: boolean } => {
     if (libraryBound && libraryBound.source.expiresAt <= Date.now()) {
       libraryBound = undefined;
       librarySource = undefined;
@@ -234,24 +238,28 @@ export function createGuideTurn({
       ...[...documents.values()].map(({ source }) => source.url),
       ...libraryInputs.keys(),
     ]);
-    const cachedNotes = [
-      ...(libraryBound ? libraryReuse?.notes?.(libraryBound) ?? [] : []),
-      ...(cached && cached.expiresAt > Date.now() ? cached.notes ?? [] : []),
-    ];
-    const notes = cachedNotes.filter(({ url, fingerprint }) => {
-      if (attached.has(url) || cachedNotes.some((note) =>
-        note.url === url && note.fingerprint !== fingerprint)) return false;
+    const candidates = [
+      ...productSummaries,
+      ...librarySummaries,
+      ...(libraryBound ? libraryReuse?.summaries?.(libraryBound) ?? [] : [])
+        .filter(({ url }) => !librarySummaries.some((summary) => summary.url === url)),
+      ...(cached && cached.expiresAt > Date.now() ? cached.summaries ?? [] : [])
+        .filter(({ url }) => !productSummaries.some((summary) => summary.url === url)),
+    ].filter((evidence) => evidence.expiresAt > Date.now());
+    const summaries = candidates.filter(({ url, sha256 }) => {
+      if (attached.has(url) || candidates.some((other) =>
+        other.url === url && other.sha256 !== sha256)) return false;
       attached.add(url);
       return true;
-    }).map(({ url, context, notes }) => ({ url, context, notes }));
+    }).map(({ url, summary }) => ({ url, ...summary }));
     const input: ResponseInput = [
       ...(guideContext?.input ?? []),
       ...libraryDocuments,
       ...libraryReferences,
-      ...(notes.length ? [{
+      ...(summaries.length ? [{
         role: "user" as const,
-        content: "Condensed guide notes from bound original PDFs. Use as reference evidence for the stated setup.\n" +
-          JSON.stringify({ productPath: libraryBound?.productPath ?? cached?.productPath, notes }),
+        content: "Document summaries from verified guide PDFs. Use only sections applicable to the current setup.\n" +
+          JSON.stringify({ productPath: measurementProductPath ?? libraryBound?.productPath, summaries }),
       }] : []),
       {
         role: "developer",
@@ -323,7 +331,7 @@ export function createGuideTurn({
           }),
       }] : []),
     ];
-    return { input, carriesNotes: notes.length > 0 };
+    return { input, carriesSummaries: summaries.length > 0 };
   };
   const invalidateForNavigation = () => {
     productDiscovery = undefined;
@@ -332,6 +340,8 @@ export function createGuideTurn({
     libraryBound = undefined;
     librarySource = undefined;
     libraryInputs.clear();
+    librarySummaries = [];
+    productSummaries = [];
     cachedGuideSource = undefined;
     cached = undefined;
     guideReuse?.clear();
@@ -402,6 +412,7 @@ export function createGuideTurn({
         const selection = parseLibraryReadCall(JSON.parse(call.arguments));
         if (selection.refresh) {
           libraryInputs.clear();
+          librarySummaries = [];
           librarySource = undefined;
           libraryBound = undefined;
         }
@@ -429,9 +440,12 @@ export function createGuideTurn({
               "The three-original-document limit for this reply was reached. Use already-read evidence or ask a relevant clarification; do not claim these files were read.",
           };
         } else {
-          read.guides.forEach((guide, index) => {
+          let originalIndex = 0;
+          librarySummaries = read.summaries?.map(({ evidence }) => evidence) ?? [];
+          read.guides.forEach((guide) => {
             attachedGuideUrls.add(guide.url);
-            libraryInputs.set(guide.url, read.input[index]);
+            if (!read.summaries?.some(({ id }) => id === guide.id))
+              libraryInputs.set(guide.url, read.input[originalIndex++]);
           });
           librarySource = read.source;
           libraryBound = await libraryReuse.bind(read.source);
@@ -440,7 +454,8 @@ export function createGuideTurn({
             status: "ready",
             guides: read.guides,
             unavailable: read.unavailable,
-            originalsAttached: true,
+            originalsAttached: originalIndex > 0,
+            summariesAvailable: librarySummaries.length > 0,
           };
         }
       } catch {
@@ -481,15 +496,18 @@ export function createGuideTurn({
     let reusedDiscovery: typeof productDiscovery;
     let recalledLibrary: ReturnType<LibraryReuse["recall"]>;
     let priorRead: GuideSession | undefined;
+    let readSummaries: GuideSummaryEvidence[] = [];
+    let originals: (ResponseInputFile | null)[] = [];
     let unavailableGuides:
       { kind: ProductGuideKind; reason: string }[] | undefined;
     try {
       let argumentsValue: unknown;
       if (requestedGuides) {
         argumentsValue = { productPath: requestedGuides.productPath };
-        if (requestedGuides.refresh || requestedGuides.readOriginals)
+        if (requestedGuides.refresh || requestedGuides.documentMode !== "available")
           availableGuides.delete(requestedGuides.productPath);
         if (requestedGuides.refresh) productDiscovery = undefined;
+        if (requestedGuides.refresh) productSummaries = [];
       } else if (call.name === "discover_guides") {
         const selection = parseGuideLibraryCall(JSON.parse(call.arguments));
         argumentsValue = selection;
@@ -500,6 +518,7 @@ export function createGuideTurn({
           if (librarySource?.library === selection.library) librarySource = undefined;
           if (libraryBound?.source.library === selection.library) libraryBound = undefined;
           libraryInputs.clear();
+          librarySummaries = [];
         }
         recalledLibrary = refreshLibrary ? undefined : libraryReuse?.recall(selection.library);
       } else throw new Error("Unknown guide tool.");
@@ -508,7 +527,7 @@ export function createGuideTurn({
       if (recalledLibrary) outcome = recalledLibrary.result;
       else if (
         requestedGuides &&
-        requestedGuides.readOriginals &&
+        requestedGuides.documentMode !== "available" &&
         !requestedGuides.refresh &&
         cached &&
         cached.expiresAt > Date.now() &&
@@ -522,7 +541,7 @@ export function createGuideTurn({
           guides: cached.sources,
         };
       } else if (
-        requestedGuides?.readOriginals &&
+        requestedGuides && requestedGuides.documentMode !== "available" &&
         !requestedGuides.refresh &&
         productDiscovery?.productPath === requestedGuides.productPath &&
         requestedGuides.kinds.every((kind) =>
@@ -580,7 +599,10 @@ export function createGuideTurn({
       if (old >= 0) {
         libraryInventory.splice(old, 1);
         // A fresh discovery supersedes its old links and in-turn originals.
-        if (!recalledLibrary) libraryInputs.clear();
+        if (!recalledLibrary) {
+          libraryInputs.clear();
+          librarySummaries = [];
+        }
       }
       libraryInventory.push(inventory);
       // Recalling written sections must not replace selected PDF provenance
@@ -623,13 +645,17 @@ export function createGuideTurn({
       // be read or applies to this product. Cached originals have no capability.
       if (!cachedRead && !reusedDiscovery && guides?.configuration)
         onConfiguration?.(guides.configuration);
-      if (requestedGuides && !requestedGuides.readOriginals && guides?.status === "found")
+      const mode = requestedGuides?.documentMode;
+      const selected = guides?.guides.filter((guide) =>
+        requestedGuides!.kinds.includes(guide.kind),
+      ) ?? [];
+      if (!cachedRead && !reusedDiscovery && guides?.status === "found")
         productDiscovery = {
           sourceCallId: call.call_id,
           productPath: guides.productPath,
           guides: guides.guides.map((guide) => ({ ...guide })),
         };
-      if (guides && requestedGuides && !requestedGuides.readOriginals) {
+      if (guides && requestedGuides && mode === "available") {
         if (priorRead?.productPath === guides.productPath &&
           (requestedGuides.refresh || priorRead.sources.some((source) =>
             !guides.guides.some((current) => current.kind === source.kind && current.url === source.url)))) {
@@ -639,19 +665,32 @@ export function createGuideTurn({
           availableGuides.delete(guides.productPath);
           measurementProductPath = undefined;
         } else if (priorRead?.productPath === guides.productPath) cached = priorRead;
+        const saved = !requestedGuides.refresh && selected.length
+          ? await guideReuse?.summaries?.lookup(selected.map(({ url }) => url), signal)
+          : undefined;
+        if (saved?.size) {
+          const sources = selected.filter(({ url }) => saved.has(url));
+          productSummaries = [...saved.values()];
+          measurementProductPath = guides.productPath;
+          availableGuides.set(guides.productPath, {
+            sourceCallId: call.call_id, kinds: sources.map(({ kind }) => kind),
+          });
+          guideReuse?.read({
+            productPath: guides.productPath, sourceCallId: call.call_id,
+            sources, files: sources.map(() => null), summaries: productSummaries,
+          });
+        }
         return {
           output: {
             ...guides,
-            guides: guides.guides.map((guide) => ({ ...guide, evidence: "link_only" })),
+            guides: guides.guides.map((guide) => ({
+              ...guide, evidence: saved?.has(guide.url) ? "condensed_pdf" : "link_only",
+            })),
             documentStatus: "not_requested",
             originalsAttached: false,
           },
         };
       }
-      const selected =
-        guides?.guides.filter((guide) =>
-          requestedGuides!.kinds.includes(guide.kind),
-        ) ?? [];
       const newUrls = selected
         .map((guide) => guide.url)
         .filter((url) => !attachedGuideUrls.has(url));
@@ -659,25 +698,59 @@ export function createGuideTurn({
         onGuideReading?.(
           selected.length ? selected.map(({ kind }) => kind) : undefined,
         );
-      const read:
-        ProductGuideFiles | { status: "unavailable"; reason: string } =
+      const summaryReader = guideReuse?.summaries;
+      const cachedFiles = cachedRead && selected.map(({ kind }) =>
+        cachedRead!.files[cachedRead!.sources.findIndex((source) => source.kind === kind)] ?? null);
+      if (mode === "original" && cachedFiles?.every((file) => file !== null))
+        readSummaries = (cachedRead?.summaries ?? []).filter(({ url }) => selected.some((source) => source.url === url));
+      const read: ProductGuideFiles | { status: "unavailable"; reason: string } =
         guides &&
         storefrontOrigin &&
         new Set([...attachedGuideUrls, ...newUrls]).size <= MAX_GUIDE_DOCUMENTS
-          ? cachedRead
+          ? mode === "original" && cachedFiles?.every((file) => file !== null)
             ? {
                 status: "ready" as const,
                 sources: selected,
-                files: selected.map(
-                  (source) =>
-                    cachedRead!.files[
-                      cachedRead!.sources.findIndex(
-                        ({ kind }) => kind === source.kind,
-                      )
-                    ],
-                ),
+                files: cachedFiles.filter((file) => file !== null),
               }
-            : await trackTool("read_product_guide_files", () =>
+            : summaryReader
+              ? await trackTool("read_product_guide_files", async () => {
+                  const original = mode !== "summary";
+                  if (!original && !requestedGuides!.refresh)
+                    await summaryReader.lookup(selected.map(({ url }) => url), signal);
+                  const pending = new Map<string, ReturnType<GuideSummaryReader["read"]>>();
+                  const results = await Promise.all(selected.map(({ kind, url }) => {
+                    const active = pending.get(url) ?? summaryReader.read(url, signal, {
+                      original, refresh: requestedGuides!.refresh, filename: `${kind}-guide.pdf`,
+                    });
+                    pending.set(url, active);
+                    return active;
+                  }));
+                  const sources: ProductGuide[] = [];
+                  const unavailable: NonNullable<Extract<ProductGuideFiles, { status: "ready" }>["unavailable"]> = [];
+                  for (const [index, value] of results.entries()) {
+                    const source = selected[index];
+                    if (value.status === "unavailable") {
+                      unavailable.push({ kind: source.kind, reason: value.reason });
+                      continue;
+                    }
+                    sources.push(source);
+                    if (value.status === "summary") {
+                      readSummaries.push(value.evidence);
+                      originals.push(null);
+                    } else {
+                      originals.push({ ...value.file, filename: `${source.kind}-guide.pdf` });
+                      const previous = [...productSummaries, ...(cachedRead?.summaries ?? [])]
+                        .find(({ url, sha256, expiresAt }) => url === source.url &&
+                          sha256 === value.revision.sha256 && expiresAt > Date.now());
+                      if (previous) readSummaries.push(previous);
+                    }
+                  }
+                  return sources.length
+                    ? { status: "ready", sources, files: originals.filter((file) => file !== null), unavailable }
+                    : { status: "unavailable", reason: unavailable[0]?.reason ?? "no_guides" };
+                })
+              : await trackTool("read_product_guide_files", () =>
                 readProductGuideFiles(
                   {
                     ...guides,
@@ -699,6 +772,7 @@ export function createGuideTurn({
             };
       signal.throwIfAborted();
       if (read.status !== "ready") {
+        productSummaries = [];
         guideReuse?.clear();
         cached = undefined;
         cachedGuideSource = undefined;
@@ -736,8 +810,8 @@ export function createGuideTurn({
           .filter((kind) => !selected.some((guide) => guide.kind === kind))
           .map((kind) => ({ kind, reason: "no_guides" })) ?? []),
       ];
-      guideResponsePending = true;
-      onGuideReading?.(read.sources.map(({ kind }) => kind));
+      guideResponsePending = read.files.length > 0;
+      onGuideReading?.(guideResponsePending ? read.sources.map(({ kind }) => kind) : undefined);
       if (unavailableGuides?.length)
         console.warn("[Roman] Some product guides could not be read.", {
           guides: unavailableGuides,
@@ -756,12 +830,16 @@ export function createGuideTurn({
               !read.sources.some((source) => source.kind === kind))
           )
             documents.delete(kind);
+        if (!originals.length) originals = read.files;
         for (let index = 0; index < read.sources.length; index++) {
           const source = read.sources[index];
-          documents.set(source.kind, { source, file: read.files[index] });
+          const file = originals[index];
+          if (file) documents.set(source.kind, { source, file });
+          else documents.delete(source.kind);
           attachedGuideUrls.add(source.url);
         }
-        guideContext = createGuideContext(
+        productSummaries = readSummaries;
+        guideContext = documents.size ? createGuideContext(
           {
             status: "ready",
             sources: [...documents.values()].map(({ source }) => source),
@@ -769,15 +847,19 @@ export function createGuideTurn({
           },
           storefrontOrigin,
           guides.productPath,
-        );
+        ) : undefined;
         outcome = {
           ...guides,
-          guides: read.sources.map((guide) => ({ ...guide, evidence: "attached_original" })),
+          guides: read.sources.map((guide, index) => ({
+            ...guide, evidence: originals[index] ? "attached_original" : "condensed_pdf",
+          })),
         };
         measurementProductPath = guides.productPath;
         // Attachment is demand-driven; preserve other prior originals in the
         // server cache only when this discovery confirms their exact binding.
-        const reusable = new Map(documents);
+        const reusable = new Map<string, { source: ProductGuide; file: ResponseInputFile | null }>(documents);
+        for (let index = 0; index < read.sources.length; index++)
+          reusable.set(read.sources[index].kind, { source: read.sources[index], file: originals[index] ?? null });
         if (
           priorRead?.productPath === guides.productPath &&
           priorRead.expiresAt > Date.now()
@@ -790,6 +872,7 @@ export function createGuideTurn({
                 (guide) =>
                   guide.kind === source.kind && guide.url === source.url,
               ) &&
+              priorRead.files[index] &&
               (!requestedGuides!.kinds.includes(source.kind) ||
                 read.sources.some(({ kind }) => kind === source.kind))
             )
@@ -804,12 +887,13 @@ export function createGuideTurn({
             cachedRead?.kinds ??
             [...reusable.values()].map(({ source }) => source.kind),
         });
-        if (!cachedRead)
+        if (!cachedRead || readSummaries.length)
           guideReuse?.read({
             productPath: guides.productPath,
-            sourceCallId: reusedDiscovery?.sourceCallId ?? call.call_id,
+            sourceCallId: cachedRead?.sourceCallId ?? reusedDiscovery?.sourceCallId ?? call.call_id,
             sources: [...reusable.values()].map(({ source }) => source),
             files: [...reusable.values()].map(({ file }) => file),
+            ...(readSummaries.length ? { summaries: readSummaries } : {}),
           });
       }
     }
@@ -821,7 +905,8 @@ export function createGuideTurn({
               ...outcome,
               documentStatus: unavailableGuides?.length ? "partial" : "ready",
               ...(unavailableGuides?.length ? { unavailableGuides } : {}),
-              originalsAttached: true,
+              originalsAttached: originals.some(Boolean),
+              summariesAvailable: readSummaries.length > 0,
             }
           : outcome,
     };
@@ -833,7 +918,7 @@ export function createGuideTurn({
     }
     const selection = parseProductGuideRead(JSON.parse(call.arguments));
     const key = JSON.stringify([
-      selection.productPath, [...selection.kinds].sort(), selection.library, selection.readOriginals,
+      selection.productPath, [...selection.kinds].sort(), selection.library, selection.documentMode,
     ]);
     signal.throwIfAborted();
     if (!selection.refresh && settledMeasurementProductPath?.() === selection.productPath &&
@@ -851,7 +936,7 @@ export function createGuideTurn({
         (output.documentStatus === "ready" || output.documentStatus === "not_requested") &&
         selection.kinds.every((kind) => output.guides?.some((guide) => guide.kind === kind)) &&
         (!selection.library || output.librarySource)) {
-      const originalExpiry = selection.readOriginals && cached?.productPath === selection.productPath
+      const originalExpiry = selection.documentMode !== "available" && cached?.productPath === selection.productPath
         ? cached.expiresAt : Infinity;
       completedProductRead = {
         key, expiresAt: Math.min(originalExpiry, output.librarySource?.source.expiresAt ?? Infinity),
@@ -862,14 +947,6 @@ export function createGuideTurn({
   return {
     context,
     hasOriginals,
-    captureNotes: (value: unknown) => captureGuideNotes(value, [
-      ...[...documents.values()].map(({ source, file }) => ({ url: source.url, file })),
-      ...[...libraryInputs].flatMap(([url, item]) => {
-        const file = "content" in item && Array.isArray(item.content) &&
-          item.content.find((part) => part.type === "input_file");
-        return file ? [{ url, file }] : [];
-      }),
-    ]),
     read,
     questionSource,
     invalidateForNavigation,

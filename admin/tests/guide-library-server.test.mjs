@@ -95,9 +95,11 @@ function setup(fetcher = async () => response()) {
         discoveryId: inventory.discoveryId,
         guideIds: ids,
         refresh: options.refresh ?? false,
+        documentMode: options.documentMode ?? "original",
       },
       options.signal ?? new AbortController().signal,
       options.attachedUrls,
+      options.reader,
     );
   return {
     api,
@@ -144,6 +146,48 @@ test("written library recall retains exact scoped source and expiry without down
   );
   state.advance(60_000);
   assert.equal(recall(), undefined);
+});
+
+test("a selected library summary establishes a product-scoped read without attaching a PDF", async () => {
+  const state = setup();
+  const native = discovery();
+  const saved = state.save(native);
+  const [selected] = native.guides;
+  const evidence = {
+    url: selected.url,
+    sha256: "a".repeat(64),
+    expiresAt: saved.source.expiresAt - 20 * 60_000,
+    summary: {
+      document: "Roller blinds",
+      branches: [{ appliesTo: "Standard recess", pages: [2], steps: ["Use the smallest full depth."] }],
+      limitations: [],
+    },
+  };
+  const lookups = [];
+  const reader = {
+    lookup: async (urls) => { lookups.push(plain(urls)); return new Map([[selected.url, evidence]]); },
+    read: async (url, _signal, options) => {
+      assert.equal(url, selected.url);
+      assert.equal(options.original, false);
+      return { status: "summary", evidence };
+    },
+  };
+  const result = await state.read(saved, [selected.id], { documentMode: "summary", reader });
+  assert.equal(result.status, "ready");
+  assert.deepEqual(plain(result.files), []);
+  assert.deepEqual(plain(result.input), []);
+  assert.deepEqual(plain(result.summaries), [{ id: selected.id, evidence }]);
+  assert.deepEqual(lookups, [[selected.url]]);
+  assert.equal(state.calls.length, 0);
+  const page = { productPath: "/products/roller", pageId: randomUUID() };
+  const bound = state.api.bindLibrarySource(state.id, origin, result.source, page);
+  assert.deepEqual(plain(state.api.readBoundLibrarySummaries(state.id, origin, bound)), [evidence]);
+  assert.deepEqual(plain(state.api.readBoundLibrarySummaries(state.id, origin, {
+    ...bound, pageId: randomUUID(),
+  })), []);
+  state.advance(11 * 60_000);
+  assert.equal(state.api.readBoundLibrarySource(state.id, origin, page), undefined);
+  assert.deepEqual(plain(state.api.readBoundLibrarySummaries(state.id, origin, bound)), []);
 });
 
 test("discarding one failed turn preserves completed library authority but ending chat clears it", async () => {
@@ -266,19 +310,18 @@ test("selection cannot inject URLs, unknown IDs or another conversation's discov
     [guideId(1), guideId(2), guideId(3)],
   ])
     await assert.rejects(state.read(saved, ids), /Select/);
+  const selection = {
+    discoveryId: saved.discoveryId, guideIds: [guideId(1)], refresh: false,
+  };
+  for (const documentMode of ["summary", "original"]) {
+    const input = { ...selection, documentMode };
+    assert.deepEqual(plain(state.api.parseLibraryReadCall(input)), input);
+  }
   for (const input of [
-    {
-      discoveryId: saved.discoveryId,
-      guideIds: [guideId(1)],
-      refresh: false,
-      url: discovery().guides[0].url,
-    },
-    { discoveryId: saved.discoveryId, guideIds: [guideId(1)] },
-    {
-      discoveryId: saved.discoveryId,
-      guideIds: [guideId(1)],
-      refresh: "false",
-    },
+    { ...selection, documentMode: "original", url: discovery().guides[0].url },
+    selection,
+    { ...selection, documentMode: "available" },
+    { ...selection, documentMode: "original", refresh: "false" },
   ])
     assert.throws(() => state.api.parseLibraryReadCall(input), /Select/);
   for (const options of [
