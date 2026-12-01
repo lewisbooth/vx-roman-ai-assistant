@@ -71,6 +71,8 @@ npm run deploy
 
 This runs checks, rebuilds the frontend and releases Shopify configuration and extension assets. Use `npm run deploy -- --version vx-roman-ai-assistant-your-release` with a unique label for predictable release names. The Shopify display name remains **Roman AI Assistant**.
 
+Keep `web_directories = ["."]` in app configs so Shopify CLI uses the root `shopify.web.toml` and skips web configs in archived test folders.
+
 After adding the app-proxy scope, open Roman in each development store's Shopify admin and approve the updated permissions. Enable **Assistant icon** under **App embeds** in the target theme, save and refresh the storefront. An app release reaches every store where this app is installed; a theme preview does not isolate it. Use a separate development app registration before experimenting with an app installed on production stores. Preserve the extension UID and `roman-assistant` block handle.
 
 **Run the admin/backend separately.** The named Cloudflare Tunnel exposes local Docker at `https://roman-ai-dev.fastlanekarting.co.uk`. Keep Docker and the Windows `cloudflared` service running for the installed stores. Publish their configuration explicitly with `npm run deploy -- --config local`. See the [backend setup](admin/README.md#local-docker-backend) and [Shopify configuration](admin/README.md#build-and-shopify-configuration) for the environment and callback URLs. Retain the database volume across deployments.

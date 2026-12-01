@@ -4,6 +4,7 @@ client_id = "719d3c8ff54cb575579b40908f6a36ab"
 application_url = "https://example.com"
 embedded = true
 name = "Roman AI Assistant"
+web_directories = ["."]
 
 [access_scopes]
 # Learn more at https://shopify.dev/docs/apps/tools/cli/configuration#access_scopes
