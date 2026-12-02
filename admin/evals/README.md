@@ -110,11 +110,14 @@ node admin/evals/discovery.mjs --live --flow --case=nursery-ready-for-cards,plea
 node admin/evals/discovery.mjs --live --flow --case=individual-panes-uncertain-drilling,individual-panes-roller-refinement,individual-panes-unknown-frame-compatibility --max-requests=12
 node admin/evals/discovery.mjs --live --flow --case=current-product-offer,current-product-accept-answer,current-product-accept-card,current-product-accept-name,current-product-decline --max-requests=24
 node admin/evals/discovery.mjs --live --flow --case=current-product-style-start,current-product-find-start,current-product-explore-start,current-product-no-drill-start --max-requests=8
+node admin/evals/discovery.mjs --live --flow --mode=text --case=fitting-choice-advice,fitting-advice-after-style-pivot,fitting-open-asks-for-style,fitting-open-asks-to-browse,fitting-open-named-colour-comparison --max-requests=8
 ```
 
 These are **billable OpenAI requests** using the configured primary model and private root `.env` key; unavailable primary models fail rather than silently substituting the fallback. History, catalogue and navigation results are synthetic; the stubs take 100ms and cannot read guides or change a real storefront. Each sample is bounded to four provider requests and 60 seconds. `--max-requests=N` also caps the entire run before each provider request. Exhaustion fails remaining samples instead of exceeding the cap.
 
 The default suite compares Medium and Low reasoning in text and voice briefings. `--flow` defaults to **Medium**. Use `--effort=low` or `--effort=medium` to select one effort, and `--case=name[,name]` to run specific cases. Reports, selected products, queries, responses and failures go to ignored `.agents/discovery-evaluation.json` or `.agents/discovery-flow-evaluation.json`.
+
+The fitting-choice cases check the first explanation and its quick answers, including a follow-up after Roman introduced style while the shopper was deciding how to fit a blind. A customer who accepts either method can move to style or results, and an explicit question about colours gets a colour comparison.
 
 ## Behaviour checks
 

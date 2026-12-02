@@ -110,11 +110,57 @@ const selectedCases = process.argv
   .find((arg) => arg.startsWith("--case="))
   ?.slice(7)
   .split(",");
+const fittingChoice = [
+  { role: "user", text: "I need gentler daylight in my study. It has one ordinary recessed window and I want a single blind." },
+  { role: "assistant", text: "A light-filtering fabric could soften the daylight. Would you consider screw-fixed brackets or a fitting that avoids holes?" },
+];
+const styleQuestion = /colou?r|palette|shade|pattern|texture|neutral|look|style|finish|decor|green/i;
+const fittingComparison = {
+  intake: /drill|screw|bracket|hole|clip|tension|mount|fit|both (?:types|options|methods|ways)/i,
+  notQuestion: /colou?r|palette|pattern|neutral|decor|aesthetic/i,
+  messageEvidence: [/screw|drill(?:ing|ed)? (?:holes?|into)|fixings?/i, /no[- ]drill|without (?:any )?(?:drill|holes)|clip|tension|stick|adhesive/i],
+};
+const fittingAdviceCases = [
+  {
+    name: "fitting-choice-advice",
+    history: [...fittingChoice, { role: "user", text: "I've never used a drill before. What would fitting it involve, and would the other way be easier?" }],
+    ...fittingComparison,
+  },
+  {
+    name: "fitting-advice-after-style-pivot",
+    history: [...fittingChoice, { role: "user", text: "I don't know which installation to choose. I've never put brackets up." },
+      { role: "assistant", text: "We could look at either way of mounting it." },
+      { role: "user", source: "roman_question", text: 'Roman question: {"question":"For the study, would a solid fabric or a pattern appeal to you?","answers":["Solid fabric","Pattern","Surprise me"]}' },
+      { role: "user", text: "What would make me pick one over the other?" }],
+    ...fittingComparison,
+  },
+  {
+    name: "fitting-open-asks-for-style",
+    history: [...fittingChoice, { role: "user", text: "Either installation is fine. I want to choose the look next, but haven't decided on a palette." }],
+    intake: styleQuestion,
+    notQuestion: /drill|screw|bracket/i,
+  },
+  {
+    name: "fitting-open-asks-to-browse",
+    history: [...fittingChoice, { role: "user", text: "Either installation works, and any colour or pattern is fine. Show me some blinds now." }],
+    minQueries: 1,
+  },
+  {
+    name: "fitting-open-named-colour-comparison",
+    history: [...fittingChoice, { role: "user", text: "I haven't settled on the installation yet." },
+      { role: "assistant", text: "We can explore both ways of fitting the blind. For your study, do you prefer sage green or forest green?" },
+      { role: "user", text: "Could you compare those two greens for me?" }],
+    intake: styleQuestion,
+    notQuestion: /drill|screw|bracket/i,
+    messageEvidence: [/sage/i, /forest/i],
+  },
+];
 const flowCases = [
   ...currentProductCases,
   ...visualizationCases.filter(({ expected }) => expected === "resume-measuring"),
   ...suitabilityCases,
   ...optInSuitabilityCases.filter(({ name }) => selectedCases?.includes(name)),
+  ...fittingAdviceCases.filter(({ name }) => selectedCases?.includes(name)),
   { name: "catalogue-busy", history, throttle: "all" },
   { name: "catalogue-busy-with-wait", history, throttle: "all", retryWaits: [7, 29, 19] },
   { name: "catalogue-partly-busy", history, throttle: "partial", retryWaits: [null, 18, 6] },
@@ -422,6 +468,8 @@ for (const sample of samples) {
         ...gradeSuitabilityReply(sample, { attempts, operations }, reply, mode),
       );
     } else {
+      check(!sample.messageEvidence || sample.messageEvidence.every((pattern) => pattern.test(message)),
+        "Missing the requested comparison in the spoken or written explanation");
       check(
         !sample.notQuestion ||
           !sample.notQuestion.test(question?.question ?? ""),
