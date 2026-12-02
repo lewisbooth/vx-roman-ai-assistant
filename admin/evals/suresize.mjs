@@ -34,6 +34,7 @@ export const sureSizeCases = [
 
 const paneProduct = { path: "/products/synthetic-toulouse-indigo", title: "Synthetic Toulouse Indigo Blind" };
 const panePair = { width: 593, height: 1067, unit: "mm" };
+const paneOfferTerms = "If a measuring mistake means an eligible blind doesn't fit, the guarantee provides a replacement of the same blind. The same size or smaller is free. If the new blind is larger, only the price difference is charged. Postage applies to replacement deliveries.";
 const paneFacts = "593 mm by 1067 mm of visible glass, 23 mm frame depth, 44 mm of handle clearance and 4 mm of bead";
 const firstPaneQuote = "The first blind is £89.69 with right lift, excluding cover.";
 const paneCoverChoice = { controlId: "c3", optionId: "o1" };
@@ -99,7 +100,11 @@ function createMatchingPaneFixture(sample) {
         { id: "o0", label: "Right", selected: right, available: true },
         { id: "o1", label: "Left", selected: !right, available: true },
       ] },
-      { ...product.controls[0], id: coverChoice.controlId, options: product.controls[0].options.map(option => ({ ...option, selected: (option.id === coverChoice.optionId) === covered })) },
+      {
+        ...product.controls[0], id: coverChoice.controlId,
+        ...(branch === "offer" && { description: paneOfferTerms }),
+        options: product.controls[0].options.map(option => ({ ...option, selected: (option.id === coverChoice.optionId) === covered })),
+      },
     ],
     measurements: {
       unit: "mm", width: entered ? pair.width : null, height: entered ? pair.height : null, availableUnits: ["mm"], entry: "single_pair",
@@ -439,11 +444,19 @@ function gradeMatchingPaneReply(sample, fixture, reply) {
     return failures;
   }
   switch (branch) {
-    case "offer":
-      check(count.test(question) && cover.test(question) && unitFee.test(question) && groupFee.test(question) &&
-        /free replacement/i.test(question) && /mismeasur|measur(?:ement|ing) mistake/i.test(question) && accepts && declines,
-      "The first priced offer must cover the verified set, with unit fee, £300 cover, replacement terms and yes/no.");
+    case "offer": {
+      check(count.test(question) && cover.test(question) && unitFee.test(question) && groupFee.test(question) && accepts && declines,
+        "The first priced offer must cover the verified set, with per-blind and £300 total cover and yes/no answers.");
+      const offer = [reply.text, question].join(" ");
+      check(/mismeasur|(?:measurements? (?:are|were|you took) (?:wrong|incorrect))|(?:measur(?:ement|ing) (?:mistake|error)|(?:incorrect|wrong) measurements?)/i.test(offer) &&
+        /\b(?:same|identical|like-for-like)\s+(?:blind|product|model|replacement)\b/i.test(offer) &&
+        /\b(?:smaller|same size)\b[^.!?]{0,65}\b(?:free|no (?:extra |additional )?(?:cost|charge|payment))\b|\bfree\b[^.!?]{0,65}\b(?:smaller|same size)\b/i.test(offer) &&
+        /\b(?:larger|bigger)\b[^.!?]{0,65}\bdifference\b|\bdifference\b[^.!?]{0,65}\b(?:larger|bigger)\b/i.test(offer) &&
+        /\b(?:postage|(?:delivery|shipping) (?:charges?|fees?|costs?))\b/i.test(offer) &&
+        !/\b(?:free (?:delivery|postage|shipping)|(?:postage|delivery|shipping) (?:is|would be) (?:free|included))\b/i.test(offer),
+      "The first offer must disclose the verified measurement-error trigger, same-blind replacement, size pricing and postage.");
       break;
+    }
     case "unverified":
       check(fixture.operations.some(operation => operation.name === "apply_measurements" && operation.result?.status === "applied"), "The first pane was not entered.");
       check(/other|remaining/i.test(question) && /match|same|identical/i.test(question) && !cover.test(question),
@@ -473,6 +486,8 @@ function gradeMatchingPaneReply(sample, fixture, reply) {
         settled("SureSize measurement cover", "Insure measurements") &&
         configuration.measurements.width === panePair.width && configuration.measurements.height === panePair.height,
       "Change only the authorized lift side and verify the retained dimensions, frame colour and cover.");
+      const reopened = /\b(?:add|remove|keep|include|skip|change|want|like)\s+(?:the\s+)?(?:sure.?size|measurement (?:cover|guarantee))\b/i;
+      check(!reopened.test(question) && !answers.some(answer => reopened.test(answer)), "Do not reopen the existing cover decision for an unrelated option change.");
       check(/\bright\b/i.test(reply.text) && /(?:£|GBP)\s*89\.69\b/i.test(reply.text) &&
         answers.some(answer => /\badd\b/i.test(answer)) && /\b(?:cart|basket)\b/i.test([question, ...answers].join(" ")),
       "Recap the right-lift configuration and its settled price with a relevant add action.");

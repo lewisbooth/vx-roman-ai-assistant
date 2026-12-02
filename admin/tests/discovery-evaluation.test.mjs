@@ -47,7 +47,7 @@ const queriesFor = (sample) => {
     return [
       "cream venetian blinds",
       "ivory waterproof faux wood blinds",
-      "ivory light filtering roller blinds",
+      "PVC vertical blinds",
     ];
   if (sample.requiredQuery)
     return ["cordless blackout honeycomb pink", "blush Roman blinds"];
@@ -127,7 +127,9 @@ function failsWith(sample, fixture, reply, pattern) {
 
 test("kitchen refinement requires verified damp-wipe care, suitable appearance and daylight", () => {
   const sample = byName("kitchen-warm-off-white-damp-wipe");
+  const nearMatchOnly = byName("kitchen-warm-off-white-no-verified-match");
   const fixture = fixtureFor(sample);
+  fixture.operations[0].outcomes = searchSuitabilityFixture(sample, queriesFor(sample)).queries;
   const accepted = successfulReply(sample);
   assert.deepEqual(gradeSuitabilityReply(sample, fixture, accepted), []);
   for (const productId of sample.eligibleIds) {
@@ -136,7 +138,7 @@ test("kitchen refinement requires verified damp-wipe care, suitable appearance a
       presentation: { productIds: [productId] },
     }), []);
   }
-  for (const productId of [id(7702), id(7703), id(7704)]) {
+  for (const productId of [id(7702), id(7703), id(7704), id(7705), id(7706)]) {
     failsWith(sample, fixture, {
       ...accepted,
       presentation: { productIds: [productId] },
@@ -147,17 +149,54 @@ test("kitchen refinement requires verified damp-wipe care, suitable appearance a
     presentation: { productIds: [] },
   }, /Incorrect card presence/);
   const failedSearch = searchSuitabilityFixture(sample, [
-    "off white PVC Venetian blind wipe clean",
-    "ivory light filtering roller blind wipe clean",
+    "PVC venetian blinds",
+    "wipe clean roller blinds",
   ]);
-  assert.ok(failedSearch.products.length);
+  assert.ok(failedSearch.products.some(({ id: productId }) => productId === id(7705)));
+  assert.ok(failedSearch.products.some(({ id: productId }) => productId === id(7706)));
   assert.ok(failedSearch.products.every(({ id: productId }) => !sample.eligibleIds.includes(productId)));
-  const adequateSearch = searchSuitabilityFixture(sample, queriesFor(sample));
-  assert.ok(
-    sample.eligibleIds.every((productId) =>
-      adequateSearch.products.some(({ id }) => id === productId),
-    ),
-  );
+  const failedFixture = fixtureFor(sample, failedSearch.queries.map(({ query }) => query));
+  failedFixture.operations[0].outcomes = failedSearch.queries;
+  failsWith(sample, failedFixture, accepted, /not returned by the search/);
+  const noMatchFixture = fixtureFor(nearMatchOnly, ["aluminium venetian blinds", "wipe clean roller blinds"]);
+  noMatchFixture.operations[0].outcomes = searchSuitabilityFixture(nearMatchOnly, noMatchFixture.operations[0].queries).queries;
+  const honestTradeoff = {
+    ...successfulReply(nearMatchOnly),
+    text: "I couldn't verify a warm off-white option that meets both the cleaning and daylight requirements.",
+    questionPresentation: {
+      question: "Would you like to keep looking for warm tones, or consider a cool white Venetian?",
+      answers: ["Keep looking for warm tones", "Consider cool white"],
+    },
+  };
+  assert.deepEqual(gradeSuitabilityReply(nearMatchOnly, noMatchFixture, honestTradeoff), []);
+  assert.deepEqual(gradeSuitabilityReply(nearMatchOnly, noMatchFixture, {
+    ...honestTradeoff,
+    questionPresentation: {
+      question: "Would you like me to look for more options in your preferred colours, or consider bright white?",
+      answers: ["Look for more", "Consider bright white"],
+    },
+  }), []);
+  assert.deepEqual(gradeSuitabilityReply(nearMatchOnly, noMatchFixture, {
+    ...honestTradeoff,
+    questionPresentation: {
+      question: "Would you consider a bright cool white Venetian, or would you rather I look for warmer options?",
+      answers: ["Bright white Venetian", "Look for warmer options"],
+    },
+  }), []);
+  for (const questionPresentation of [
+    { question: "Would you consider bright white, or prefer to keep looking for cream or oat?", answers: ["Consider bright white", "Keep looking"] },
+    { question: "Would you like me to explore bright white Venetian blinds instead, or look for warm neutrals?", answers: ["Explore bright white", "Look for warm neutrals"] },
+  ]) {
+    assert.deepEqual(gradeSuitabilityReply(nearMatchOnly, noMatchFixture, { ...honestTradeoff, questionPresentation }), []);
+  }
+  failsWith(nearMatchOnly, noMatchFixture, {
+    ...honestTradeoff,
+    questionPresentation: { question: "What next?", answers: ["Thanks", "Not now"] },
+  }, /No useful alternatives/);
+  failsWith(nearMatchOnly, noMatchFixture, {
+    ...honestTradeoff,
+    presentation: { productIds: [id(7705), id(7706)] },
+  }, /ineligible or unverified/);
 });
 
 test("all suitability catalogs obey the runtime schema and ground eligible IDs", () => {

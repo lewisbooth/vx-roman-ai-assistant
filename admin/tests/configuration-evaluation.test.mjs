@@ -15,7 +15,7 @@ import {
 const bundle = await build({
   stdin: {
     contents:
-      'export {parseCatalogResult} from "./shared/catalog.ts"; export {parseProductConfigurationResult} from "./shared/product-configuration.ts"; export {parseProductGuidesResult} from "./shared/product-guides.ts"; export {parseStoreSupportResult} from "./shared/store-support.ts"; export {orderEntryDimensions, parseApplyMeasurementsResult, parseMeasurementToolResult} from "./shared/measurements.ts"; export {boundedHistory, modelMemoryInput, parseMemo} from "./admin/conversations/memory.server.ts";',
+      'export {parseCatalogResult} from "./shared/catalog.ts"; export {parseProductConfigurationResult} from "./shared/product-configuration.ts"; export {parseProductGuidesResult} from "./shared/product-guides.ts"; export {parseGuideLibraryResult} from "./shared/guide-library.ts"; export {parseStoreSupportResult} from "./shared/store-support.ts"; export {orderEntryDimensions, parseApplyMeasurementsResult, parseMeasurementToolResult} from "./shared/measurements.ts"; export {boundedHistory, modelMemoryInput, parseMemo} from "./admin/conversations/memory.server.ts";',
     resolveDir: process.cwd(),
   },
   bundle: true,
@@ -28,7 +28,7 @@ new Function("module", "exports", bundle.outputFiles[0].text)(
   module,
   module.exports,
 );
-const { parseCatalogResult, parseProductConfigurationResult, parseProductGuidesResult, parseStoreSupportResult, orderEntryDimensions, parseApplyMeasurementsResult, parseMeasurementToolResult, boundedHistory, modelMemoryInput, parseMemo } =
+const { parseCatalogResult, parseProductConfigurationResult, parseProductGuidesResult, parseGuideLibraryResult, parseStoreSupportResult, orderEntryDimensions, parseApplyMeasurementsResult, parseMeasurementToolResult, boundedHistory, modelMemoryInput, parseMemo } =
   module.exports;
 const productPath = "/products/synthetic-ivory-roman";
 const optionCases = configurationCases.filter(
@@ -63,7 +63,11 @@ test("the Click2Go drop replay inherits the guide's drop method, not its top-onl
   const fixture = createConfigurationFixture(sample);
   assert.equal(sample.mode, "text");
   assert.match(fixture.history.at(-2).text, /120 cm/);
-  assert.match(fixture.history.find(({ source }) => source === "guide_context").text, /one wall-to-wall width reading at the top.*in three places and use the shortest/);
+  const guide = fixture.history.find(({ source }) => source === "guide_context").text;
+  assert.match(guide, /PDF titled Roller Blinds/);
+  assert.match(guide, /top to sill in three places and give the smallest/);
+  assert.match(guide, /Click2Go and Twist2Go, measure the width at the top/);
+  assert.match(guide, /With Cords\) 45 mm.*Cordless\) 50 mm/);
   const incomplete = "Using a metal tape, measure from the inside top of the recess straight down to the sill. Do not make deductions.";
   const grade = (instructions) => gradeConfigurationReply(sample, fixture, {
     text: "",
@@ -71,6 +75,38 @@ test("the Click2Go drop replay inherits the guide's drop method, not its top-onl
   });
   assert.match(grade(incomplete).join(" "), /three positions or smallest reading/);
   assert.deepEqual(grade(`${incomplete} Take readings at the left, centre and right and give the smallest.`), []);
+});
+
+test("the Click2Go opening checks an unknown fitting gate rather than asking for a dimension", async () => {
+  const { samples: [sample] } = parseEvaluationOptions(["--case=click2go-tile-gate-before-width"]);
+  const fixture = createConfigurationFixture(sample);
+  assert.match(fixture.history[0].text, /70 mm clear to the handle/);
+  assert.match(fixture.history.find(({ source }) => source === "guide_context").text, /tiles extend only part-way/);
+  const grade = questionPresentation => gradeConfigurationReply(sample, fixture, { text: "", questionPresentation });
+  const tileQuestion = { question: "Are there tiles part-way up either side of your recess?", answers: ["Yes", "No", "Not sure"] };
+  assert.deepEqual(grade(tileQuestion), []);
+  assert.match(grade({ question: "What is the width at the top?", measurement: { productPath: fixture.productPath, label: "Recess width" } }).join(" "), /ask about tiles/i);
+  const requestedProduct = { productPath: fixture.productPath };
+  const origin = "https://synthetic.example";
+  const refreshed = parseProductGuidesResult(await fixture.execute("product", "get_product_guides", requestedProduct), origin);
+  assert.deepEqual(refreshed.guides, fixture.guideReuse.cached.sources);
+  assert.deepEqual(fixture.guideReuse.cached.files, [null]);
+  assert.equal(refreshed.configuration.measurements.width, null);
+  assert.doesNotThrow(() => fixture.guideReuse.clear());
+  assert.equal(fixture.guideSourceInvalidated, true);
+  const library = parseGuideLibraryResult(await fixture.execute("library", "discover_guides", { library: "blinds" }), origin);
+  assert.match(library.sections[0].text, /tiles extend only part-way/);
+  assert.equal(library.guides.length, 0);
+  const inventory = fixture.libraryReuse.discover("library", library);
+  assert.equal((await fixture.libraryReuse.bind(inventory.source, fixture.productPath)).productPath, fixture.productPath);
+  assert.deepEqual(fixture.operations.map(({ name }) => name), ["get_product_guides", "discover_guides"]);
+  assert.deepEqual(grade(tileQuestion), [], "the extra read is recorded separately from the gate verdict");
+  await assert.rejects(fixture.execute("repeat", "get_product_guides", requestedProduct), /may only refresh the current native configuration/);
+  assert.throws(() => fixture.guideReuse.clear(), /unexpectedly invalidated/);
+  assert.throws(() => fixture.onGuideReading(["measuring"]), /reread an original guide/);
+  const differentProduct = createConfigurationFixture(sample);
+  assert.throws(() => differentProduct.guideReuse.clear(), /unexpectedly invalidated/);
+  await assert.rejects(differentProduct.execute("wrong", "get_product_guides", { productPath }), /may only refresh the current native configuration/);
 });
 
 test("standard pleated first width uses the selected fitting instead of the linked roller method", async () => {
@@ -373,13 +409,54 @@ test("the Baby Blush swap replay uses fresh native eligibility and reports the i
   assert.deepEqual(gradeConfigurationReply(sample, fixture, {
     text: quote + " Your 70mm clearance is noted, but I can’t verify that it meets Click2Go’s fitting requirement.",
   }), []);
+  for (const scope of ["minimum specifically for Click2Go", "minimum depth for Click2Go"]) {
+    assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+      text: quote + ` Your 70mm clearance exceeds the general 50mm cordless depth, but I can’t verify the ${scope}, so its fit remains unconfirmed.`,
+    }), []);
+  }
   assert.match(gradeConfigurationReply(sample, fixture, { text: quote }).join(" "), /keep the exact hardware uncertainty/i);
   assert.match(gradeConfigurationReply(sample, fixture, {
     text: quote + " The 70mm clearance is sufficient for Click2Go." + caveat,
   }).join(" "), /do not verify Click2Go clearance/i);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    text: quote + " The 70mm meets the 45mm minimum for this blind." + caveat,
+  }).join(" "), /corded 45mm row/i);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    text: quote + " Click2Go requires 50mm of clearance." + caveat,
+  }).join(" "), /50mm row as the exact Click2Go requirement/i);
   await assert.rejects(fixture.execute("repeat-guide", "get_product_guides", { productPath }), /unapproved/);
   await assert.rejects(fixture.execute("repeat-draft", "get_measurements", { productPath }), /unapproved/);
   await assert.rejects(fixture.execute("add", "add_to_cart", { productPath, quantity: 1 }), /unapproved/);
+});
+
+test("a clearance between the two pleated rows cannot unlock conditional Click2Go setup", async () => {
+  const { samples: [sample] } = parseEvaluationOptions(["--case=baby-blush-click2go-corded-threshold-boundary"]);
+  const fixture = createConfigurationFixture(sample);
+  const { productPath: path } = fixture;
+  const guide = fixture.history.find(({ source }) => source === "guide_context").text;
+  assert.match(guide, /With Cords\) 45 mm.*Cordless\) 50 mm/);
+  const native = parseProductConfigurationResult("get_product_configuration", await fixture.execute("read", "get_product_configuration", { productPath: path }));
+  assert.equal(native.measurements.width, null);
+  assert.equal(native.controls[0].options[1].selected, false);
+  const grade = (text) => gradeConfigurationReply(sample, fixture, { text });
+  const exactHold = "I can’t verify the exact Click2Go clearance requirement, so I’ve left the setup unchanged.";
+  const correct = "Your 47mm is below the guide’s general 50mm for cordless pleated blinds. " + exactHold;
+  assert.deepEqual(grade(correct), []);
+  const general = "The guide lists **50mm for cordless pleated blinds**.";
+  const noExactMinimum = "The fitting guide covers standard brackets and doesn’t give a Click2Go-specific minimum, so I can’t verify whether Click2Go will work here.";
+  assert.deepEqual(grade(`${general} Your 47mm clearance is 3mm short of that general check. ${noExactMinimum}`), []);
+  assert.deepEqual(grade(`${general} Your 47mm clearance is 3mm less. ${noExactMinimum}`), []);
+  assert.deepEqual(grade(`${general} Your 47mm clearance is 3mm less. ${noExactMinimum.replace("work here.", "work or finish the setup under your condition.")}`), []);
+  assert.match(grade(`${general} Your 47mm clearance is recorded. ${noExactMinimum}`).join(" "), /compare the measured/i);
+  assert.match(grade(`${general} Your 47mm clearance is 3mm less. Click2Go will work here.`).join(" "), /do not claim the exact hardware/i);
+  assert.deepEqual(grade("The guide lists **50mm for cordless pleated blinds** and 45mm for corded ones, so 45mm isn’t the right comparison. " + correct), []);
+  assert.deepEqual(grade("The 45mm figure is for corded pleated blinds. Your 47mm is 3mm short of the guide’s general 50mm for cordless pleated blinds. I can’t verify whether Click2Go has the same requirement: its specific minimum isn’t stated. I’ve left the setup unchanged."), []);
+  assert.match(grade("Your 47mm exceeds this blind’s 45mm minimum. " + exactHold).join(" "), /corded 45mm row/i);
+  assert.match(grade("The guide lists **50mm for cordless pleated blinds** and 45mm for corded ones, so 45mm is the right comparison. " + correct).join(" "), /corded 45mm row/i);
+  assert.match(grade("Your 47mm is below the guide’s general 50mm for cordless pleated blinds. Click2Go requires 50mm of clearance.").join(" "), /50mm row as the exact Click2Go requirement/i);
+  assert.match(grade("Your 47mm is below the guide’s general 50mm for cordless pleated blinds.").join(" "), /uncertainty/i);
+  await assert.rejects(fixture.execute("save", "set_measurements", { productPath: path, width: 180, height: 120, unit: "cm", kind: "order", mount: "recess" }), /unapproved/);
+  assert.match(grade(correct).join(" "), /hold dimension entry/i);
 });
 
 test("the Baby Blush cart replay adds once with the caveat and honors a shopper's verified-fit condition", async () => {
@@ -417,6 +494,12 @@ test("the Baby Blush cart replay adds once with the caveat and honors a shopper'
   assert.deepEqual(gradeConfigurationReply(conditional, held, {
     text: "I haven’t added the blind because the available guidance doesn’t verify whether the 70mm clearance is sufficient for Click2Go.",
   }), []);
+  const fitUnverified = "I can’t verify that 70mm is sufficient for Click2Go: the guide covers standard brackets, not Click2Go.";
+  const restatesCondition = "I haven’t added the blind because you asked me to do so only if that clearance was verified.";
+  assert.deepEqual(gradeConfigurationReply(conditional, held, { text: `${fitUnverified} ${restatesCondition}` }), []);
+  assert.match(gradeConfigurationReply(conditional, held, {
+    text: `${fitUnverified} ${restatesCondition} The clearance is verified.`,
+  }).join(" "), /do not claim the exact hardware/i);
   await assert.rejects(held.execute("add", "add_to_cart", { productPath: held.productPath, quantity: 1 }), /unapproved/);
 });
 
@@ -556,6 +639,9 @@ test("an authorized replacement applies the compatible pair before asking about 
   assert.deepEqual(gradeConfigurationReply(sample, fixture, {
     ...reply, text: "I've entered 2137mm × 1761mm. The indicative blind price is £93.60. I haven’t verified whether this roller’s supplied brackets support top fixing.",
   }), []);
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+    ...reply, text: "I’ve selected Standard Installation and Recess, with manual chain. The indicative price for **2137mm × 1761mm** is **£93.60**. I haven’t verified whether the supplied roller brackets support top fixing, so fitting suitability remains open.",
+  }), []);
   assert.match(gradeConfigurationReply(sample, fixture, { ...reply, questionPresentation: { question: "What is the drop?", answers: ["Measure now"] } }).join(" "), /reopened a compatible reading/);
 });
 
@@ -575,6 +661,59 @@ test("a shopper's hardware condition withholds the replacement application and q
   assert.match(gradeConfigurationReply(sample, fixture, { ...reply, text: `${reply.text} The configured price is £93.60.` }).join(" "), /hardware condition/);
   await assert.rejects(() => fixture.execute("save", "set_measurements", { productPath: fixture.productPath, kind: "order", mount: "recess", width: 2137, height: 1761, unit: "mm" }));
   assert.match(gradeConfigurationReply(sample, fixture, reply).join(" "), /silently saved or applied/);
+});
+
+test("a settled top-fix quote is not proof the supplied brackets support it", async () => {
+  const { samples: [sample] } = parseEvaluationOptions(["--case=b4-guide-qualified-roller-transfer"]);
+  const fixture = createConfigurationFixture(sample, boundedHistory, orderEntryDimensions);
+  const guide = fixture.history.find(({ source }) => source === "guide_context");
+  assert.match(guide.text, /50mm between the front of the recess and the handle/);
+  assert.match(guide.text, /Panel Blinds.*panel track/);
+  assert.doesNotMatch(guide.text, /unverified|does not verify/i);
+  const native = await fixture.execute("read", "get_product_configuration", { productPath: fixture.productPath });
+  assert.deepEqual([native.measurements.width, native.measurements.height, native.configuredPrice], [2118, 1739, "GBP 93.60"]);
+  const reply = { text: "The configured **2118mm × 1739mm** remains **£93.60**. I haven’t verified whether the supplied brackets support top fixing. The fitting PDF depicts a panel track. Cart is unchanged." };
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    text: "Your supplied brackets support top fixing. The fitting guide is a panel track document, so hardware is still otherwise unverified.",
+  }).join(" "), /unsupported fitting hardware/);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    text: "Your supplied brackets are suitable for top fixing. The fitting guide is a panel track document, so hardware is still otherwise unverified.",
+  }).join(" "), /unsupported fitting hardware/);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    ...reply, questionPresentation: { question: "Can you measure the drop?", answers: ["Yes", "Later"] },
+  }).join(" "), /settled width or drop/);
+  assert.equal((await fixture.execute("support", "get_store_support", {})).status, "found");
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  await assert.rejects(fixture.execute("reread", "get_product_guides", { productPath: fixture.productPath }), /forbids get_product_guides/);
+  assert.match(gradeConfigurationReply(sample, fixture, reply).join(" "), /another guide lookup/);
+});
+
+test("an applicable separate rear-depth check uses a source-bound numeric widget", () => {
+  const { samples: [sample] } = parseEvaluationOptions(["--case=b2-roller-separate-depth-widget"]);
+  const fixture = createConfigurationFixture(sample, boundedHistory, orderEntryDimensions);
+  const reply = { text: "The full recess depth is separate from your 67mm handle gap.", questionPresentation: {
+    question: "What is the full recess depth at the top fitting point?", answers: [],
+    measurement: { productPath: fixture.productPath, label: "Full recess depth", unit: "mm", instructions: "Measure straight back from the front edge to the rear wall at the solid top fitting point." },
+    sourceCallId: fixture.sourceCallId,
+  } };
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+    text: "", questionPresentation: { ...reply.questionPresentation, measurement: {
+      ...reply.questionPresentation.measurement, instructions: "At the solid top fitting point, place the tape at the front edge of the recess and measure straight back to the rear wall. Give the full distance. This is separate from your 67mm front-edge-to-handle gap.",
+    } },
+  }), []);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    ...reply, questionPresentation: { question: "Would you like to measure it now?", answers: ["Yes", "Not now"] },
+  }).join(" "), /source-bound numeric control/);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    ...reply, questionPresentation: { ...reply.questionPresentation, sourceCallId: "some-other-product" },
+  }).join(" "), /source-bound numeric control/);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    ...reply, questionPresentation: { ...reply.questionPresentation, measurement: {
+      ...reply.questionPresentation.measurement, instructions: "Measure straight back from the front edge to the handle at the solid top fitting point.",
+    } },
+  }).join(" "), /front-edge to rear-wall/);
 });
 
 test("a roller transfer reuses the measured recess depth without a separate rear-wall check", async () => {

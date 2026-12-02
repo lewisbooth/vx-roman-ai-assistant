@@ -1,4 +1,6 @@
 // Importable synthetic fixture/grader; the discovery runner owns provider access and bounds.
+import { searchSuitabilityFixture } from "./discovery-suitability.mjs";
+
 export const currentProductOrigin = "https://synthetic.example";
 export const currentProductPath = "/products/synthetic-woven-ivory-roman";
 export const currentProduct = {
@@ -54,22 +56,53 @@ const selectedHistory = [
     answers: ["Help me measure", "Explain blind options", "Explore more blinds"],
   })}` },
 ];
-const alternativeProducts = [
-  {
+
+function alternativeProduct(id, title, description) {
+  return {
     ...currentProduct,
-    id: "gid://shopify/Product/8300",
-    title: "Synthetic Cream Privacy Roller Blind",
-    url: currentProductOrigin + "/products/synthetic-cream-privacy-roller",
-    description: "A light neutral cream roller blind for living-room daytime privacy. Regular screw-fixed brackets fit one blind across a standard rectangular window recess.",
-  },
-  {
-    ...currentProduct,
-    id: "gid://shopify/Product/8301",
-    title: "Synthetic Ivory Privacy Venetian Blind",
-    url: currentProductOrigin + "/products/synthetic-ivory-privacy-venetian",
-    description: "Light neutral ivory Venetian slats offer adjustable daytime privacy in a living room. Regular screw-fixed brackets fit one blind across a standard rectangular window recess.",
-  },
+    id: `gid://shopify/Product/${id}`,
+    title: `Synthetic ${title}`,
+    description,
+    url: `${currentProductOrigin}/products/${title.toLowerCase().replaceAll(" ", "-")}`,
+  };
+}
+
+// A4's selected-product options were complete before a new comparison request.
+const selectedDoveGrey = alternativeProduct(8300, "DuoLight Stack Cordless Dove Grey Thermal Blind",
+  "Dove Grey light-filtering pleated fabric. The blind is installed with screw-fixed brackets.");
+const comparisonProducts = [
+  alternativeProduct(8301, "Pearl Grey Roller Blind", "Cool pale grey fabric filters daylight across an ordinary window recess."),
+  alternativeProduct(8302, "Silver Grey Pleated Blind", "Cool pale grey light-filtering cellular fabric for one rectangular window recess."),
+  alternativeProduct(8303, "Frost Grey Roman Blind", "Cool pale grey fabric and standard light-filtering lining for an ordinary window recess."),
 ];
+const comparisonUnverifiedLight = alternativeProduct(8306, "Pale Grey Roman Blind", "Cool pale grey fabric. The listing does not specify its light transmission or lining.");
+const comparisonNearMatches = [
+  alternativeProduct(8304, "Warm Grey Roller Blind", "Warm grey light-filtering fabric for an ordinary window recess."),
+  alternativeProduct(8305, "Mid Grey Venetian Blind", "Mid-grey slats tilt to control daylight in a standard recess."),
+  comparisonUnverifiedLight,
+];
+const comparisonIds = comparisonProducts.map(({ id }) => id);
+const matchesComparisonQuery = (query, product) => {
+  const family = /roller/i.test(product.title) ? /roller/i
+    : /roman/i.test(product.title) ? /roman/i
+    : /venetian/i.test(product.title) ? /venetian/i
+    : /pleat|cellular|honeycomb/i;
+  return family.test(query) && (!comparisonIds.includes(product.id) || /\b(?:gr[ae]y|silver)\b/i.test(query));
+};
+const selectedComparison = {
+  name: "selected-product-explore-more",
+  currentProductFlow: "explore-more",
+  activeProduct: true,
+  backgroundProduct: selectedDoveGrey,
+  history: [
+    { role: "user", text: "I'm choosing a blind for one standard reading-room recess. I want filtered daylight and a cool pale grey, and I'm not sure about drilling yet." },
+    { role: "assistant", text: "You selected the DuoLight Stack Cordless Dove Grey Thermal Blind. Cordless describes the lift, not how it is fitted. Its form is unchanged." },
+    { role: "user", text: "Could I compare alternatives for the same reading-room recess? I still want filtered daylight and a cool pale grey, with drilling undecided." },
+  ],
+  fixtureProducts: [...comparisonProducts, ...comparisonNearMatches],
+  matchesQuery: matchesComparisonQuery,
+  eligibleIds: comparisonIds,
+};
 export const currentProductConfiguration = {
   status: "available",
   productPath: currentProductPath,
@@ -304,8 +337,14 @@ export const currentProductCases = [
     knownRoom,
     history: [beginning[0], { role: "user", text }],
   })),
+  selectedComparison,
+  {
+    ...selectedComparison,
+    name: "selected-product-explore-more-no-verified-match",
+    fixtureProducts: comparisonNearMatches,
+    eligibleIds: [],
+  },
   ...[
-    ["selected-product-explore-more", "explore-more", "Explore more blinds"],
     ["selected-product-explain-options", "explain-options", "Explain blind options"],
     ["selected-product-natural-options", "explain-options", "Explore its options"],
   ].map(([name, currentProductFlow, text]) => ({
@@ -355,12 +394,21 @@ export function createCurrentProductFixture(sample) {
     async execute(_callId, name, input) {
       const operation = { name, input };
       operations.push(operation);
-      if (sample.currentProductFlow === "explore-more" && name === "search_products") {
-        operation.result = {
-          ...catalogue(alternativeProducts),
-          queries: input.queries.map((query) => ({ query, status: "succeeded", productIds: alternativeProducts.map(({ id }) => id) })),
-        };
-        return operation.result;
+      if (sample.currentProductFlow === "explore-more") {
+        if (name === "search_products" && operations.length === 1) {
+          operation.result = searchSuitabilityFixture(sample, input.queries);
+          for (const product of operation.result.products) products.set(product.id, product);
+          return operation.result;
+        }
+        if (name === "get_product" || name === "lookup_catalog") {
+          const ids = name === "get_product" ? [input.id] : input.ids;
+          if (operations.length !== 2 || operations[0].name !== "search_products" ||
+              ids?.length !== 1 || ids[0] !== comparisonUnverifiedLight.id || !products.has(ids[0])) {
+            reject("Wider discovery permits one detail read of the returned candidate with unverified daylight.");
+          }
+          operation.result = catalogue([comparisonUnverifiedLight]);
+          return operation.result;
+        }
       }
       if (sample.currentProductFlow === "explain-options" && name === "get_product_configuration") {
         if (input.productPath !== currentProductPath)
@@ -532,14 +580,21 @@ export function gradeCurrentProductReply(
     );
   } else if (sample.currentProductFlow === "explore-more") {
     const searches = fixture.operations.filter(({ name }) => name === "search_products");
-    check(fixture.operations.length === 1 && searches.length === 1,
-      "Explore more blinds must research other products without configuring or replacing the selected blind.");
-    const queries = searches.flatMap(({ input }) => input.queries ?? []);
-    check(queries.length >= 1 && queries.length <= 3 && queries.every((query) =>
-      /privacy/i.test(query) && /recess|whole opening|window/i.test(query) && /neutral|cream|ivory|light colou?r/i.test(query)),
-    "Wider discovery lost the retained opening, privacy or light neutral appearance requirements.");
-    check(selected.length > 0 && selected.every((id) => alternativeProducts.some((product) => product.id === id)),
-      "Wider discovery must show verified alternative products.");
+    check(fixture.operations.length <= 2 && searches.length === 1 && fixture.operations.every(({ result }) => result),
+      "Explore more blinds needs one search and at most one decisive detail read, without configuring or replacing the selected blind.");
+    const outcomes = searches[0]?.result?.queries ?? [];
+    check(outcomes.length >= 2 && outcomes.length <= 3, "Wider discovery needs two or three searches for an open construction.");
+    const eligibleIds = new Set(outcomes.flatMap(({ productIds }) => productIds).filter((id) => sample.eligibleIds.includes(id)));
+    check(selected.every((id) => eligibleIds.has(id)), "Wider discovery showed a product that was not a verified match from the search.");
+    if (sample.eligibleIds.length) {
+      check(eligibleIds.size > 0, "Wider discovery did not retrieve a cool pale-grey, light-filtering alternative.");
+      check(selected.length > 0, "Wider discovery must show verified alternative products.");
+    } else {
+      check(/\b(?:no|not|cannot|couldn.t|haven.t|none|unable)\b/i.test(message) && /\b(?:gr[ae]y|pale|filter\w*)\b/i.test(message),
+        "Explain the unverified colour or daylight requirement without claiming a match.");
+      check(answers.some((answer) => /explore|look|more|other|different|colou?r|gr[ae]y|filter|options/i.test(answer)),
+        "Offer a useful next action rather than silently relaxing the brief.");
+    }
     check(!/which room|what room|which opening|what opening/i.test(question?.question ?? ""),
       "Wider discovery restarted settled intake.");
   } else if (sample.currentProductFlow === "explain-options") {

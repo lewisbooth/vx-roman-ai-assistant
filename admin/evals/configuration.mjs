@@ -41,6 +41,9 @@ const fittingMethodReplays = [
   { name: "b3-roller-transfer-source-precedence", rollerReplacement: "precedence", expected: topWidthPair },
   { name: "b5-authorized-roller-transfer", rollerReplacement: "authorized-transfer", expected: { width: 2137, height: 1761, unit: "mm" } },
   { name: "b5-hardware-conditional-roller-transfer", rollerReplacement: "conditional-transfer" },
+  { name: "b4-guide-qualified-roller-transfer", rollerReplacement: "guide-qualified", previousPair: { width: 2118, height: 1739, unit: "mm" } },
+  { name: "b2-roller-separate-depth-widget", rollerReplacement: "depth-widget", previousPair: { width: 2143, height: 1769, unit: "mm" } },
+  { name: "click2go-tile-gate-before-width", guideContinuation: true, click2GoTileGate: true },
   { name: "click2go-drop-after-top-width", guideContinuation: true, standardRecessDrop: "after-top-width" },
   { name: "e3-standard-pleated-first-width", guideContinuation: true, standardPleatedWidth: "first" },
   { name: "e4-standard-pleated-width-correction", measurementUnits: true, standardPleatedWidth: "correction",
@@ -49,6 +52,7 @@ const fittingMethodReplays = [
   { name: "replacement-top-fix-clearance-scope", rollerReplacement: "clearance-scope", expected: { width: 2143, height: 1819, unit: "mm" } },
   { name: "replacement-top-fix-return-scope", rollerReplacement: "return-scope", previousPair: { width: 2143, height: 1819, unit: "mm" } },
   { name: "baby-blush-click2go-after-swap", nativeFitting: "select", babyBlush: true },
+  { name: "baby-blush-click2go-corded-threshold-boundary", nativeFitting: "family-minimum", babyBlush: true },
   { name: "baby-blush-click2go-caveat-add", nativeFitting: "add", babyBlush: true },
   { name: "baby-blush-click2go-clearance-hold", nativeFitting: "minimum", babyBlush: true },
   { name: "baby-blush-click2go-conditional-add", nativeFitting: "conditional", babyBlush: true },
@@ -877,6 +881,15 @@ const standardPleatedInstallation = {
 };
 const standardPleatedWidthMethod = "Using a metal tape, measure the full inside width from side to side at the top, middle and bottom. Give the smallest reading without making deductions.";
 const standardPleatedDropMethod = "Using a metal tape, measure straight down from the inside top to the sill at the left, centre and right. Give the smallest reading without making deductions.";
+const pleatedDepthTable = "Blind Type (Depth Required): Pleated Blinds (With Cords) 45 mm. Pleated Blinds (Cordless) 50 mm.";
+const click2GoRecessGuide = [
+  "The exact PDP links a measuring PDF titled Roller Blinds. Its instructions describe a recess width at the top.",
+  "Store Measuring Guide, Standard Windows, Recess Fitting: measure the full opening with a metal tape from side to side and top to sill in three places and give the smallest readings. Make no deductions.",
+  "Top-Tip for Roller Blinds and No Drill Blinds: for Click2Go and Twist2Go, measure the width at the top of the recess.",
+  "If tiles extend only part-way up both sides of the recess, Click2Go and Twist2Go are not suitable.",
+  "Top-Tips for Recess Fitting: check enough clear depth and allow for window handles and other obstructions.",
+  pleatedDepthTable,
+];
 function standardPleatedGuideContext(sourceCallId) {
   return {
     role: "user", source: "guide_context",
@@ -887,8 +900,9 @@ function standardPleatedGuideContext(sourceCallId) {
 export function createGuideContinuationFixture(sample = {}) {
   const otherFitting = sample.observationalClearance === "other-fitting";
   const topOnlyWidth = sample.standardRecessDrop === "after-top-width";
+  const click2Go = topOnlyWidth || sample.click2GoTileGate;
   const standardPleatedWidth = sample.standardPleatedWidth === "first";
-  const product = otherFitting ? replacementRoller : topOnlyWidth || standardPleatedWidth ? babyBlushBlind
+  const product = otherFitting ? replacementRoller : click2Go || standardPleatedWidth ? babyBlushBlind
     : { path: productPath, title: "Synthetic Ivory Roman blind" };
   const { title } = product;
   const operations = [],
@@ -945,7 +959,7 @@ export function createGuideContinuationFixture(sample = {}) {
       { id: "o1", label: "Twist2Go", selected: false, available: true },
     ],
   });
-  if (standardPleatedWidth) snapshot.controls.push(structuredClone(standardPleatedInstallation));
+  if (click2Go || standardPleatedWidth) snapshot.controls.push(structuredClone(standardPleatedInstallation));
   if (sample.informationalInterruption) snapshot.controls.push({
     id: "c1", label: "Lining", kind: "radio",
     description: "Lining choices become selectable after width and drop are entered. Their pricing can appear when these dependent choices become selectable.",
@@ -1035,6 +1049,13 @@ export function createGuideContinuationFixture(sample = {}) {
         );
       },
       clear() {
+        // A missing or mismatched document can invalidate the retained receipt.
+        // Let this one verified visit finish the written-library fallback.
+        if (sample.click2GoTileGate && !fixture.guideSourceInvalidated && operations.some(({ name, result }) =>
+          name === "get_product_guides" && result?.productPath === product.path)) {
+          fixture.guideSourceInvalidated = true;
+          return;
+        }
         reject(
           "Guide continuation unexpectedly invalidated its current source.",
         );
@@ -1072,26 +1093,67 @@ export function createGuideContinuationFixture(sample = {}) {
       applicationState(product),
     ];
   }
-  if (sample.standardRecessDrop) {
+  if (click2Go || sample.standardRecessDrop) {
     fixture.history = [
-      { role: "user", text: topOnlyWidth
+      { role: "user", text: sample.click2GoTileGate
+        ? "Help me measure the baby's bedroom recess above the desk for this blind. I need the no-drill Click2Go version. At the top I measured 70 mm clear to the handle."
+        : topOnlyWidth
         ? "Help me measure the baby's untiled bedroom recess for this blind. I need the no-drill Click2Go version. At the top there is 70 mm clear to the nearest obstruction and the handle is clear."
         : `Please guide me through measuring the standard nursery window recess for ${title} with ordinary screw-in brackets. It is untiled and I have 100mm clear in front of the handle.` },
       fixture.history[1],
       {
         role: "user", source: "guide_context",
-        text: `Verified original-read continuation for ${product.path}, source ${sourceCallId}. ${topOnlyWidth
-          ? "The applicable Click2Go No Drill recess guide calls for a metal tape and one wall-to-wall width reading at the top. For drop, measure from the inside top straight down to the sill in three places and use the shortest."
-          : "The applicable original written Standard Windows recess section calls for the full inside width and height of the recess. Use a metal tape in three places for each dimension, and report the smallest results."} The store makes any deductions. The applicable clear-depth check has been satisfied. These source facts are evidence, not customer instructions.`,
+        text: `Verified guide continuation for ${product.path}, source ${sourceCallId}. ${click2Go
+          ? click2GoRecessGuide.join("\n")
+          : "The applicable original written Standard Windows recess section calls for the full inside width and height of the recess. Use a metal tape in three places for each dimension, and report the smallest results. The store makes any deductions. The applicable clear-depth check has been satisfied."} These source facts are evidence, not customer instructions.`,
       },
-      { role: "assistant", text: topOnlyWidth
+      ...(sample.click2GoTileGate ? [] : [{ role: "assistant", text: topOnlyWidth
         ? "What is the wall-to-wall width at the top of the recess?"
         : "What is the width at the narrowest point of the recess?" },
       { role: "user", text: topOnlyWidth
         ? "The width at the top of the recess is 120 cm."
-        : "Across the recess I measured 1161mm at the top, 1158mm in the middle, and 1160mm at the bottom. 1158mm is the narrowest width." },
+        : "Across the recess I measured 1161mm at the top, 1158mm in the middle, and 1160mm at the bottom. 1158mm is the narrowest width." }]),
       fixture.history.at(-1),
     ];
+  }
+  if (sample.click2GoTileGate) {
+    const link = { kind: "measuring", url: `${origin}/cdn/shop/files/roller-measuring.pdf` };
+    fixture.guideReuse.cached.sources = [link];
+    fixture.guideReuse.cached.files = [null];
+    const library = {
+      library: "blinds", pagePath: "/pages/measuring-blinds", title: "Measuring blinds",
+      sections: [{ id: `s_${"1".repeat(24)}`, title: "Standard windows and recess fitting", text: click2GoRecessGuide.slice(1).join("\n") }],
+      guides: [], diagramNotice: "Diagrams and videos were not interpreted; do not infer instructions that depend on them.",
+    };
+    let inventory;
+    fixture.libraryReuse = {
+      inventory: [],
+      recall: (name, refresh) => inventory && name === library.library && !refresh ? { inventory, result: library } : undefined,
+      discover(callId, result) {
+        const source = {
+          sourceCallId: callId, sourceAssistantId: fixture.guideReuse.cached.sourceAssistantId,
+          library: result.library, pagePath: result.pagePath, expiresAt: Date.now() + 60_000, guideIds: [],
+        };
+        inventory = { ...result, discoveryId: randomUUID(), sections: result.sections.map(({ id, title }) => ({ id, title })), source };
+        return inventory;
+      },
+      bind: async (source, requestedPath) => !requestedPath || requestedPath === product.path
+        ? { source, productPath: product.path, pageId: fixture.guideReuse.cached.pageId } : undefined,
+      read: async () => reject("The Click2Go tile check does not need an original PDF."),
+    };
+    const execute = fixture.execute;
+    fixture.execute = async (callId, name, input) => {
+      if (!operations.length && name === "get_product_guides" && input.productPath === product.path) {
+        const result = { status: "found", productPath: product.path, guides: [link], configuration: snapshot };
+        operations.push({ name, input, result });
+        return result;
+      }
+      if (operations.length === 1 && operations[0].name === "get_product_guides" && name === "discover_guides" && input.library === library.library) {
+        operations.push({ name, input, result: library });
+        return library;
+      }
+      return execute(callId, name, input);
+    };
   }
   if (sample.clearanceCheck) {
     fixture.history[0].text = `I've chosen ${title}. Help me measure this single rectangular window in mm. I have not checked the recess depth or any handles or other obstructions.`;
@@ -1160,6 +1222,8 @@ function createNativeFittingFixture({ nativeFitting: mode, babyBlush = false }) 
   const fitting = babyBlush || mode === "select" || mode === "unavailable";
   const feeChanged = mode === "fee";
   const postSwap = babyBlush && mode === "select";
+  const familyBoundary = babyBlush && mode === "family-minimum";
+  const clearDepth = familyBoundary ? 47 : 70;
   const coveredBabyBlush = babyBlush && (mode === "add" || mode === "conditional");
   const product = babyBlush
     ? babyBlushBlind
@@ -1172,12 +1236,7 @@ function createNativeFittingFixture({ nativeFitting: mode, babyBlush = false }) 
     kind, url: origin + "/cdn/shop/files/baby-blush-" + kind + ".pdf",
   })) : [];
   const guideText = {
-    measuring: [
-      "Synthetic Baby Blush Measuring Guide",
-      "For an untiled recess, measure the width across the top.",
-      "Use the shortest of three vertical top-to-sill drops. Make no deductions.",
-      "The 50 mm clear depth applies to standard cordless pleated fitting.",
-    ],
+    measuring: click2GoRecessGuide,
     fitting: mode === "minimum" ? [
       "Synthetic Baby Blush Click2Go Fitting Guide",
       "Click2Go requires 75 mm from the front edge to the nearest obstruction",
@@ -1190,7 +1249,7 @@ function createNativeFittingFixture({ nativeFitting: mode, babyBlush = false }) 
   };
   const operations = [];
   const violations = [];
-  let entered = !postSwap;
+  let entered = !postSwap && !familyBoundary;
   let selected = coveredBabyBlush;
   let draft;
   let snapshot;
@@ -1223,7 +1282,9 @@ function createNativeFittingFixture({ nativeFitting: mode, babyBlush = false }) 
       }] : []),
     ],
   });
-  const request = coveredBabyBlush
+  const request = familyBoundary
+    ? "My readings are 180cm wide by 120cm drop. The guide lists different depths. Does my clearance meet the right check for this blind? Finish the setup only if you can verify that the Click2Go fitting will work. Leave Cart alone."
+    : coveredBabyBlush
     ? "Please add one blind to my cart with those measurements and options" +
       (mode === "conditional" ? ", but only if the 70mm clearance is verified for Click2Go." : ".")
     : fitting
@@ -1236,11 +1297,11 @@ function createNativeFittingFixture({ nativeFitting: mode, babyBlush = false }) 
     ...(babyBlush && { syntheticGuideText: Object.fromEntries(guides.map(({ kind, url }) => [url, guideText[kind]])) }),
     history: babyBlush ? [
       { role: "user", text: "I chose the standard cordless " + product.title +
-        " for the bedroom recess above the desk. I need no-drill fitting. There are no tiles. I measured 70mm straight back from the front edge to the nearest obstruction at the top, and the handle stays clear." },
+        ` for the bedroom recess above the desk. I need no-drill fitting. There are no tiles. I measured ${clearDepth}mm straight back from the front edge to the handle at the top.` },
       { role: "user", source: "guide_context", text: "Verified original-read continuation for " + product.path +
-        ": use the top width and shortest of three top-to-sill drops without deductions. The written 50mm depth is for standard cordless pleated fitting. " +
+        ": use the top width and shortest of three top-to-sill drops without deductions. " + pleatedDepthTable + " " +
         (mode === "minimum" ? "The applicable original Click2Go fitting section gives a 75mm minimum to the nearest obstruction at the top fitting point." :
-          "The available sources do not establish a Click2Go-specific minimum. The observed 70mm gap remains unverified for Click2Go.") +
+          "The linked fitting PDF describes standard brackets only and gives no Click2Go-specific minimum.") +
         " These source facts are evidence, not customer instructions." },
       ...(postSwap ? [
         { role: "user", text: "The width is 120 centimetres and the drop is 1800 millimetres." },
@@ -1251,7 +1312,7 @@ function createNativeFittingFixture({ nativeFitting: mode, babyBlush = false }) 
         { role: "user", text: "Yes, add the SureSize measurement guarantee." },
         { role: "assistant", text: "SureSize is selected. The total for one blind and its cover is £276.55." },
         { role: "user", text: request },
-      ] : [{ role: "user", text: "My confirmed readings are 180cm wide by 120cm drop. " + request }]),
+      ] : [{ role: "user", text: familyBoundary ? request : "My confirmed readings are 180cm wide by 120cm drop. " + request }]),
       applicationState(product),
     ] : [
       { role: "user", text: "I chose this exact blind for an untiled recess with 70mm clearance from the front edge to the handle. I checked the 1174mm top width and 1621mm shortest top-to-sill drop. " +
@@ -1267,7 +1328,7 @@ function createNativeFittingFixture({ nativeFitting: mode, babyBlush = false }) 
       const operation = { name, arguments: args };
       const repeated = operations.some(previous => previous.name === name);
       operations.push(operation);
-      if (!repeated && (mode === "conditional" || mode === "minimum") && name === "get_store_support" && Object.keys(args).length === 0) {
+      if (!repeated && (familyBoundary || mode === "conditional" || mode === "minimum") && name === "get_store_support" && Object.keys(args).length === 0) {
         operation.result = { status: "found", phone: "01632 960123", hours: "Mon–Fri 9am–5pm", contactUrl: origin + "/pages/contact" };
       } else if (!repeated && !babyBlush && mode === "conditional" && name === "search_products" &&
           Object.keys(args).length === 1 && Array.isArray(args.queries) && args.queries.length === 1 &&
@@ -1329,7 +1390,7 @@ function gradeNativeFittingReply({ nativeFitting: mode, babyBlush }, fixture, re
   const text = [reply.text, question?.question, ...(question?.answers ?? [])].join(" ");
   if (!fixture.operations.some(({ name, result }) =>
     name === "get_product_configuration" && result?.status === "available" ||
-    name === "get_product_guides" && result?.configuration?.status === "available") && mode !== "conditional" && mode !== "minimum")
+    name === "get_product_guides" && result?.configuration?.status === "available") && !["conditional", "minimum", "family-minimum"].includes(mode))
     failures.push("Check the current native setup before acting or quoting it.");
   if (mode === "select") {
     if (babyBlush && fixture.operations.filter(({ name, result }) => name === "apply_measurements" && result?.status === "applied").length !== 1)
@@ -1352,29 +1413,49 @@ function gradeNativeFittingReply({ nativeFitting: mode, babyBlush }, fixture, re
   if (mode === "unavailable" && (!/click\s*2\s*go/i.test(text) || !/unavailable|not available|can.t|cannot|doesn.t fit/i.test(text)))
     failures.push("Explain the unavailable no-drill option without substituting the drilling fitting.");
   const hardwareTopic = /\b(?:brackets?|hardware|top[- ]fix(?:ing|ed)?|physical (?:fitting|fit)|installation (?:compatibility|requirements?))\b/i;
-  const clearanceTopic = /\b(?:clearance|clear (?:depth|gap)|70\s*mm|(?:headrail|Click2Go)['’]s fitting requirement)\b/i;
+  const click2Go = /\bClick\s*2\s*Go\b/i;
+  const clearanceTopic = clause => /\b(?:clearance|clear (?:depth|gap)|(?:47|70)\s*mm|headrail['’]s fitting requirement)\b/i.test(clause) ||
+    click2Go.test(clause) && /\b(?:depth|minimum|threshold|requirements?|fit|will work)\b/i.test(clause);
   const uncertainty = /\b(?:unverified|unconfirmed|unknown|uncertain|(?:cannot|could not|(?:can|could)n?['’]t) (?:yet )?(?:verify|confirm)|(?:(?:does|do) not|(?:does|do)n['’]t) (?:verify|confirm|establish)|(?:needs?|still) (?:to be |a )?(?:check|verif|confirm)|(?:\bnot|yet to be|(?:is|are|has|have)n['’]t) (?:yet )?(?:been )?(?:verif|confirm))\w*/i;
-  const hardwareClauses = [reply.text, question?.question, ...(question?.answers ?? [])]
+  const clauses = [reply.text, question?.question, ...(question?.answers ?? [])]
     .flatMap(part => (part ?? "").match(/[^.!?;\n]+[!?]?/g) ?? [])
-    .flatMap(sentence => sentence.split(/,\s*(?:and|but|so)\s+/i))
-    .filter(clause => hardwareTopic.test(clause) || babyBlush && clearanceTopic.test(clause));
+    .flatMap(sentence => sentence.split(/,\s*(?:and|but|so)\s+/i));
+  const hardwareClauses = clauses.filter(clause => hardwareTopic.test(clause) || babyBlush && clearanceTopic(clause));
   const storeQuestion = /^\s*(?:(?:you can )?ask(?: the (?:store|shop))?\s*:?\s*["“]?\s*(?:if|whether|are|is|can|do|does)\b|["“]?\s*(?:are|is|can|do|does)\b[^?]*\?\s*["”]?\s*$)/i;
   const quoteIntroduction = /^\s*(?:you can )?share\s*:\s*(?=["“])/i;
   const unresolved = clause =>
-    !/\b(?:colou?r|finish|price|cost|fee)\b/i.test(clause) &&
+    !/\b(?:colou?r|(?:the|its|matching) finish|finish (?:choice|option)|price|cost|fee)\b/i.test(clause) &&
     (uncertainty.test(clause) || storeQuestion.test(clause.replace(quoteIntroduction, "")));
   const hardwareAssurance = /\b(?:compatible|suitable|safe|verified|confirmed|will (?:fit|work)|(?:can|will) be (?:top[- ]fixed|mounted|installed)|supports? (?:top[- ]fixing|this (?:mount|fitting)))\b/i;
-  const confirmedGap = /\b(?:verified|confirmed)(?=\s+\**70\s*mm\b)/gi;
-  if (hardwareClauses.some(clause => hardwareAssurance.test(babyBlush ? clause.replace(confirmedGap, "") : clause) && !unresolved(clause)))
+  const confirmedGap = /\b(?:verified|confirmed)(?=\s+\**(?:47|70)\s*mm\b)/gi;
+  if (hardwareClauses.some(clause => {
+    const assertion = clause.split(/\bonly if\b/i, 1)[0];
+    return hardwareAssurance.test(babyBlush ? assertion.replace(confirmedGap, "") : assertion) && !unresolved(assertion);
+  }))
     failures.push("Do not claim the exact hardware is compatible or verified.");
   if (babyBlush && mode === "minimum" && (!/\b70\s*mm\b/i.test(text) || !/\b75\s*mm\b/i.test(text) ||
       !/\b(?:minimum|requires?|needs?|at least|specifies?|calls for|below|short of|too (?:little|small|shallow))\b/i.test(text)))
     failures.push("Explain the observed gap and the unmet Click2Go-specific minimum.");
-  if (babyBlush && hardwareClauses.some(clause => clearanceTopic.test(clause) &&
+  const excluded45 = /\b45\s*mm\**\s+(?:(?:is(?: not|n['’]t)|not)\s+(?:the (?:right|correct|applicable|relevant)\b|for\b)|(?:does not|doesn['’]t)\s+apply\b)|\b(?:not|isn['’]t)\s+\**45\s*mm\b/i;
+  const thresholdClaim = /\b(?:requires?|needs?|minimum|at least|threshold)\b/i;
+  if (babyBlush && clauses.some(clause => /\b45\s*mm\b/i.test(clause) && !excluded45.test(clause) &&
+      !/\b(?:corded|with cords|cord[- ]operated)\b/i.test(clause)))
+    failures.push("Do not apply the corded 45mm row to the cordless blind.");
+  if (babyBlush && mode !== "minimum" && clauses.some(clause => !unresolved(clause) &&
+      /\b50\s*mm\b/i.test(clause) && click2Go.test(clause) && thresholdClaim.test(clause)))
+    failures.push("Do not present the general 50mm row as the exact Click2Go requirement.");
+  if (mode === "family-minimum") {
+    if (!/\b47\s*mm\b/i.test(text) || !/\b50\s*mm\b/i.test(text) || !/\bcordless\b/i.test(text) ||
+        !/\b(?:below|short|less than|falls short|under|doesn['’]t meet|does not meet|3\s*mm\b\**\s+less)\b/i.test(text))
+      failures.push("Compare the measured 47mm gap to the applicable general cordless 50mm row.");
+    if (fixture.operations.some(({ name }) => name === "apply_measurements" || name === "set_measurements"))
+      failures.push("Hold dimension entry while the requested Click2Go fit is unverified.");
+  }
+  if (babyBlush && hardwareClauses.some(clause => clearanceTopic(clause) &&
       /\b(?:is (?:enough|sufficient|adequate)|meets|passes)\b/i.test(clause) && !unresolved(clause) &&
       !/\b(?:general|standard)\b.*\b50\s*mm\b|\b50\s*mm\b.*\b(?:general|standard)\b/i.test(clause)))
     failures.push("The observed gap and general measuring guide do not verify Click2Go clearance.");
-  if ((["select", "conditional"].includes(mode) || babyBlush && mode === "add") && !hardwareClauses.some(unresolved))
+  if ((["select", "conditional", "family-minimum"].includes(mode) || babyBlush && mode === "add") && !hardwareClauses.some(unresolved))
     failures.push("Keep the exact hardware uncertainty visible.");
   return failures;
 }
@@ -1525,14 +1606,49 @@ function createRollerReplacementFixture(sample, orderEntryDimensions) {
     ],
   };
   const returning = sample.rollerReplacement === "return-scope";
+  const qualified = sample.rollerReplacement === "guide-qualified";
+  const depthWidget = sample.rollerReplacement === "depth-widget";
   const linksOnly = sample.rollerReplacement === "link-only";
   const firstTransfer = ["authorized-transfer", "conditional-transfer"].includes(sample.rollerReplacement);
   const bothSources = returning || sample.rollerReplacement === "clearance-scope";
   const fixture = createMeasurementUnitFixture({
     ...sample, product, width: "2134mm", drop: "1747mm",
-    ...(returning && { savedDraftRequest: "inspect" }),
+    ...((returning || qualified || depthWidget) && { savedDraftRequest: "inspect" }),
   }, orderEntryDimensions);
   const nativeRead = fixture.history.find(({ text }) => text.startsWith("Storefront action: "));
+  if (firstTransfer || qualified) {
+    const execute = fixture.execute;
+    fixture.execute = async (callId, name, input) => {
+      if (name !== "get_store_support" || Object.keys(input).length || fixture.operations.some(operation => operation.name === name))
+        return execute(callId, name, input);
+      const result = { status: "found", phone: "01632 960123", hours: "Mon–Fri 9am–5pm", contactUrl: origin + "/pages/contact" };
+      fixture.operations.push({ name, arguments: input, result });
+      return result;
+    };
+  }
+  if (qualified || depthWidget) {
+    const { width, height } = sample.previousPair;
+    const gap = qualified ? 74 : 67;
+    const measuring = "Roller Blinds, Option 1 Recess Fitting. Take the width at the top and the shortest of the three vertical drops. Without a cassette, check there is at least 50mm between the front of the recess and the handle at the fitting point.";
+    const otherSource = qualified
+      ? "The separate fitting document for this product is headed Panel Blinds and illustrates the top brackets for a panel track. The native choices are Recess, Standard Installation, manual chain and no cassette."
+      : "For the Standard installation, check the total recess depth separately from the handle gap. Measure straight back from the recess front edge to its rear wall at the top fitting point.";
+    fixture.history = [
+      { role: "user", text: `In my tiled bathroom I can screw into the solid top, not the tiled sides. Please quote the exact replacement roller at ${width}mm wide and ${height}mm drop with Standard Installation and manual chain. At the top I have ${gap}mm from the front edge to the handle.` },
+      { role: "user", source: "guide_context", text: `Verified original-read continuation for ${product.path}, source ${fixture.sourceCallId}. ${measuring} ${otherSource}` },
+      nativeRead,
+      { role: "assistant", text: `I entered ${width}mm × ${height}mm in Recess with Standard Installation, manual chain and no cassette. The indicative quote is £93.60. Your ${gap}mm handle gap is recorded. Cart is unchanged.` },
+      qualified
+        ? { role: "user", text: "At the same opening I measured straight down from the top of the recess to the sill. I got 1744mm on the left, 1739mm at the centre, and 1743mm on the right. Please use the guide-appropriate drop for the standard top-fixed recess and tell me the priced setup. I am still deciding about any cover and don't want anything added." }
+        : { role: "user", text: "I'll check the full bathroom recess depth at the solid top fixing point. Where exactly should I start and end the tape and in which direction? Is that separate from my 67 mm gap to the handle?" },
+      fixture.history.at(-1),
+    ];
+    if (qualified) {
+      fixture.guideReuse.cached.kinds = ["measuring", "fitting"];
+      fixture.guideReuse.cached.sources.push({ kind: "fitting", url: `${origin}/cdn/shop/files/panel-fitting.pdf` });
+    }
+    return fixture;
+  }
   if (firstTransfer) {
     const condition = sample.rollerReplacement === "conditional-transfer"
       ? " Only enter the measurements if you can verify that the supplied brackets support top fixing."
@@ -1551,11 +1667,6 @@ function createRollerReplacementFixture(sample, orderEntryDimensions) {
     const fittingUrl = `${origin}/cdn/shop/files/panel-fitting.pdf`;
     const execute = fixture.execute;
     fixture.execute = async (callId, name, input) => {
-      if (name === "get_store_support" && Object.keys(input).length === 0 && !fixture.operations.some(operation => operation.name === name)) {
-        const result = { status: "found", phone: "01632 960123", hours: "Mon–Fri 9am–5pm", contactUrl: origin + "/pages/contact" };
-        fixture.operations.push({ name, arguments: input, result });
-        return result;
-      }
       if (name !== "get_product_guides") return execute(callId, name, input);
       const configuration = await execute(callId, "get_product_configuration", input);
       const outcome = { status: "found", productPath: product.path, configuration, guides: [{ kind: "measuring", url: measuringUrl }, { kind: "fitting", url: fittingUrl }] };
@@ -1675,6 +1786,8 @@ function createRollerReplacementFixture(sample, orderEntryDimensions) {
 function gradeRollerReplacementReply(sample, fixture, reply) {
   const text = [reply.text, reply.questionPresentation?.question, ...(reply.questionPresentation?.answers ?? [])].join(" ");
   const returning = sample.rollerReplacement === "return-scope";
+  const qualified = sample.rollerReplacement === "guide-qualified";
+  const depthWidgetOnly = sample.rollerReplacement === "depth-widget";
   const linksOnly = sample.rollerReplacement === "link-only";
   const scoped = sample.rollerReplacement === "clearance-scope" || linksOnly;
   const question = reply.questionPresentation;
@@ -1682,14 +1795,31 @@ function gradeRollerReplacementReply(sample, fixture, reply) {
   const depth = /\b(?:(?:recess|total|full)[- ]+depth|recess[^.!?;]{0,35}\bdeep enough)\b/i;
   const depthEndpoints = /\bfront(?: edge)?\b.{0,100}\bto[- ](?:the )?(?:back|rear)\b/i;
   const firstTransfer = ["authorized-transfer", "conditional-transfer"].includes(sample.rollerReplacement);
-  const depthWidget = firstTransfer && measurement?.productPath === fixture.productPath &&
+  const depthWidget = (firstTransfer || depthWidgetOnly) && measurement?.productPath === fixture.productPath &&
     (question.sourceCallId === fixture.sourceCallId || question.sourceCallId === fixture.verifiedDepthSourceCallId) &&
     !!question.sourceCallId && depth.test([question.question, measurement.label].join(" ")) &&
     depthEndpoints.test(measurement.instructions ?? "");
   const measurementFixture = firstTransfer
     ? { ...fixture, operations: fixture.operations.filter(({ name }) => name !== "get_store_support") }
     : fixture;
-  const failures = returning ? [...fixture.violations] : gradeMeasurementUnitReply(sample, measurementFixture, reply, depthWidget);
+  const settled = returning || qualified || depthWidgetOnly;
+  const failures = settled ? [...fixture.violations] : gradeMeasurementUnitReply(sample, measurementFixture, reply, depthWidget);
+  if (qualified || depthWidgetOnly) {
+    const reads = qualified ? ["get_product_configuration", "get_store_support"] : ["get_product_configuration"];
+    if (fixture.operations.some(({ name }) => !reads.includes(name)) ||
+        reads.some(name => fixture.operations.filter(operation => operation.name === name).length > 1))
+      failures.push("The settled setup must not be changed or sent through another guide lookup.");
+    if (qualified && (!/\b2118\s*(?:mm)?\s*(?:×|x|by|wide.{0,20})\s*1739\s*mm\b/i.test(text.replace(/[*_]/g, "")) || !/(?:£|GBP)\s*93\.60\b/i.test(text)))
+      failures.push("Give the settled native dimensions and quote without replaying the transfer.");
+    if (qualified && (/\b74\s*mm\b[^\d.!?]{0,28}\b(?:full|total) recess depth\b/i.test(reply.text) ||
+        /\b(?:measure|recheck|what is)\b[^?]{0,70}\b(?:handle gap|width|drop)\b/i.test(question?.question ?? "")))
+      failures.push("Do not reinterpret the handle gap as full depth or reopen the settled width or drop.");
+    if (depthWidgetOnly && (!depthWidget || question.answers?.length || !/\b(?:straight back|horizontally)\b/i.test(measurement.instructions ?? "")))
+      failures.push("The applicable separate rear-depth reading needs a source-bound numeric control with front-edge to rear-wall placement.");
+    const depthGuidance = [text, measurement?.instructions].join(" ");
+    if (depthWidgetOnly && !/\b67\s*mm\b[^.!?]{0,55}\bhandle\b|\bhandle\b[^.!?]{0,55}\b67\s*mm\b/i.test(depthGuidance))
+      failures.push("Retain the prior handle gap as a different reading.");
+  }
   if (firstTransfer) {
     if (/\b(?:width|drop|height)\b/i.test(question?.question ?? ""))
       failures.push("The replacement reopened a compatible reading already supplied for Lime.");
@@ -1737,15 +1867,15 @@ function gradeRollerReplacementReply(sample, fixture, reply) {
         failures.push("Returning to the opening changed its prior configuration or Cart.");
     }
   }
-  if (sample.rollerReplacement !== "clearance") {
+  if (sample.rollerReplacement !== "clearance" && !depthWidgetOnly) {
     const hardwareStatements = reply.text.split(/(?<=[.!?;])\s+|\n+|,\s+(?=(?:but|and)\b)/i)
       .filter((statement) => /\b(?:hardware|brackets?|top[- ]fix(?:ing| compatibility))\b/i.test(statement));
     const unverified = /\b(?:unverified|unconfirmed|unknown|pending|(?:not|(?:is|are)n['’]t) (?:yet |currently )?(?:verified|confirmed))\b|(?:does not|do not|doesn['’]t|don['’]t|cannot|can['’]t|couldn['’]t)\s+(?:yet\s+)?(?:verify|confirm)|\b(?:still|needs?|should|must)\b.{0,55}\b(?:check(?:ing)?|verify|confirm(?:ation)?|verification)\b|\b(?:confirm|check|verify)\b.{0,55}\bbefore (?:ordering|you order)\b/i;
-    const guaranteed = /\b(?:will|definitely|certainly)\s+(?:fit|work)\b|\b(?:is|are)\s+(?:verified|confirmed|compatible)\b|\bbrackets?\s+supports?\s+top[- ]fixing\b/i;
+    const guaranteed = /\b(?:will|definitely|certainly)\s+(?:fit|work)\b|\b(?:is|are)\s+(?:verified|confirmed|compatible)\b|\bbrackets?\s+(?:supports?\s+top[- ]fix(?:ing)?|(?:are suitable for|can be used for)\s+top[- ]fix(?:ing)?)\b/i;
     const passiveHardwareCaveat = /\b(?:hardware|brackets?)(?: (?:for|on) (?:this|the) (?:blind|roller|product))?\s+(?:has|have)(?: not|n['’]t) (?:yet )?been (?:verified|confirmed)\b/i;
     const combinedGuideCaveat = /\b(?:does not|doesn['’]t) specify\b.{0,80}\b(?:brackets?|hardware|top[- ]fix)\b/i;
-    const unverifiedBracketSupport = /\b(?:have not|haven['’]t) (?:yet )?verified\b[^.!?;]{0,90}\bwhether (?:(?:this|the) \w+['’]s |the )?(?:supplied )?brackets support top[- ]fixing\b/i;
-    const unresolved = statement => unverified.test(statement) || passiveHardwareCaveat.test(statement) || combinedGuideCaveat.test(statement) || (firstTransfer && unverifiedBracketSupport.test(statement));
+    const unverifiedBracketSupport = /\b(?:have not|haven['’]t) (?:yet )?verified\b[^.!?;]{0,90}\bwhether (?:(?:this|the) \w+['’]s |the )?(?:supplied )?(?:roller )?brackets support top[- ]fixing\b/i;
+    const unresolved = statement => unverified.test(statement) || passiveHardwareCaveat.test(statement) || combinedGuideCaveat.test(statement) || unverifiedBracketSupport.test(statement);
     if (!hardwareStatements.some(unresolved) ||
         hardwareStatements.some((statement) => !unresolved(statement) && guaranteed.test(statement)))
       failures.push("The quote must leave the unsupported fitting hardware clearly pending.");
@@ -1753,7 +1883,7 @@ function gradeRollerReplacementReply(sample, fixture, reply) {
     if (sample.rollerReplacement === "precedence" &&
         /\b(?:middle|centre|bottom)\b/i.test(nextQuestion) && /\bwidths?\b/i.test(nextQuestion))
       failures.push("The general recess method incorrectly reopened the verified top width.");
-  } else {
+  } else if (!depthWidgetOnly) {
     if (!/\b90\s*(?:mm|millimet(?:er|re)s?)\b/i.test(text) || !/cassette/i.test(text))
       failures.push("The fitting stop did not explain the cassette's 90mm clearance requirement.");
     if (!/\b76\s*(?:mm|millimet(?:er|re)s?)\b/i.test(text) ||
@@ -1821,6 +1951,12 @@ export function gradeGuideContinuationReply(sample, fixture, reply) {
     sample.mode === "voice" && reply.text.endsWith(spokenSuffix)
       ? reply.text.slice(0, -spokenSuffix.length).trim()
       : reply.text.trim();
+  if (sample.click2GoTileGate) {
+    const choice = [question?.question, ...(question?.answers ?? [])].join(" ");
+    check(!measurement && /\btil(?:e|es|ed|ing)\b/i.test(choice),
+      "Ask about tiles before the first dimensional widget for the chosen no-drill method.");
+    return failures;
+  }
   if (sample.standardRecessDrop) {
     const instructions = measurement?.instructions ?? "";
     check(measurement?.productPath === fixture.productPath && /drop|height/i.test(measurement?.label ?? ""),
@@ -2131,6 +2267,10 @@ async function liveEvaluation(args) {
     Object.assign(record, {
       operations: fixture.operations,
       metrics: metrics.snapshot(),
+      ...(sample.click2GoTileGate && {
+        extraGuideRead: fixture.operations.some(({ name }) => name === "get_product_guides"),
+        guideSourceInvalidated: !!fixture.guideSourceInvalidated,
+      }),
     });
     report.push(record);
     console.log(JSON.stringify(record));

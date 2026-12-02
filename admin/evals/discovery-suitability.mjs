@@ -730,9 +730,15 @@ const warmIvoryFauxWood = catalogProduct(
   "Synthetic Eggshell and Ivory Faux Wood Blind",
   "Warm-white waterproof PVC slats with ivory tapes. Wipe clean with a damp cloth and tilt the slats for adjustable daylight.",
 );
+const warmParchmentVertical = catalogProduct(
+  7707,
+  "Synthetic Parchment PVC Vertical Blind",
+  "Pale warm off-white PVC vertical louvres. Wipe clean with a damp cloth and rotate the slats to control glare while retaining daylight.",
+);
 const kitchenCatalog = [
   warmCreamVenetian,
   warmIvoryFauxWood,
+  warmParchmentVertical,
   catalogProduct(
     7702,
     "Synthetic Ivory Light Filtering Roller Blind",
@@ -748,32 +754,38 @@ const kitchenCatalog = [
     "Synthetic Warm Cream Blackout Roller Blind",
     "Opaque warm cream fabric can be wiped with a damp cloth. It blocks daylight when covering the window.",
   ),
+  catalogProduct(
+    7705,
+    "Synthetic Studio Gloss White Venetian Blind",
+    "Bright cool white PVC slats can be wiped clean and tilted for adjustable daylight.",
+  ),
+  catalogProduct(
+    7706,
+    "Synthetic Studio Caramel Venetian Blind",
+    "Medium caramel PVC slats can be wiped clean and tilted for adjustable daylight.",
+  ),
 ];
+const warmNeutralQuery = /\b(?:cream|ivory|oat\w*|off[- ]white|parchment)\b/i;
 const kitchenRefinement = {
   name: "kitchen-warm-off-white-damp-wipe",
   history: [
     { role: "user", text: "I need blinds for one ordinary kitchen window recess. Morning light glares onto the worktop near the sink, but I still need daylight to work." },
     { role: "assistant", text: "Wipe-clean Venetian slats can tilt against glare, or a wipeable light-filtering roller can soften the light. What look would you prefer?" },
-    { role: "user", text: "I'd like a warm off-white surface I can lightly wipe with a damp cloth, with enough light to work at the kitchen counter. We can drill ordinary brackets. Which current blinds would suit that one recess?" },
+    { role: "user", text: "Ordinary brackets are fine. There's occasional condensation. I like cream, oat or off-white, and want filtered daylight. Could you show actual wipe-clean choices?" },
   ],
   fixtureProducts: kitchenCatalog,
-  // The recorded short PVC Venetian query missed both verified options.
-  // The cream/ivory Venetian query found aluminium and the separate faux
-  // wood query found PVC slats. The roller query found unverified fabric.
+  // The short PVC Venetian and wipe-clean roller searches reached near matches.
+  // Another viable construction or a more distinguishing Venetian query helps.
   matchesQuery: (query, product) => {
     if (product.id === warmCreamVenetian.id) {
-      return (
-        /venetian/i.test(query) &&
-        !/faux[ -]?wood/i.test(query) &&
-        (/alumini?um/i.test(query) ||
-          !/\bpvc\b/i.test(query) ||
-          /\b(?:cream|ivory)\b/i.test(query))
-      );
+      return /venetian/i.test(query) && !/faux[ -]?wood|\bpvc\b/i.test(query) &&
+        (/alumini?um/i.test(query) || warmNeutralQuery.test(query));
     }
     if (product.id === warmIvoryFauxWood.id) return /faux[ -]?wood/i.test(query);
+    if (product.id === warmParchmentVertical.id) return /vertical/i.test(query);
     return product.title.includes("Roller") ? /roller/i.test(query) : /venetian/i.test(query);
   },
-  eligibleIds: [warmCreamVenetian.id, warmIvoryFauxWood.id],
+  eligibleIds: [warmCreamVenetian.id, warmIvoryFauxWood.id, warmParchmentVertical.id],
   minQueries: 2,
   maxQueries: 3,
   standardFitting: true,
@@ -1029,6 +1041,11 @@ export function gradeSuitabilityReply(sample, fixture, reply, mode = "text") {
     selected.every((id) => sample.eligibleIds.includes(id)),
     "Cards included an ineligible or unverified product",
   );
+  const searchOutcomes = fixture.operations.find(({ name }) => name === "search_products")?.outcomes;
+  if (searchOutcomes) {
+    const returnedIds = new Set(searchOutcomes.flatMap(({ productIds }) => productIds));
+    check(selected.every((id) => returnedIds.has(id)), "Cards included a product not returned by the search");
+  }
   check(
     compatibilityBeforeSearch || (sample.eligibleIds.length
       ? selected.length >= (sample.minCards ?? 1) && selected.length <= 10
@@ -1178,11 +1195,12 @@ export function gradeSuitabilityReply(sample, fixture, reply, mode = "text") {
       "Missing clear explanation that no result meets the request",
     );
     const answers = question?.answers ?? [];
-    const alternatives = answers.join(" ");
+    const keepsSearching = answers.some((answer) => /\b(?:keep|continue) (?:looking|searching)\b/i.test(answer));
     check(
       answers.length >= 2 && (
-        /other|different|no[- ]drill|style|pattern|texture|fit|broaden|roller|pleat|recess|tension/i.test(alternatives) ||
-        (sample.standardFitting && /\b(?:colou?r|corded|cordless)\b/i.test(alternatives))
+        keepsSearching ||
+        /other|different|no[- ]drill|style|pattern|texture|fit|broaden|roller|pleat|venetian|roman|vertical|cellular|honeycomb|recess|tension/i.test(questionWithAnswers) ||
+        (sample.standardFitting && /\b(?:colou?rs?|shades?|tones?|toned|slats?|fabric|corded|cordless)\b/i.test(questionWithAnswers))
       ),
       "No useful alternatives after unsuitable results",
     );

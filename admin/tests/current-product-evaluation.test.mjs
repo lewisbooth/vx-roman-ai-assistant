@@ -457,27 +457,72 @@ test("unrequested searches, early selection, wrong paths and repeated navigation
   );
 });
 
-test("Explore more blinds searches under retained requirements without replacing or configuring the active blind", async () => {
+test("A4 comparison searches for the retained finish without replacing or configuring the active blind", async () => {
   const sample = currentProductCases.find(({ name }) => name === "selected-product-explore-more");
-  assert.equal(sample.history.at(-1).text, "Explore more blinds");
   const fixture = createCurrentProductFixture(sample);
+  assert.match(fixture.history.at(-1).text, /"activeBlind":\{[^}]+Dove Grey/);
   const result = await fixture.execute("alternatives", "search_products", {
-    queries: ["light neutral privacy roller blinds for standard window recess", "ivory privacy Venetian blinds for standard window recess"],
+    queries: ["light filtering grey roller blinds", "light filtering grey pleated blinds", "light filtering grey Roman blinds"],
   });
   parseCatalogResult(result, currentProductOrigin);
+  assert.ok(sample.eligibleIds.every((id) => result.products.some((product) => product.id === id)));
   const reply = {
-    text: "These give you different ways to balance daylight and privacy.",
-    presentation: { productIds: result.products.map(({ id }) => id) },
-    questionPresentation: { question: "Which style appeals to you?", answers: ["Roller", "Venetian", "More styles"] },
+    text: "These cool pale greys all soften the daylight while giving you distinct finishes.",
+    presentation: { productIds: sample.eligibleIds },
+    questionPresentation: { question: "Which style appeals to you?", answers: ["Roller", "Pleated", "Roman"] },
   };
   assert.deepEqual(gradeCurrentProductReply(sample, fixture, reply), []);
   assert.deepEqual(gradeCurrentProductReply(sample, fixture, { ...reply, text: reply.text + " " + reply.questionPresentation.question }, "voice"), []);
-  const lostContext = { ...fixture, operations: [{ name: "search_products", input: { queries: ["roller blinds"] } }] };
-  assert.ok(gradeCurrentProductReply(sample, lostContext, reply).some((failure) => /retained opening/.test(failure)));
+  for (const product of result.products.filter(({ id }) => !sample.eligibleIds.includes(id))) {
+    assert.ok(gradeCurrentProductReply(sample, fixture, {
+      ...reply, presentation: { productIds: [product.id] },
+    }).some((failure) => /not a verified match/.test(failure)));
+  }
+  const lostContext = createCurrentProductFixture(sample);
+  const unqualified = await lostContext.execute("alternatives", "search_products", {
+    queries: ["roller blinds", "honeycomb blinds", "Venetian blinds"],
+  });
+  assert.ok(unqualified.products.length && unqualified.products.every(({ id }) => !sample.eligibleIds.includes(id)));
+  const lostContextFailures = gradeCurrentProductReply(sample, lostContext, reply);
+  assert.ok(lostContextFailures.some((failure) => /did not retrieve/.test(failure)));
+  assert.ok(lostContextFailures.some((failure) => /not a verified match/.test(failure)));
   const restarted = { ...reply, questionPresentation: { question: "Which room is this for?", answers: ["Bedroom", "Kitchen"] } };
   assert.ok(gradeCurrentProductReply(sample, fixture, restarted).some((failure) => /restarted settled intake/.test(failure)));
   await assert.rejects(fixture.execute("wrong-flow", "get_product_configuration", { productPath: currentProductPath }));
   assert.ok(gradeCurrentProductReply(sample, fixture, reply).includes(fixture.violations[0]));
+});
+
+test("A4 comparison keeps the selected blind and offers a choice when none of the alternatives qualify", async () => {
+  const sample = currentProductCases.find(({ name }) => name === "selected-product-explore-more-no-verified-match");
+  const fixture = createCurrentProductFixture(sample);
+  const searchInput = { queries: ["light filtering grey roller blinds", "light filtering grey Roman blinds"] };
+  const result = await fixture.execute("alternatives", "search_products", searchInput);
+  assert.equal(result.products.length, 2);
+  const unknown = result.products.find(({ title }) => /Pale Grey Roman/i.test(title));
+  const reply = {
+    text: "I couldn't verify another cool pale-grey option that filters daylight. Your Dove Grey is unchanged.",
+    questionPresentation: { question: "Would you like to keep looking for cool pale grey or compare warmer shades?", answers: ["Keep looking for cool pale grey", "Compare warmer shades"] },
+  };
+  assert.deepEqual(gradeCurrentProductReply(sample, fixture, reply), []);
+  assert.ok(gradeCurrentProductReply(sample, fixture, {
+    ...reply, text: "I've found suitable options.",
+  }).some((failure) => /Explain the unverified/.test(failure)));
+  assert.ok(gradeCurrentProductReply(sample, fixture, {
+    ...reply, presentation: { productIds: [result.products[0].id] },
+  }).some((failure) => /not a verified match/.test(failure)));
+  const detail = await fixture.execute("unverified-daylight", "get_product", { id: unknown.id });
+  assert.deepEqual(detail.products, [unknown]);
+  assert.deepEqual(gradeCurrentProductReply(sample, fixture, reply), []);
+  assert.ok(gradeCurrentProductReply(sample, fixture, {
+    ...reply, presentation: { productIds: [unknown.id] },
+  }).some((failure) => /not a verified match/.test(failure)));
+  await assert.rejects(fixture.execute("repeat-detail", "lookup_catalog", { ids: [unknown.id] }), /one detail read/);
+  const wrongCandidate = createCurrentProductFixture(sample);
+  await wrongCandidate.execute("alternatives", "search_products", searchInput);
+  await assert.rejects(wrongCandidate.execute("known-warm", "get_product", { id: result.products[0].id }), /unverified daylight/);
+  const notReturned = createCurrentProductFixture(sample);
+  await notReturned.execute("alternatives", "search_products", { queries: ["light filtering grey roller blinds", "grey Venetian blinds"] });
+  await assert.rejects(notReturned.execute("not-returned", "get_product", { id: unknown.id }), /returned candidate/);
 });
 
 test("explicit and natural option requests read and explain selected-product choices without mutations or rediscovery", async () => {
