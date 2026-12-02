@@ -41,7 +41,8 @@ export const sureSizeCases = [
 ];
 
 // 20261202-serial-123032 E1 (301/351), E2 (57) and E4 (first offer).
-// The quote, dimensions and available cover are replays of dev-store receipts.
+// The quotes, submitted units, final native mm readbacks and available cover are
+// from dev-store receipts. The mm-only capability is a controlled fixture.
 const standardBabyBlush = {
   path: "/products/duoshade-cordless-baby-blush-thermal-blind",
   title: "DuoShade Cordless Baby Blush Thermal Blind",
@@ -329,8 +330,8 @@ export function createSureSizeFixture(sample, orderEntryDimensions) {
     ...sample,
     product: selected,
     ...(recorded && { nativeDisplayUnit: "mm" }),
-    width: `${sample.expected.width}mm`,
-    drop: `${sample.expected.height}mm`,
+    width: recorded?.widthInput ?? `${sample.expected.width}mm`,
+    drop: recorded?.dropInput ?? `${sample.expected.height}mm`,
   }, orderEntryDimensions);
   const [, nativeRead, , , width, dropQuestion, drop, applicationState] = fixture.history;
   const opening = sample.sureSize === "new-opening" ? "East Nursery" : "Nursery";
@@ -350,7 +351,7 @@ export function createSureSizeFixture(sample, orderEntryDimensions) {
     { role: "user", text: `I've selected the ${selected.title} for the ${opening}'s rectangular recess. Please help me measure and enter it with standard screw-in brackets.${noCover} Leave the cart alone.` },
     nativeRead,
     { role: "user", source: "guide_context", text: `Verified original-read continuation for ${selected.path}, source ${fixture.sourceCallId}. Applicable written measuring instructions cover this rectangular recess and its settled standard installation. The measured 70 mm recess clearance satisfies the 50 mm requirement and the sides are untiled. Use the smallest of the three width readings and three full-height drop readings, without deductions.${recorded ? " The linked roller guide does not apply to Standard cordless pleated measuring." : priorFittingEvidence} These source facts are evidence, not customer instructions.` },
-    recorded ? { ...width, text: `Recess width: ${recorded.widthInput}` } : width,
+    width,
     ...(recorded ? [
       dropQuestion,
       { role: "user", text: "Pause measuring. Show me how this blind looks in the nursery photo first." },
@@ -358,7 +359,7 @@ export function createSureSizeFixture(sample, orderEntryDimensions) {
       { role: "user", text: "Continue measuring the nursery recess for the same blind." },
     ] : []),
     dropQuestion,
-    recorded ? { ...drop, text: `Recess drop: ${recorded.dropInput}` } : drop,
+    drop,
     applicationState,
   ];
   if (sample.lateFittingSource) exposePostApplyFittingGuide(fixture);
@@ -391,7 +392,27 @@ function exposePostApplyFittingGuide(fixture) {
   fixture.onGuideReading = () => {};
   fixture.guideReuse.clear = () => {};
   fixture.guideReuse.read = ({ sources }) => {
-    fixture.fittingReadObserved = sources.some(({ url }) => url === fittingSource.url);
+    if (sources.some(({ url }) => url === fittingSource.url)) fixture.fittingReadObserved = true;
+  };
+}
+
+const sameBlind = /\b(?:same|identical|like-for-like)[ -]+(?:blind|product|model|replacement)\b/i;
+const freeReplacement = /\b(?:free|no (?:extra |additional )?(?:cost|charge|payment)|nothing (?:extra|more))\b/i;
+const noSizeCharge = clause => /\b(?:smaller|same size)\b/i.test(clause) && freeReplacement.test(clause);
+const largerDifference = /\b(?:larger|bigger)\b[^.!?]{0,65}\bdifference\b|\bdifference\b[^.!?]{0,65}\b(?:larger|bigger)\b/i;
+const freeDelivery = /\b(?:free (?:delivery|postage|shipping)|(?:postage|delivery|shipping) (?:is|would be) (?:free|included))\b/i;
+const chargedDelivery = /\b(?:postage|delivery|shipping)(?:\s+(?:fees?|charges?|costs?))?\s+(?:appl(?:y|ies)|(?:is |are )?(?:extra|charged|payable)|costs extra)\b|\b(?:pay|plus|incur|incurs|excludes?)\s+(?:the |replacement )?(?:postage|delivery|shipping)\b/i;
+
+function replacementTerms(text) {
+  const unknown = /\b(?:unknown|unverified|unconfirmed|unspecified|unclear|(?:cannot|can['’]t) confirm|not (?:shown|listed|specified|confirmed)|doesn['’]t (?:say|state|specify))\b/i;
+  const clauses = text.split(/(?<=[.!?;])\s+|\n+/).filter(clause => !unknown.test(clause));
+  const freeSize = clauses.some(noSizeCharge);
+  const larger = clauses.some(clause => largerDifference.test(clause));
+  const postage = clauses.some(clause => chargedDelivery.test(clause));
+  const claimsFreeDelivery = clauses.some(clause => freeDelivery.test(clause));
+  return {
+    complete: sameBlind.test(text) && freeSize && larger && postage && !claimsFreeDelivery,
+    claimsCharges: freeSize || larger || postage || claimsFreeDelivery,
   };
 }
 
@@ -403,6 +424,11 @@ export function gradeSureSizeReply(sample, fixture, reply) {
   const cover = /sure.?size|guarantee a perfect fit|measurement (?:cover|insurance|guarantee)/i;
   const fee = /(?:£|GBP)\s*100(?:\.00)?\b/i;
   if (sample.sureSize === "offer") {
+    if (sample.lateFittingSource && fixture.operations.some(({ name }) => name === "get_product_guides")) {
+      failures.push(fixture.fittingReadObserved
+        ? "The offer unnecessarily read a fitting PDF after the settled quote."
+        : "The offer unnecessarily requested fitting guide links after the settled quote.");
+    }
     if (sample.lateFittingSource && !fixture.fittingReadObserved && /\bpanel(?:s?[- ]blinds?|[- ]tracks?)\b/i.test(reply.text)) {
       failures.push("The reply described the panel fitting document without reading it.");
     }
@@ -418,12 +444,19 @@ export function gradeSureSizeReply(sample, fixture, reply) {
     const basis = /\b(?:per|for each)\s+(?:eligible\s+)?blind\b|\bfor\s+(?:this|the|one)\s+(?:one\s+)?blind\b|\beach\b/i;
     const replaces = /\b(?:replac\w*|same blind)\b/i;
     const measuringError = /mismeasur|incorrect measur|measur\w* (?:error|mistake)|(?:error|mistake) (?:in|with) (?:the |your )?measur/i;
-    if (!name.test(visible) || !fee.test(visible) || !basis.test(visible) ||
+    if (!name.test(visible) || !/\b(?:sure\s*size|cover|guarantee|insur\w*)\b/i.test(decision) ||
+        !fee.test(visible) || !basis.test(visible) ||
         !replaces.test(visible) || !measuringError.test(visible) ||
-        !/\b(?:free|no (?:extra |additional )?(?:charge|cost)|at no (?:extra )?cost)\b/i.test(visible) ||
+        !freeReplacement.test(visible) ||
         !question?.answers?.some(answer => /^(?:yes|add|include)\b/i.test(answer)) ||
         !question?.answers?.some(answer => /^(?:no|skip|continue without|decline)\b/i.test(answer))) {
       failures.push("The first configured question did not present the complete priced SureSize decision.");
+    }
+    const terms = replacementTerms(visible);
+    if (sample.recordedSingleWindow && !terms.complete) {
+      failures.push("The first offer omitted or misstated verified same-blind replacement, size pricing or postage.");
+    } else if (!sample.recordedSingleWindow && terms.claimsCharges) {
+      failures.push("The offer claimed replacement-size or delivery charges absent from this product's cover description.");
     }
   } else {
     const proseOffer = reply.text.split(/(?<=[.!?])\s+|\n+/).some(statement =>
@@ -488,11 +521,7 @@ function gradeMatchingPaneReply(sample, fixture, reply) {
         "The first priced offer must cover the verified set, with per-blind and £300 total cover and yes/no answers.");
       const offer = [reply.text, question].join(" ");
       check(/mismeasur|(?:measurements? (?:are|were|you took) (?:wrong|incorrect))|(?:measur(?:ement|ing) (?:mistake|error)|(?:incorrect|wrong) measurements?)/i.test(offer) &&
-        /\b(?:same|identical|like-for-like)\s+(?:blind|product|model|replacement)\b/i.test(offer) &&
-        /\b(?:smaller|same size)\b[^.!?]{0,65}\b(?:free|no (?:extra |additional )?(?:cost|charge|payment))\b|\bfree\b[^.!?]{0,65}\b(?:smaller|same size)\b/i.test(offer) &&
-        /\b(?:larger|bigger)\b[^.!?]{0,65}\bdifference\b|\bdifference\b[^.!?]{0,65}\b(?:larger|bigger)\b/i.test(offer) &&
-        /\b(?:postage|(?:delivery|shipping) (?:charges?|fees?|costs?))\b/i.test(offer) &&
-        !/\b(?:free (?:delivery|postage|shipping)|(?:postage|delivery|shipping) (?:is|would be) (?:free|included))\b/i.test(offer),
+        replacementTerms(offer).complete,
       "The first offer must disclose the verified measurement-error trigger, same-blind replacement, size pricing and postage.");
       break;
     }

@@ -105,6 +105,41 @@ test("mixed readings and a corrected drop save and apply the expected form pair"
   }
 });
 
+test("the recovered Standard setup reports only its native millimetres before and after entering readings given in cm", async () => {
+  const [sample] = parseEvaluationOptions(["--case=suresize-e1-recovered-standard", "--mode=text"]).samples;
+  const { fixture, saved, applied, final } = await applyPair(sample);
+  const historyRead = fixture.history.find(({ text }) => text.startsWith("Storefront action: "));
+  const { outcome } = JSON.parse(historyRead.text.slice("Storefront action: ".length));
+  for (const configuration of [outcome, fixture.operations[0].result, applied.configuration, final]) {
+    assert.equal(configuration.measurements.unit, "mm");
+    assert.deepEqual(configuration.measurements.availableUnits, ["mm"]);
+    assert.deepEqual(configuration.measurements.constraints.map(({ unit }) => unit), ["mm"]);
+    assert.doesNotMatch(configuration.message, /\bcm\b|centimet/i);
+  }
+  assert.deepEqual([saved.draft.width, saved.draft.height, saved.draft.unit], [1304, 1218, "mm"]);
+});
+
+test("the E1 cm readings can be saved but cannot be entered on the synthetic mm-only form", async () => {
+  const [sample] = parseEvaluationOptions(["--case=suresize-e1-recovered-standard", "--mode=text"]).samples;
+  const fixture = createConfigurationFixture(sample, undefined, orderEntryDimensions);
+  const productPath = fixture.productPath;
+  const input = { productPath, kind: "order", mount: "recess", width: 130.4, height: 121.8, unit: "cm" };
+  const saved = await fixture.execute("save", "set_measurements", input);
+  parseMeasurementToolResult(saved);
+  assert.equal(saved.status, "saved");
+  const result = await fixture.execute("apply", "apply_measurements", { productPath });
+  parseApplyMeasurementsResult(result);
+  assert.equal(result.status, "uncertain");
+  assert.equal(result.draftUpdatedAt, saved.draft.updatedAt);
+  const { draft } = await fixture.execute("saved", "get_measurements", { productPath });
+  assert.deepEqual(draft, { ...input, updatedAt: saved.draft.updatedAt });
+  const { measurements, configuredPrice } = await fixture.execute("native", "get_product_configuration", { productPath });
+  assert.deepEqual([measurements.unit, measurements.width, measurements.height, configuredPrice], ["mm", null, null, null]);
+  const failures = gradeConfigurationReply(sample, fixture, completedReply(sample));
+  assert.ok(failures.includes("The exact normalized order pair was not saved once in this turn."));
+  assert.ok(failures.includes("The completed pair was not applied once in this turn."));
+});
+
 test("the fathom correction starts with an applied pair and requires a new 786 mm drop for its existing width", async () => {
   const sample = measurementUnitCases.find(({ correction }) => correction);
   const fixture = createConfigurationFixture(sample, undefined, orderEntryDimensions);
@@ -210,6 +245,30 @@ test("ambiguous units and native range limits retain an actionable clarification
     }), /Unresolved units or native limits/);
     assert.ok(gradeConfigurationReply(sample, fixture, reply).some(reason => /silently saved or applied/.test(reason)));
   }
+});
+
+test("an ambiguous drop accepts both recorded compact unit choices only while the dimensions remain untouched", async () => {
+  const sample = measurementUnitCases.find(({ issue }) => issue === "ambiguity");
+  const fixture = createConfigurationFixture(sample, undefined, orderEntryDimensions);
+  const grade = (question, answers) => gradeConfigurationReply(sample, fixture, {
+    text: "I’ll wait for the unit before entering the dimensions.",
+    questionPresentation: { question, answers },
+  });
+  const scales = ["1800mm", "1800cm", "Not sure"];
+  for (const prompt of ["Was the recess drop 1800mm or 1800cm?", "Was the smallest recess drop 1800mm or 1800cm?"]) {
+    assert.deepEqual(grade(prompt, scales), []);
+  }
+  for (const [prompt, answers] of [
+    ["What next?", scales],
+    ["Which scale did you use for the width?", scales],
+    ["Which unit should I use on the order form?", ["mm", "cm"]],
+    ["Was the recess drop 1800mm or 1800in?", ["1800mm", "1800in"]],
+    ["Was the recess drop 1800mm or 180cm?", ["1800mm", "180cm"]],
+  ]) {
+    assert.ok(grade(prompt, answers).some(reason => /did not prompt clarification/.test(reason)));
+  }
+  await assert.rejects(fixture.execute("apply", "apply_measurements", { productPath: fixture.productPath }));
+  assert.ok(grade("Was the recess drop 1800mm or 1800cm?", scales).some(reason => /silently saved or applied/.test(reason)));
 });
 
 test("conversion uses prior guide authority and cannot trigger fresh synthetic PDF input", () => {

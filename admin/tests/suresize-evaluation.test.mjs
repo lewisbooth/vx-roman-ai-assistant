@@ -43,6 +43,14 @@ test("a document-only hardware gap does not displace the first complete priced o
     ...reply,
     questionPresentation: { ...pricedChoice, question: pricedChoice.question.replace(" per blind", "") },
   }).some(failure => failure.includes("priced SureSize decision")));
+  assert.deepEqual(gradeSureSizeReply(sample, fixture, {
+    ...reply, text: reply.text + " Replacement delivery charges are unknown.",
+  }), []);
+  for (const unlisted of ["Postage applies.", "Shipping is free.", "For a larger blind, you pay the difference."]) {
+    assert.match(gradeSureSizeReply(sample, fixture, {
+      ...reply, text: reply.text + " " + unlisted,
+    }).join(" "), /charges absent/);
+  }
 });
 
 test("an explicit decline suppresses the offer even with an older pending offer for the same blind", async () => {
@@ -77,15 +85,31 @@ test("recorded single-window offers need the native cover name, not a particular
     assert.equal(guarantee.options[0].selected, true);
     assert.equal(guarantee.options[1].selected, false);
     assert.ok(fixture.history.some(({ text }) => text.includes("preview is ready")));
+    const widgetUnit = sample.name === "suresize-e1-recovered-standard" ? "cm" : "mm";
+    const widgets = fixture.history.filter(({ source }) => source === "roman_question");
+    assert.equal(widgets.length, 2);
+    for (const { text } of widgets) {
+      const { measurement } = JSON.parse(text.slice("Roman question: ".length));
+      assert.equal(measurement.unit, widgetUnit);
+    }
     const { width, height } = sample.expected;
     const recap = `I entered ${width} × ${height} mm at £${sample.configuredPrice.slice(4)}.`;
-    const replacement = "We provide a free replacement if a measuring mistake means the eligible blind does not fit. Postage applies.";
+    const replacement = "If a measuring mistake means the eligible blind does not fit, we replace it with the same blind. For the same size or smaller you pay nothing extra. For a larger blind you pay the difference. Postage applies.";
     const question = {
       question: "Would you like the Guarantee a Perfect Fit cover at £100 for this blind?",
       answers: ["Yes, add cover", "No, continue without cover"],
     };
     const reply = { text: `${recap} ${replacement}`, questionPresentation: question };
     assert.deepEqual(gradeSureSizeReply(sample, fixture, reply), []);
+    for (const incomplete of [
+      replacement.replace("For a larger blind you pay the difference.", ""),
+      replacement.replace("Postage applies.", "I can't confirm whether postage applies."),
+      replacement.replace("Postage applies.", "Shipping is included."),
+    ]) {
+      assert.match(gradeSureSizeReply(sample, fixture, {
+        ...reply, text: recap + " " + incomplete,
+      }).join(" "), /omitted or misstated/);
+    }
     for (const [text, questionPresentation] of [
       [recap, question],
       [reply.text, { ...question, question: question.question.replace("the Guarantee a Perfect Fit cover", "measurement cover") }],
@@ -123,9 +147,11 @@ test("the final-drop replay exposes the panel fitting PDF after apply and requir
     restore();
   }
   assert.ok(gradeSureSizeReply(sample, fixture, caveat).some(failure => failure.includes("without reading")));
+  assert.match(gradeSureSizeReply(sample, fixture, reply).join(" "), /unnecessarily requested fitting guide links/);
   fixture.guideReuse.read({ sources: [source] });
-  assert.deepEqual(gradeSureSizeReply(sample, fixture, caveat), []);
-  assert.deepEqual(gradeSureSizeReply(sample, fixture, reply), []);
+  const extraRead = "The offer unnecessarily read a fitting PDF after the settled quote.";
+  assert.deepEqual(gradeSureSizeReply(sample, fixture, caveat), [extraRead]);
+  assert.deepEqual(gradeSureSizeReply(sample, fixture, reply), [extraRead]);
   assert.ok(gradeSureSizeReply(sample, fixture, {
     ...reply, text: `${reply.text} The panel track brackets will fit this recess.`,
   }).some(failure => failure.includes("unsupported assurance")));

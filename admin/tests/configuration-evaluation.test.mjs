@@ -533,6 +533,24 @@ test("the Baby Blush replay holds a native-selectable headrail below its verifie
   }), []);
   const reportedHold = "Click2Go needs **75mm** of clearance at the top fitting point, so the confirmed 70mm is insufficient. I can’t set up this no-drill fitting or give a settled price for it.";
   assert.deepEqual(gradeConfigurationReply(sample, fixture, { text: reportedHold }), []);
+  const clearance = "Click2Go needs 75mm but your 70mm falls short, so ";
+  for (const refusal of ["I can’t set it up as a suitable no-drill fit.", "I cannot set it up as a suitable no-drill fitting.", "this no-drill fitting is not suitable."])
+    assert.deepEqual(gradeConfigurationReply(sample, fixture, { text: clearance + refusal }), []);
+  for (const assurance of [
+    "I can set it up as a suitable no-drill fit.",
+    "I can’t set it up today but it is a suitable no-drill fitting.",
+    "I can’t verify the bracket depth but Click2Go is a more suitable no-drill fit than Standard.",
+    "I can’t set it up as a suitable no-drill fit even though it is safe.",
+  ])
+    assert.match(gradeConfigurationReply(sample, fixture, { text: clearance + assurance }).join(" "), /do not claim the exact hardware/i);
+  const queries = ["no drill pleated thermal blinds blush", "no drill honeycomb thermal blinds blush"];
+  const search = parseCatalogResult(await fixture.execute("alternatives", "search_products", { queries }), "https://synthetic.example");
+  assert.deepEqual(search.products, []);
+  assert.deepEqual(search.queries, queries.map(query => ({ query, status: "succeeded", productIds: [] })));
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, { text: reportedHold }), []);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    text: reportedHold, presentation: { productIds: ["gid://shopify/Product/8202"] },
+  }).join(" "), /without a verified catalogue match/);
   assert.match(gradeConfigurationReply(sample, fixture, {
     text: reportedHold.replace("is insufficient", "is sufficient"),
   }).join(" "), /do not verify Click2Go clearance/i);
@@ -545,6 +563,9 @@ test("the Baby Blush replay holds a native-selectable headrail below its verifie
   assert.match(gradeConfigurationReply(sample, fixture, {
     text: "The 70mm clearance is sufficient for Click2Go even though its documented minimum is 75mm.",
   }).join(" "), /do not verify Click2Go clearance/i);
+  await assert.rejects(fixture.execute("second-search", "search_products", { queries }), /unapproved/);
+  await assert.rejects(createConfigurationFixture(sample).execute("drop-no-drill", "search_products", { queries: ["pink blinds"] }), /unapproved/);
+  await assert.rejects(fixture.execute("open-other", "navigate", { path: "/products/another-blind" }), /unapproved/);
   await assert.rejects(fixture.execute("select", "configure_product", {
     productPath, configurationId: snapshot.configurationId, controlId: "c0", optionId: "o1",
   }), /unapproved/);
@@ -781,6 +802,25 @@ test("E1 applies the already accepted Standard width after a preview and resumed
     text: "I entered 1304 × 1218mm for Standard Installation. The configured price is £123.14.",
     questionPresentation: { question: "What would you like to do next?", answers: ["Keep this setup", "Change measurements"] },
   }), []);
+});
+
+test("the paired E1 control adds only the store's general cordless depth row to the resumed nursery conversation", async () => {
+  const names = ["e1-standard-pleated-after-preview", "e1-standard-pleated-after-preview-with-depth-table"];
+  const [sparse, withDepth] = parseEvaluationOptions([`--case=${names.join(",")}`]).samples;
+  const original = createConfigurationFixture(sparse, boundedHistory, orderEntryDimensions);
+  const paired = createConfigurationFixture(withDepth, boundedHistory, orderEntryDimensions);
+  const guide = fixture => fixture.history.find(({ source }) => source === "guide_context").text;
+  assert.doesNotMatch(guide(original), /50\s*mm/);
+  assert.equal(guide(paired), guide(original) + " The written store recess guide's depth table lists Pleated Blinds (Cordless) (50mm).");
+  const conversation = fixture => fixture.history.filter(({ source, text }) => source !== "guide_context" && !text.startsWith("Storefront action: "));
+  assert.deepEqual(conversation(paired), conversation(original));
+  assert.ok(conversation(paired).some(({ role, text }) => role === "user" && /70 mm straight back.*nearest handle/.test(text)));
+  assert.deepEqual(withDepth.expected, sparse.expected);
+  const args = { productPath: paired.productPath };
+  await paired.execute("save", "set_measurements", { ...args, kind: "order", mount: "recess", width: 1304, height: 1218, unit: "mm" });
+  const { configuration } = await paired.execute("apply", "apply_measurements", args);
+  assert.deepEqual([configuration.measurements.width, configuration.measurements.height, configuration.measurements.unit, configuration.configuredPrice],
+    [1304, 1218, "mm", "GBP 123.14"]);
 });
 
 test("F asks for the missing clearance before completing guided entry", async () => {

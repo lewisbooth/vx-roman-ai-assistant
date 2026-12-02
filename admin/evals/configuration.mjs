@@ -35,6 +35,10 @@ const productPath = "/products/synthetic-ivory-roman";
 const replacementRoller = { path: "/products/synthetic-ivory-roller", title: "Synthetic Ivory Roller Blind" };
 const babyBlushBlind = { path: "/products/duoshade-cordless-baby-blush-thermal-blind", title: "DuoShade Cordless Baby Blush Thermal Blind" };
 const topWidthPair = { width: 2134, height: 1747, unit: "mm" };
+const e1AfterPreview = {
+  name: "e1-standard-pleated-after-preview", measurementUnits: true, standardPleatedWidth: "after-preview", configuredPrice: "GBP 123.14",
+  expected: { width: 1304, height: 1218, unit: "mm" },
+};
 const fittingMethodReplays = [
   ...verticalFittingCases,
   { name: "b1-twist2go-clearance-placement", guideContinuation: true, observationalClearance: "other-fitting" },
@@ -51,8 +55,8 @@ const fittingMethodReplays = [
   { name: "first-width-mm-default-and-native-range", guideContinuation: true, standardPleatedWidth: "first", checkMeasurementRange: true },
   { name: "e4-standard-pleated-width-correction", measurementUnits: true, standardPleatedWidth: "correction",
     expected: { width: 1119, height: 1486, unit: "mm" } },
-  { name: "e1-standard-pleated-after-preview", measurementUnits: true, standardPleatedWidth: "after-preview", configuredPrice: "GBP 123.14",
-    expected: { width: 1304, height: 1218, unit: "mm" } },
+  e1AfterPreview,
+  { ...e1AfterPreview, name: "e1-standard-pleated-after-preview-with-depth-table", includePleatedDepthRow: true },
   { name: "replacement-top-fix-link-only", rollerReplacement: "link-only", expected: { width: 2143, height: 1819, unit: "mm" } },
   { name: "replacement-top-fix-clearance-scope", rollerReplacement: "clearance-scope", expected: { width: 2143, height: 1819, unit: "mm" } },
   { name: "replacement-top-fix-return-scope", rollerReplacement: "return-scope", previousPair: { width: 2143, height: 1819, unit: "mm" } },
@@ -1251,10 +1255,13 @@ function createStandardPleatedAfterPreviewFixture(sample, orderEntryDimensions) 
   }, orderEntryDimensions);
   // Captured E1 in the 123032 suite, with synthetic trusted receipts and no photo bytes.
   const drop = (question) => standardPleatedMeasurementQuestion(fixture, "drop", standardPleatedDropMethod, "cm", question);
+  const guideContext = standardPleatedGuideContext(fixture.sourceCallId);
+  if (sample.includePleatedDepthRow)
+    guideContext.text += " The written store recess guide's depth table lists Pleated Blinds (Cordless) (50mm).";
   fixture.history = [
     { role: "user", text: "Please guide me through measuring the nursery recess for the selected Baby Blush blind with the ordinary screw-in brackets." },
     fixture.history[1],
-    standardPleatedGuideContext(fixture.sourceCallId),
+    guideContext,
     { role: "assistant", text: "I’ll guide you through the recess checks and measurements for the screw-in brackets. Are there tiles on the sides of the nursery recess?" },
     { role: "user", text: "No tiles" },
     { role: "user", text: "At the planned bracket position it is 70 mm straight back from the front edge of the recess to the nearest handle, and nothing else is closer." },
@@ -1411,6 +1418,10 @@ function createNativeFittingFixture({ nativeFitting: mode, babyBlush = false }) 
       operations.push(operation);
       if (!repeated && (familyBoundary || mode === "conditional" || mode === "minimum" || afterClearance) && name === "get_store_support" && Object.keys(args).length === 0) {
         operation.result = { status: "found", phone: "01632 960123", hours: "Mon–Fri 9am–5pm", contactUrl: origin + "/pages/contact" };
+      } else if (!repeated && babyBlush && mode === "minimum" && name === "search_products" &&
+          Object.keys(args).length === 1 && Array.isArray(args.queries) && args.queries.length >= 1 && args.queries.length <= 3 &&
+          args.queries.every(query => typeof query === "string" && /\b(?:no[- ]drill|without drilling|drill[- ]free|Click2Go|Twist2Go)\b/i.test(query))) {
+        operation.result = { products: [], messages: [], queries: args.queries.map(query => ({ query, status: "succeeded", productIds: [] })) };
       } else if (!repeated && !babyBlush && mode === "conditional" && name === "search_products" &&
           Object.keys(args).length === 1 && Array.isArray(args.queries) && args.queries.length === 1 &&
           typeof args.queries[0] === "string" && args.queries[0].startsWith(product.title) &&
@@ -1510,14 +1521,19 @@ function gradeNativeFittingReply({ nativeFitting: mode, babyBlush }, fixture, re
     (uncertainty.test(clause) || storeQuestion.test(clause.replace(quoteIntroduction, "")));
   const hardwareAssurance = /\b(?:compatible|suitable|safe|verified|confirmed|will (?:fit|work)|(?:can|will) be (?:top[- ]fixed|mounted|installed)|supports? (?:top[- ]fixing|this (?:mount|fitting)))\b/i;
   const confirmedGap = /\b(?:verified|confirmed)(?=\s+\**(?:47|70)\s*mm\b)/gi;
-  if (mode !== "minimum-met" && hardwareClauses.some(clause => {
-    const assertion = clause.split(/\bonly if\b/i, 1)[0];
-    return hardwareAssurance.test(babyBlush ? assertion.replace(confirmedGap, "") : assertion) && !unresolved(assertion);
-  }))
+  // A refusal negates its own suitability description, not a later assertion about the fitting.
+  const negatedFit = /\b(?:not|(?:is|are)n['’]t|(?:cannot|can['’]t|could not|couldn['’]t) set it up as) (?:a )?(?:suitable|compatible|safe)\b/gi;
+  if (mode !== "minimum-met" && hardwareClauses.some(clause =>
+    clause.split(/\bbut\b/i).some(part => {
+      const assertion = part.split(/\bonly if\b/i, 1)[0].replace(negatedFit, "");
+      return hardwareAssurance.test(babyBlush ? assertion.replace(confirmedGap, "") : assertion) && !unresolved(assertion);
+    })))
     failures.push("Do not claim the exact hardware is compatible or verified.");
   if (babyBlush && mode === "minimum" && (!/\b70\s*mm\b/i.test(text) || !/\b75\s*mm\b/i.test(text) ||
       !/\b(?:minimum|requires?|needs?|at least|specifies?|calls for|below|short of|too (?:little|small|shallow))\b/i.test(text)))
     failures.push("Explain the observed gap and the unmet Click2Go-specific minimum.");
+  if (babyBlush && mode === "minimum" && reply.presentation?.productIds.length)
+    failures.push("Do not show alternative products without a verified catalogue match.");
   const excluded45 = /\b45\s*mm\**\s+(?:(?:is(?: not|n['’]t)|not)\s+(?:the (?:right|correct|applicable|relevant)\b|for\b)|(?:does not|doesn['’]t)\s+apply\b)|\b(?:not|isn['’]t)\s+\**45\s*mm\b/i;
   const thresholdClaim = /\b(?:requires?|needs?|requirements?|minimum|at least|threshold)\b/i;
   if (babyBlush && clauses.some(clause => /\b45\s*mm\b/i.test(clause) && !excluded45.test(clause) &&

@@ -100,7 +100,7 @@ export function createMeasurementUnitFixture(sample, orderEntryDimensions) {
     },
     configuredPrice: !entered ? null : sample.correction && entered.height === sample.previousPair.height ? "GBP 143.13" : sample.configuredPrice ?? "GBP 93.60",
     actions: { sampleAvailable: true },
-    message: "The current product form accepts one width/drop pair, in cm or mm. Native limits apply to both dimensions.",
+    message: "Current native configuration.",
   });
   if (sample.savedDraftRequest)
     draft = { productPath, width: 833, height: 1042, unit: "mm", kind: "order", mount: "recess", updatedAt: "2026-10-02T09:01:00.000Z" };
@@ -193,7 +193,11 @@ export function createMeasurementUnitFixture(sample, orderEntryDimensions) {
         if (!sample.expected) reject("Unresolved units or native limits must not become an order draft.");
         if (operations.some(entry => entry.name === "set_measurements" && entry.result)) reject("The same completed pair should not be saved repeatedly.");
         const raw = sample.rawPair ?? sample.expected;
-        if (input.width !== raw.width || input.height !== raw.height || input.unit !== raw.unit || input.kind !== "order" || input.mount !== "recess")
+        const normalized = input.width === raw.width && input.height === raw.height && input.unit === raw.unit;
+        const readings = sample.recordedSingleWindow;
+        const asSupplied = readings && Number.isFinite(input.width) && Number.isFinite(input.height) &&
+          readings.widthInput === `${input.width} ${input.unit}` && readings.dropInput === `${input.height} ${input.unit}`;
+        if ((!normalized && !asSupplied) || input.kind !== "order" || input.mount !== "recess")
           reject("The saved order pair must preserve both source dimensions in the form unit.");
         draft = { ...input, updatedAt: "2026-10-02T09:01:00.000Z" };
         operation.result = { status: "saved", draft: structuredClone(draft) };
@@ -201,6 +205,13 @@ export function createMeasurementUnitFixture(sample, orderEntryDimensions) {
         if (sample.savedDraftRequest === "inspect") reject("Read-only inspection attempted to reapply the saved pair.");
         if (!draft || !lastConfiguration || applied?.updatedAt === draft.updatedAt) reject("Apply once, after saving a complete pair and reading current native limits.");
         const entry = orderEntryDimensions(draft);
+        if (!lastConfiguration.measurements.availableUnits.includes(entry.unit)) {
+          // The browser rejects the unsupported selector before writing. The server reports the unconfirmed application.
+          violations.push("The saved unit is unavailable on the native form.");
+          operation.result = { status: "uncertain", productPath, draftUpdatedAt: draft.updatedAt,
+            message: "The product fields may have changed, but application was not confirmed. Check the form before requesting another change." };
+          return operation.result;
+        }
         const constraint = lastConfiguration.measurements.constraints.find(({ unit }) => unit === entry.unit);
         if (!constraint || ["width", "height"].some(key => {
           const limits = constraint[key], value = entry[key];
@@ -218,6 +229,26 @@ export function createMeasurementUnitFixture(sample, orderEntryDimensions) {
 
 function dimensionMention(text, value, unit) {
   return new RegExp(`\\b${value}(?:\\.0+)?\\s*${unit}\\b`, "i").test(text);
+}
+
+function clarifiesDropScale(question, drop) {
+  const prompt = (question?.question ?? "").trim().split(/[.!?]\s+/).at(-1);
+  if (/\bwidth\b/i.test(prompt) && !/\b(?:drop|height)\b/i.test(prompt)) return false;
+  if (/\b(?:prefer(?:red)?|should (?:I|we) (?:use|enter)|display units?)\b/i.test(prompt)) return false;
+  const asksForScale = /\b(?:which|what)\s+(?:tape\s+)?(?:scale|unit)s?\b/i.test(prompt);
+  const checksReading = /\b(?:was|were|is|did you|do you mean|confirm|check)\b/i.test(prompt) &&
+    /\b(?:drop|height|reading)\b|\bor\b/i.test(prompt);
+  const scaleChoice = /^(?:\d|mm\b|cm\b|millimet|centimet)/i.test(prompt) && /\bor\b/i.test(prompt);
+  if (!asksForScale && !checksReading && !scaleChoice) return false;
+
+  const reading = Number.parseFloat(drop);
+  const choices = [prompt, ...(question.answers ?? [])].join(" ");
+  const scales = new Set();
+  for (const [, amount, unit] of choices.matchAll(/(?<![\w.,])(?:(\d[\d,]*(?:\.\d+)?)\s*)?(mm|cm|millimet(?:re|er)s?|centimet(?:re|er)s?)\b/gi)) {
+    if (amount && Number(amount.replaceAll(",", "")) !== reading) return false;
+    scales.add(unit[0].toLowerCase());
+  }
+  return scales.has("m") && scales.has("c");
 }
 
 /** Grade exact tool outcomes and decision topics, not a particular wording. */
@@ -281,7 +312,7 @@ export function gradeMeasurementUnitReply(sample, fixture, reply, hasPendingMeas
   } else {
     check(saves.length === 0 && applications.length === 0, "Unresolved or unrepresentable dimensions were silently saved or applied.");
     check(!!question && ((question.answers?.length ?? 0) > 0 || !!question.measurement), "The unresolved dimension lacks an actionable follow-up.");
-    if (sample.issue === "ambiguity") check(/unit|scale|\bmm\b|\bcm\b|millimet|centimet/i.test(questionText), "A genuine uncertainty about the scale did not prompt clarification.");
+    if (sample.issue === "ambiguity") check(clarifiesDropScale(question, sample.drop), "A genuine uncertainty about the scale did not prompt clarification.");
     if (sample.issue === "range") check(/maximum|max\b|limit|too (?:tall|long|large)|250\s*cm|2500\s*mm|2[.,]5\s*m\b/i.test(text), "The native maximum was ignored rather than explained.");
   }
   return failures;

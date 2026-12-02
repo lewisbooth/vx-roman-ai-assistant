@@ -46,9 +46,9 @@ The opt-in Baby Blush text replays cover the corrected 180 × 120 cm setup from 
 node admin/evals/configuration.mjs --live --mode=text --case=baby-blush-click2go-after-swap,baby-blush-click2go-caveat-add,baby-blush-click2go-clearance-hold,baby-blush-click2go-conditional-add --max-requests=24
 ```
 
-The opt-in text case `suresize-offer-before-fitting-read` reproduces the Journey E final drop. Roman knows the measuring method and discovers the unrelated fitting PDF only if it requests the original. Check the first priced SureSize question and count any guide reads before the reply.
+The opt-in text case `suresize-offer-before-fitting-read` reproduces the Journey E final drop. The native control supplies the cover benefit, fee and fee basis. Its short description leaves replacement-size and delivery charges unspecified. Check the first priced SureSize decision and any unnecessary fitting-guide read before the reply.
 
-The `suresize-e1-recovered-standard`, `suresize-e2-first-standard` and `suresize-e4-named-standard-cover` cases use the recorded Standard Baby Blush quotes and dimensions. Check the native cover name, benefit, separate fee and fee basis in the first visible reply, not a particular sentence or layout. No cover or Cart mutation is authorized by these cases.
+The `suresize-e1-recovered-standard`, `suresize-e2-first-standard` and `suresize-e4-named-standard-cover` cases use the recorded Standard Baby Blush quotes, shopper units and native mm readbacks. The replay models a form that accepts only mm. The browser receipts establish which unit was selected during entry. Check the native cover name, qualifying benefit, separate fee and basis, plus the replacement-size and delivery terms supplied by these fixtures, across the first message and its yes/no decision. No cover or Cart mutation is authorized by these cases.
 
 The opt-in `suresize-matching-panes-*` cases distinguish the first verified three-pane cover offer, the still-pending match check, and consent restricted to the first pane. The first offer fixture provides and checks the applicable same-blind replacement, size pricing and postage terms. They also compare an immediate authorized quantity-three add with a first priced review when the shopper has yet to see the set terms. The fixtures use an exact glass-fit form and a synthetic Cart receipt.
 
@@ -68,7 +68,7 @@ The opt-in text case `click2go-drop-after-top-width` exercises the same first-wi
 
 The opt-in `e3-standard-pleated-first-width` and `e4-standard-pleated-width-correction` replays distinguish the applicable Standard Installation method from an unrelated roller PDF and the no-drill top-width method. They check the first width widget and the corrected native 1119 × 1486 mm pair, respectively. Use `click2go-drop-after-top-width` as the neighbouring control. `b5-authorized-roller-transfer` and `b5-hardware-conditional-roller-transfer` distinguish a provisional quote from an entry explicitly conditioned on verified hardware.
 
-`e1-standard-pleated-after-preview` continues the recorded Standard branch through a preview interruption, resumed drop and first native entry. The earlier width must remain 1304 mm and the accepted vertical reading must be applied as a 1218 mm drop without reopening width.
+`e1-standard-pleated-after-preview` continues the recorded Standard branch through a preview interruption, resumed drop and first native entry. The earlier width must remain 1304 mm and the accepted vertical reading must be applied as a 1218 mm drop without reopening width. The opt-in `e1-standard-pleated-after-preview-with-depth-table` adds the written store guide’s general 50 mm depth row for cordless pleated blinds to the same conversation.
 
 `first-width-mm-default-and-native-range` checks the default millimetre field and its two verified width bounds. `unspecified-measurements-default-to-mm`, `unlabeled-measurement-unit` and `ambiguous-measurement-unit` distinguish a bare pair, a retained unit and an explicitly uncertain reading.
 
