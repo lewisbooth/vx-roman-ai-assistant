@@ -2956,6 +2956,59 @@ async function guideLookup(id, assistantId, outcome = guideOutcome()) {
   return { tool, claim, sourceCallId };
 }
 
+test("only the current observed page's verified native limits carry to the next measuring turn", async () => {
+  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const firstPage = await repository.appendJourney(id, pageView({ path: guidePath }));
+  // Separate the observation timestamp from the synthetic browser completion.
+  await database.conversationMessage.update({ where: { id: firstPage.messages[0].id },
+    data: { createdAt: new Date(Date.now() - 1000) } });
+  const turn = await repository.beginTurn(id, { requestId: randomUUID(), text: "Help me measure." });
+  const configuration = {
+    status: "available", productPath: guidePath, configurationId: randomUUID(), controls: [],
+    measurements: { unit: "mm", width: null, height: null, availableUnits: ["mm"], entry: "single_pair",
+      constraints: [{ unit: "mm",
+        width: { kind: "number", min: 300, max: 2035, step: 1, stepBase: 0 },
+        height: { kind: "number", min: 350, max: 2200, step: 1, stepBase: 0 },
+      }] },
+    configuredPrice: null, message: "Verified native setup.",
+  };
+  const first = await guideLookup(id, turn.assistantId, { ...guideOutcome(), configuration });
+  const range = { min: 300, max: 2035, unit: "mm" };
+  await repository.finishTurn(id, turn.assistantId, {
+    status: "complete", text: "", questionPresentation: {
+      callId: randomUUID(), sourceCallId: first.sourceCallId, question: "What width did you measure?", answers: [],
+      measurement: { productPath: guidePath, label: "Width", unit: "mm", instructions: "", range },
+    },
+  });
+  const publicTurn = await repository.getSnapshot(id);
+  const questionId = publicTurn.current.pendingQuestion.invocationId;
+  assert.deepEqual(publicTurn.current.measurementRange, { questionId, range });
+  assert.equal(publicTurn.current.pendingQuestion.measurement.range, undefined);
+  assert.equal(publicTurn.messages.at(-1).parts[0].measurement.range, undefined);
+  const history = await repository.getHistoryPage(id, publicTurn.history.end);
+  assert.equal(history.history.entries.at(-1).message.parts[0].measurement.range, undefined);
+  const next = await repository.beginTurn(id, { requestId: randomUUID(), text: "Width: 500 mm" });
+  assert.deepEqual(next.history.at(-1).measurementObservation, configuration);
+  assert.doesNotMatch(next.history.at(-1).text, /2035/);
+  const drop = await guideLookup(id, next.assistantId, { ...guideOutcome(), configuration });
+  await repository.finishTurn(id, next.assistantId, {
+    status: "complete", text: "The width is recorded.", questionPresentation: {
+      callId: randomUUID(), sourceCallId: drop.sourceCallId, question: "What drop did you measure?", answers: [],
+      measurement: { productPath: guidePath, label: "Drop", unit: "mm", instructions: "",
+        range: { min: 350, max: 2200, unit: "mm" } },
+    },
+  });
+  const beforeSwitch = await repository.getSnapshot(id);
+  assert.equal(beforeSwitch.current.measurementRange.range.max, 2200);
+  const sameBlindPage = await repository.appendJourney(id, pageView({ path: `/collections/all${guidePath}` }));
+  assert.equal(sameBlindPage.current.pendingQuestion.invocationId, beforeSwitch.current.pendingQuestion.invocationId);
+  assert.equal(sameBlindPage.current.measurementRange, undefined);
+  await repository.appendJourney(id, pageView({ path: "/products/other" }));
+  await repository.appendJourney(id, pageView({ path: guidePath }));
+  const revisit = await repository.beginTurn(id, { requestId: randomUUID(), text: "What is the range now?" });
+  assert.equal(revisit.history.at(-1).measurementObservation, undefined);
+});
+
 test("measurement questions with unknown units persist without inventing units or dimensions for free-text replies", async () => {
   const {conversationId:id}=await repository.createConversation(shop,origin);
   const turn=await repository.beginTurn(id,{requestId:randomUUID(),text:"I have some measurements"});

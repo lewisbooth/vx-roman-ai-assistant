@@ -3,12 +3,22 @@ import { MAX_PRODUCT_CARDS } from "./conversation";
 import type { ProductChoice } from "./product-choice";
 import { parseProductPath, productPathSchema } from "./product-path";
 
+export type MeasurementUnit = "cm" | "mm" | "in";
+export type MeasurementOrderAxis = "width" | "drop";
+export interface MeasurementQuestionRange {
+  min: number;
+  max: number;
+  unit: MeasurementUnit;
+}
+
 export interface MeasurementQuestion {
   productPath: string;
   label: string;
-  /** Display hint established by the customer; null until units are known. */
-  unit: "cm" | "mm" | "in" | null;
+  /** Current display unit. Older unanswered questions can have a null hint. */
+  unit: MeasurementUnit | null;
   instructions: string;
+  /** Both bounds verified from the corresponding product form input. */
+  range?: MeasurementQuestionRange;
 }
 
 export interface QuestionAnswerReference {
@@ -118,7 +128,7 @@ export const askMeasurementToolDefinition = {
   type: "function",
   name: "ask_measurement",
   description:
-    "Finish this reply with one physical distance reading (width, drop, depth or clearance), a guide-grounded method and a free-text measurement field, plus message and zero to ten verified product cards. Only for an actual measurement: meaningful decisions, yes/no questions and source limitations use ask_question; authorized source research needs no permission question. Complete necessary tool work first, then call this alone; there is no prose response afterward. Put the question only in question and the measuring method in instructions. An applicable verified measuring source for productPath is required. Unit is a display hint established by the customer, or null when unknown. Product IDs must come from successful catalog results in this reply. This requests an answer, not a saved dimension or action approval.",
+    "Finish this reply with one physical distance reading (width, drop, depth or clearance), a guide-grounded method and a free-text measurement field, plus message and zero to ten verified product cards. Only for an actual measurement: meaningful decisions, yes/no questions and source limitations use ask_question; authorized source research needs no permission question. Complete necessary tool work first, then call this alone; there is no prose response afterward. Put the question only in question and the measuring method in instructions. An applicable verified measuring source for productPath is required. Product IDs must come from successful catalog results in this reply. This requests an answer, not a saved dimension or action approval.",
   strict: true,
   parameters: {
     type: "object",
@@ -128,7 +138,8 @@ export const askMeasurementToolDefinition = {
       instructions: { type: "string", maxLength: 600 },
       productPath: productPathSchema,
       label: { type: "string", minLength: 1, maxLength: 40 },
-      unit: { type: ["string", "null"], enum: ["cm", "mm", "in", null] },
+      unit: { type: ["string", "null"], enum: ["cm", "mm", "in", null], description: "Use the established unit for this opening or mm by default. Preserve the stored unit, including null, on read-only resumes." },
+      orderAxis: { type: ["string", "null"], enum: ["width", "drop", null], description: "Width or drop only for the reading that goes directly into the current native fitting's order field. Null for clearance, intermediate readings or a different intended option than the native setup." },
       navigationActions: navigationActionsSchema,
       message: {
         type: "string",
@@ -144,6 +155,7 @@ export const askMeasurementToolDefinition = {
       "productPath",
       "label",
       "unit",
+      "orderAxis",
       "navigationActions",
       "message",
     ],
@@ -181,6 +193,23 @@ function plainText(input: unknown, limit: number): string {
   return input.trim();
 }
 
+function isMeasurementUnit(value: unknown): value is MeasurementUnit {
+  return value === "mm" || value === "cm" || value === "in";
+}
+
+export function parseMeasurementRange(input: unknown): MeasurementQuestionRange {
+  const value = object(input);
+  exact(value, ["min", "max", "unit"]);
+  const { min, max, unit } = value;
+  if (
+    typeof min !== "number" || !Number.isFinite(min) || min < 0 ||
+    typeof max !== "number" || !Number.isFinite(max) || max <= 0 ||
+    min > max || !isMeasurementUnit(unit)
+  )
+    throw new Error("Invalid measurement range.");
+  return { min, max, unit };
+}
+
 export function parseQuestionSelection(input: unknown): QuestionSelection {
   const value = object(input);
   exact(value, [
@@ -197,11 +226,10 @@ export function parseQuestionSelection(input: unknown): QuestionSelection {
         "A measurement question uses a text input, not answer choices.",
       );
     const measurement = object(value.measurement);
-    exact(measurement, ["productPath", "label", "unit", "instructions"]);
-    if (
-      measurement.unit !== null &&
-      !["cm", "mm", "in"].includes(measurement.unit as string)
-    )
+    exact(measurement, ["productPath", "label", "unit", "instructions",
+      ...(measurement.range !== undefined ? ["range"] : []),
+    ]);
+    if (measurement.unit !== null && !isMeasurementUnit(measurement.unit))
       throw new Error("Use cm, mm, in or null for this measurement.");
     return {
       question,
@@ -210,11 +238,12 @@ export function parseQuestionSelection(input: unknown): QuestionSelection {
       measurement: {
         productPath: parseProductPath(measurement.productPath),
         label: plainText(measurement.label, 40),
-        unit: measurement.unit as MeasurementQuestion["unit"],
+        unit: measurement.unit,
         instructions:
           measurement.instructions === ""
             ? ""
             : plainText(measurement.instructions, 600),
+        ...(measurement.range !== undefined ? { range: parseMeasurementRange(measurement.range) } : {}),
       },
     };
   }
@@ -300,7 +329,9 @@ export function parseQuestionCall(input: unknown): QuestionCall {
   };
 }
 
-export function parseMeasurementQuestionCall(input: unknown): QuestionCall {
+export function parseMeasurementQuestionCall(input: unknown): QuestionCall & {
+  orderAxis?: MeasurementOrderAxis;
+} {
   const value = object(input);
   exact(value, [
     "message",
@@ -310,9 +341,12 @@ export function parseMeasurementQuestionCall(input: unknown): QuestionCall {
     "productPath",
     "label",
     "unit",
+    ...(value.orderAxis !== undefined ? ["orderAxis"] : []),
     ...(value.navigationActions !== undefined ? ["navigationActions"] : []),
   ]);
-  const { message, productIds, question, navigationActions, ...measurement } = value;
+  const { message, productIds, question, navigationActions, orderAxis, ...measurement } = value;
+  if (orderAxis !== undefined && orderAxis !== null && orderAxis !== "width" && orderAxis !== "drop")
+    throw new Error("Invalid order measurement axis.");
   const selection = parseQuestionSelection({
     question,
     answers: [],
@@ -328,6 +362,7 @@ export function parseMeasurementQuestionCall(input: unknown): QuestionCall {
     message: questionMessage(message, selection.question),
     productIds: terminalProductIds(productIds),
     ...selection,
+    ...(orderAxis ? { orderAxis } : {}),
   };
 }
 
@@ -348,11 +383,15 @@ function terminalProductIds(input: unknown): string[] {
 }
 
 /** A customer answer, not a form mutation or a dimension confirmation. */
+const bareMeasurement = /^[+-]?(?:\d+(?:[.,]\d+)?|[.,]\d+|(?:\d+(?:\p{Zs}+|-))?\d+\p{Zs}*\/\p{Zs}*\d+)$/u;
 export function formatMeasurementAnswer(
   selection: QuestionSelection,
   raw: string,
+  selectedUnit?: MeasurementUnit,
 ): string {
-  const value = raw.trim();
+  const trimmed = raw.trim();
+  const value = selectedUnit && bareMeasurement.test(trimmed)
+    ? `${trimmed} ${selectedUnit}` : trimmed;
   if (
     !selection.measurement ||
     !value ||

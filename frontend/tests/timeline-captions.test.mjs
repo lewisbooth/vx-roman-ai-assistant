@@ -430,7 +430,7 @@ test("one structured text question moves from its active card into plain history
   assert.equal(restored.container.textContent, ctx.container.textContent);
 });
 
-test("numeric history keeps the short question and answer while instructions and input units belong only to active controls", (t) => {
+test("numeric history keeps the short question and answer while measuring details belong only to the matched active control", (t) => {
   const ctx = setup(t);
   const offered = question({
     voiceReply: undefined,
@@ -444,11 +444,22 @@ test("numeric history keeps the short question and answer while instructions and
     },
   });
   const messages = [message("assistant", offered)];
+  const range = { min: 300, max: 2035, unit: "mm" };
   ctx.render({
     messages,
     activeQuestionId: offered.invocationId,
+    measurementRange: { questionId: "other-question", range },
     onAnswer: async () => {},
   });
+  assert.ok(ctx.container.querySelector('input[type="text"]'));
+  assert.equal(ctx.container.querySelector(".roman-measurement-range"), null);
+  ctx.render({
+    messages,
+    activeQuestionId: offered.invocationId,
+    measurementRange: { questionId: offered.invocationId, range },
+    onAnswer: async () => {},
+  });
+  assert.equal(ctx.container.querySelector(".roman-measurement-range").textContent, "Range: 300-2035mm");
   assert.ok(
     ctx.container
       .querySelector('input[type="text"]')
@@ -462,6 +473,7 @@ test("numeric history keeps the short question and answer while instructions and
           ...messages,
           message("user", { type: "text", text: "Width: 500 mm" }),
         ],
+        measurementRange: { questionId: offered.invocationId, range },
       });
     assert.equal(
       ctx.container.textContent.split(offered.question).length - 1,
@@ -474,9 +486,10 @@ test("numeric history keeps the short question and answer while instructions and
     );
     assert.equal(ctx.container.textContent.includes("Width (mm)"), false);
     assert.equal(
-      !!ctx.container.querySelector(".roman-measurement-field span"),
+      !!ctx.container.querySelector('.roman-measurement-field select[aria-label="Measurement unit"]'),
       active,
     );
+    assert.equal(!!ctx.container.querySelector(".roman-measurement-range"), active);
     if (!active) assert.match(ctx.container.textContent, /Width: 500 mm/);
   }
   assert.equal(ctx.container.querySelector('input[type="text"]'), null);

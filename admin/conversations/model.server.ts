@@ -355,8 +355,9 @@ export async function generateReply(
     }
   };
   let browserCalls = 0;
-  const actions = new StorefrontTurn();
-  const backgroundPath = [...history].reverse().find(({ source }) => source === "application_state")?.backgroundPath;
+  const applicationState = [...history].reverse().find(({ source }) => source === "application_state");
+  const actions = new StorefrontTurn(applicationState?.measurementObservation);
+  const backgroundPath = applicationState?.backgroundPath;
   const withinToolBudget = (name: string) =>
     browserCalls < 4 ||
     (actions.isSampleContinuation(name) && browserCalls < MAX_SAMPLE_TOOL_CALLS && browserCalls < MAX_TURN_TOOL_CALLS) ||
@@ -953,10 +954,10 @@ export async function generateReply(
               ...(contextCheckpoint ? { contextCheckpoint, requestedModel: model } : {}),
             };
           }
-          const { message, productIds, ...selection } =
+          const { message, productIds, orderAxis, ...selection } =
             call.name === "ask_measurement"
               ? parseMeasurementQuestionCall(publicAnswer)
-              : parseQuestionCall(publicAnswer);
+              : { ...parseQuestionCall(publicAnswer), orderAxis: undefined };
           const selectedIds = verifiedProductIds(productIds);
           if (resumeQuestion && selectedIds.length)
             throw new Error(
@@ -981,12 +982,23 @@ export async function generateReply(
                 resumeQuestion.measurement?.productPath ||
               selection.measurement?.label !==
                 resumeQuestion.measurement?.label ||
-              selection.measurement?.unit !== resumeQuestion.measurement?.unit)
+              (selection.measurement?.unit ?? "mm") !== (resumeQuestion.measurement?.unit ?? "mm"))
           )
             throw new Error("Resume only the saved unanswered question.");
           const source = await guides.questionSource(
             selection.measurement?.productPath,
           );
+          if (selection.measurement) {
+            const measurement = selection.measurement;
+            const range = resumeQuestion
+              ? resumeQuestion.measurement?.range
+              : orderAxis ? actions.measurementRange(measurement.productPath, orderAxis) : undefined;
+            selection.measurement = {
+              ...measurement,
+              unit: resumeQuestion?.measurement ? resumeQuestion.measurement.unit : measurement.unit ?? "mm",
+              ...(range ? { range } : {}),
+            };
+          }
           const spoken = [
             message,
             selection.measurement?.instructions,

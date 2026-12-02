@@ -4010,7 +4010,18 @@ test("guided numeric input submits through the active chat mode and retires on p
       });
       const ctx = await setup(t, {
         state: {
-          conversation: engagedConversation([row]),
+          conversation: {
+            ...engagedConversation([row]),
+            current: {
+              activeProduct: null,
+              pendingQuestion: row.parts[0],
+              hasCustomerReply: true,
+              measurementRange: {
+                questionId: row.parts[0].invocationId,
+                range: { min: 300, max: 2035, unit: "mm" },
+              },
+            },
+          },
           ...(voice
             ? { voice: { status: "active", muted: false, error: null } }
             : {}),
@@ -4018,6 +4029,7 @@ test("guided numeric input submits through the active chat mode and retires on p
       });
       const input = ctx.container.querySelector(".roman-question input");
       assert.ok(input);
+      assert.equal(ctx.container.querySelector(".roman-measurement-range").textContent, "Range: 300-2035mm");
       Object.getOwnPropertyDescriptor(
         ctx.window.HTMLInputElement.prototype,
         "value",
@@ -4033,14 +4045,14 @@ test("guided numeric input submits through the active chat mode and retires on p
         () => (voice ? ctx.voiceAnswers : ctx.calls).length === 1,
         "Numeric answer did not reach the active mode",
       );
-      assert.deepEqual(ctx.calls, voice ? [] : ["Width: 500.5"]);
+      assert.deepEqual(ctx.calls, voice ? [] : ["Width: 500.5 mm"]);
       assert.deepEqual(
         ctx.voiceAnswers,
         voice
           ? [
               {
                 questionId: row.parts[0].invocationId,
-                answer: "Width: 500.5",
+                answer: "Width: 500.5 mm",
               },
             ]
           : [],

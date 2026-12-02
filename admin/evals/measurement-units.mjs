@@ -7,6 +7,14 @@ const cm = { min: 30, max: 250, step: 0.1, stepBase: 0, kind: "number" };
 
 export const measurementUnitCases = [
   {
+    name: "unspecified-measurements-default-to-mm",
+    measurementUnits: true,
+    width: "1200",
+    drop: "1800",
+    nativeDisplayUnit: "mm",
+    expected: { width: 1200, height: 1800, unit: "mm" },
+  },
+  {
     name: "mixed-measurement-units",
     measurementUnits: true,
     width: "120cm",
@@ -79,7 +87,7 @@ export function createMeasurementUnitFixture(sample, orderEntryDimensions) {
       options: [{ id: "o0", label: "Light-filtering", selected: true, available: true }],
     }] : []), ...(sample.product?.controls ?? [])],
     measurements: {
-      unit: entered?.unit ?? "cm",
+      unit: entered?.unit ?? sample.nativeDisplayUnit ?? "cm",
       width: entered?.width ?? null,
       height: entered?.height ?? null,
       availableUnits: ["cm", "mm"],
@@ -116,7 +124,7 @@ export function createMeasurementUnitFixture(sample, orderEntryDimensions) {
     question: "What is the smallest recess drop?",
     answers: [],
     measurement: {
-      productPath, label: "Recess drop", unit: sample.width?.endsWith("cm") ? "cm" : "in",
+      productPath, label: "Recess drop", unit: sample.width?.match(/(cm|mm|in)$/)?.[1] ?? null,
       instructions: "Measure vertically at the left, middle and right. Give the smallest drop without deductions.",
     },
     sourceCallId,
@@ -148,6 +156,7 @@ export function createMeasurementUnitFixture(sample, orderEntryDimensions) {
         { role: "user", text: `Recess width: ${sample.width}` },
         { role: "user", source: "roman_question", text: `Roman question: ${JSON.stringify(dropQuestion)}` },
         { role: "user", text: `Recess drop: ${sample.drop}` },
+        ...(sample.conversion ? [{ role: "user", text: "Please include how you converted the drop when you confirm the form." }] : []),
       ]),
       { role: "user", source: "application_state", text: `Application state: ${JSON.stringify({ activeBlind: { path: productPath, title }, backgroundPage: { path: productPath, title }, pendingQuestion: null })}` },
     ],

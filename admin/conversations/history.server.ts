@@ -1,4 +1,5 @@
 import type { QuestionSelection } from "../../shared/questions";
+import type { ProductConfiguration } from "../../shared/product-configuration";
 
 /** Server-projected history shared by text and voice; never a browser input. */
 export interface ModelMessage {
@@ -13,4 +14,6 @@ export interface ModelMessage {
   pendingQuestion?: QuestionSelection;
   /** Latest storefront observation for resolving a current-product tool target. */
   backgroundPath?: string;
+  /** Verified same-visit native display evidence, never a mutation capability. */
+  measurementObservation?: ProductConfiguration;
 }

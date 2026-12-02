@@ -102,6 +102,12 @@ function setup(t, options = {}) {
     assert.deepEqual(failures, []);
   });
   const input = () => container.querySelector('input[type="text"]');
+  const unitSelect = () => container.querySelector('select[aria-label="Measurement unit"]');
+  const chooseUnit = (unit) =>
+    view.flush(() => {
+      unitSelect().value = unit;
+      unitSelect().dispatchEvent(new window.Event("change", { bubbles: true }));
+    });
   const fill = (value) =>
     view.flush(() => {
       Object.getOwnPropertyDescriptor(
@@ -126,13 +132,15 @@ function setup(t, options = {}) {
     calls,
     render,
     input,
+    unitSelect,
+    chooseUnit,
     fill,
     submit,
     flush: view.flush,
   };
 }
 
-test("measurement input has a unit hint and useful guide instructions without stealing voice focus", (t) => {
+test("measurement input has an accessible unit selector and guide instructions without stealing voice focus", (t) => {
   const ctx = setup(t, { voice: true });
   const input = ctx.input();
   assert.equal(ctx.shadow.activeElement, ctx.elsewhere);
@@ -141,10 +149,10 @@ test("measurement input has a unit hint and useful guide instructions without st
   assert.equal(input.max, "");
   assert.equal(input.labels.length, 0);
   assert.equal(input.getAttribute("aria-label"), part.question);
-  assert.equal(
-    ctx.container.querySelector(".roman-measurement-field span").textContent,
-    "in",
-  );
+  assert.equal(ctx.unitSelect().value, "in");
+  assert.equal(ctx.unitSelect().parentElement, input.parentElement);
+  assert.deepEqual([...ctx.unitSelect().options].map(({ value }) => value), ["mm", "cm", "in"]);
+  assert.equal(ctx.container.querySelector(".roman-measurement-range"), null);
   assert.equal(
     ctx.shadow.getElementById(input.getAttribute("aria-describedby"))
       .textContent,
@@ -238,7 +246,7 @@ test("navigation shortcuts stay hidden without a navigation owner while legacy c
   assert.equal(ctx.calls[0][1], "View Cart");
 });
 
-test("unknown units and empty instructions leave a clean, accessible free-text field", async (t) => {
+test("unknown units default to millimetres without losing other free-text answers", async (t) => {
   const ctx = setup(t, {
     part: {
       ...part,
@@ -250,26 +258,74 @@ test("unknown units and empty instructions leave a clean, accessible free-text f
     ctx.container.querySelector(".roman-measurement-instructions"),
     null,
   );
-  assert.equal(
-    ctx.container.querySelector(".roman-measurement-field span"),
-    null,
-  );
+  assert.equal(ctx.unitSelect().value, "mm");
   assert.equal(ctx.input().getAttribute("aria-label"), part.question);
   assert.equal(ctx.input().getAttribute("aria-describedby"), null);
   ctx.fill("1 1/2 in or 38 mm");
   ctx.submit();
   await until(() => !ctx.input().readOnly);
   assert.equal(ctx.calls[0][1], "Recess clearance: 1 1/2 in or 38 mm");
+  ctx.fill("420");
+  ctx.submit();
+  await until(() => !ctx.input().readOnly);
+  assert.equal(ctx.calls[1][1], "Recess clearance: 420 mm");
 });
 
-test("established unit hints do not overwrite explicit units, fractions or uncertainty", async (t) => {
+test("changing the selector updates the verified range and only applies a unit on submission", async (t) => {
+  const ctx = setup(t, {
+    measurementRange: { min: 300, max: 2035, unit: "mm" },
+    part: {
+      ...part,
+      question: "What is the recess width?",
+      measurement: {
+        ...part.measurement,
+        label: "Recess width",
+        unit: null,
+      },
+    },
+  });
+  const range = ctx.container.querySelector(".roman-measurement-range");
+  assert.equal(range.textContent, "Range: 300-2035mm");
+  assert.equal(range.previousElementSibling.className, "roman-measurement-instructions");
+  assert.equal(range.nextElementSibling.localName, "form");
+  assert.ok(ctx.input().getAttribute("aria-describedby").split(" ").includes(range.id));
+
+  ctx.fill("43");
+  ctx.unitSelect().focus();
+  ctx.chooseUnit("in");
+  assert.equal(range.textContent, "Range: 11.82-80.11in");
+  assert.equal(ctx.shadow.activeElement, ctx.unitSelect());
+  assert.equal(ctx.input().value, "43");
+  assert.deepEqual(ctx.calls, []);
+
+  ctx.chooseUnit("cm");
+  assert.equal(range.textContent, "Range: 30-203.5cm");
+  ctx.submit();
+  await until(() => !ctx.input().readOnly);
+  assert.equal(ctx.calls[0][1], "Recess width: 43 cm");
+});
+
+test("exact converted endpoints do not lose a hundredth to floating point rounding", (t) => {
+  const ctx = setup(t, {
+    measurementRange: { min: 33.02, max: 39.37, unit: "cm" },
+  });
+  assert.equal(ctx.container.querySelector(".roman-measurement-range").textContent, "Range: 13-15.5in");
+});
+
+test("a selected unit does not overwrite explicit units, fractions or uncertainty", async (t) => {
   const ctx = setup(t);
+  ctx.chooseUnit("cm");
   for (const value of ['1 1/2"', "50 mm", "Actually 5 cm", "I'm not sure"]) {
     ctx.fill(value);
     ctx.submit();
     await until(() => !ctx.input().readOnly);
     assert.equal(ctx.calls.at(-1)[1], `Recess clearance: ${value}`);
   }
+  ctx.chooseUnit("in");
+  ctx.fill("1 1/2");
+  ctx.submit();
+  await until(() => !ctx.input().readOnly);
+  assert.equal(ctx.calls.at(-1)[1], "Recess clearance: 1 1/2 in");
 });
 
 test("decimal submission uses the canonical answer and locks repeated submissions while pending", async (t) => {
@@ -288,9 +344,10 @@ test("decimal submission uses the canonical answer and locks repeated submission
   ctx.submit();
   assert.equal(ctx.calls.length, 1);
   assert.deepEqual(ctx.calls[0][0], { ...part, navigationActions: [{ label: "View Cart", view: "cart" }] });
-  assert.equal(ctx.calls[0][1], "Recess clearance: 20.5");
+  assert.equal(ctx.calls[0][1], "Recess clearance: 20.5 in");
   assert.equal(ctx.input().value, "20.5");
   assert.equal(ctx.input().readOnly, true);
+  assert.equal(ctx.unitSelect().disabled, true);
   assert.equal(ctx.shadow.activeElement, ctx.input());
   assert.equal(
     ctx.container.querySelector(".roman-question").getAttribute("aria-busy"),
@@ -395,7 +452,7 @@ test("empty or oversized answers stay editable with an associated error and zero
   assert.equal(ctx.container.querySelector('[role="alert"]'), null);
   ctx.submit();
   await until(() => !ctx.input().readOnly);
-  assert.equal(ctx.calls[0][1], "Recess clearance: 0");
+  assert.equal(ctx.calls[0][1], "Recess clearance: 0 in");
 });
 
 test("submission failure retains the value and permits editing/retry without automatic replay", async (t) => {
@@ -422,7 +479,7 @@ test("submission failure retains the value and permits editing/retry without aut
   await until(() => !ctx.input().readOnly);
   assert.deepEqual(
     ctx.calls.map((call) => call[1]),
-    ["Recess clearance: .5", "Recess clearance: .75"],
+    ["Recess clearance: .5 in", "Recess clearance: .75 in"],
   );
 });
 
@@ -442,6 +499,7 @@ for (const voice of [false, true])
       },
       onAnswer: () => submission,
     });
+    ctx.chooseUnit("cm");
     ctx.fill("12.5");
     ctx.submit();
     ctx.render({ active: false });
@@ -458,6 +516,7 @@ for (const voice of [false, true])
     ctx.render({ active: true });
     await until(() => ctx.container.querySelector('[role="alert"]'));
     assert.equal(ctx.input().value, "12.5");
+    assert.equal(ctx.unitSelect().value, "cm");
     assert.equal(ctx.input().readOnly, false);
     assert.match(ctx.container.textContent, /Connection lost/);
     assert.equal(ctx.calls.length, 1);
@@ -466,6 +525,7 @@ for (const voice of [false, true])
 test("disabled and retired questions cannot submit; retiring leaves only the short question in history", (t) => {
   const ctx = setup(t, { disabled: true });
   assert.equal(ctx.input().disabled, true);
+  assert.equal(ctx.unitSelect().disabled, true);
   assert.ok(
     [...ctx.container.querySelectorAll("button")].every(
       (button) => button.disabled,
@@ -496,6 +556,7 @@ test("disabled and retired questions cannot submit; retiring leaves only the sho
 test("the next measurement question starts empty without reusing the earlier value or moving focus", (t) => {
   const ctx = setup(t);
   ctx.fill("25");
+  ctx.chooseUnit("mm");
   ctx.render({
     part: {
       ...part,
@@ -506,9 +567,6 @@ test("the next measurement question starts empty without reusing the earlier val
   });
   assert.equal(ctx.input().value, "");
   assert.equal(ctx.input().getAttribute("aria-label"), "What is the width?");
-  assert.equal(
-    ctx.container.querySelector(".roman-measurement-field span").textContent,
-    "cm",
-  );
+  assert.equal(ctx.unitSelect().value, "cm");
   assert.equal(ctx.shadow.activeElement, ctx.elsewhere);
 });

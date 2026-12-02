@@ -575,7 +575,10 @@ export async function runVoiceDelegation(
         });
         return;
       }
-      turn.resumeQuestion = question;
+      const range = started.snapshot.current?.measurementRange;
+      turn.resumeQuestion = question.measurement && range?.questionId === question.invocationId
+        ? { ...question, measurement: { ...question.measurement, range: range.range } }
+        : question;
     }
     if (turn.controller.signal.aborted) {
       await finishTurn(id, started.assistantId, {

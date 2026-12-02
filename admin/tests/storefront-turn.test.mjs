@@ -49,6 +49,32 @@ function applyMeasurements(turn, result = { status: "applied", productPath }) {
   complete(turn, "apply_measurements", { productPath }, result);
 }
 
+test("measurement display binds separate order axes to complete current native bounds", () => {
+  const num = (min, max) => ({ kind: "number", min, max, step: 1, stepBase: 0 });
+  const current = configuration({ measurements: {
+    unit: "mm", width: null, height: null, availableUnits: ["mm", "in"], entry: "single_pair",
+    constraints: [
+      { unit: "mm", width: num(300, 2035), height: num(450, null) },
+      { unit: "in", width: num(12, 80), height: num(18, 78),
+        fractions: { width: num(0, 0.5), height: num(0, 0.5) } },
+    ],
+  } });
+  const turn = new StorefrontTurn(current);
+  assert.equal(turn.allows("configure_product"), false);
+  assert.equal(turn.configurationMode, false);
+  assert.deepEqual(turn.measurementRange(productPath, "width"), { min: 300, max: 2035, unit: "mm" });
+  assert.equal(turn.measurementRange(productPath, "drop"), undefined);
+  assert.equal(turn.measurementRange("/products/different", "width"), undefined);
+  readConfiguration(turn, {
+    ...current, measurements: { ...current.measurements,
+      constraints: [{ unit: "mm", width: num(400, 1800), height: { kind: "select", values: [490, 710] } }] },
+  });
+  assert.deepEqual(turn.measurementRange(productPath, "width"), { min: 400, max: 1800, unit: "mm" });
+  assert.deepEqual(turn.measurementRange(productPath, "drop"), { min: 490, max: 710, unit: "mm" });
+  turn.before(parseStorefrontCall("navigate", { path: "/products/next" }));
+  assert.equal(turn.measurementRange(productPath, "width"), undefined);
+});
+
 test("a disclosed restored quote narrows one product add to the same terms and quantity", () => {
   const turn = new StorefrontTurn();
   const priced = configuration();

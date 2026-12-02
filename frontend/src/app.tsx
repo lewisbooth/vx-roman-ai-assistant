@@ -848,6 +848,7 @@ function Assistant({
                       navigation={navigation}
                       onContentChange={followConversation}
                       activeQuestionId={activeQuestion?.invocationId}
+                      measurementRange={state.conversation?.current?.measurementRange}
                       catalogueRetry={state.open && view === "chat" && !confirmingEnd
                         ? state.conversation?.current?.catalogueRetry : undefined}
                       productsDisabled={

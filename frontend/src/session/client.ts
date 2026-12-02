@@ -49,6 +49,7 @@ import {
 import {
   currentQuestion,
   isQuestionAnswer,
+  parseMeasurementRange,
   parseQuestionAnswerReference,
   parseVoiceInputReference,
   parseQuestionPart,
@@ -156,6 +157,16 @@ function validGuidePart(value: unknown) {
 function validQuestionPart(value: unknown) {
   try {
     parseQuestionPart(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function validMeasurementRange(value: unknown) {
+  if (!record(value) || typeof value.questionId !== "string" || !UUID.test(value.questionId)) return false;
+  try {
+    parseMeasurementRange(value.range);
     return true;
   } catch {
     return false;
@@ -340,6 +351,7 @@ function snapshot(value: unknown): value is ConversationSnapshot {
     (value.current.galleryEnabled === undefined || typeof value.current.galleryEnabled === "boolean") &&
     (value.current.selectedWindow === undefined || value.current.selectedWindow === null || isWindowPhotoDto(value.current.selectedWindow)) &&
     (value.current.pendingQuestion === null || validQuestionPart(value.current.pendingQuestion)) &&
+    (value.current.measurementRange === undefined || validMeasurementRange(value.current.measurementRange)) &&
     (value.current.catalogueRetry === undefined || (
       record(value.current.catalogueRetry) &&
       typeof value.current.catalogueRetry.at === "number" &&

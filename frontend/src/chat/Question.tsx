@@ -6,8 +6,32 @@ import {
   MAX_QUESTION_ANSWER_LENGTH,
   questionActions,
   questionNavigationView,
+  type MeasurementQuestionRange,
+  type MeasurementUnit,
   type QuestionPart,
 } from "../../../shared/questions";
+
+const unitTenthsOfMillimetre = { mm: 10, cm: 100, in: 254 } as const;
+
+function measurementRangeLabel(
+  range: MeasurementQuestionRange | undefined,
+  unit: MeasurementUnit,
+) {
+  if (!range) return undefined;
+  const nativeLabel = `Range: ${range.min}-${range.max}${range.unit}`;
+  if (range.unit === unit) return nativeLabel;
+  // Round inward on conversion so the label never widens a native range.
+  const scaled = (value: number) => {
+    const converted = value * unitTenthsOfMillimetre[range.unit] * 100 / unitTenthsOfMillimetre[unit];
+    const nearest = Math.round(converted);
+    // Keep exact hundredths from moving by 0.01 due to binary rounding.
+    return Math.abs(converted - nearest) <= converted * Number.EPSILON * 2
+      ? nearest : converted;
+  };
+  const min = Math.ceil(scaled(range.min)) / 100;
+  const max = Math.floor(scaled(range.max)) / 100;
+  return min <= max ? `Range: ${min}-${max}${unit}` : nativeLabel;
+}
 
 export function Question({
   part,
@@ -19,6 +43,7 @@ export function Question({
   currentTurn = false,
   historySequence,
   historyId,
+  measurementRange,
   catalogueRetry,
 }: {
   part: QuestionPart;
@@ -30,6 +55,7 @@ export function Question({
   currentTurn?: boolean;
   historySequence?: number;
   historyId?: string;
+  measurementRange?: MeasurementQuestionRange;
   catalogueRetry?: ConversationCurrentState["catalogueRetry"];
 }) {
   const id = useId();
@@ -41,6 +67,7 @@ export function Question({
   const [error, setError] = useState<string>();
   const [invalid, setInvalid] = useState(false);
   const [measurementValue, setMeasurementValue] = useState("");
+  const [selectedMeasurementUnit, setMeasurementUnit] = useState<MeasurementUnit>();
   const autoRetried = useRef(false);
   const [now, setNow] = useState(Date.now);
 
@@ -124,6 +151,8 @@ export function Question({
   const seconds = retryAt === undefined ? 0 : Math.max(0, Math.ceil((retryAt - now) / 1000));
   const remaining = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
   const measurement = part.measurement;
+  const measurementUnit = selectedMeasurementUnit ?? measurement?.unit ?? "mm";
+  const rangeLabel = measurementRangeLabel(measurementRange, measurementUnit);
   const actionButtons = questionActions(part)
     .filter((action) => action.kind !== "navigation" || onNavigate)
     .map((action) => {
@@ -182,6 +211,11 @@ export function Question({
               {measurement.instructions}
             </p>
           )}
+          {rangeLabel && (
+            <p id={`${id}-range`} className="roman-measurement-range">
+              {rangeLabel}
+            </p>
+          )}
           <form
             className="roman-measurement-form"
             noValidate
@@ -189,7 +223,7 @@ export function Question({
               event.preventDefault();
               if (disabled || sending.current) return;
               try {
-                void answer(formatMeasurementAnswer(part, measurementValue));
+                void answer(formatMeasurementAnswer(part, measurementValue, measurementUnit));
               } catch (cause) {
                 setInvalid(true);
                 setError(
@@ -218,6 +252,7 @@ export function Question({
                   aria-describedby={
                     [
                       measurement.instructions && `${id}-instructions`,
+                      rangeLabel && `${id}-range`,
                       error && `${id}-error`,
                     ]
                       .filter(Boolean)
@@ -229,9 +264,20 @@ export function Question({
                     setInvalid(false);
                   }}
                 />
-                {measurement.unit && (
-                  <span aria-hidden="true">{measurement.unit}</span>
-                )}
+                <select
+                  aria-label="Measurement unit"
+                  disabled={disabled || pending}
+                  value={measurementUnit}
+                  onChange={(event) => {
+                    setMeasurementUnit(event.currentTarget.value as MeasurementUnit);
+                    setError(undefined);
+                    setInvalid(false);
+                  }}
+                >
+                  <option value="mm">mm</option>
+                  <option value="cm">cm</option>
+                  <option value="in">in</option>
+                </select>
               </div>
               <button type="submit" disabled={disabled || pending}>
                 Submit

@@ -320,6 +320,47 @@ test("measurement answers preserve bounded customer text without inferring units
   assert.throws(() => formatMeasurementAnswer(numeric(), exact + "x"));
 });
 
+test("a selected unit is captured only for bare numeric widget answers", () => {
+  const question = numeric();
+  for (const [raw, unit, expected] of [
+    [" 500 ", "mm", "500 mm"],
+    ["12.5", "cm", "12.5 cm"],
+    ["1  1/2", "in", "1  1/2 in"],
+    ["1-1/2", "in", "1-1/2 in"],
+    ["3/4", "in", "3/4 in"],
+    ["12 in", "mm", "12 in"],
+    ["500 mm by 40 cm", "in", "500 mm by 40 cm"],
+    ["Not sure", "mm", "Not sure"],
+  ]) {
+    const answer = formatMeasurementAnswer(question, raw, unit);
+    assert.equal(answer, "Width: " + expected);
+    assert.equal(isQuestionAnswer(question, answer), true);
+  }
+});
+
+test("a verified display range is optional and cannot be supplied by the model", () => {
+  const order = parseMeasurementQuestionCall({ ...measurementCall, orderAxis: "width" });
+  assert.equal(order.orderAxis, "width");
+  assert.equal(order.measurement.range, undefined);
+  assert.throws(() => parseMeasurementQuestionCall({ ...measurementCall, orderAxis: "depth" }));
+  assert.throws(() => parseMeasurementQuestionCall({
+    ...measurementCall, orderAxis: "width", range: { min: 300, max: 2035, unit: "mm" },
+  }));
+  const range = { min: 300, max: 2035, unit: "mm" };
+  const value = numeric();
+  for (const candidate of [range, { min: 30, max: 203.5, unit: "cm" }])
+    assert.deepEqual(parseQuestionSelection({
+      ...value, measurement: { ...value.measurement, range: candidate },
+    }).measurement.range, candidate);
+  for (const invalid of [
+    { ...range, min: -1 }, { ...range, max: Infinity }, { ...range, max: 100 },
+    { ...range, unit: "m" }, { min: 300, unit: "mm" },
+  ])
+    assert.throws(() => parseQuestionSelection({
+      ...value, measurement: { ...value.measurement, range: invalid },
+    }));
+});
+
 test("unknown units and an empty instruction body are valid while saved established units remain readable", () => {
   const call = parseMeasurementQuestionCall({
     ...measurementCall,

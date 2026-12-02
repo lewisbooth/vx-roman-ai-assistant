@@ -66,6 +66,7 @@ import {
   parseQuestionPart,
   parseQuestionSelection,
   type QuestionSelection,
+  type QuestionPart,
   type MeasurementQuestion,
   type VoiceSelectionInput,
 } from "../../shared/questions";
@@ -139,6 +140,7 @@ import {
   latestProductPage,
   scanProductVisit,
 } from "../guides/product-page.server";
+import { GUIDE_SESSION_TTL_MS } from "../guides/session.server";
 import { ConversationError, StaleMeasurementGuideError } from "./errors.server";
 import { PRIMARY_TEXT_MODEL } from "./availability.server";
 import { MAX_TURN_TOOL_CALLS } from "./limits.server";
@@ -535,6 +537,39 @@ export function conversationTimeline(
   return projectConversationTimeline(conversationEntries(conversation));
 }
 
+function publicQuestion(part: QuestionPart): QuestionPart {
+  if (!part.measurement?.range) return part;
+  const measurement = { ...part.measurement };
+  delete measurement.range;
+  return { ...part, measurement };
+}
+
+/** Historical question parts keep the exact installed storefront wire shape. */
+function publicEntry(entry: ConversationHistoryEntry): ConversationHistoryEntry {
+  if (!("message" in entry) || !entry.message.parts.some(
+    (part) => part.type === "question" && part.measurement?.range,
+  )) return entry;
+  return { ...entry, message: { ...entry.message,
+    parts: entry.message.parts.map((part) => part.type === "question" ? publicQuestion(part) : part),
+  } };
+}
+
+function currentMeasurementRange(
+  messages: readonly StoredMessage[],
+  question: QuestionPart | null,
+): ConversationCurrentState["measurementRange"] {
+  const range = question?.measurement?.range;
+  if (!range) return;
+  // A later observed page means we no longer know that the retained
+  // question's bounds apply, even if it has the same product handle.
+  const source = [...messages].reverse().find(({ partsJson }) =>
+    partsJson.includes('"invocationId":' + JSON.stringify(question.invocationId)));
+  const completedAt = source?.completedAt;
+  if (!completedAt || messages.some((row) =>
+    isPageObservation(row) && row.createdAt > completedAt)) return;
+  return { questionId: question.invocationId, range };
+}
+
 async function readPhotoPickerOwners(
   id: string,
   transaction: Prisma.TransactionClient,
@@ -564,7 +599,8 @@ function snapshot(
   photoPickerOwners: readonly PhotoPickerOwner[] = [],
 ): ConversationSnapshot {
   const source = {...conversation, toolInvocations: [...conversation.toolInvocations, ...photoPickerOwners]};
-  const entries = conversationEntries(source);
+  const internalEntries = conversationEntries(source);
+  const entries = internalEntries.map(publicEntry);
   const end = Math.max(conversation.nextSequence, (entries.at(-1)?.sequence ?? -1) + 1);
   const start = Math.max(0, end - CONVERSATION_HISTORY_PAGE_SIZE);
   const history: ConversationHistoryPage = {
@@ -573,7 +609,7 @@ function snapshot(
     before: start || null,
     entries: entries.filter((entry) => entry.sequence >= start),
   };
-  const messages = projectConversationTimeline(entries);
+  const messages = projectConversationTimeline(internalEntries);
   const historyUpdates = conversationEntries({
     ...source,
     voiceTranscripts: [],
@@ -583,7 +619,7 @@ function snapshot(
         (left.completedAt ?? left.createdAt).getTime())
       .slice(0, 8)
       .filter((message) => message.sequence < start),
-  });
+  }).map(publicEntry);
   // Retain the source rows used by existing question and page-grounding checks,
   // even when a long uninterrupted voice exchange has moved their page away.
   for (const type of ["navigation", "page_view", "question", "voice_turn", "user", "pending"]) {
@@ -605,16 +641,23 @@ function snapshot(
     throw new Error("Invalid stored voice status.");
   if (conversation.status !== "active" && conversation.status !== "ended")
     throw new Error("Invalid stored conversation status.");
+  const projectedCurrent = current ?? {
+    activeProduct: activeProduct({ status: conversation.status, messages }) ?? null,
+    pendingQuestion: latestQuestion(messages) ?? null,
+    hasCustomerReply: messages.some((message) => message.role === "user"),
+  };
+  const pendingQuestion = projectedCurrent.pendingQuestion;
+  const measurementRange = currentMeasurementRange(conversation.messages, pendingQuestion);
   return {
     id: conversation.id,
     status: conversation.status,
     revision: conversation.revision,
     history,
     historyUpdates,
-    current: current ?? {
-      activeProduct: activeProduct({ status: conversation.status, messages }) ?? null,
-      pendingQuestion: latestQuestion(messages) ?? null,
-      hasCustomerReply: messages.some((message) => message.role === "user"),
+    current: {
+      ...projectedCurrent,
+      pendingQuestion: pendingQuestion ? publicQuestion(pendingQuestion) : null,
+      ...(measurementRange ? { measurementRange } : {}),
     },
     messages: projectConversationTimeline([...historyUpdates, ...history.entries]).filter(
       (message) => message.parts.length > 0 || message.status === "failed",
@@ -1020,16 +1063,63 @@ export async function getSnapshot(id: string): Promise<ConversationSnapshot> {
   });
 }
 
+function isPageObservation(row: StoredMessage): boolean {
+  return row.role === "context" && row.status === "complete" &&
+    (row.partsJson.includes('"type":"page_view"') || row.partsJson.includes('"type":"navigation"'));
+}
+
 // A guide belongs to the uninterrupted product visit, which may start before
 // the public history page. Only completed storefront page observations define it.
 function pageObservations(conversation: Pick<StoredConversation, "origin" | "messages">) {
   return conversation.messages
-    .filter((row) => row.role === "context" && row.status === "complete" &&
-      (row.partsJson.includes('"type":"page_view"') || row.partsJson.includes('"type":"navigation"')))
+    .filter(isPageObservation)
     .map((row) => ({
       id: row.id, role: "context" as const, status: "complete" as const,
+      createdAt: row.createdAt,
       parts: parts(row, conversation.origin),
     }));
+}
+
+/** Reuse prior native limits for display, not authorization, on the same observed page. */
+function latestMeasurementObservation(
+  conversation: Pick<StoredConversation, "origin" | "toolInvocations">,
+  pages: ReturnType<typeof pageObservations>,
+  now: Date,
+): ModelMessage["measurementObservation"] {
+  const latestPage = pages.at(-1);
+  const pagePart = [...(latestPage?.parts ?? [])].reverse()
+    .find((part) => part.type === "page_view" || part.type === "navigation");
+  const productPath = pagePart && productPagePath(pagePart.path);
+  if (!latestPage || !productPath) return;
+  let tool: StoredTool | undefined;
+  for (let index = conversation.toolInvocations.length - 1; index >= 0; index--) {
+    const candidate = conversation.toolInvocations[index];
+    if (candidate.createdAt <= latestPage.createdAt) break;
+    if (isProductConfigurationTool(candidate.name) ||
+      candidate.name === "get_product_guides" || candidate.name === "apply_measurements") {
+      tool = candidate;
+      break;
+    }
+  }
+  if (tool?.status !== "complete" || !tool.completedAt || !tool.resultJson ||
+    now.getTime() - tool.completedAt.getTime() > GUIDE_SESSION_TTL_MS) return;
+  // The newest attempted native read or change supersedes older limits, even
+  // when it failed, returned no configuration, or was for a different product.
+  try {
+    if (storedBrowserCall(tool.name, JSON.parse(tool.argumentsJson)).arguments.productPath !== productPath) return;
+    const outcome = JSON.parse(tool.resultJson);
+    const result = tool.name === "get_product_guides"
+      ? parseProductGuidesResult(outcome, conversation.origin)
+      : storedActionResult(tool, outcome);
+    const configuration = "controls" in result ? result
+      : "configuration" in result && (result.status === "applied" || tool.name === "get_product_guides")
+        ? result.configuration : undefined;
+    return configuration?.status === "available" && configuration.productPath === productPath
+      ? configuration : undefined;
+  } catch {
+    // An unreadable historical receipt cannot establish display bounds.
+    return undefined;
+  }
 }
 
 export async function getGuideProductPage(id: string) {
@@ -1254,7 +1344,7 @@ export async function getHistoryPage(id: string, before: number) {
       start,
       end: before,
       before: start || null,
-      entries: conversationEntries({ ...conversation, messages, voiceTranscripts, toolInvocations: photoPickerOwners }),
+      entries: conversationEntries({ ...conversation, messages, voiceTranscripts, toolInvocations: photoPickerOwners }).map(publicEntry),
     } satisfies ConversationHistoryPage };
   });
 }
@@ -1967,9 +2057,14 @@ export async function beginTurn(
     const checkpoints = (await transaction.conversationContext.findMany({ where: { conversationId: id } }))
       .map((checkpoint) => parseCheckpoint({ model: checkpoint.model, throughSequence: checkpoint.throughSequence, input: JSON.parse(checkpoint.inputJson) }));
     const history = await readHistoryForModel(transaction, updated, context, throughSequence, checkpoints, PRIMARY_TEXT_MODEL);
+    const observedPages = pageObservations(updated);
+    const applicationState = history.at(-1);
+    const observation = latestMeasurementObservation(updated, observedPages, now);
+    if (applicationState?.source === "application_state" && observation)
+      applicationState.measurementObservation = observation;
     return {
       snapshot: snapshot(updated, context.current),
-      guidePage: latestProductPage(pageObservations(updated)),
+      guidePage: latestProductPage(observedPages),
       assistantId,
       history,
       ...(chosenProductPath ? { chosenProductPath } : {}),

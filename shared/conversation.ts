@@ -21,6 +21,7 @@ import type {
 import type { ProductConfigurationToolName } from "./product-configuration";
 import type { ProductGuide, ProductGuideKind } from "./product-guides";
 import type {
+  MeasurementQuestionRange,
   QuestionPart,
   QuestionAnswerReference,
   VoiceInputReference,
@@ -173,6 +174,8 @@ export interface ConversationSnapshot {
 export interface ConversationCurrentState {
   activeProduct: { path: string; title: string } | null;
   pendingQuestion: QuestionPart | null;
+  /** Display-only bounds for the current live measurement question. */
+  measurementRange?: { questionId: string; range: MeasurementQuestionRange };
   /** Deadline for the current timed catalogue question, in Unix milliseconds. */
   catalogueRetry?: { at: number; automatic: boolean };
   hasCustomerReply: boolean;

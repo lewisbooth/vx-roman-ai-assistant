@@ -16,6 +16,7 @@ import {
   type ProductConfiguration,
 } from "../../shared/product-configuration";
 import { parseMeasurementCall } from "../../shared/measurements";
+import type { MeasurementOrderAxis, MeasurementQuestionRange } from "../../shared/questions";
 import { parseCatalogCall } from "../../shared/catalog-tools";
 import type { BrowserToolOutcome } from "./browser-tools.server";
 import type { MeasurementToolResult } from "../../shared/measurements";
@@ -142,6 +143,8 @@ export class StorefrontTurn {
   checkoutAttempted = false;
   checkoutHandoff = false;
 
+  constructor(private measurementObservation?: ProductConfiguration) {}
+
   get sampleAttempted() {
     return this.samplePaths.size > 0;
   }
@@ -163,6 +166,7 @@ export class StorefrontTurn {
     if (this.appliedMeasurementQuote && !sameQuotedConfiguration(this.appliedMeasurementQuote, configuration))
       this.appliedMeasurementQuote = undefined;
     this.currentConfiguration = undefined;
+    this.measurementObservation = undefined;
     if (configuration.status === "available") {
       this.currentConfiguration = configuration;
       this.configurationMode = true;
@@ -171,6 +175,28 @@ export class StorefrontTurn {
 
   get settledMeasurementQuote() {
     return this.appliedMeasurementQuote;
+  }
+
+  /** Read-only display evidence cannot authorize native form changes. */
+  measurementRange(
+    productPath: string,
+    axis: MeasurementOrderAxis,
+  ): MeasurementQuestionRange | undefined {
+    const configuration = this.currentConfiguration ?? this.measurementObservation;
+    const measurements = configuration?.measurements;
+    if (configuration?.status !== "available" || configuration.productPath !== productPath ||
+      measurements?.entry !== "single_pair") return;
+    const dimension = axis === "width" ? "width" : "height";
+    for (const unit of ["mm", "cm", "in"] as const) {
+      const limits = measurements.constraints?.find((constraint) => constraint.unit === unit);
+      // Separate fractional-inch controls do not establish a combined range.
+      if (!limits || (unit === "in" && limits.fractions)) continue;
+      const constraint = limits[dimension];
+      const min = constraint.kind === "number" ? constraint.min : Math.min(...constraint.values);
+      const max = constraint.kind === "number" ? constraint.max : Math.max(...constraint.values);
+      if (min !== null && max !== null && Number.isFinite(min) && Number.isFinite(max) &&
+        min >= 0 && max > 0 && min <= max) return { min, max, unit };
+    }
   }
 
   /** Complete the same product after verified form work; native validation still owns submission. */
@@ -249,6 +275,7 @@ export class StorefrontTurn {
     }
     if (call.name === "navigate") {
       this.currentConfiguration = undefined;
+      this.measurementObservation = undefined;
       if (this.formProductPath) this.formBlocked = true;
     }
     if (call.name === "open_checkout") this.checkoutAttempted = true;
@@ -312,9 +339,12 @@ export class StorefrontTurn {
       }
       this.formProductPath = args.productPath;
       this.formBlocked = true;
+      this.measurementObservation = undefined;
     }
-    if (call.name === "get_product_configuration")
+    if (call.name === "get_product_configuration") {
       this.currentConfiguration = undefined;
+      this.measurementObservation = undefined;
+    }
   }
 
   after(

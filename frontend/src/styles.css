@@ -959,8 +959,17 @@
     @apply mt-[10px] mb-0 font-sans text-[12px] leading-[1.4] text-[#716b60];
   }
 
+  .roman-measurement-instructions,
+  .roman-measurement-range {
+    @apply mb-0 whitespace-pre-line font-sans text-[14px] leading-[1.5] text-black [overflow-wrap:anywhere];
+  }
+
   .roman-measurement-instructions {
-    @apply mt-[10px] mb-0 whitespace-pre-line font-sans text-[14px] leading-[1.5] text-black [overflow-wrap:anywhere];
+    @apply mt-[10px];
+  }
+
+  .roman-measurement-range {
+    @apply mt-[4px] font-bold;
   }
 
   .roman-measurement-form {
@@ -981,8 +990,14 @@
     font-family: inherit;
   }
 
-  .roman-measurement-field span {
-    @apply shrink-0 text-[14px];
+  .roman-measurement-field select {
+    @apply min-h-[44px] shrink-0 cursor-pointer rounded-[6px] border-0 bg-transparent px-[4px] text-[14px] text-[#4e0e0e] disabled:cursor-default disabled:opacity-50;
+    font-family: inherit;
+  }
+
+  .roman-measurement-field select:focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: -2px;
   }
 
   .roman-dialog {
@@ -1047,6 +1062,7 @@
       display: none;
     }
     .roman-measurement-instructions,
+    .roman-measurement-range,
     .roman-question-hint,
     .roman-question .roman-chat-error {
       color: CanvasText;
@@ -1187,7 +1203,7 @@
     isolation: isolate;
   }
 
-  .roman-text-entry:has(:is(textarea, input[type="text"]):focus) {
+  .roman-text-entry:has(:is(textarea, input[type="text"], select):focus) {
     --roman-input-border: transparent;
     --roman-input-shadow: none;
   }
@@ -1215,7 +1231,7 @@
     transform: translate(-50%, -50%);
   }
 
-  .roman-text-entry:has(:is(textarea, input[type="text"]):focus)::after {
+  .roman-text-entry:has(:is(textarea, input[type="text"], select):focus)::after {
     content: "";
     position: absolute;
     inset: 0;
@@ -1226,11 +1242,11 @@
     pointer-events: none;
   }
 
-  .roman-text-entry:has(:is(textarea, input[type="text"]):focus) > .roman-text-entry-glow {
+  .roman-text-entry:has(:is(textarea, input[type="text"], select):focus) > .roman-text-entry-glow {
     opacity: var(--roman-input-glow-opacity, 0.45);
   }
 
-  .roman-text-entry:has(:is(textarea, input[type="text"]):focus) > .roman-text-entry-glow::before {
+  .roman-text-entry:has(:is(textarea, input[type="text"], select):focus) > .roman-text-entry-glow::before {
     animation: roman-text-entry-focus-glow 4.8s linear infinite;
   }
 
@@ -1243,7 +1259,7 @@
     .roman-text-entry-glow {
       display: none;
     }
-    .roman-text-entry:has(:is(textarea, input[type="text"]):focus) {
+    .roman-text-entry:has(:is(textarea, input[type="text"], select):focus) {
       outline: 2px solid Highlight;
       outline-offset: 2px;
     }

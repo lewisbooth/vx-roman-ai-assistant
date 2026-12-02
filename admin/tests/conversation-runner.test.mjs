@@ -3814,7 +3814,7 @@ test("prior-read authority supports voice numeric resume without PDFs, rediscove
   );
 });
 
-test("an established measuring method accepts unknown units and empty instructions without another guide or unit-selection turn", async () => {
+test("an established measuring method defaults new fields to mm without rereading a guide and preserves a legacy resume", async () => {
   for (const mode of ["text", "voice", "resume"]) {
     const env = setup();
     const selection = { ...measurementSelection, unit: null, instructions: "" };
@@ -3865,7 +3865,7 @@ test("an established measuring method accepts unknown units and empty instructio
     assert.equal(guideFiles(env.calls.requests[0].input).length, 0);
     assert.deepEqual(
       plain(reply.questionPresentation.measurement),
-      measurement,
+      { ...measurement, unit: resume ? null : "mm" },
     );
     assert.equal(reply.text, mode === "text" ? "" : question);
     if (resume)

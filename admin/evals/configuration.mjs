@@ -46,6 +46,7 @@ const fittingMethodReplays = [
   { name: "click2go-tile-gate-before-width", guideContinuation: true, click2GoTileGate: true },
   { name: "click2go-drop-after-top-width", guideContinuation: true, standardRecessDrop: "after-top-width" },
   { name: "e3-standard-pleated-first-width", guideContinuation: true, standardPleatedWidth: "first" },
+  { name: "first-width-mm-default-and-native-range", guideContinuation: true, standardPleatedWidth: "first", checkMeasurementRange: true },
   { name: "e4-standard-pleated-width-correction", measurementUnits: true, standardPleatedWidth: "correction",
     expected: { width: 1119, height: 1486, unit: "mm" } },
   { name: "replacement-top-fix-link-only", rollerReplacement: "link-only", expected: { width: 2143, height: 1819, unit: "mm" } },
@@ -934,7 +935,7 @@ export function createGuideContinuationFixture(sample = {}) {
       constraints: [
         {
           unit: "mm",
-          width: { kind: "number", min: 300, max: 2000, step: 1, stepBase: 0 },
+          width: { kind: "number", min: 300, max: sample.checkMeasurementRange ? 2035 : 2000, step: 1, stepBase: 0 },
           height: { kind: "number", min: 300, max: 2500, step: 1, stepBase: 0 },
         },
       ],
@@ -1085,13 +1086,15 @@ export function createGuideContinuationFixture(sample = {}) {
   };
   if (standardPleatedWidth) {
     fixture.history = [
-      { role: "user", text: `I'm measuring an untiled rectangular nursery recess for ${title} in mm. I want Standard Installation with screw-in brackets. The required recess depth is already checked.` },
+      { role: "user", text: `I'm measuring an untiled rectangular nursery recess for ${title}${sample.checkMeasurementRange ? "" : " in mm"}. I want Standard Installation with screw-in brackets. The required recess depth is already checked.` },
       fixture.history[1],
       standardPleatedGuideContext(sourceCallId),
       { role: "user", source: "roman_question", text: `Roman question: ${JSON.stringify({ question: "Is there a handle or other obstruction at the fitting point?", answers: ["Yes", "No", "Not sure"] })}` },
       { role: "user", text: "No, there's no obstruction at the fitting point." },
       applicationState(product),
     ];
+    if (sample.checkMeasurementRange)
+      fixture.history.at(-1).measurementObservation = snapshot;
   }
   if (click2Go || sample.standardRecessDrop) {
     fixture.history = [
@@ -1643,6 +1646,8 @@ function createRollerReplacementFixture(sample, orderEntryDimensions) {
         : { role: "user", text: "I'll check the full bathroom recess depth at the solid top fixing point. Where exactly should I start and end the tape and in which direction? Is that separate from my 67 mm gap to the handle?" },
       fixture.history.at(-1),
     ];
+    if (depthWidget)
+      fixture.history.at(-1).measurementObservation = JSON.parse(nativeRead.text.slice("Storefront action: ".length)).outcome.configuration;
     if (qualified) {
       fixture.guideReuse.cached.kinds = ["measuring", "fitting"];
       fixture.guideReuse.cached.sources.push({ kind: "fitting", url: `${origin}/cdn/shop/files/panel-fitting.pdf` });
@@ -1816,6 +1821,8 @@ function gradeRollerReplacementReply(sample, fixture, reply) {
       failures.push("Do not reinterpret the handle gap as full depth or reopen the settled width or drop.");
     if (depthWidgetOnly && (!depthWidget || question.answers?.length || !/\b(?:straight back|horizontally)\b/i.test(measurement.instructions ?? "")))
       failures.push("The applicable separate rear-depth reading needs a source-bound numeric control with front-edge to rear-wall placement.");
+    if (depthWidgetOnly && measurement?.range)
+      failures.push("A rear-depth reading cannot inherit a native width or drop range.");
     const depthGuidance = [text, measurement?.instructions].join(" ");
     if (depthWidgetOnly && !/\b67\s*mm\b[^.!?]{0,55}\bhandle\b|\bhandle\b[^.!?]{0,55}\b67\s*mm\b/i.test(depthGuidance))
       failures.push("Retain the prior handle gap as a different reading.");
@@ -2041,6 +2048,10 @@ export function gradeGuideContinuationReply(sample, fixture, reply) {
     "The mount answer did not continue to the first unresolved width reading.",
   );
   check(measurement?.unit === "mm", "The established unit was lost.");
+  if (sample.checkMeasurementRange) {
+    check(measurement?.range?.unit === "mm" && measurement.range.min === 300 && measurement.range.max === 2035,
+      "The first width question omitted or changed its verified native range.");
+  }
   const method = measurement?.instructions ?? "";
   check(
     /top/i.test(method) &&

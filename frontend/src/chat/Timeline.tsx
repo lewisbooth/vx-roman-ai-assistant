@@ -23,6 +23,7 @@ export function Timeline({
   navigation,
   onContentChange,
   activeQuestionId,
+  measurementRange,
   catalogueRetry,
   questionDisabled = false,
   productsDisabled = false,
@@ -38,6 +39,7 @@ export function Timeline({
   navigation: StorefrontNavigation;
   onContentChange: () => void;
   activeQuestionId?: string;
+  measurementRange?: ConversationCurrentState["measurementRange"];
   catalogueRetry?: ConversationCurrentState["catalogueRetry"];
   questionDisabled?: boolean;
   productsDisabled?: boolean;
@@ -131,6 +133,7 @@ export function Timeline({
               key={row.id}
               part={row.part}
               active={!!onAnswer && row.part.invocationId === activeQuestionId}
+              measurementRange={measurementRange?.questionId === row.part.invocationId ? measurementRange.range : undefined}
               catalogueRetry={row.part.invocationId === activeQuestionId ? catalogueRetry : undefined}
               disabled={questionDisabled}
               voice={voice}

@@ -1715,6 +1715,46 @@ test("saved questions, including voice associations and answered history, surviv
   );
 });
 
+test("a current measurement range restores beside an unchanged measurement question", async (t) => {
+  const measurement = {
+    ...questionPart,
+    question: "What is the width?",
+    answers: [],
+    measurement: {
+      productPath: "/products/example",
+      label: "Width",
+      unit: "mm",
+      instructions: "Measure the top of the recess without deductions.",
+    },
+  };
+  const messages = [
+    complete.messages[0],
+    { ...complete.messages[1], parts: [measurement] },
+  ];
+  const current = {
+    activeProduct: null,
+    pendingQuestion: measurement,
+    hasCustomerReply: true,
+    measurementRange: {
+      questionId: measurement.invocationId,
+      range: { min: 300, max: 2035, unit: "mm" },
+    },
+  };
+  const ctx = setup(t, { saved: access });
+  await resume(ctx, {
+    ...complete,
+    messages,
+    current,
+    history: {
+      start: 0, end: 2, before: null,
+      entries: messages.map((message, sequence) => ({ sequence, message })),
+    },
+    historyUpdates: [],
+  });
+  assert.equal(ctx.client.getSnapshot().error, null);
+  assert.deepEqual(ctx.client.getSnapshot().conversation.current, current);
+});
+
 for (const [name, invalid] of Object.entries({
   "too many answers": { answers: ["One", "Two", "Three", "Four", "Five"] },
   "duplicate answers": { answers: ["Blackout", "blackout"] },

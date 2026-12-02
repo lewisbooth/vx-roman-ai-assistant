@@ -363,7 +363,11 @@ test("one model lookup returns written guidance and native configuration without
   const configuration = {
     status: "available", productPath,
     configurationId: randomUUID(), controls: [],
-    measurements: { unit: "mm", width: null, height: null, availableUnits: ["mm"] },
+    measurements: { unit: "mm", width: null, height: null, availableUnits: ["mm"], entry: "single_pair",
+      constraints: [{ unit: "mm",
+        width: { kind: "number", min: 300, max: 2035, step: 1, stepBase: 0 },
+        height: { kind: "number", min: 350, max: 2400, step: 1, stepBase: 0 },
+      }] },
     configuredPrice: null, message: "Native setup.",
   };
   state.productGuides({ status: "found", productPath, guides: [{
@@ -371,13 +375,16 @@ test("one model lookup returns written guidance and native configuration without
   }], configuration });
   const result = await state.run([
     [call("get_product_guides", { productPath, kinds: ["measuring"], library: "blinds", documentMode: "available" }, "combined_lookup")],
-    [call("ask_measurement", measurement())],
+    [call("ask_measurement", { ...measurement(), unit: null, orderAxis: "width" })],
   ]);
   assert.equal(state.requests.length, 2);
   assert.deepEqual(state.browser.map(({ name }) => name), ["get_product_guides", "discover_guides"]);
   assert.deepEqual(state.browser[0].args, { productPath });
   assert.notEqual(state.browser[1].callId, "combined_lookup");
   assert.equal(result.questionPresentation.sourceCallId, state.browser[1].callId);
+  assert.equal(result.questionPresentation.measurement.unit, "mm");
+  assert.deepEqual(plain(result.questionPresentation.measurement.range), { min: 300, max: 2035, unit: "mm" });
+  assert.equal(result.questionPresentation.orderAxis, undefined);
   assert.equal(state.downloads.length, 0, "An irrelevant linked PDF must not be eagerly downloaded");
   assert.deepEqual(files(state.requests[1]), []);
   const combined = outputs(state.requests[1])[0];
@@ -390,8 +397,17 @@ test("one model lookup returns written guidance and native configuration without
   const previousExpiry = state.inventory()[0].source.expiresAt;
   const beforeBrowser = state.browser.length;
   const beforeRequests = state.requests.length;
-  await state.run([[call("ask_measurement", { ...measurement(), label: "Drop" })]]);
-  assert.equal(state.requests.length, beforeRequests + 1);
+  const drop = await state.run([[call("ask_measurement", { ...measurement(), label: "Drop", unit: "cm", orderAxis: "drop" })]],
+    { history: [{ role: "user", text: "Next reading.", source: "application_state", measurementObservation: configuration }] });
+  assert.equal(drop.questionPresentation.measurement.unit, "cm");
+  assert.deepEqual(plain(drop.questionPresentation.measurement.range), { min: 350, max: 2400, unit: "mm" });
+  const beforeDepth = state.browser.length;
+  const depth = await state.run([[call("ask_measurement", { ...measurement(), question: "How much clear depth is there?",
+    label: "Clear depth", instructions: "Measure to the nearest obstruction.", orderAxis: null,
+  })]], { history: [{ role: "user", text: "Next check.", source: "application_state", measurementObservation: configuration }] });
+  assert.equal(depth.questionPresentation.measurement.range, undefined);
+  assert.equal(state.browser.length, beforeDepth);
+  assert.equal(state.requests.length, beforeRequests + 2);
   assert.equal(state.browser.length, beforeBrowser);
   assert.equal(state.downloads.length, 0);
   assert.match(JSON.stringify(state.requests.at(-1).input), /Synthetic native method/);
