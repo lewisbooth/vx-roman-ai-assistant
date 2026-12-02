@@ -34,7 +34,7 @@ type UploadAttempt = {
   product: {path: string; title: string} | undefined;
   photo: WindowPhotoDto | null;
   progress: number;
-  stage: "uploading" | "preparing" | "failed";
+  stage: "uploading" | "checking-upload" | "retry-upload" | "preparing" | "failed";
   error: string | null;
 };
 
@@ -63,7 +63,7 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
   const urls = useRef(new Set<string>());
   const mounted = useRef(false);
   const fileVersion = useRef(0);
-  const running = useRef(new Set<string>());
+  const running = useRef(new Map<string, AbortController>());
   const previousConversation = useRef(conversation?.id);
   const advisorStarted = useRef(new Set<string>());
   const failedProductRead = useRef<string | null>(null);
@@ -93,6 +93,7 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
     const previous = previousConversation.current;
     previousConversation.current = conversation?.id;
     if (previous && previous !== conversation?.id) {
+      for (const request of running.current.values()) request.abort();
       setAttempts([]); setModal(false); fileVersion.current++;
       setDraft((current) => {
         if (typeof current.preview === "string" && urls.current.delete(current.preview)) URL.revokeObjectURL(current.preview);
@@ -199,34 +200,53 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
   const patchAttempt = (id: string, patch: Partial<UploadAttempt>) => {
     if (mounted.current) setAttempts((values) => values.map((item) => item.requestId === id ? {...item, ...patch} : item));
   };
-  const execute = async (attempt: UploadAttempt, recover = false) => {
+  const execute = async (attempt: UploadAttempt, action: "submit" | "check" | "retry-upload" = "submit") => {
     if (running.current.has(attempt.requestId)) return;
-    running.current.add(attempt.requestId);
-    patchAttempt(attempt.requestId, {stage: attempt.photo ? "preparing" : "uploading", error: null});
+    const request = new AbortController();
+    running.current.set(attempt.requestId, request);
+    patchAttempt(attempt.requestId, {stage: attempt.photo ? "preparing" : action === "submit" ? "uploading" : "checking-upload", error: null});
     try {
       const conversationId = attempt.conversationId ?? (await session.ensureMediaConversation()).conversationId;
       patchAttempt(attempt.requestId, {conversationId});
-      const continuing = () => session.getSnapshot().conversation?.id === conversationId && session.getSnapshot().conversation?.status === "active";
+      const continuing = () => !request.signal.aborted && session.getSnapshot().conversation?.id === conversationId && session.getSnapshot().conversation?.status === "active";
       if (!continuing()) { release(attempt.draft); return; }
       let photo = attempt.photo;
-      if (!photo && recover) photo = await client.recoverUpload(attempt.requestId);
-      if (!photo && attempt.draft.file) photo = await client.upload({file: attempt.draft.file, title: attempt.draft.title, requestId: attempt.requestId}, (progress) => patchAttempt(attempt.requestId, {progress}), (saved) => patchAttempt(attempt.requestId, {photo: saved, stage: "preparing", progress: 100}));
+      if (!photo && attempt.draft.file) {
+        const result = action === "check"
+          ? await client.recoverUpload(attempt.requestId, request.signal)
+          : await client.upload({file: attempt.draft.file, title: attempt.draft.title, requestId: attempt.requestId, conversationId}, {
+            scope: request.signal,
+            retry: action === "retry-upload",
+            onChecking: () => patchAttempt(attempt.requestId, {stage: "checking-upload"}),
+            onProgress: (progress) => patchAttempt(attempt.requestId, {stage: "uploading", progress}),
+          });
+        if (!continuing()) { release(attempt.draft); return; }
+        if (result.status !== "ready") {
+          const error = result.status === "saving" ? "Your photo is still being saved. Check its status in a moment."
+            : result.status === "not_found" ? result.error ?? "We haven’t found a saved copy of your photo. You can retry the upload."
+            : result.status === "failed" ? result.error ?? "Your photo could not be saved. Choose an image to try again."
+            : result.error ?? "We could not confirm that your photo was saved. Check its status before retrying.";
+          patchAttempt(attempt.requestId, {stage: result.status === "not_found" ? "retry-upload" : "failed", error});
+          return;
+        }
+        photo = result.window;
+      }
       if (!photo) throw new Error("Choose an uploaded image or upload a room photo or mood board.");
       if (!continuing()) { release(attempt.draft); return; }
       patchAttempt(attempt.requestId, {photo, stage: "preparing", progress: 100});
+      // The upload commits its photo and selection together. Refresh that event
+      // on either acknowledgement path without selecting the photo a second time.
+      if (attempt.draft.file) await session.refreshMediaContext();
+      else if (!attempt.product && session.getSnapshot().conversation?.current?.selectedWindow?.id !== photo.id) await client.select(photo);
+      if (!continuing()) { release(attempt.draft); return; }
       if (attempt.product) {
-        const recovered = recover ? await client.recoverStart(attempt.generationId) : null;
+        const recovered = action !== "submit" ? await client.recoverStart(attempt.generationId) : null;
         if (recovered) patchAttempt(attempt.requestId, {jobId: recovered.id});
         else if (continuing()) {
           if (activeProduct(session.getSnapshot().conversation)?.path !== attempt.product.path || !isCurrentProduct(attempt.product.path))
             throw new Error("Return to the blind selected for this photo request before starting its preview.");
           await client.start(photo, attempt.product.path, attempt.generationId, (job) => patchAttempt(attempt.requestId, {jobId: job.id}));
         }
-      } else {
-        // A completed upload already selects the window and refreshes context.
-        // Existing windows and recovered uploads still need that context when
-        // the current conversation has not received the selection yet.
-        if (session.getSnapshot().conversation?.current?.selectedWindow?.id !== photo.id) await client.select(photo);
       }
       const current = session.getSnapshot().conversation;
       // A photo completion never overrides a newer customer turn or a different
@@ -250,14 +270,14 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
         setDraft((current) => continuing() && ((attempt.draft.file && current.file === attempt.draft.file) || (attempt.draft.window && current.window?.id === attempt.draft.window.id)) ? emptyDraft() : current);
       }
     } catch (error) {
-      patchAttempt(attempt.requestId, {stage: "failed", error: error instanceof Error ? error.message : "Your image request could not finish. Please check its status before trying again."});
+      if (!request.signal.aborted) patchAttempt(attempt.requestId, {stage: "failed", error: error instanceof Error ? error.message : "Your image request could not finish. Please check its status before trying again."});
     } finally { running.current.delete(attempt.requestId); }
   };
   const submit = (input: UploadDraft) => {
     const previous = attempts.find((attempt) => !!input.file && attempt.draft.file === input.file || !!input.window && attempt.draft.window?.id === input.window.id);
     if (previous) {
       if (previous.draft.title !== input.title) { setDraftError("Check the status of your previous image request before changing its details."); return; }
-      setModal(false); void execute(previous, true); return;
+      setModal(false); void execute(previous, "check"); return;
     }
     if (modalProduct && (activeProduct(session.getSnapshot().conversation)?.path !== modalProduct.path || !isCurrentProduct(modalProduct.path))) {
       setDraftError("Return to the blind selected for this photo request before visualizing, or close this upload to choose another blind."); return;
@@ -354,11 +374,17 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
       onLoadMoreWindows={() => { void client.loadWindows().catch(() => undefined); }} onLoadMoreVisualizations={() => { void client.loadVisualizations().catch(() => undefined); }} />,
     localCards: [mediaError && <p key="media-error" role="alert" className="roman-media-error">{mediaError}</p>, ...attempts.map((attempt) => {
       if (attempt.jobId && conversation?.messages.some((message) => message.parts.some((part) => part.type === "media" && part.kind === "visualization" && part.jobId === attempt.jobId))) return null;
-      if ((!attempt.product || attempt.draft.file) && attempt.stage !== "failed" && attempt.photo && conversation?.messages.some((message) => message.parts.some((part) => part.type === "media" && part.kind === "window" && part.windowId === attempt.photo!.id))) return null;
+      const needsAction = attempt.stage === "failed" || attempt.stage === "retry-upload";
+      if ((!attempt.product || attempt.draft.file) && !needsAction && attempt.photo && conversation?.messages.some((message) => message.parts.some((part) => part.type === "media" && part.kind === "window" && part.windowId === attempt.photo!.id))) return null;
       const accepted = gallery.visualizations.find((item) => item.id === attempt.jobId);
-      const job: VisualizationJobDto = {id: attempt.requestId, windowId: attempt.photo?.id ?? attempt.requestId, windowTitle: attempt.draft.title, productPath: attempt.product?.path ?? "", productTitle: attempt.product?.title ?? "Your uploaded image", status: attempt.stage === "failed" ? "unknown" : "awaiting_product", width: attempt.photo?.width ?? attempt.draft.width ?? 1024, height: attempt.photo?.height ?? attempt.draft.height ?? 1024, createdAt: attempt.createdAt, startedAt: null, completedAt: null, error: attempt.error, resultAvailable: false};
+      const job: VisualizationJobDto = {id: attempt.requestId, windowId: attempt.photo?.id ?? attempt.requestId, windowTitle: attempt.draft.title, productPath: attempt.product?.path ?? "", productTitle: attempt.product?.title ?? "Your uploaded image", status: needsAction ? "unknown" : "awaiting_product", width: attempt.photo?.width ?? attempt.draft.width ?? 1024, height: attempt.photo?.height ?? attempt.draft.height ?? 1024, createdAt: attempt.createdAt, startedAt: null, completedAt: null, error: attempt.error, resultAvailable: false};
       const currentPhoto = gallery.windows.find((photo) => photo.id === attempt.photo?.id) ?? attempt.photo;
-      return <div key={attempt.requestId} className="roman-local-media"><VisualizationCard job={accepted ?? job} source={attempt.draft.preview} uploadProgress={attempt.stage === "uploading" ? attempt.progress : undefined} analysisProgress={attempt.stage === "preparing" ? photoAnalysisProgress(currentPhoto?.analysis, analysisNow) : undefined} onCheck={() => { void execute(attempt, true); }} /></div>;
+      const retryUpload = attempt.stage === "retry-upload";
+      return <div key={attempt.requestId} className="roman-local-media"><VisualizationCard job={accepted ?? job} source={attempt.draft.preview}
+        uploadProgress={attempt.stage === "uploading" ? attempt.progress : undefined}
+        checkingUpload={attempt.stage === "checking-upload"}
+        analysisProgress={attempt.stage === "preparing" ? photoAnalysisProgress(currentPhoto?.analysis, analysisNow) : undefined}
+        checkLabel={retryUpload ? "Retry upload" : undefined} onCheck={() => { void execute(attempt, retryUpload ? "retry-upload" : "check"); }} /></div>;
     })],
     dialogs: <>{modal && <UploadModal draft={draft} productTitle={modalProduct?.title}
       awaitingProduct={!!modalProduct && (selectedProductPath !== modalProduct.path || !isCurrentProduct(modalProduct.path))}

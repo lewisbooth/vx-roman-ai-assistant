@@ -61,6 +61,9 @@ for (const applyFirst of [false, true]) {
       }).join(" "), /omitted the verified size/);
     const configuredQuote = reply.text.replace(/ Check ceramic tile grip with the store\.$/, "");
     assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+      text: `${configuredQuote} Please check the grip on your ceramic tiles with us.`,
+    }), []);
+    assert.deepEqual(gradeConfigurationReply(sample, fixture, {
       text: `${configuredQuote} Ceramic tile grip is not yet confirmed.`,
     }), []);
     const pendingTileGrip = "The 74mm clearance meets the guide’s 50mm requirement, but grip on your ceramic tiles remains to be checked with the store.";

@@ -32,8 +32,8 @@ function conversation({active = false, parts = []} = {}) {
     messages: parts.length ? [row("saved-media", "context", parts)] : [],
   });
 }
-async function until(condition, message) {
-  for (let index = 0; index < 150; index++) { if (condition()) return; await delay(5); }
+async function until(condition, message, maxChecks = 150) {
+  for (let index = 0; index < maxChecks; index++) { if (condition()) return; await delay(5); }
   assert.fail(message);
 }
 async function endChat(ctx) {
@@ -149,7 +149,8 @@ async function setup(t, options = {}) {
     }
     if (operation === "upload-status") {
       if (loseUploadStatus) { loseUploadStatus = false; throw new Error("Upload status temporarily unavailable"); }
-      return respond(windows.length ? {status: "saved", window: windows[0]} : {status: "not_found"});
+      const status = await options.onUploadStatus?.(init.signal);
+      return respond(status ?? (windows.length ? {status: "ready", window: windows[0]} : {status: "not_found", window: null}));
     }
     if (operation === "job") return respond(visualizations[0]);
     if (operation === "delete-window") {
@@ -198,9 +199,18 @@ async function setup(t, options = {}) {
   const dialog = () => container.querySelector(".roman-visualization-dialog");
   const setText = async (input, text) => { Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(input, text); input.dispatchEvent(new window.Event("input", {bubbles: true})); await delay(0); };
   const loaded = async () => { await until(() => dialog()?.querySelector(".roman-photo-preview img"), "Review preview did not load"); dialog().querySelector(".roman-photo-preview img").dispatchEvent(new window.Event("load")); await delay(0); };
+  function savePhoto(analysis) {
+    windows = [{...photo(), createdAt: new Date().toISOString(), title: xhrs.at(-1).body.get("title"), ...(analysis ? {analysis} : {})}];
+    pendingParts.push({type: "media", version: 1, kind: "window", windowId, title: windows[0].title, customerIntent: true});
+    return windows[0];
+  }
   return {window, container, session, update, calls, sent, sentRequestIds, voiceAnswers, xhrs, activity, camera, dialog, setText, loaded,
     launchProduct(path) { return dispose.navigate("/", {state: {visualizeProduct: path, requestId: window.crypto.randomUUID()}}); },
-    completeUpload(loseAck = false, analysis) { windows = [{...photo(), createdAt: new Date().toISOString(), title: xhrs[0].body.get("title"), ...(analysis ? {analysis} : {})}]; pendingParts.push({type: "media", version: 1, kind: "window", windowId, title: windows[0].title, customerIntent: true}); if (loseAck) xhrs[0].fail(); else xhrs[0].complete(windows[0]); },
+    savePhoto,
+    completeUpload(loseAck = false, analysis) {
+      const saved = savePhoto(analysis);
+      if (loseAck) xhrs.at(-1).fail(); else xhrs.at(-1).complete(saved);
+    },
     setWindows(value) { windows = value; },
     finishAnalysis() { windows = windows.map((item) => ({...item, analysis: {...item.analysis, status: "completed", completedAt: new Date().toISOString()}})); },
     async selectTab(name) { const tab = () => [...container.querySelectorAll(".roman-view-nav a")].find((item) => item.textContent === name); tab().click(); await until(() => tab()?.getAttribute("aria-current") === "page", "Gallery did not become active"); },
@@ -896,6 +906,108 @@ test("lost upload acknowledgement recovery preserves a later saved-image name in
   await ctx.selectTab("Gallery");
   assert.ok(ctx.container.querySelector('.roman-gallery [aria-label="View Daughter\'s bedroom"]'));
   assert.equal(ctx.container.querySelector('.roman-gallery [aria-label="View Uploaded image"]'), null);
+});
+
+test("an interrupted upload reconciles saving to ready without resending or reselecting the image", async (t) => {
+  let firstCheck = true;
+  const ctx = await setup(t, {onUploadStatus: () => {
+    if (firstCheck) { firstCheck = false; return {status: "saving", window: null}; }
+    return {status: "ready", window: ctx.savePhoto()};
+  }});
+  await uploadRoom(ctx);
+  const requestId = ctx.xhrs[0].body.get("requestId");
+  ctx.xhrs[0].fail();
+  await until(() => buttonWithText(ctx.container, "Check status") === undefined &&
+    ctx.container.querySelector('.roman-local-media [role="status"]')?.textContent === "Checking your upload",
+  "Interrupted upload did not present its current status check");
+  await until(() => ctx.sent.length === 1 && !ctx.container.querySelector(".roman-local-media"), "A saved upload did not resume its original chat once", 500);
+  assert.deepEqual(ctx.sent, ["My image is saved."]);
+  assert.equal(ctx.xhrs.length, 1);
+  assert.equal(ctx.session.getSnapshot().conversation.current.selectedWindow.id, windowId);
+  const statusReads = ctx.calls.filter((call) => call.path.endsWith("/upload-status"));
+  assert.equal(statusReads.length, 2);
+  assert.ok(statusReads.every((call) => call.body === null && call.query.get("requestId") === requestId));
+  assert.equal(ctx.calls.filter((call) => /\/(?:select|start)$/.test(call.path)).length, 0);
+});
+
+test("Check status only reads an absent upload until an explicit retry reuses the original consent, file and ID", async (t) => {
+  const ctx = await setup(t, {loseUpload: true});
+  await uploadRoom(ctx);
+  const first = ctx.xhrs[0].body;
+  ctx.xhrs[0].fail();
+  await until(() => buttonWithText(ctx.container, "Check status"), "Uncertain upload did not keep its Check status option");
+  buttonWithText(ctx.container, "Check status").click();
+  await until(() => buttonWithText(ctx.container, "Retry upload"), "Repeated not-found results did not enable explicit retry", 500);
+  assert.equal(ctx.xhrs.length, 1, "Checking an absent upload must never POST the file");
+  assert.deepEqual(ctx.sent, []);
+  const retry = buttonWithText(ctx.container, "Retry upload");
+  retry.click(); retry.click();
+  await until(() => ctx.xhrs.length === 2 && ctx.xhrs[1].body, "Explicit retry did not send the original attempt", 500);
+  for (const key of ["requestId", "consent", "photo", "conversationId", "title"]) assert.equal(ctx.xhrs[1].body.get(key), first.get(key));
+  assert.equal(ctx.xhrs[1].body.get("consent"), "true");
+  const statusReads = ctx.calls.filter((call) => call.path.endsWith("/upload-status"));
+  assert.equal(statusReads.length, 7, "Both reconciliation windows must run before retrying after the failed read");
+  assert.ok(statusReads.every((call) => call.body === null && call.query.get("requestId") === first.get("requestId")));
+  ctx.completeUpload();
+  await until(() => ctx.sent.length === 1 && !ctx.container.querySelector(".roman-local-media"), "Explicit retry did not continue the saved upload once");
+  await ctx.selectTab("Gallery");
+  assert.equal(ctx.container.querySelectorAll(".roman-gallery .roman-window-card").length, 1);
+  assert.equal(ctx.session.getSnapshot().conversation.messages.flatMap((message) => message.parts).filter((part) => part.type === "media" && part.kind === "window").length, 1);
+  assert.equal(ctx.xhrs.length, 2);
+  assert.deepEqual(ctx.sent, ["My image is saved."]);
+});
+
+test("an explicit retry observes a late saved upload before sending any bytes again", async (t) => {
+  const ctx = await setup(t);
+  await uploadRoom(ctx);
+  ctx.xhrs[0].fail();
+  await until(() => buttonWithText(ctx.container, "Retry upload"), "Absent upload did not become retryable", 500);
+  ctx.savePhoto();
+  buttonWithText(ctx.container, "Retry upload").click();
+  await until(() => ctx.sent.length === 1 && !ctx.container.querySelector(".roman-local-media"), "Late save was not recovered");
+  assert.equal(ctx.xhrs.length, 1);
+  assert.deepEqual(ctx.sent, ["My image is saved."]);
+});
+
+test("a pending status stays non-retryable and End Chat cancels reconciliation", async (t) => {
+  let reads = 0, hold = false, statusSignal;
+  const ctx = await setup(t, {onUploadStatus: (signal) => {
+    if (!hold) return {status: ++reads === 1 ? "saving" : "not_found", window: null};
+    statusSignal = signal;
+    return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), {once: true}));
+  }});
+  await uploadRoom(ctx);
+  ctx.xhrs[0].fail();
+  await until(() => buttonWithText(ctx.container, "Check status"), "An ambiguous save must leave a read-only check", 500);
+  assert.equal(reads, 3);
+  assert.equal(buttonWithText(ctx.container, "Retry upload"), undefined);
+  assert.deepEqual(ctx.sent, []);
+  hold = true;
+  buttonWithText(ctx.container, "Check status").click();
+  await until(() => statusSignal, "Explicit status check did not start");
+  await endChat(ctx);
+  await until(() => statusSignal.aborted, "End Chat did not cancel the active status read");
+  assert.equal(ctx.xhrs.length, 1);
+  assert.equal(ctx.session.getSnapshot().conversation, null);
+  assert.deepEqual(ctx.sent, []);
+  assert.equal(ctx.container.querySelector(".roman-local-media"), null);
+});
+
+test("a lost conversation refresh after upload acknowledgement keeps the saved photo and one advisor continuation", async (t) => {
+  let loseRefresh = true;
+  const ctx = await setup(t, {onRefresh: () => {
+    if (loseRefresh) { loseRefresh = false; throw new Error("Conversation refresh lost"); }
+  }});
+  await uploadRoom(ctx);
+  ctx.completeUpload();
+  await until(() => buttonWithText(ctx.container, "Check status"), "Saved photo did not keep a way to refresh the existing chat");
+  assert.deepEqual(ctx.sent, []);
+  buttonWithText(ctx.container, "Check status").click();
+  await until(() => ctx.sent.length === 1 && !ctx.container.querySelector(".roman-local-media"), "Checking the saved photo did not refresh its original selection");
+  assert.equal(ctx.xhrs.length, 1);
+  assert.equal(ctx.session.getSnapshot().conversation.current.selectedWindow.id, windowId);
+  assert.equal(ctx.calls.filter((call) => /\/(?:select|start)$/.test(call.path)).length, 0);
+  assert.deepEqual(ctx.sent, ["My image is saved."]);
 });
 
 test("End Chat during an accepted photo upload preserves the photo without silently creating another chat or discovery turn", async (t) => {

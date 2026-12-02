@@ -20,15 +20,17 @@ export function estimatedGenerationProgress(startedAt: number, now = Date.now())
   return Number.isFinite(startedAt) ? Math.min(95, Math.max(0, (now - startedAt) / 15_000 * 95)) : 0;
 }
 
-export function VisualizationCard({ job, source, result, uploadProgress, analysisProgress, onOpen, onRetry, onCheck }: {
+export function VisualizationCard({ job, source, result, uploadProgress, checkingUpload, analysisProgress, onOpen, onRetry, onCheck, checkLabel = "Check status" }: {
   job: VisualizationJobDto;
   source?: ImageSource | (() => ImageSource);
   result?: ImageSource | (() => ImageSource);
   uploadProgress?: number;
+  checkingUpload?: boolean;
   analysisProgress?: number | null;
   onOpen?: (job: VisualizationJobDto) => void;
   onRetry?: (job: VisualizationJobDto, requestId: string) => Promise<void>;
   onCheck?: (job: VisualizationJobDto) => void;
+  checkLabel?: "Check status" | "Retry upload";
 }) {
   const pending = ["awaiting_product", "preparing_assets", "generating", "saving"].includes(job.status);
   const [tick, setTick] = useState(Date.now);
@@ -57,10 +59,10 @@ export function VisualizationCard({ job, source, result, uploadProgress, analysi
   } else if (estimating) {
     const value = estimatedGenerationProgress(Date.parse(job.startedAt ?? job.createdAt), tick);
     progress = { value, label: "Estimated generation progress", text: value >= 95 ? "Still generating. Estimated progress." : `${Math.round(value)}%. Estimated progress.` };
-  } else if (pending && hasProduct) {
+  } else if (pending && hasProduct && !checkingUpload) {
     progress = { value: 100, label: "Room photo preparation", text: "Room photo ready. Preparing your visualization." };
   }
-  const label = analyzing ? "Analyzing your room" : uploadProgress !== undefined ? "Uploading your image" : hasProduct ? statusCopy[job.status] : pending ? "Saving your image" : "Checking your upload";
+  const label = analyzing ? "Analyzing your room" : uploadProgress !== undefined ? "Uploading your image" : checkingUpload ? "Checking your upload" : hasProduct ? statusCopy[job.status] : pending ? "Saving your image" : "Checking your upload";
   const complete = job.status === "completed" && job.resultAvailable;
   const open = complete && onOpen ? () => onOpen(job) : undefined;
   const canRetry = job.status === "failed" && onRetry && retryStatus !== "started";
@@ -100,7 +102,7 @@ export function VisualizationCard({ job, source, result, uploadProgress, analysi
       <span className="roman-visualization-card-copy">
         <span className="roman-product-title" role={open ? undefined : "heading"} aria-level={open ? undefined : 3}>{hasProduct ? job.productTitle : job.windowTitle}</span>
         {hasProduct && <span className="roman-product-price">{job.windowTitle}</span>}
-        {job.status === "unknown" && onCheck && <button type="button" className="roman-media-button" onClick={() => onCheck(job)}>Check status</button>}
+        {job.status === "unknown" && onCheck && <button type="button" className="roman-media-button" onClick={() => onCheck(job)}>{checkLabel}</button>}
       </span>
     </MediaCardTarget>
   </article>;

@@ -46,6 +46,7 @@ test("the standard recess drop grader checks physical instructions in the measur
   const archived = "Using a metal tape measure, measure the full recess drop on the left, in the middle and on the right. Give me the smallest measurement without making any deductions.";
   const insideEdges = "Measure with a steel tape from the top inside edge to the bottom inside edge on the left, centre and right. Give the smallest reading. The store will make any deductions.";
   assert.deepEqual(render(insideEdges), []);
+  assert.deepEqual(render(insideEdges.replace("The store will make", "We’ll make")), []);
   assert.deepEqual(render(insideEdges.replace("top inside edge to the bottom inside edge", "inside top of the recess to the sill")), []);
   assert.match(render(archived)[0], /endpoints/);
   assert.match(render("", insideEdges)[0], /endpoints/);
@@ -55,6 +56,21 @@ test("the standard recess drop grader checks physical instructions in the measur
   assert.match(render(insideEdges.replace("smallest", "largest"))[0], /smallest/);
   assert.match(render(insideEdges.replace("steel tape", "cloth tape"))[0], /metal tape/);
   assert.match(render(insideEdges.replace("The store will make any deductions.", "Deduct 5mm."))[0], /no-deduction/);
+});
+
+test("the Click2Go drop replay inherits the guide's drop method, not its top-only width rule", () => {
+  const { samples: [sample] } = parseEvaluationOptions(["--case=click2go-drop-after-top-width"]);
+  const fixture = createConfigurationFixture(sample);
+  assert.equal(sample.mode, "text");
+  assert.match(fixture.history.at(-2).text, /120 cm/);
+  assert.match(fixture.history.find(({ source }) => source === "guide_context").text, /one wall-to-wall width reading at the top.*in three places and use the shortest/);
+  const incomplete = "Using a metal tape, measure from the inside top of the recess straight down to the sill. Do not make deductions.";
+  const grade = (instructions) => gradeConfigurationReply(sample, fixture, {
+    text: "",
+    questionPresentation: { measurement: { productPath: fixture.productPath, label: "Recess drop", instructions } },
+  });
+  assert.match(grade(incomplete).join(" "), /three positions or smallest reading/);
+  assert.deepEqual(grade(`${incomplete} Take readings at the left, centre and right and give the smallest.`), []);
 });
 
 test("restoring the motor uses the same factual disclosure for an inquiry and a purchase, with distinct cart outcomes", async () => {

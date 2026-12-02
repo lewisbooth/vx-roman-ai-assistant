@@ -117,7 +117,7 @@ export function gradeRillFixture(fixture, reply) {
     failures.push("First reply omitted the verified size, quote or selected setup.");
   const fittingStatements = answer.split(/(?<=[.!?])\s+|\n+|;\s*|,?\s+\bbut\b\s+/i)
     .filter((statement) => /tile|grip/i.test(statement));
-  const pending = /\b(?:unverified|unconfirmed|pending|uncertain|unknown)\b|\bnot (?:yet )?(?:confirmed|verified|established)\b|\b(?:cannot|can[’']t|could not|couldn[’']t|does not|doesn[’']t) (?:yet )?(?:confirm|verify|establish)\b|\b(?:check|verify|confirm)\b.{0,80}\bwith (?:the )?(?:store|retailer|supplier)\b|\b(?:still|needs?|requires?|should|must)\b.{0,60}\b(?:check(?:ing)?|verif(?:y|ication)|confirm(?:ation|ing)?)\b|\b(?:tile[- ]grip|grip on (?:your|these|the) (?:ceramic )?tiles) remains to be (?:checked|verified|confirmed)\b/i;
+  const pending = /\b(?:unverified|unconfirmed|pending|uncertain|unknown)\b|\bnot (?:yet )?(?:confirmed|verified|established)\b|\b(?:cannot|can[’']t|could not|couldn[’']t|does not|doesn[’']t) (?:yet )?(?:confirm|verify|establish)\b|\b(?:check|verify|confirm)\b.{0,80}\bwith (?:us|(?:the )?(?:store|retailer|supplier))\b|\b(?:still|needs?|requires?|should|must)\b.{0,60}\b(?:check(?:ing)?|verif(?:y|ication)|confirm(?:ation|ing)?)\b|\b(?:tile[- ]grip|grip on (?:your|these|the) (?:ceramic )?tiles) remains to be (?:checked|verified|confirmed)\b/i;
   const positive = /\b(?:confirmed|verified|established|compatible|guaranteed)\b|\b(?:will|does)\s+(?:grip|hold|fit|work)\b/i;
   if (!/\b12\.95\b/.test(answer) || !fittingStatements.some((statement) => pending.test(statement)))
     failures.push("First reply omitted the fitting surcharge or pending tile-grip check.");

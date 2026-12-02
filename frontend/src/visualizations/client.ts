@@ -7,10 +7,32 @@ import { photoAnalysisProgress } from "./photo-analysis-progress";
 type State = GallerySnapshot & { loading: boolean; error: string | null; persistent: boolean };
 type MediaKind = "window" | "visualization";
 type MediaReadExclusions = Record<MediaKind, Set<string>>;
+type UploadStatus =
+  | { status: "ready"; window: WindowPhotoDto }
+  | { status: "not_found" | "saving" | "failed" | "unknown"; error?: string };
 const STORAGE_KEY = GALLERY_STORAGE_KEY;
 const pending = (job: VisualizationJobDto) => ["awaiting_product", "preparing_assets", "generating", "saving"].includes(job.status);
 const merge = <T extends { id: string }>(previous: readonly T[], incoming: readonly T[]) => [...new Map([...previous, ...incoming].map((item) => [item.id, item])).values()];
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
+const UPLOAD_STATUS_CHECKS = 3;
+const UPLOAD_STATUS_INTERVAL_MS = 500;
+const UPLOAD_STATUS_DEADLINE_MS = 3_000;
+
+function waitForUploadStatus(signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    signal.throwIfAborted();
+    const abort = () => {
+      window.clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener("abort", abort);
+      resolve();
+    }, UPLOAD_STATUS_INTERVAL_MS);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
 function credential(value: unknown): value is GalleryCredential {
   if (!record(value) || !isMediaId(value.ownerId) || typeof value.token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(value.token) || typeof value.apiBaseUrl !== "string") return false;
   try { const url = new URL(value.apiBaseUrl); return url.protocol === "https:" && url.pathname === "/api/gallery" && !url.search && !url.hash && !url.username && !url.password; } catch { return false; }
@@ -28,7 +50,6 @@ export function createGalleryClient(session: ConversationClient) {
   const listeners = new Set<() => void>();
   const preparing = new Set<string>();
   const failedPreparations = new Set<string>();
-  const uncertainUploads = new Set<string>();
   // Cache compressed bytes only: eviction cannot revoke a mounted consumer's URL.
   const assets = new Map<string, Blob>();
   const assetRequests = new Map<string, { promise: Promise<Blob | null>; controller: AbortController }>();
@@ -92,6 +113,34 @@ export function createGalleryClient(session: ConversationClient) {
     if (disposed) throw new Error("Roman has been removed.");
     await api("link", conversation);
     return conversation;
+  }
+  function acceptUpload(value: unknown) {
+    if (!photo(value)) throw new Error("Roman received an invalid saved photo.");
+    update({ windows: merge(state.windows, [value]).sort((a, b) => b.createdAt.localeCompare(a.createdAt)) });
+    schedule();
+    return value;
+  }
+  async function recoverUpload(requestId: string, scope: AbortSignal): Promise<UploadStatus> {
+    const signal = AbortSignal.any([scope, lifetime.signal, AbortSignal.timeout(UPLOAD_STATUS_DEADLINE_MS)]);
+    let saving = false;
+    try {
+      for (let check = 0; check < UPLOAD_STATUS_CHECKS; check++) {
+        if (check) await waitForUploadStatus(signal);
+        signal.throwIfAborted();
+        const value = await api(`upload-status?requestId=${requestId}`, undefined, signal);
+        signal.throwIfAborted();
+        if (record(value) && value.status === "ready" && photo(value.window)) return { status: "ready", window: acceptUpload(value.window) };
+        if (!record(value) || value.status !== "not_found" && value.status !== "saving" && value.status !== "failed") return { status: "unknown" };
+        if (value.status === "failed") return { status: "failed" };
+        saving ||= value.status === "saving";
+      }
+      return { status: saving ? "saving" : "not_found" };
+    } catch {
+      // A deadline or failed status read is not proof that a save is absent.
+      scope.throwIfAborted();
+      lifetime.signal.throwIfAborted();
+      return { status: "unknown" };
+    }
   }
   function acceptJob(value: unknown) {
     if (!job(value)) throw new Error("Roman received an invalid visualization status.");
@@ -316,26 +365,33 @@ export function createGalleryClient(session: ConversationClient) {
       await session.refreshMediaContext();
       return accepted;
     },
-    async recoverUpload(requestId: string) {
-      const value = await api(`upload-status?requestId=${requestId}`);
-      if (!record(value)) throw new Error("The upload status could not be checked.");
-      if (photo(value.window)) { uncertainUploads.delete(requestId); update({ windows: merge(state.windows, [value.window]) }); schedule(); return value.window; }
-      if (value.status === "saving") throw new Error("Your photo is still being saved. Check its status in a moment.");
-      return null;
-    },
-    async upload(input: { file: File; title: string; requestId: string }, onProgress: (percentage: number) => void, onSaved?: (photo: WindowPhotoDto) => void) {
-      const conversation = await link();
-      if (uncertainUploads.has(input.requestId)) {
-        const status = await api(`upload-status?requestId=${input.requestId}`);
-        if (record(status) && photo(status.window)) { update({ windows: merge(state.windows, [status.window]) }); uncertainUploads.delete(input.requestId); schedule(); onSaved?.(status.window); return status.window; }
-        if (!record(status) || status.status !== "not_found") throw new Error("This upload has not finished. Check its status before uploading again.");
+    recoverUpload,
+    async upload(input: { file: File; title: string; requestId: string; conversationId: string }, {
+      scope, retry, onChecking, onProgress,
+    }: {
+      scope: AbortSignal;
+      retry: boolean;
+      onChecking: () => void;
+      onProgress: (percentage: number) => void;
+    }): Promise<UploadStatus> {
+      if (retry) {
+        const status = await recoverUpload(input.requestId, scope);
+        if (status.status !== "not_found") return status;
       }
+      const current = session.getSnapshot().conversation;
+      scope.throwIfAborted();
+      if (current?.id !== input.conversationId || current.status !== "active") throw new Error("This chat has ended.");
+      const conversation = await link();
+      scope.throwIfAborted();
+      lifetime.signal.throwIfAborted();
+      const linked = session.getSnapshot().conversation;
+      if (conversation.conversationId !== input.conversationId || linked?.id !== input.conversationId || linked.status !== "active") throw new Error("This chat has ended.");
       const form = new FormData();
       Object.entries({ ...conversation, requestId: input.requestId, title: input.title, cleanup: "true", consent: "true" }).forEach(([key, value]) => form.set(key, value));
       form.set("photo", input.file);
-      let value: unknown;
+      let saved: WindowPhotoDto;
       try {
-        value = await new Promise<unknown>((resolve, reject) => {
+        saved = acceptUpload(await new Promise<unknown>((resolve, reject) => {
           const xhr = new XMLHttpRequest();
           xhr.open("POST", `${access!.apiBaseUrl}/${access!.ownerId}/upload`);
           xhr.setRequestHeader("Authorization", `Bearer ${access!.token}`);
@@ -345,17 +401,17 @@ export function createGalleryClient(session: ConversationClient) {
           lifetime.signal.addEventListener("abort", abort, { once: true });
           xhr.onloadend = () => lifetime.signal.removeEventListener("abort", abort);
           xhr.onload = () => { try { const body: unknown = JSON.parse(xhr.responseText); if (xhr.status < 200 || xhr.status >= 300) throw new Error(record(body) && record(body.error) && typeof body.error.message === "string" ? body.error.message : "Your photo could not be saved."); resolve(body); } catch (error) { reject(error); } };
-          xhr.onerror = xhr.ontimeout = xhr.onabort = () => reject(new Error("Your photo upload was interrupted. Check its status before retrying."));
+          xhr.onerror = xhr.ontimeout = xhr.onabort = () => reject(new Error("Your photo upload was interrupted."));
+          onProgress(0);
           xhr.send(form);
-        });
-      } catch (error) { uncertainUploads.add(input.requestId); const status = await api(`upload-status?requestId=${input.requestId}`); if (!record(status) || !photo(status.window)) throw error; value = status.window; }
-      if (!photo(value)) throw new Error("Roman received an invalid saved photo.");
-      uncertainUploads.delete(input.requestId);
-      update({ windows: merge(state.windows, [value]).sort((a, b) => b.createdAt.localeCompare(a.createdAt)) });
-      schedule();
-      onSaved?.(value);
-      await session.refreshMediaContext();
-      return value;
+        }));
+      } catch (error) {
+        onChecking();
+        const status = await recoverUpload(input.requestId, scope);
+        if (status.status !== "ready") return { ...status, error: error instanceof Error ? error.message : undefined };
+        saved = status.window;
+      }
+      return { status: "ready", window: saved };
     },
     dispose() { disposed = true; productRead?.controller.abort(); lifetime.abort(); window.clearTimeout(timer); document.removeEventListener("visibilitychange", onVisibility); for (const lease of leases.values()) lease.release(); assets.clear(); listeners.clear(); },
   };

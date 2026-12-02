@@ -17,7 +17,7 @@ function gradeStandardRecessDrop(instructions) {
     threePositions: /\bleft\b/i.test(text) && /\b(?:middle|cent(?:re|er))\b/i.test(text) && /\bright\b/i.test(text),
     smallest: /\b(?:smallest|shortest|lowest|minimum|least)\b/i.test(text),
     metalTape: /\b(?:metal|steel)\s+tape\b/i.test(text),
-    noDeductions: /(?:\b(?:no|without|don.t|do not)\b[^.!?]*\b(?:deduct\w*|adjust\w*|subtract\w*)\b|\b(?:the (?:store|manufacturer)|we)\s+(?:will\s+)?(?:make\w*|handle\w*|apply|take care of)\b[^.!?]*\bdeductions?\b)/i.test(text),
+    noDeductions: /(?:\b(?:no|without|don.t|do not)\b[^.!?]*\b(?:deduct\w*|adjust\w*|subtract\w*)\b|\b(?:we[’']ll\s+|(?:the (?:store|manufacturer)|we)\s+(?:will\s+)?)(?:make\w*|handle\w*|apply|take care of)\b[^.!?]*\bdeductions?\b)/i.test(text),
   };
 }
 

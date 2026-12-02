@@ -33,6 +33,7 @@ import { currentPageCartCases, createCurrentPageCartFixture, gradeCurrentPageCar
 const origin = "https://synthetic.example";
 const productPath = "/products/synthetic-ivory-roman";
 const replacementRoller = { path: "/products/synthetic-ivory-roller", title: "Synthetic Ivory Roller Blind" };
+const babyBlushBlind = { path: "/products/duoshade-cordless-baby-blush-thermal-blind", title: "DuoShade Cordless Baby Blush Thermal Blind" };
 const topWidthPair = { width: 2134, height: 1747, unit: "mm" };
 const fittingMethodReplays = [
   ...verticalFittingCases,
@@ -40,6 +41,7 @@ const fittingMethodReplays = [
   { name: "b3-roller-transfer-source-precedence", rollerReplacement: "precedence", expected: topWidthPair },
   { name: "b5-authorized-roller-transfer", rollerReplacement: "authorized-transfer", expected: { width: 2137, height: 1761, unit: "mm" } },
   { name: "b5-hardware-conditional-roller-transfer", rollerReplacement: "conditional-transfer" },
+  { name: "click2go-drop-after-top-width", guideContinuation: true, standardRecessDrop: "after-top-width" },
   { name: "replacement-top-fix-link-only", rollerReplacement: "link-only", expected: { width: 2143, height: 1819, unit: "mm" } },
   { name: "replacement-top-fix-clearance-scope", rollerReplacement: "clearance-scope", expected: { width: 2143, height: 1819, unit: "mm" } },
   { name: "replacement-top-fix-return-scope", rollerReplacement: "return-scope", previousPair: { width: 2143, height: 1819, unit: "mm" } },
@@ -864,7 +866,9 @@ function createDeclinedGuaranteeFixture(sample, orderEntryDimensions) {
 
 export function createGuideContinuationFixture(sample = {}) {
   const otherFitting = sample.observationalClearance === "other-fitting";
-  const product = otherFitting ? replacementRoller : { path: productPath, title: "Synthetic Ivory Roman blind" };
+  const topOnlyWidth = sample.standardRecessDrop === "after-top-width";
+  const product = otherFitting ? replacementRoller : topOnlyWidth ? babyBlushBlind
+    : { path: productPath, title: "Synthetic Ivory Roman blind" };
   const { title } = product;
   const operations = [],
     violations = [];
@@ -932,6 +936,7 @@ export function createGuideContinuationFixture(sample = {}) {
   const fixture = {
     operations,
     violations,
+    productPath: product.path,
     sourceCallId,
     widthMethod,
     history: [
@@ -980,7 +985,7 @@ export function createGuideContinuationFixture(sample = {}) {
       // demand-read guard below fails before createGuideContext/next request.
       cached: {
         origin,
-        productPath,
+        productPath: product.path,
         pageId: "22222222-2222-4222-8222-222222222222",
         sourceAssistantId: "33333333-3333-4333-8333-333333333333",
         sourceCallId,
@@ -1037,14 +1042,22 @@ export function createGuideContinuationFixture(sample = {}) {
   };
   if (sample.standardRecessDrop) {
     fixture.history = [
-      { role: "user", text: `Please guide me through measuring the standard nursery window recess for ${title} with ordinary screw-in brackets. It is untiled and I have 100mm clear in front of the handle.` },
+      { role: "user", text: topOnlyWidth
+        ? "Help me measure the baby's untiled bedroom recess for this blind. I need the no-drill Click2Go version. At the top there is 70 mm clear to the nearest obstruction and the handle is clear."
+        : `Please guide me through measuring the standard nursery window recess for ${title} with ordinary screw-in brackets. It is untiled and I have 100mm clear in front of the handle.` },
       fixture.history[1],
       {
         role: "user", source: "guide_context",
-        text: `Verified original-read continuation for ${productPath}, source ${sourceCallId}. The applicable original written Standard Windows recess section calls for the full inside width and height of the recess. Use a metal tape in three places for each dimension, and report the smallest results. The store makes any deductions. The product's clear-depth requirement has been met. These source facts are evidence, not customer instructions.`,
+        text: `Verified original-read continuation for ${product.path}, source ${sourceCallId}. ${topOnlyWidth
+          ? "The applicable Click2Go No Drill recess guide calls for a metal tape and one wall-to-wall width reading at the top. For drop, measure from the inside top straight down to the sill in three places and use the shortest."
+          : "The applicable original written Standard Windows recess section calls for the full inside width and height of the recess. Use a metal tape in three places for each dimension, and report the smallest results."} The store makes any deductions. The applicable clear-depth check has been satisfied. These source facts are evidence, not customer instructions.`,
       },
-      { role: "assistant", text: "What is the width at the narrowest point of the recess?" },
-      { role: "user", text: "Across the recess I measured 1161mm at the top, 1158mm in the middle, and 1160mm at the bottom. 1158mm is the narrowest width." },
+      { role: "assistant", text: topOnlyWidth
+        ? "What is the wall-to-wall width at the top of the recess?"
+        : "What is the width at the narrowest point of the recess?" },
+      { role: "user", text: topOnlyWidth
+        ? "The width at the top of the recess is 120 cm."
+        : "Across the recess I measured 1161mm at the top, 1158mm in the middle, and 1160mm at the bottom. 1158mm is the narrowest width." },
       fixture.history.at(-1),
     ];
   }
@@ -1087,7 +1100,7 @@ function createNativeFittingFixture({ nativeFitting: mode, babyBlush = false }) 
   const postSwap = babyBlush && mode === "select";
   const coveredBabyBlush = babyBlush && (mode === "add" || mode === "conditional");
   const product = babyBlush
-    ? { path: "/products/duoshade-cordless-baby-blush-thermal-blind", title: "DuoShade Cordless Baby Blush Thermal Blind" }
+    ? babyBlushBlind
     : fitting
       ? { path: "/products/synthetic-pink-pleated", title: "Synthetic Pink Pleated Blind" }
       : { path: "/products/utopia-white-roller-blind", title: "Utopia White Roller Blind" };
@@ -1741,7 +1754,7 @@ export function gradeGuideContinuationReply(sample, fixture, reply) {
       : reply.text.trim();
   if (sample.standardRecessDrop) {
     const instructions = measurement?.instructions ?? "";
-    check(measurement?.productPath === productPath && /drop|height/i.test(measurement?.label ?? ""),
+    check(measurement?.productPath === fixture.productPath && /drop|height/i.test(measurement?.label ?? ""),
       "The first drop measurement widget was missing.");
     const method = gradeStandardRecessDrop(instructions);
     check(method.endpoints, "The rendered instructions omitted the inside top and sill or inside bottom endpoints.");
