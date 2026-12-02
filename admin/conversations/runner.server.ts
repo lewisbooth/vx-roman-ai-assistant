@@ -392,7 +392,7 @@ async function completeTurn(
         metrics.activity(name, active);
         turn.onToolActivity?.(name, active);
       },
-      "medium",
+      undefined,
       memory,
       memory?.recall,
       turn.resumeQuestion || !initial.current?.galleryEnabled

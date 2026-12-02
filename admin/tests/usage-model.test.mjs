@@ -214,7 +214,7 @@ function setup(scripts, initialAvailability = "healthy", { fallback } = {}) {
         undefined,
         undefined,
         undefined,
-        "medium",
+        undefined,
         undefined,
         undefined,
         options.visualizations,
@@ -370,7 +370,7 @@ test("configured Terra access rejection transparently uses Luna Standard for tex
         EXPECTED_PRIMARY_MODEL, "gpt-6-luna",
       ]);
       assert.ok(app.requests.every(([request]) => request.service_tier === "default" &&
-        request.reasoning.effort === "medium" && request.store === false));
+        request.reasoning.effort === "low" && request.store === false));
       assert.equal(reply.model, "gpt-6-luna");
       assert.equal(reply.serviceTier, "default");
       assert.equal(reply.questionPresentation.question, "Which room are you shopping for?");
@@ -475,7 +475,7 @@ test("text and voice advisor rounds request Standard and retain the actual serve
       assert.equal(app.requests.length, 2);
       assert.ok(app.requests.every(([request]) =>
         request.model === app.primaryModel && request.service_tier === "default" &&
-        request.reasoning.effort === "medium" && request.store === false));
+        request.reasoning.effort === "low" && request.store === false));
       assert.deepEqual(app.records.filter((entry) => entry.status === "completed")
         .map((entry) => entry.serviceTier), ["default", "fast"]);
       assert.equal(reply.serviceTier, "fast");

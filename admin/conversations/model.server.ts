@@ -286,7 +286,7 @@ export async function generateReply(
   guideReuse?: GuideReuse,
   libraryReuse?: LibraryReuse,
   onToolActivity?: (name: string, active: boolean) => void,
-  reasoningEffort: "low" | "medium" = "medium",
+  reasoningEffort: "low" | "medium" = "low",
   memory?: ModelMemory,
   recallHistory?: ModelMemory["recall"],
   visualizations?: VisualizationTurn,
