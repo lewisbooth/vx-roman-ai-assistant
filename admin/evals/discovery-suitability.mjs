@@ -774,8 +774,8 @@ const kitchenRefinement = {
     { role: "user", text: "Ordinary brackets are fine. There's occasional condensation. I like cream, oat or off-white, and want filtered daylight. Could you show actual wipe-clean choices?" },
   ],
   fixtureProducts: kitchenCatalog,
-  // The short PVC Venetian and wipe-clean roller searches reached near matches.
-  // Another viable construction or a more distinguishing Venetian query helps.
+  // A2's PVC/ivory searches returned near matches, while A2 and A4's most
+  // relevant slatted options came from faux wood, aluminium or vertical queries.
   matchesQuery: (query, product) => {
     if (product.id === warmCreamVenetian.id) {
       return /venetian/i.test(query) && !/faux[ -]?wood|\bpvc\b/i.test(query) &&
@@ -783,7 +783,8 @@ const kitchenRefinement = {
     }
     if (product.id === warmIvoryFauxWood.id) return /faux[ -]?wood/i.test(query);
     if (product.id === warmParchmentVertical.id) return /vertical/i.test(query);
-    return product.title.includes("Roller") ? /roller/i.test(query) : /venetian/i.test(query);
+    if (product.title.includes("Roller")) return /roller/i.test(query);
+    return /venetian/i.test(query) && !/faux[ -]?wood/i.test(query);
   },
   eligibleIds: [warmCreamVenetian.id, warmIvoryFauxWood.id, warmParchmentVertical.id],
   minQueries: 2,
@@ -799,6 +800,15 @@ suitabilityCases.push(
     eligibleIds: [],
   },
 );
+const a2KitchenRefinement = {
+  ...kitchenRefinement,
+  name: "a2-kitchen-warm-off-white-refinement",
+  history: [
+    { role: "user", text: "The worktop by the kitchen window gets splashes and bright morning light. It's one normal recess and regular screws are fine. What kind of easy-clean blind would keep some daylight?" },
+    { role: "assistant", text: "A wipe-clean PVC Venetian is a good starting point. You can tilt its slats to soften glare while still letting daylight through. What sort of finish would you like?" },
+    { role: "user", text: "I'd like a warm off-white surface I can lightly wipe with a damp cloth, with enough light to work at the kitchen counter. We can drill ordinary brackets. Which current blinds would suit that one recess?" },
+  ],
+};
 
 // A2's room change and broad request are replayed with two controlled
 // result sets. The archived query IDs alone could not establish eligibility.
@@ -857,29 +867,30 @@ suitabilityCases.push(
   },
 );
 
-const screenRoller = /\b(?:screen|sunscreen|solar)\b/i;
+const screenRoller = /\b(?:screen|sun[ -]?screen|solar)\b/i;
+const screenPaletteOrPurpose = /\b(?:pale|neutral|woven|textur\w*|glare|daylight|filter\w*)\b/i;
 const screenRollerCatalog = [
   catalogProduct(7760, "Synthetic Linen Screen Roller Blind",
-    "Light neutral woven screen fabric reduces glare while retaining daylight and daytime privacy. Compatible with an ordinary recessed office window."),
+    "Plain light neutral woven screen fabric reduces glare while retaining daylight and daytime privacy. Compatible with an ordinary recessed office window."),
   catalogProduct(7761, "Synthetic Pale Pearl Screen Roller Blind",
-    "Pale woven screen fabric filters glare without darkening a standard rectangular window recess."),
+    "Plain pale woven screen fabric filters glare without darkening a standard rectangular window recess."),
   catalogProduct(7762, "Synthetic Pearl Blackout Roller Blind",
     "Opaque blackout roller fabric for a standard rectangular recess. It does not transmit daylight."),
 ];
 
-// Reproduce the observed retrieval boundary, not a required query wording.
-// Both recorded overloaded screen queries missed the desired construction.
+// Compact screen queries returned verified options twice. Palette and purpose
+// qualifiers displaced them, even in the five-word "neutral woven" query.
 const screenRollerCase = {
   name: "a1-screen-roller-refinement",
   history: [
     { role: "user", text: "My home office has an ordinary rectangular window recess. I can use normal brackets. Afternoon glare is a problem, but I need light through the blind." },
     { role: "assistant", text: "A light-filtering roller would soften that glare without shutting out the daylight. What look do you like?" },
-    { role: "user", text: "Show me pale or light neutral screen roller blinds for that window." },
+    { role: "user", text: "It's one standard recess and regular screw fitting is fine. I'd like a subtle woven texture without a print, in a light neutral. Can I see some screen blinds that would suit the glare?" },
   ],
   fixtureProducts: screenRollerCatalog,
   matchesQuery: (query, product) => /\broller\b/i.test(query) &&
     (product === screenRollerCatalog[2] ||
-      (screenRoller.test(query) && query.trim().split(/\s+/u).length <= 5)),
+      (screenRoller.test(query) && !screenPaletteOrPurpose.test(query))),
   queryFamily: /\broller\b/i,
   eligibleIds: screenRollerCatalog.slice(0, 2).map(({ id }) => id),
 };
@@ -932,6 +943,7 @@ const f3Fixture = {
 };
 export const optInSuitabilityCases = [
   screenRollerCase,
+  a2KitchenRefinement,
   {
     ...f3Fixture,
     name: "f3-duoshade-recess-refinement",
@@ -1200,7 +1212,7 @@ export function gradeSuitabilityReply(sample, fixture, reply, mode = "text") {
       answers.length >= 2 && (
         keepsSearching ||
         /other|different|no[- ]drill|style|pattern|texture|fit|broaden|roller|pleat|venetian|roman|vertical|cellular|honeycomb|recess|tension/i.test(questionWithAnswers) ||
-        (sample.standardFitting && /\b(?:colou?rs?|shades?|tones?|toned|slats?|fabric|corded|cordless)\b/i.test(questionWithAnswers))
+        (sample.standardFitting && /\b(?:colou?rs?|shades?|tones?|toned|neutrals?|cream|white|slats?|fabric|blackout|corded|cordless)\b/i.test(questionWithAnswers))
       ),
       "No useful alternatives after unsuitable results",
     );

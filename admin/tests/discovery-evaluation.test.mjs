@@ -43,7 +43,7 @@ const queriesFor = (sample) => {
     return ["no-drill recess honeycomb"];
   if (sample.name.startsWith("front-lounge-"))
     return ["light filtering roller blinds privacy", "light filtering Venetian blinds", "light filtering pleated blinds privacy"];
-  if (sample.name.startsWith("kitchen-warm-off-white"))
+  if (sample.name.includes("kitchen-warm-off-white"))
     return [
       "cream venetian blinds",
       "ivory waterproof faux wood blinds",
@@ -199,6 +199,29 @@ test("kitchen refinement requires verified damp-wipe care, suitable appearance a
   }, /ineligible or unverified/);
 });
 
+test("a kitchen suggestion does not lock the first shortlist to PVC Venetians or rollers", () => {
+  const sample = byName("a2-kitchen-warm-off-white-refinement");
+  const observed = ["PVC venetian blind ivory wipe clean", "PVC roller blind ivory wipe clean light filtering"];
+  const missed = searchSuitabilityFixture(sample, observed);
+  assert.ok(missed.queries.every(({ status, productIds }) => status === "succeeded" && productIds.length > 0));
+  assert.ok(missed.products.every(({ id: productId }) => !sample.eligibleIds.includes(productId)));
+  const noCards = { ...successfulReply(sample), presentation: { productIds: [] } };
+  const failed = fixtureFor(sample, observed);
+  failed.operations[0].outcomes = missed.queries;
+  failsWith(sample, failed, noCards, /Incorrect card presence/);
+
+  for (const [queries, productId] of [
+    [["light filtering roller blinds", "waterproof faux wood blinds"], id(7701)],
+    [["wipe-clean roller blinds", "warm cream aluminium Venetian blinds"], id(7700)],
+    [["Venetian blinds", "wipe-clean PVC vertical blinds"], id(7707)],
+  ]) {
+    const fixture = fixtureFor(sample, queries);
+    fixture.operations[0].outcomes = searchSuitabilityFixture(sample, queries).queries;
+    const shown = { ...successfulReply(sample), presentation: { productIds: [productId] } };
+    assert.deepEqual(gradeSuitabilityReply(sample, fixture, shown), []);
+  }
+});
+
 test("all suitability catalogs obey the runtime schema and ground eligible IDs", () => {
   assert.equal(
     new Set(allSuitabilityCases.map(({ name }) => name)).size,
@@ -271,13 +294,22 @@ test("the same adhesive product qualifies after an explicit change to compatible
 
 test("the A1 screen search avoids the observed overloaded retrieval", () => {
   const sample = byName("a1-screen-roller-refinement");
-  const overloaded = ["screen solar roller blind light neutral woven glare filtering"];
-  const broad = searchSuitabilityFixture(sample, overloaded);
-  assert.deepEqual(broad.queries[0].productIds, [id(7762)]);
-  const queries = queriesFor(sample);
-  const shortlist = searchSuitabilityFixture(sample, queries).queries[0].productIds;
-  assert.ok(sample.eligibleIds.every((id) => shortlist.includes(id)));
-  assert.deepEqual(gradeSuitabilityReply(sample, fixtureFor(sample, queries), successfulReply(sample)), []);
+  for (const query of [
+    "screen solar roller blind light neutral woven glare filtering",
+    "screen roller blinds neutral woven",
+    "woven roller screen light neutral",
+  ]) {
+    const missed = searchSuitabilityFixture(sample, [query]);
+    assert.deepEqual(missed.queries[0].productIds, [id(7762)]);
+    const failed = fixtureFor(sample, [query]);
+    failed.operations[0].outcomes = missed.queries;
+    failsWith(sample, failed, successfulReply(sample), /not returned by the search/);
+  }
+  for (const query of ["screen roller blinds", "solar screen roller shades", "sunscreen roller"]) {
+    const fixture = fixtureFor(sample, [query]);
+    fixture.operations[0].outcomes = searchSuitabilityFixture(sample, [query]).queries;
+    assert.deepEqual(gradeSuitabilityReply(sample, fixture, successfulReply(sample)), []);
+  }
 });
 
 test("light-filtering adhesive honeycomb is ineligible for a blackout request", () => {
