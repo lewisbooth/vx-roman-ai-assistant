@@ -961,15 +961,11 @@
 
   .roman-measurement-instructions,
   .roman-measurement-range {
-    @apply mb-0 whitespace-pre-line font-sans text-[14px] leading-[1.5] text-black [overflow-wrap:anywhere];
-  }
-
-  .roman-measurement-instructions {
-    @apply mt-[10px];
+    @apply mt-[10px] mb-0 whitespace-pre-line font-sans text-[14px] leading-[1.5] text-black [overflow-wrap:anywhere];
   }
 
   .roman-measurement-range {
-    @apply mt-[4px] font-bold;
+    @apply font-bold;
   }
 
   .roman-measurement-form {

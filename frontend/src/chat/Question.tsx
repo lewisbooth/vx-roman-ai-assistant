@@ -152,7 +152,7 @@ export function Question({
   const remaining = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
   const measurement = part.measurement;
   const measurementUnit = selectedMeasurementUnit ?? measurement?.unit ?? "mm";
-  const rangeLabel = measurementRangeLabel(measurementRange, measurementUnit);
+  const rangeLabel = measurement && measurementRangeLabel(measurementRange, measurementUnit);
   const actionButtons = questionActions(part)
     .filter((action) => action.kind !== "navigation" || onNavigate)
     .map((action) => {
@@ -209,11 +209,6 @@ export function Question({
               className="roman-measurement-instructions"
             >
               {measurement.instructions}
-            </p>
-          )}
-          {rangeLabel && (
-            <p id={`${id}-range`} className="roman-measurement-range">
-              {rangeLabel}
             </p>
           )}
           <form
@@ -291,12 +286,15 @@ export function Question({
           {actionButtons}
         </div>
       )}
-      <p className="roman-question-hint">
-        {voice
+      <p
+        id={rangeLabel ? `${id}-range` : undefined}
+        className={rangeLabel ? "roman-measurement-range" : "roman-question-hint"}
+      >
+        {rangeLabel ?? (voice
           ? measurement
             ? "Reply aloud or enter your measurement."
             : "Reply aloud or choose an answer."
-          : "Or reply in your own words."}
+          : "Or reply in your own words.")}
       </p>
       {error && (
         <p id={`${id}-error`} role="alert" className="roman-chat-error">

@@ -286,8 +286,8 @@ test("changing the selector updates the verified range and only applies a unit o
   });
   const range = ctx.container.querySelector(".roman-measurement-range");
   assert.equal(range.textContent, "Range: 300-2035mm");
-  assert.equal(range.previousElementSibling.className, "roman-measurement-instructions");
-  assert.equal(range.nextElementSibling.localName, "form");
+  assert.equal(range.previousElementSibling.className, "roman-measurement-form");
+  assert.equal(ctx.container.querySelector(".roman-question-hint"), null);
   assert.ok(ctx.input().getAttribute("aria-describedby").split(" ").includes(range.id));
 
   ctx.fill("43");
