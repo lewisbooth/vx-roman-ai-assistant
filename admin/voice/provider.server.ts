@@ -21,7 +21,7 @@ import {
   ROMAN_VOICE_WELCOME,
 } from "../prompts/voice.server";
 
-export const VOICE_MODEL = "gpt-live-1";
+export const VOICE_MODEL = "gpt-live-1.1";
 const STARTUP_MS = 15_000;
 const COMMAND_MS = 3_000;
 const MAX_CONTEXT_CHARACTERS = 1_200;
@@ -47,6 +47,7 @@ const consumedEventTypes = new Set([
 
 export type VoiceProviderErrorCode =
   | "connection_failed"
+  | "rate_limited"
   | "invalid_event"
   | "command_failed"
   | "startup_timeout"
@@ -98,6 +99,47 @@ function identifier(value: unknown): value is string {
 
 function timestamp(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function billableSeconds(value: unknown): value is number {
+  return timestamp(value) && value <= Number.MAX_SAFE_INTEGER;
+}
+
+function finalUsage(
+  model: string,
+  usage?: {
+    seconds?: unknown;
+    active_seconds?: unknown;
+    paused_seconds?: unknown;
+  },
+): VoiceUsage {
+  const { seconds, active_seconds, paused_seconds } = usage ?? {};
+  const hasSplit = active_seconds !== undefined || paused_seconds !== undefined;
+  if (billableSeconds(seconds)) {
+    if (!hasSplit) return { model, seconds };
+    if (
+      typeof active_seconds === "number" &&
+      typeof paused_seconds === "number" &&
+      Number.isSafeInteger(active_seconds) &&
+      Number.isSafeInteger(paused_seconds) &&
+      active_seconds >= 0 &&
+      paused_seconds >= 0 &&
+      active_seconds + paused_seconds === seconds
+    )
+      return {
+        model,
+        seconds,
+        activeSeconds: active_seconds,
+        pausedSeconds: paused_seconds,
+      };
+  }
+  if (seconds !== undefined || hasSplit) {
+    console.error("[Roman] Provider usage was unavailable.", {
+      provider: "live",
+      field: hasSplit ? "usage.breakdown" : "usage.seconds",
+    });
+  }
+  return { model, seconds: null };
 }
 
 function initialHistory(history: readonly ModelMessage[]): InitialItem[] {
@@ -356,26 +398,18 @@ export async function createVoiceProvider(options: {
         ];
         if (!reasons.includes(event.reason))
           throw new VoiceProviderError("invalid_event");
-        const seconds = event.usage?.seconds;
-        const validSeconds =
-          typeof seconds === "number" &&
-          Number.isFinite(seconds) &&
-          seconds >= 0 &&
-          seconds <= Number.MAX_SAFE_INTEGER;
-        if (seconds !== undefined && !validSeconds)
-          console.error("[Roman] Provider usage was unavailable.", {
-            provider: "live",
-            field: "usage.seconds",
-          });
         const model = event.session?.model;
         invalidField = "event_handler";
-        stop(event.reason, true, {
-          model:
+        stop(
+          event.reason,
+          true,
+          finalUsage(
             typeof model === "string" && /^[a-zA-Z0-9._:-]{1,100}$/.test(model)
               ? model
               : providerModel,
-          seconds: validSeconds ? seconds : null,
-        });
+            event.usage,
+          ),
+        );
       } else if (event.type === "session.started") {
         invalidField = "event_handler";
         emit({ type: "started", eventId: event.event_id });
@@ -698,6 +732,8 @@ export async function createVoiceProvider(options: {
     else options.signal.removeEventListener("abort", abort);
     if (options.signal.aborted)
       throw new VoiceProviderError("connection_failed");
+    if (!sideband && !timedOut && error instanceof OpenAI.RateLimitError)
+      throw new VoiceProviderError("rate_limited");
     throw error instanceof VoiceProviderError
       ? error
       : new VoiceProviderError(

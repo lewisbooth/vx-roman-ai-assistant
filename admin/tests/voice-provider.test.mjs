@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { setImmediate } from "node:timers";
 import { runInNewContext } from "node:vm";
 import { build } from "esbuild";
+import { RateLimitError } from "openai";
 
 const bundle = await build({
   entryPoints: ["admin/voice/provider.server.ts"],
@@ -28,6 +29,7 @@ const bundle = await build({
           contents:
             args.path === "openai"
               ? `export default class OpenAI {
+              static RateLimitError = mock.RateLimitError;
               constructor(options) { mock.clientOptions.push(options); this.live={create:(...args)=>mock.create(...args)}; }
             }`
               : args.path === "node:crypto"
@@ -102,6 +104,7 @@ function setup() {
   let nextId = 0;
   const controller = new AbortController();
   const mock = {
+    RateLimitError,
     clientOptions: [],
     create: async (...args) => {
       requests.push(args);
@@ -226,7 +229,7 @@ test("Live uses server credentials, constrained WebRTC and client delegation", a
   assert.equal(provider.sdp, "answer-sdp");
   assert.equal(provider.providerId, "live_test");
   const [request, options] = app.requests[0];
-  assert.equal(request.session.model, "gpt-live-1");
+  assert.equal(request.session.model, "gpt-live-1.1");
   assert.equal(request.session.store, false);
   assert.deepEqual(plain(request.session.delegation), { type: "client" });
   assert.deepEqual(plain(request.session.client.data_channel), {
@@ -708,7 +711,7 @@ test("normal close drains final transcripts and confirms provider finalization o
       type: "closed",
       reason: "close_requested",
       confirmed: true,
-      usage: { model: "gpt-live-1", seconds: null },
+      usage: { model: "gpt-live-1.1", seconds: null },
     },
   ]);
   app.controller.abort();
@@ -727,7 +730,7 @@ test("close timeout terminates transport without claiming provider finalization"
       type: "closed",
       reason: "close_timeout",
       confirmed: false,
-      usage: { model: "gpt-live-1", seconds: null },
+      usage: { model: "gpt-live-1.1", seconds: null },
     },
   ]);
   assert.equal(app.sockets[0].terminated, true);
@@ -766,6 +769,55 @@ test("only final Live usage is emitted once, preserving reported fractions and z
   }
 });
 
+test("Live forwards the provider's final active and standby seconds exactly once", async () => {
+  const app = setup();
+  const provider = await app.connect();
+  const socket = app.sockets[0];
+  socket.event({
+    type: "session.usage.updated",
+    event_id: "interim",
+    usage: { seconds: 25, active_seconds: 20, paused_seconds: 5 },
+  });
+  assert.equal(app.events.length, 0);
+  const closing = provider.close();
+  socket.event({
+    ...ended,
+    usage: { seconds: 60, active_seconds: 40, paused_seconds: 20 },
+  });
+  socket.event({ ...ended, usage: { seconds: 60 } });
+  await closing;
+  assert.equal(app.events.length, 1);
+  assert.deepEqual(app.events[0].usage, {
+    model: "gpt-live-1.1",
+    seconds: 60,
+    activeSeconds: 40,
+    pausedSeconds: 20,
+  });
+});
+
+test("a partial or invalid final billing split is unknown, not priced as active", async () => {
+  for (const usage of [
+    { seconds: 7, active_seconds: 5 },
+    { seconds: 7, active_seconds: 5, paused_seconds: 3 },
+    { seconds: 7, active_seconds: 5.5, paused_seconds: 1.5 },
+    { seconds: 7, active_seconds: 8, paused_seconds: -1 },
+    { seconds: 7, active_seconds: "private value", paused_seconds: 2 },
+  ]) {
+    const app = setup();
+    const provider = await app.connect();
+    const closing = provider.close();
+    app.sockets[0].event({ ...ended, usage });
+    await closing;
+    assert.equal(app.events.at(-1).confirmed, true);
+    assert.deepEqual(app.events.at(-1).usage, {
+      model: "gpt-live-1.1",
+      seconds: null,
+    });
+    assert.match(JSON.stringify(app.logs), /usage\.breakdown/);
+    assert.doesNotMatch(JSON.stringify(app.logs), /private value/);
+  }
+});
+
 test("invalid final duration does not invent zero or prevent confirmed provider shutdown", async () => {
   for (const seconds of [-1, NaN, Infinity, "private provider value"]) {
     const app = setup();
@@ -794,7 +846,7 @@ test("unexpected sideband loss closes without reconnect or raw error leakage", a
       type: "closed",
       reason: "connection_lost",
       confirmed: false,
-      usage: { model: "gpt-live-1", seconds: null },
+      usage: { model: "gpt-live-1.1", seconds: null },
     },
   ]);
   assert.equal(app.sockets.length, 1);
@@ -847,6 +899,27 @@ test("REST failures are categorical and remove startup resources", async () => {
     code: "connection_failed",
     message: "Voice provider connection_failed.",
   });
+  assert.equal(app.timers.size, 0);
+  assert.equal(app.sockets.length, 0);
+});
+
+test("a provider startup 429 is classified for the busy response without exposing the payload", async () => {
+  const app = setup();
+  app.mock.create = async (...args) => {
+    app.requests.push(args);
+    throw new RateLimitError(
+      429,
+      { code: "rate_limit_exceeded", message: "private provider detail" },
+      undefined,
+      new Headers({ "retry-after": "5" }),
+    );
+  };
+  await assert.rejects(app.create(), {
+    code: "rate_limited",
+    message: "Voice provider rate_limited.",
+  });
+  assert.equal(app.requests.length, 1);
+  assert.equal(app.mock.clientOptions[0].maxRetries, 0);
   assert.equal(app.timers.size, 0);
   assert.equal(app.sockets.length, 0);
 });

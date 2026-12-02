@@ -329,6 +329,49 @@ test("daily costs distinguish missing reports, partial totals, measured zero and
   assert.equal(report.cost.totalUsd, report.days[2].cost.totalUsd);
 });
 
+test("daily voice spend prices standby separately and keeps incomplete splits unpriced", async () => {
+  const own = await conversation();
+  const foreign = await conversation(otherShop);
+  const split = {
+    model: "gpt-live-1.1",
+    usageSeconds: 120,
+    usageActiveSeconds: 60,
+    usagePausedSeconds: 60,
+  };
+  await voice(own, "2026-11-30T23:59:59.999Z", split);
+  await voice(own, "2026-12-01T00:00:00.000Z", {
+    ...split,
+    usageActiveSeconds: null,
+  });
+  await voice(own, "2026-12-02T08:00:00.000Z", {
+    model: "gpt-live-1.1",
+    usageSeconds: 60,
+  });
+  await voice(own, "2026-12-02T12:00:00.000Z", split);
+  await voice(foreign, "2026-12-02T12:00:00.000Z", split);
+
+  const report = await repository.getDailySpendReport(shop, {
+    from: "2026-11-30",
+    to: "2026-12-02",
+  });
+  assertCostsEqual(report.days[0].cost, {
+    voiceUsd: 0.07,
+    pricedVoiceSessions: 1,
+    unpricedVoiceSessions: 0,
+  });
+  assertCostsEqual(report.days[1].cost, {
+    voiceUsd: null,
+    pricedVoiceSessions: 0,
+    unpricedVoiceSessions: 1,
+  });
+  assertCostsEqual(report.days[2].cost, {
+    voiceUsd: 0.12,
+    pricedVoiceSessions: 2,
+    unpricedVoiceSessions: 0,
+  });
+  assertCostsEqual(report.cost, await repository.getShopCostSummary(shop));
+});
+
 test("daily spend emits three scoped aggregate reads regardless of retained usage size", async () => {
   const own = await conversation();
   const row = await usage(own, "2026-10-06T12:00:00.000Z");

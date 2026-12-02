@@ -959,6 +959,8 @@ test("tool and voice failures display stored status and error rather than inferr
         createdAt: NOW,
         closedAt: NOW,
         usageSeconds: null,
+        usageActiveSeconds: null,
+        usagePausedSeconds: null,
         error: "Connection closed.",
         cost: { usd: null, rateId: null, reason: "missing_usage" },
       },
@@ -1511,10 +1513,22 @@ test("pricing history shows exact UTC boundaries, tier rates, context thresholds
         },
         longContext: null,
       },
+      {
+        ...base,
+        id: "live-1.1-test",
+        model: "gpt-live-1.1",
+        kind: "voice",
+        serviceTier: null,
+        effectiveFrom: "2026-11-19T00:00:00.000Z",
+        effectiveTo: null,
+        perMinute: 0.05,
+        pausedPerMinute: 0.02,
+        sourceUrl: "https://developers.openai.com/api/docs/models/gpt-live-1.1",
+      },
     ],
   });
   const rows = [...container.querySelectorAll("s-table-body s-table-row")];
-  assert.equal(rows.length, 4);
+  assert.equal(rows.length, 5);
   assert.match(
     container.textContent,
     /From \(inclusive\).*Until \(exclusive\)/s,
@@ -1534,13 +1548,15 @@ test("pricing history shows exact UTC boundaries, tier rates, context thresholds
   assert.match(rows[3].textContent, /gpt-6\.1-solUltrafast/);
   assert.match(rows[3].textContent, /2026-10-09 00:00:00\.000 UTC/);
   assert.match(rows[3].textContent, /Cache-write inputUSD 15\.00/);
+  assert.match(rows[4].textContent, /USD 0\.05 per active minute/);
+  assert.match(rows[4].textContent, /USD 0\.02 per standby minute/);
   assert.match(
     container.textContent,
     /whole request, not just tokens above the threshold/,
   );
   assert.match(
     container.textContent,
-    /provider-reported seconds.*divided by 60/s,
+    /provider-reported seconds at the applicable active and standby rates/,
   );
   assert.equal(
     rows[0].querySelector('time[datetime="2026-09-15T15:36:00.000Z"]')
@@ -1595,10 +1611,28 @@ test("model and voice activity show per-attempt costs with actual tiers and cach
         createdAt: NOW,
         closedAt: NOW,
         usageSeconds: 24,
+        usageActiveSeconds: null,
+        usagePausedSeconds: null,
         error: null,
         cost: { usd: 0.02, rateId: "live-test", reason: null },
+      },
+      {
+        id: "voice2",
+        model: "gpt-live-1.1",
+        status: "closed",
+        createdAt: NOW,
+        closedAt: NOW,
+        usageSeconds: 120,
+        usageActiveSeconds: 60,
+        usagePausedSeconds: 60,
+        error: null,
+        cost: { usd: 0.07, rateId: "live-1.1-test", reason: null },
       },
     ],
   });
   assert.match(container.textContent, /24USD 0\.02.*Rate: live-test/s);
+  assert.match(
+    container.textContent,
+    /12060 active \/ 60 standbyUSD 0\.07.*Rate: live-1\.1-test/s,
+  );
 });

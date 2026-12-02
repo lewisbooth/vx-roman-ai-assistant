@@ -293,7 +293,67 @@ test("voice records keep final cumulative seconds once, including a real zero", 
     where: { id: voiceId },
   });
   assert.equal(row.usageSeconds, 0);
+  assert.equal(row.usageActiveSeconds, null);
+  assert.equal(row.usagePausedSeconds, null);
   assert.equal(row.model, "gpt-live-1");
+});
+
+test("final Live active and standby seconds are stored together and never overwritten by a replay", async () => {
+  const usage = {
+    model: "gpt-live-1.1",
+    seconds: 80,
+    activeSeconds: 60,
+    pausedSeconds: 20,
+  };
+  await repository.recordVoiceUsage(conversationId, voiceId, usage);
+  await repository.recordVoiceUsage(conversationId, voiceId, {
+    ...usage,
+    seconds: 20,
+    activeSeconds: 20,
+    pausedSeconds: 0,
+  });
+  const row = await database.voiceSession.findUnique({
+    where: { id: voiceId },
+    select: {
+      model: true,
+      usageSeconds: true,
+      usageActiveSeconds: true,
+      usagePausedSeconds: true,
+    },
+  });
+  assert.deepEqual(row, {
+    model: "gpt-live-1.1",
+    usageSeconds: 80,
+    usageActiveSeconds: 60,
+    usagePausedSeconds: 20,
+  });
+});
+
+test("Live billing splits require both valid parts and the reported total", async () => {
+  const usage = { model: "gpt-live-1.1", seconds: 10 };
+  for (const split of [
+    { activeSeconds: 10 },
+    { pausedSeconds: 0 },
+    { activeSeconds: 10, pausedSeconds: 1 },
+    { activeSeconds: 9.5, pausedSeconds: 0.5 },
+    { activeSeconds: -1, pausedSeconds: 11 },
+    { activeSeconds: 10, pausedSeconds: Infinity },
+    { seconds: null, activeSeconds: 10, pausedSeconds: 0 },
+  ])
+    await assert.rejects(
+      repository.recordVoiceUsage(conversationId, voiceId, { ...usage, ...split }),
+      /Invalid voice usage/,
+    );
+  await repository.recordVoiceUsage(conversationId, voiceId, {
+    ...usage,
+    seconds: 0,
+    activeSeconds: 0,
+    pausedSeconds: 0,
+  });
+  const row = await database.voiceSession.findUnique({ where: { id: voiceId } });
+  assert.equal(row.usageSeconds, 0);
+  assert.equal(row.usageActiveSeconds, 0);
+  assert.equal(row.usagePausedSeconds, 0);
 });
 
 test("voice duration rejects invalid numbers and other conversation identities", async () => {

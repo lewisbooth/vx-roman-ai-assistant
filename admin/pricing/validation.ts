@@ -78,10 +78,12 @@ export function validatePrices(prices: readonly ModelPrice[]): void {
       price.kind !== "voice" ||
       price.serviceTier !== null ||
       !Number.isFinite(price.perMinute) ||
-      price.perMinute < 0
+      price.perMinute < 0 ||
+      (price.pausedPerMinute !== undefined &&
+        (!Number.isFinite(price.pausedPerMinute) || price.pausedPerMinute < 0))
     ) {
       throw new Error(
-        "Voice pricing requires a finite, non-negative per-minute rate.",
+        "Voice pricing requires finite, non-negative per-minute rates.",
       );
     }
     for (const other of prices) {

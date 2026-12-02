@@ -423,6 +423,100 @@ test("voice uses fractional provider seconds and rate at connection start, not r
   close(estimateVoiceUsage(crossed, [old, next]).usd, 0.1425);
 });
 
+test("GPT-Live-1.1 has separate active and standby rates without repricing older models", () => {
+  const current = voice({
+    model: "gpt-live-1.1",
+    createdAt: "2026-11-19T00:00:00.000Z",
+    usageSeconds: 90,
+  });
+  const rateId = "live-1.1-2026-11-19";
+  assert.deepEqual(estimateVoiceUsage(current), {
+    usd: 0.075,
+    rateId,
+    reason: null,
+  });
+  const split = {
+    ...current,
+    usageActiveSeconds: 60,
+    usagePausedSeconds: 30,
+  };
+  const estimate = estimateVoiceUsage(split);
+  assert.equal(estimate.rateId, rateId);
+  assert.equal(estimate.reason, null);
+  close(estimate.usd, 0.06);
+  close(
+    estimateVoiceUsage({
+      ...split,
+      usageActiveSeconds: 0,
+      usagePausedSeconds: 90,
+    }).usd,
+    0.03,
+  );
+  assert.equal(
+    estimateVoiceUsage({
+      ...split,
+      usageSeconds: 0,
+      usageActiveSeconds: 0,
+      usagePausedSeconds: 0,
+    }).usd,
+    0,
+  );
+  assert.equal(
+    estimateVoiceUsage({
+      ...current,
+      createdAt: "2026-11-18T23:59:59.999Z",
+    }).reason,
+    "missing_rate",
+  );
+  const legacy = { ...current, model: "gpt-live-1" };
+  assert.equal(estimateVoiceUsage(legacy).rateId, "live-2026-09-15");
+  assert.equal(estimateVoiceUsage(legacy).usd, 0.075);
+  assert.equal(
+    estimateVoiceUsage({ ...split, model: legacy.model }).reason,
+    "missing_rate",
+  );
+  assert.equal(
+    estimateVoiceUsage({
+      ...legacy,
+      usageActiveSeconds: 90,
+      usagePausedSeconds: 0,
+    }).usd,
+    0.075,
+  );
+});
+
+test("voice split pricing leaves incomplete or contradictory provider usage unpriced", () => {
+  const split = voice({
+    model: "gpt-live-1.1",
+    createdAt: "2026-12-02T00:00:00.000Z",
+    usageSeconds: 90,
+    usageActiveSeconds: 60,
+    usagePausedSeconds: 30,
+  });
+  for (const incomplete of [
+    { usageSeconds: null },
+    { usageActiveSeconds: null },
+    { usagePausedSeconds: null },
+  ])
+    assert.deepEqual(estimateVoiceUsage({ ...split, ...incomplete }), {
+      usd: null,
+      rateId: null,
+      reason: "missing_usage",
+    });
+  for (const invalid of [
+    { usageActiveSeconds: -1 },
+    { usageActiveSeconds: Infinity },
+    { usagePausedSeconds: NaN },
+    { usagePausedSeconds: 20 },
+    { usageActiveSeconds: 60.5, usagePausedSeconds: 29.5 },
+  ])
+    assert.deepEqual(estimateVoiceUsage({ ...split, ...invalid }), {
+      usd: null,
+      rateId: null,
+      reason: "invalid_usage",
+    });
+});
+
 test("coverage preserves unknowns, reported zero and unrounded combined costs", () => {
   const summary = emptyCostSummary();
   assert.equal(summary.totalUsd, null);
@@ -468,4 +562,10 @@ test("pricing history rejects duplicate IDs, overlapping ranges and invalid rate
     { longContext: { aboveInputTokens: -1, prices: fast.prices } },
   ])
     assert.throws(() => validatePrices([{ ...fast, ...extra }]));
+  const live = MODEL_PRICES.find((row) => row.model === "gpt-live-1.1");
+  for (const pausedPerMinute of [-1, Infinity, NaN, null])
+    assert.throws(
+      () => validatePrices([{ ...live, pausedPerMinute }]),
+      /non-negative per-minute rates/,
+    );
 });

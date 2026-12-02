@@ -760,6 +760,61 @@ function assertCostsEqual(actual, expected) {
   }
 }
 
+test("voice session inspection and overview agree on active and standby billing", async () => {
+  const own = await conversation();
+  const foreign = await conversation({ shop: otherShop });
+  const createdAt = new Date("2026-12-02T12:00:00.000Z");
+  const usage = {
+    model: "gpt-live-1.1",
+    createdAt,
+    usageSeconds: 120,
+    usageActiveSeconds: 60,
+    usagePausedSeconds: 60,
+  };
+  const split = await voice(own.id, usage);
+  const legacy = await voice(own.id, {
+    model: "gpt-live-1",
+    usageSeconds: 60,
+  });
+  const activeOnly = await voice(own.id, {
+    model: "gpt-live-1.1",
+    createdAt,
+    usageSeconds: 120,
+  });
+  const partial = await voice(own.id, { ...usage, usagePausedSeconds: null });
+  const conflicting = await voice(own.id, {
+    ...usage,
+    usagePausedSeconds: 50,
+  });
+  const historicalStandby = await voice(own.id, {
+    ...usage,
+    model: "gpt-live-1",
+  });
+  await voice(foreign.id, usage);
+
+  const inspection = await repository.getConversationInspection(shop, own.id);
+  const sessions = new Map(
+    inspection.voiceSessions.map((session) => [session.id, session]),
+  );
+  assert.equal(sessions.get(split.id).usageSeconds, 120);
+  assert.equal(sessions.get(split.id).usageActiveSeconds, 60);
+  assert.equal(sessions.get(split.id).usagePausedSeconds, 60);
+  assert.equal(sessions.get(split.id).cost.usd, 0.07);
+  assert.equal(sessions.get(legacy.id).usagePausedSeconds, null);
+  assert.equal(sessions.get(legacy.id).cost.usd, 0.05);
+  assert.equal(sessions.get(activeOnly.id).cost.usd, 0.1);
+  assert.equal(sessions.get(partial.id).cost.usd, null);
+  assert.equal(sessions.get(conflicting.id).cost.usd, null);
+  assert.equal(sessions.get(historicalStandby.id).cost.usd, null);
+  assert.equal(inspection.cost.pricedVoiceSessions, 3);
+  assert.equal(inspection.cost.unpricedVoiceSessions, 3);
+
+  const overview = await repository.getConversationOverview(shop);
+  assert.equal(overview.conversations.length, 1);
+  assertCostsEqual(overview.conversations[0].cost, inspection.cost);
+  assertCostsEqual(overview.summary.cost, inspection.cost);
+});
+
 test("database cost groups match per-call pricing across UTC boundaries, tiers and context bands", async () => {
   const own = await conversation();
   const reply = await message(own.id);

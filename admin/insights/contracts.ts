@@ -69,6 +69,8 @@ export interface InspectedVoiceSession {
   createdAt: string;
   closedAt: string | null;
   usageSeconds: number | null;
+  usageActiveSeconds: number | null;
+  usagePausedSeconds: number | null;
   error: string | null;
   cost: CostEstimate;
 }

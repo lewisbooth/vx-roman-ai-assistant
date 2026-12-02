@@ -20,6 +20,8 @@ interface VoiceUsage {
   model: string | null;
   createdAt: Date | string;
   usageSeconds: number | null;
+  usageActiveSeconds?: number | null;
+  usagePausedSeconds?: number | null;
 }
 
 function unpriced(reason: CostEstimate["reason"]): CostEstimate {
@@ -114,17 +116,48 @@ export function estimateModelUsage(
     : unpriced("invalid_usage");
 }
 
+/** Price validated billable seconds, without rounding individual connections. */
+export function voiceCostUsd(
+  activeSeconds: number,
+  pausedSeconds: number,
+  rate: { perMinute: number; pausedPerMinute?: number },
+): number {
+  return (
+    (activeSeconds * rate.perMinute +
+      pausedSeconds * (rate.pausedPerMinute ?? 0)) /
+    60
+  );
+}
+
 export function estimateVoiceUsage(
   usage: VoiceUsage,
   prices: readonly ModelPrice[] = MODEL_PRICES,
 ): CostEstimate {
-  if (usage.usageSeconds == null) return unpriced("missing_usage");
-  if (!Number.isFinite(usage.usageSeconds) || usage.usageSeconds < 0)
+  const {
+    usageSeconds: seconds,
+    usageActiveSeconds: active,
+    usagePausedSeconds: paused,
+  } = usage;
+  if (seconds == null) return unpriced("missing_usage");
+  if (!Number.isFinite(seconds) || seconds < 0)
     return unpriced("invalid_usage");
+  if (active != null || paused != null) {
+    if (active == null || paused == null) return unpriced("missing_usage");
+    if (
+      !Number.isSafeInteger(active) ||
+      active < 0 ||
+      !Number.isSafeInteger(paused) ||
+      paused < 0 ||
+      active + paused !== seconds
+    )
+      return unpriced("invalid_usage");
+  }
   const rate = rateFor("voice", usage.model, null, usage.createdAt, prices);
   if (!rate || rate.kind !== "voice") return unpriced("missing_rate");
+  if (paused != null && paused > 0 && rate.pausedPerMinute == null)
+    return unpriced("missing_rate");
   // Provider cumulative seconds, not wall-clock duration or rounded-up minutes.
-  const usd = (usage.usageSeconds * rate.perMinute) / 60;
+  const usd = voiceCostUsd(active ?? seconds, paused ?? 0, rate);
   return Number.isFinite(usd)
     ? { usd, rateId: rate.id, reason: null }
     : unpriced("invalid_usage");

@@ -556,7 +556,16 @@ export function VoiceActivity({
             <s-table-cell>{session.status}</s-table-cell>
             <s-table-cell>{recordedDate(session.createdAt)}</s-table-cell>
             <s-table-cell>{recordedDate(session.closedAt)}</s-table-cell>
-            <s-table-cell>{recordedNumber(session.usageSeconds)}</s-table-cell>
+            <s-table-cell>
+              {recordedNumber(session.usageSeconds)}
+              {session.usageActiveSeconds != null &&
+              session.usagePausedSeconds != null ? (
+                <div>
+                  {recordedNumber(session.usageActiveSeconds)} active /{" "}
+                  {recordedNumber(session.usagePausedSeconds)} standby
+                </div>
+              ) : null}
+            </s-table-cell>
             <s-table-cell>
               <CostValue cost={session.cost} />
             </s-table-cell>

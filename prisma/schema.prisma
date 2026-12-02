@@ -271,20 +271,22 @@ model MeasurementWriteReceipt {
 }
 
 model VoiceSession {
-  id             String            @id
-  closeReason    String?
-  conversationId String
-  conversation   Conversation      @relation(fields: [conversationId], references: [id], onDelete: Cascade)
-  clientId       String
-  providerId     String?
-  model          String?
-  usageSeconds   Float?
-  status         String            @default("starting")
-  leaseExpiresAt DateTime
-  createdAt      DateTime          @default(now())
-  closedAt       DateTime?
-  error          String?
-  transcripts    VoiceTranscript[]
+  id                 String            @id
+  closeReason        String?
+  conversationId     String
+  conversation       Conversation      @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  clientId           String
+  providerId         String?
+  model              String?
+  usageSeconds       Float?
+  usageActiveSeconds Float?
+  usagePausedSeconds Float?
+  status             String            @default("starting")
+  leaseExpiresAt     DateTime
+  createdAt          DateTime          @default(now())
+  closedAt           DateTime?
+  error              String?
+  transcripts        VoiceTranscript[]
 
   // The migration additionally enforces one starting/active session per conversation.
   @@index([conversationId, status])

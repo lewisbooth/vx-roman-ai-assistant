@@ -41,7 +41,8 @@ const bundle = await build({
               export const isServiceSuspended=()=>mock.suspended;
               export const assertServiceAvailable=()=>mock.assertAvailable();`;
           else if (args.path.endsWith("provider.server"))
-            contents = `export const createVoiceProvider = (...args) => mock.createProvider(...args);`;
+            contents = `export const createVoiceProvider = (...args) => mock.createProvider(...args);
+              export const VoiceProviderError = mock.VoiceProviderError;`;
           else if (args.path.endsWith("runner.server"))
             contents = `export const cancelVoiceDelegation = (...args) => mock.cancelDelegation(...args);
         export const runVoiceDelegation = (...args) => mock.delegate(...args);`;
@@ -103,6 +104,12 @@ function setup() {
   };
   let api;
   const mock = {
+    VoiceProviderError: class extends Error {
+      constructor(code) {
+        super(code);
+        this.code = code;
+      }
+    },
     suspended: false,
     assertAvailable: async () => {
       if (mock.suspended)
@@ -634,13 +641,19 @@ test("browser readiness waits for native startup and cannot target a foreign or 
 test("stop drains final trusted usage before closing the durable voice session", async () => {
   const state = setup();
   const gate = deferred();
+  const usage = {
+    model: "gpt-live-1.1",
+    seconds: 60,
+    activeSeconds: 40,
+    pausedSeconds: 20,
+  };
   state.mock.beforeUsage = () => gate.promise;
   state.mock.onProviderClose = async (record) =>
     record.options.onEvent({
       type: "closed",
       reason: "close_requested",
       confirmed: true,
-      usage: { model: "gpt-live-1", seconds: 12.125 },
+      usage,
     });
   await state.start();
   const stopped = state.stop();
@@ -652,7 +665,7 @@ test("stop drains final trusted usage before closing the durable voice session",
     [
       state.conversationId,
       state.input.requestId,
-      { model: "gpt-live-1", seconds: 12.125 },
+      usage,
     ],
   ]);
   assert.ok(
@@ -2697,20 +2710,48 @@ test("a pending heartbeat cannot re-arm a lease timer after its owner stops", as
   assert.equal(state.rows.get(state.input.requestId).status, "closed");
 });
 
-test("global connection capacity is bounded and stopping one releases its slot", async () => {
+test("the service admits 50 connections and stopping one releases its slot", async () => {
   const state = setup();
-  const ids = Array.from({ length: 5 }, () => randomUUID());
-  for (const id of ids.slice(0, 4))
-    await state.api.startVoice(id, { ...state.input, requestId: id });
+  const ids = Array.from({ length: 51 }, () => randomUUID());
+  const start = (id) =>
+    state.api.startVoice(id, { ...state.input, requestId: id });
+  await Promise.all(ids.slice(0, 50).map(start));
   await assert.rejects(
-    state.api.startVoice(ids[4], { ...state.input, requestId: ids[4] }),
-    { status: 429 },
+    start(ids[50]),
+    { status: 429, message: "Roman is helping other customers. Try voice again shortly." },
   );
+  assert.equal(state.calls.reserve.length, 50);
+  assert.equal(state.providers.length, 50);
   await state.api.stopVoice(ids[0], ids[0], state.input.clientId);
-  await state.api.startVoice(ids[4], { ...state.input, requestId: ids[4] });
+  await start(ids[50]);
   for (const id of ids.slice(1))
     await state.api.stopVoice(id, id, state.input.clientId);
   assert.equal(state.timers.size, 0);
+});
+
+test("provider throttling uses the same busy response and releases the reservation", async () => {
+  const state = setup();
+  const gate = deferred();
+  state.mock.beforeCreate = () => gate.promise;
+  const busy = {
+    status: 429,
+    message: "Roman is helping other customers. Try voice again shortly.",
+  };
+  const starting = assert.rejects(state.start(), busy);
+  await flush();
+  const duplicate = assert.rejects(state.start(), busy);
+  gate.reject(new state.mock.VoiceProviderError("rate_limited"));
+  await Promise.all([starting, duplicate]);
+  const failed = state.rows.get(state.input.requestId);
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.error, busy.message);
+  assert.equal(state.calls.reserve.length, 1);
+  assert.equal(state.calls.activate.length, 0);
+  assert.equal(state.timers.size, 0);
+  state.mock.beforeCreate = undefined;
+  const next = { ...state.input, requestId: randomUUID() };
+  await state.api.startVoice(state.conversationId, next);
+  await state.api.stopVoice(state.conversationId, next.requestId, next.clientId);
 });
 
 test("page observations are quiet context only and stop after voice disconnects", async () => {

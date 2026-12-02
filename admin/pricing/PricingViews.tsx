@@ -163,7 +163,7 @@ export function PricingHistory({ prices }: { prices: readonly ModelPrice[] }) {
         exclusive Until time, in UTC. Token rates are USD per million tokens.
         Short and long context rates apply to the whole request, not just tokens
         above the threshold. Voice uses provider-reported seconds at the
-        per-minute rate divided by 60.
+        applicable active and standby rates.
       </s-paragraph>
       <s-table>
         <s-table-header-row>
@@ -199,7 +199,16 @@ export function PricingHistory({ prices }: { prices: readonly ModelPrice[] }) {
               </s-table-cell>
               <s-table-cell>
                 {price.kind === "voice" ? (
-                  <span>{estimatedUsd(price.perMinute)} per minute</span>
+                  price.pausedPerMinute == null ? (
+                    <span>{estimatedUsd(price.perMinute)} per minute</span>
+                  ) : (
+                    <>
+                      <div>{estimatedUsd(price.perMinute)} per active minute</div>
+                      <div>
+                        {estimatedUsd(price.pausedPerMinute)} per standby minute
+                      </div>
+                    </>
+                  )
                 ) : price.kind === "image" ? (
                   <ImageRate prices={price.prices} />
                 ) : (

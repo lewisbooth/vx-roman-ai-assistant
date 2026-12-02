@@ -38,6 +38,7 @@ import {
 } from "../conversations/runner.server";
 import {
   createVoiceProvider,
+  VoiceProviderError,
   type VoiceProvider,
   type VoiceProviderEvent,
 } from "./provider.server";
@@ -153,7 +154,7 @@ interface EarlyProgress {
 // Ephemeral connections belong to this one server process; captions and leases
 // belong to SQLite. A restart expires old leases rather than replaying work.
 const owners = new Map<string, VoiceOwner>();
-const maxConnections = 4;
+const maxConnections = 50;
 const DELEGATION_TRANSCRIPT_WAIT_MS = 2_000;
 const TOOL_PROGRESS_DELAY_MS = 2_500;
 const PROGRESS_AUDIO_QUIET_MS = 650;
@@ -800,6 +801,13 @@ function closeOwner(owner: VoiceOwner): Promise<void> {
   return owner.closing;
 }
 
+function voiceBusy() {
+  return new ConversationError(
+    429,
+    "Roman is helping other customers. Try voice again shortly.",
+  );
+}
+
 export async function startVoice(
   conversationId: string,
   input: {
@@ -827,11 +835,7 @@ export async function startVoice(
       "Voice is already active in this chat. Stop it before reconnecting.",
     );
   }
-  if (owners.size >= maxConnections)
-    throw new ConversationError(
-      429,
-      "Roman is helping other customers. Try voice again shortly.",
-    );
+  if (owners.size >= maxConnections) throw voiceBusy();
   const owner: VoiceOwner = {
     conversationId,
     voiceId: input.requestId,
@@ -912,19 +916,19 @@ export async function startVoice(
     });
     beginConversation(owner);
     return { voiceId: owner.voiceId, sdp: owner.provider.sdp };
-  })();
+  })().catch((error: unknown) => {
+    const failure =
+      error instanceof VoiceProviderError && error.code === "rate_limited"
+        ? voiceBusy()
+        : new ConversationError(503, "Voice could not connect. Please try again.");
+    if (!owner.stopping) owner.error = failure.message;
+    throw error instanceof ConversationError ? error : failure;
+  });
   try {
     return await owner.start;
   } catch (error) {
-    if (!owner.stopping)
-      owner.error = "Voice could not connect. Please try again.";
     await closeOwner(owner);
-    throw error instanceof ConversationError
-      ? error
-      : new ConversationError(
-          503,
-          "Voice could not connect. Please try again.",
-        );
+    throw error;
   }
 }
 

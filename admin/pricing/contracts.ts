@@ -42,7 +42,12 @@ export type ModelPrice = PricePeriod &
         prices: TokenPrices;
         longContext: { aboveInputTokens: number; prices: TokenPrices } | null;
       }
-    | { kind: "voice"; serviceTier: null; perMinute: number }
+    | {
+        kind: "voice";
+        serviceTier: null;
+        perMinute: number;
+        pausedPerMinute?: number;
+      }
     | { kind: "image"; serviceTier: null; prices: ImageTokenPrices }
   );
 

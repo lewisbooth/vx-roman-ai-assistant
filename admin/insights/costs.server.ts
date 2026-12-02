@@ -1,7 +1,11 @@
 import { Prisma } from "@prisma/client";
 import prisma from "../db.server";
 import type { CostSummary, ModelPrice, TokenPrices } from "../pricing/contracts";
-import { emptyCostSummary, tokenCostUsd } from "../pricing/estimate.server";
+import {
+  emptyCostSummary,
+  tokenCostUsd,
+  voiceCostUsd,
+} from "../pricing/estimate.server";
 import { MODEL_PRICES } from "../pricing/rates.server";
 
 interface CostTotal {
@@ -20,7 +24,8 @@ interface TokenTotal extends CostTotal {
 interface VoiceTotal extends CostTotal {
   band: bigint | null;
   count: bigint;
-  seconds: number | null;
+  activeSeconds: number | null;
+  pausedSeconds: number | null;
 }
 
 function period(price: ModelPrice) {
@@ -33,6 +38,11 @@ function validCount(column: Prisma.Sql) {
   return Prisma.sql`typeof(${column}) IN ('integer', 'real')
     AND ${column} BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER}
     AND ${column} = CAST(${column} AS INTEGER)`;
+}
+
+function validSeconds(column: Prisma.Sql) {
+  return Prisma.sql`typeof(${column}) IN ('integer', 'real')
+    AND ${column} BETWEEN 0 AND ${Number.MAX_VALUE}`;
 }
 
 /** One row per configured price/context band, plus one unpriced group.
@@ -85,11 +95,20 @@ async function costSummaries(
     ${grouping?.kind === "days" ? Prisma.sql`AND u."createdAt" >= ${grouping.from} AND u."createdAt" < ${grouping.toExclusive}` : Prisma.empty}`;
   const costGroup = grouping ? Prisma.sql`groupKey,` : Prisma.empty;
   const tokenBands: { when: Prisma.Sql; charges: TokenPrices }[] = [];
-  const voiceBands: { when: Prisma.Sql; perMinute: number }[] = [];
+  const voiceBands: {
+    when: Prisma.Sql;
+    charges: Extract<ModelPrice, { kind: "voice" }>;
+  }[] = [];
   for (const price of prices) {
     if (price.kind === "image") continue;
     if (price.kind === "voice") {
-      voiceBands.push({ when: period(price), perMinute: price.perMinute });
+      voiceBands.push({
+        when: Prisma.sql`${period(price)}
+          ${price.pausedPerMinute === undefined
+            ? Prisma.sql`AND COALESCE(u."usagePausedSeconds", 0) = 0`
+            : Prisma.empty}`,
+        charges: price,
+      });
       continue;
     }
     const tier =
@@ -125,6 +144,11 @@ async function costSummaries(
     AND ${validCount(Prisma.sql`u."cacheWriteInputTokens"`)}
     AND ${validCount(Prisma.sql`u."outputTokens"`)}
     AND u."cachedInputTokens" + u."cacheWriteInputTokens" <= u."inputTokens"`;
+  const validVoiceUsage = Prisma.sql`${validSeconds(Prisma.sql`u."usageSeconds"`)}
+    AND ((u."usageActiveSeconds" IS NULL AND u."usagePausedSeconds" IS NULL)
+      OR (${validCount(Prisma.sql`u."usageActiveSeconds"`)}
+        AND ${validCount(Prisma.sql`u."usagePausedSeconds"`)}
+        AND u."usageActiveSeconds" + u."usagePausedSeconds" = u."usageSeconds"))`;
   // Separate read statements do not hold the connection in an interactive
   // transaction while rows are transferred and priced in JavaScript.
   const [model, images, voice] = await Promise.all([
@@ -158,10 +182,10 @@ async function costSummaries(
       GROUP BY ${costGroup} evidence`),
     prisma.$queryRaw<VoiceTotal[]>(Prisma.sql`
       SELECT ${groupKey} AS groupKey,
-        CASE WHEN typeof(u."usageSeconds") IN ('integer', 'real')
-        AND u."usageSeconds" BETWEEN 0 AND ${Number.MAX_VALUE}
-        THEN ${voiceBand} ELSE NULL END AS band,
-        COUNT(*) AS count, TOTAL(u."usageSeconds") AS seconds
+        CASE WHEN ${validVoiceUsage} THEN ${voiceBand} ELSE NULL END AS band,
+        COUNT(*) AS count,
+        TOTAL(COALESCE(u."usageActiveSeconds", u."usageSeconds")) AS activeSeconds,
+        TOTAL(u."usagePausedSeconds") AS pausedSeconds
       FROM "Conversation" c JOIN "VoiceSession" u ON u."conversationId" = c."id"
       WHERE ${scope}
       GROUP BY ${costGroup} band`),
@@ -201,7 +225,13 @@ async function costSummaries(
     const summary = summaryFor(row);
     const count = Number(row.count);
     const band = row.band === null ? undefined : voiceBands[Number(row.band)];
-    const usd = band ? (Number(row.seconds) * band.perMinute) / 60 : NaN;
+    const usd = band
+      ? voiceCostUsd(
+          Number(row.activeSeconds),
+          Number(row.pausedSeconds),
+          band.charges,
+        )
+      : NaN;
     if (!Number.isFinite(usd)) summary.unpricedVoiceSessions += count;
     else {
       summary.pricedVoiceSessions += count;

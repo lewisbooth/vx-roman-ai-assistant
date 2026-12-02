@@ -39,6 +39,8 @@ const voiceCostFields = {
   model: true,
   createdAt: true,
   usageSeconds: true,
+  usageActiveSeconds: true,
+  usagePausedSeconds: true,
 } satisfies Prisma.VoiceSessionSelect;
 const conversationSummary = {
   id: true,

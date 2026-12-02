@@ -18,4 +18,7 @@ export interface ModelUsageUpdate {
 export interface VoiceUsage {
   model: string;
   seconds: number | null;
+  /** Present together when Live supplies the active/standby billing split. */
+  activeSeconds?: number;
+  pausedSeconds?: number;
 }

@@ -91,19 +91,31 @@ export async function recordModelUsage(
   });
 }
 
+function voiceDuration(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    value <= Number.MAX_SAFE_INTEGER
+  );
+}
+
 /** Only the trusted Live sideband supplies these final cumulative seconds. */
 export async function recordVoiceUsage(
   conversationId: string,
   voiceId: string,
   usage: VoiceUsage,
 ): Promise<void> {
+  const { model, seconds, activeSeconds, pausedSeconds } = usage;
   if (
-    !modelName.test(usage.model) ||
-    (usage.seconds !== null &&
-      (typeof usage.seconds !== "number" ||
-        !Number.isFinite(usage.seconds) ||
-        usage.seconds < 0 ||
-        usage.seconds > Number.MAX_SAFE_INTEGER))
+    !modelName.test(model) ||
+    (seconds !== null && !voiceDuration(seconds)) ||
+    ((activeSeconds !== undefined || pausedSeconds !== undefined) &&
+      (!voiceDuration(activeSeconds) ||
+        !voiceDuration(pausedSeconds) ||
+        !Number.isSafeInteger(activeSeconds) ||
+        !Number.isSafeInteger(pausedSeconds) ||
+        activeSeconds + pausedSeconds !== seconds))
   )
     throw new Error("Invalid voice usage.");
   const owner = await prisma.voiceSession.findFirst({
@@ -113,6 +125,11 @@ export async function recordVoiceUsage(
   if (!owner) throw new Error("Usage owner could not be found.");
   await prisma.voiceSession.updateMany({
     where: { id: voiceId, conversationId, usageSeconds: null },
-    data: { model: usage.model, usageSeconds: usage.seconds },
+    data: {
+      model,
+      usageSeconds: seconds,
+      usageActiveSeconds: activeSeconds ?? null,
+      usagePausedSeconds: pausedSeconds ?? null,
+    },
   });
 }
