@@ -15,7 +15,7 @@ const bundle = await build({
       name: "tool-repository-boundary",
       setup(build) {
         build.onResolve(
-          { filter: /repository\.server$|measurements\/service\.server$/ },
+          { filter: /repository\.server$/ },
           (args) => ({
             path: args.path,
             namespace: "repository-stub",
@@ -23,10 +23,8 @@ const bundle = await build({
         );
         build.onLoad(
           { filter: /.*/, namespace: "repository-stub" },
-          (args) => ({
-            contents: args.path.includes("measurements")
-              ? `export const getMeasurementDraft=(...args)=>mock.measurementDraft(...args);`
-              : `
+          () => ({
+            contents: `
         export const createToolInvocation=(...args)=>mock.create(...args);
         export const completeToolInvocation=(...args)=>mock.complete(...args);
         export const failToolInvocation=(...args)=>mock.fail(...args);
@@ -71,7 +69,6 @@ function setup() {
   const deadlines = [];
   let sequence = 0;
   const mock = {
-    measurementDraft: async () => null,
     claim: async () => ({ claimed: true }),
     beforeCreate: undefined,
     beforeComplete: undefined,
@@ -372,18 +369,23 @@ test("cart timeout returns the persisted uncertain outcome without another opera
   assert.equal(env.calls.fail.length, 1);
 });
 
-test("applying measurements resolves a saved order draft before exposing the browser command", async () => {
+test("applying new readings forwards one call and only exposes the reserved browser command", async () => {
   const env = setup();
-  const draft = {
-    productPath: "/products/shade",
-    width: 300,
-    height: 400,
+  const productPath = "/products/shade";
+  const readings = {
+    width: 300.2,
+    height: 400.7,
     unit: "mm",
-    kind: "order",
     mount: "recess",
+  };
+  const draft = {
+    productPath,
+    ...readings,
+    kind: "order",
     updatedAt: "2026-09-15T10:00:00.000Z",
   };
-  const makeRequest = (args = { productPath: draft.productPath }) =>
+  let updates = 0;
+  const makeRequest = (args) =>
     env.api.requestBrowserTool(
       "conversation-1",
       "assistant-1",
@@ -391,27 +393,35 @@ test("applying measurements resolves a saved order draft before exposing the bro
       "apply_measurements",
       args,
       new AbortController().signal,
+      () => { updates++; },
     );
-  await assert.rejects(makeRequest(), /Save explicit order dimensions/);
-  env.mock.measurementDraft = async () => ({ ...draft, kind: "window" });
-  await assert.rejects(makeRequest(), /saved order dimensions/);
   await assert.rejects(
-    makeRequest({ productPath: draft.productPath, draft }),
-    /Supply positive/,
+    makeRequest({ productPath, readings: { ...readings, kind: "window" } }),
+    /complete order pair/,
   );
+  await assert.rejects(makeRequest({ productPath, draft }), /Measurements must be an object/);
   assert.equal(env.calls.create.length, 0);
-  env.mock.measurementDraft = async () => draft;
+  assert.equal(updates, 0);
+
+  const reservation = deferred();
+  env.mock.beforeCreate = () => reservation.promise;
   env.mock.toolName = "apply_measurements";
-  env.mock.toolArguments = { productPath: draft.productPath, draft };
-  const pending = makeRequest();
+  env.mock.toolArguments = { productPath, draft };
+  const pending = makeRequest({ productPath, readings });
   await flush();
-  assert.deepEqual(
-    plain(env.calls.create[0][2].arguments),
-    env.mock.toolArguments,
-  );
+  assert.equal(env.calls.create.length, 1);
+  assert.deepEqual(plain(env.calls.create[0][2]), {
+    providerCallId: "call-1",
+    name: "apply_measurements",
+    arguments: { productPath, readings },
+  });
+  assert.equal(updates, 0, "the browser is not notified before the draft and command are reserved");
+  reservation.resolve();
+  await flush();
+  assert.equal(updates, 1);
   const result = {
     status: "applied",
-    productPath: draft.productPath,
+    productPath,
     draftUpdatedAt: draft.updatedAt,
     message: "Dimensions filled; review the form.",
   };
@@ -439,7 +449,6 @@ test("a native size rejection reaches the advisor unchanged rather than becoming
     mount: "recess",
     updatedAt: "2026-09-18T12:39:23.959Z",
   };
-  env.mock.measurementDraft = async () => draft;
   env.mock.toolName = "apply_measurements";
   env.mock.toolArguments = { productPath: draft.productPath, draft };
   const pending = env.api.requestBrowserTool(
@@ -447,10 +456,14 @@ test("a native size rejection reaches the advisor unchanged rather than becoming
     "assistant-1",
     "call-size",
     "apply_measurements",
-    { productPath: draft.productPath },
+    { productPath: draft.productPath, readings: null },
     new AbortController().signal,
   );
   await flush();
+  assert.deepEqual(plain(env.calls.create[0][2].arguments), {
+    productPath: draft.productPath,
+    readings: null,
+  });
   const result = {
     status: "invalid_measurements",
     productPath: draft.productPath,

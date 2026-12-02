@@ -39,6 +39,7 @@ import {
 } from "../../shared/product-choice";
 import type { StorefrontNavigation } from "./navigation/shared";
 import type { ConversationClient } from "./session/types";
+import { observeReplyRender } from "./reply-performance";
 import { liveSnapshotMessages } from "./session/live-messages";
 import { persistWelcomeState } from "./welcome-state";
 import { brandLogoUrl } from "./brand-logo";
@@ -451,7 +452,7 @@ function Assistant({
     onReady(welcomeTheme);
   }, [onReady, onError, state.restoring, state.error, welcomeTheme, hasCustomerReply, conversationId]);
 
-  const followConversation = useCallback((viewportResized = false) => {
+  const followTranscript = useCallback((viewportResized = false) => {
     const scroll = viewport.current;
     if (view === "chat" && hasCustomerReply && following.current && scroll) {
       manualScroll.current = undefined;
@@ -578,6 +579,16 @@ function Assistant({
       }
     }
   }, [hasCustomerReply, state.open, stopControlScroll, view, voiceMode]);
+
+  const observeReply = useCallback((scroll: HTMLElement | null) => {
+    if (scroll && view === "chat" && state.open !== false && !voiceMode && !document.hidden)
+      observeReplyRender(scroll, session.getSnapshot());
+  }, [session, state.open, view, voiceMode]);
+
+  const followConversation = useCallback((viewportResized = false) => {
+    followTranscript(viewportResized);
+    observeReply(viewport.current);
+  }, [followTranscript, observeReply]);
 
   function markManualScroll(
     scroll: HTMLDivElement,
@@ -813,6 +824,7 @@ function Assistant({
                   }
                   scrollPositions.current[view] = scroll.scrollTop;
                   if (view !== "chat") return;
+                  observeReply(scroll);
                   const atBottom =
                     scroll.scrollHeight -
                       scroll.scrollTop -

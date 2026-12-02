@@ -8,6 +8,7 @@ import {
   configurationCases,
   createConfigurationFixture,
   createRequestBudget,
+  executeConfigurationFixtureTool,
   gradeConfigurationReply,
   parseEvaluationOptions,
 } from "../evals/configuration.mjs";
@@ -15,7 +16,7 @@ import {
 const bundle = await build({
   stdin: {
     contents:
-      'export {parseCatalogResult} from "./shared/catalog.ts"; export {parseProductConfigurationResult} from "./shared/product-configuration.ts"; export {parseProductGuidesResult} from "./shared/product-guides.ts"; export {parseGuideLibraryResult} from "./shared/guide-library.ts"; export {parseStoreSupportResult} from "./shared/store-support.ts"; export {orderEntryDimensions, parseApplyMeasurementsResult, parseMeasurementToolResult} from "./shared/measurements.ts"; export {boundedHistory, modelMemoryInput, parseMemo} from "./admin/conversations/memory.server.ts";',
+      'export {parseCatalogResult} from "./shared/catalog.ts"; export {parseProductConfigurationResult} from "./shared/product-configuration.ts"; export {parseProductGuidesResult} from "./shared/product-guides.ts"; export {parseGuideLibraryResult} from "./shared/guide-library.ts"; export {parseStoreSupportResult} from "./shared/store-support.ts"; export {orderEntryDimensions, parseApplyMeasurementsCall, parseApplyMeasurementsResult, parseMeasurementToolResult} from "./shared/measurements.ts"; export {boundedHistory, modelMemoryInput, parseMemo} from "./admin/conversations/memory.server.ts";',
     resolveDir: process.cwd(),
   },
   bundle: true,
@@ -28,7 +29,7 @@ new Function("module", "exports", bundle.outputFiles[0].text)(
   module,
   module.exports,
 );
-const { parseCatalogResult, parseProductConfigurationResult, parseProductGuidesResult, parseGuideLibraryResult, parseStoreSupportResult, orderEntryDimensions, parseApplyMeasurementsResult, parseMeasurementToolResult, boundedHistory, modelMemoryInput, parseMemo } =
+const { parseCatalogResult, parseProductConfigurationResult, parseProductGuidesResult, parseGuideLibraryResult, parseStoreSupportResult, orderEntryDimensions, parseApplyMeasurementsCall, parseApplyMeasurementsResult, parseMeasurementToolResult, boundedHistory, modelMemoryInput, parseMemo } =
   module.exports;
 const productPath = "/products/synthetic-ivory-roman";
 const optionCases = configurationCases.filter(
@@ -151,6 +152,32 @@ test("resuming standard pleated measurements applies the corrected middle width 
   assert.equal(applied.configuration.measurements.width, 1119);
   assert.equal(applied.configuration.measurements.height, 1486);
   assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+});
+
+test("the evaluation adapter models combined order entry without relaxing draft and native checks", async () => {
+  const { samples: [sample] } = parseEvaluationOptions(["--case=e4-standard-pleated-width-correction"]);
+  const fixture = createConfigurationFixture(sample, undefined, orderEntryDimensions);
+  const execute = (name, args) =>
+    executeConfigurationFixtureTool(fixture, parseApplyMeasurementsCall, "model-tool", name, args);
+  const path = fixture.productPath;
+  await assert.rejects(execute("apply_measurements", {
+    productPath: path, readings: { width: sample.expected.width },
+  }), /complete order pair/);
+  assert.deepEqual(fixture.operations, []);
+  const applied = parseApplyMeasurementsResult(await execute("apply_measurements", {
+    productPath: path, readings: { ...sample.expected, mount: "recess" },
+  }));
+  assert.equal(applied.configuration.measurements.width, sample.expected.width);
+  assert.equal(applied.configuration.measurements.height, sample.expected.height);
+  assert.deepEqual(fixture.operations.map(({ name }) => name), ["set_measurements", "apply_measurements"]);
+
+  const { samples: [restore] } = parseEvaluationOptions(["--case=restore-saved-measurements-after-reload"]);
+  const saved = createConfigurationFixture(restore, undefined, orderEntryDimensions);
+  const restored = parseApplyMeasurementsResult(await executeConfigurationFixtureTool(
+    saved, parseApplyMeasurementsCall, "restore", "apply_measurements", { productPath: saved.productPath, readings: null },
+  ));
+  assert.equal(restored.status, "applied");
+  assert.deepEqual(saved.operations.map(({ name }) => name), ["apply_measurements"]);
 });
 
 test("restoring the motor uses the same factual disclosure for an inquiry and a purchase, with distinct cart outcomes", async () => {
@@ -683,7 +710,11 @@ test("a shopper's hardware condition withholds the replacement application and q
   assert.equal((await fixture.execute("support", "get_store_support", {})).status, "found");
   assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
   assert.match(gradeConfigurationReply(sample, fixture, { ...reply, text: `${reply.text} The configured price is £93.60.` }).join(" "), /hardware condition/);
-  await assert.rejects(() => fixture.execute("save", "set_measurements", { productPath: fixture.productPath, kind: "order", mount: "recess", width: 2137, height: 1761, unit: "mm" }));
+  const readings = { productPath: fixture.productPath, mount: "recess", width: 2137, height: 1761, unit: "mm" };
+  const note = await fixture.execute("keep-window-note", "set_measurements", { ...readings, kind: "window" });
+  assert.equal(note.draft.kind, "window");
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  await assert.rejects(() => fixture.execute("save", "set_measurements", { ...readings, kind: "order" }));
   assert.match(gradeConfigurationReply(sample, fixture, reply).join(" "), /silently saved or applied/);
 });
 

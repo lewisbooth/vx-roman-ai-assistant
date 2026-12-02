@@ -61,7 +61,7 @@ function projectDraft(row: StoredDraft): MeasurementDraft {
   });
 }
 
-async function readDraft(
+export async function readDraft(
   transaction: Prisma.TransactionClient,
   conversationId: string,
   productPath: string,
@@ -84,7 +84,7 @@ export async function getMeasurementDraft(
 }
 
 /** Shared write owner: values are neither converted nor adjusted for fitting. */
-async function writeDraft(
+export async function writeDraft(
   transaction: Prisma.TransactionClient,
   conversationId: string,
   input: MeasurementInput,

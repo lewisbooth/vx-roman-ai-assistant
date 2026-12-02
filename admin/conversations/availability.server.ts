@@ -6,7 +6,7 @@ import {
 import { ServiceUnavailableError } from "./errors.server";
 
 export const PRIMARY_TEXT_MODEL = "gpt-6.1-terra";
-export const TEXT_SERVICE_TIER = "default";
+export const TEXT_SERVICE_TIER = "fast";
 export const FALLBACK_TEXT_MODEL: string | null = "gpt-6-luna";
 export const UNAVAILABLE_MESSAGE = "Roman is currently unavailable";
 
@@ -36,7 +36,7 @@ async function checkModel(model: string): Promise<boolean> {
     const healthTool = "report_api_health";
     const stream = await probeClient.responses.create({
       model,
-      service_tier: TEXT_SERVICE_TIER,
+      service_tier: model === PRIMARY_TEXT_MODEL ? TEXT_SERVICE_TIER : "default",
       reasoning: { effort: "medium" },
       input: "Call report_api_health with ok set to true.",
       tools: [{

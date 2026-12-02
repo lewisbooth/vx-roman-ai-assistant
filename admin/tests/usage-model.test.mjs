@@ -369,8 +369,8 @@ test("configured Terra access rejection transparently uses Luna Standard for tex
       assert.deepEqual(app.requests.map(([request]) => request.model), [
         EXPECTED_PRIMARY_MODEL, "gpt-6-luna",
       ]);
-      assert.ok(app.requests.every(([request]) => request.service_tier === "default" &&
-        request.reasoning.effort === "low" && request.store === false));
+      assert.ok(app.requests.every(([request]) => request.service_tier === (request.model === EXPECTED_PRIMARY_MODEL ? "fast" : "default") &&
+        request.reasoning.effort === "medium" && request.store === false));
       assert.equal(reply.model, "gpt-6-luna");
       assert.equal(reply.serviceTier, "default");
       assert.equal(reply.questionPresentation.question, "Which room are you shopping for?");
@@ -424,7 +424,7 @@ test("configured Terra to Luna failover retains completed tools without replay i
       assert.equal(lunaInput.filter((item) => item.type === "function_call" && item.call_id === "tool_call_1").length, 1);
       assert.equal(primaryRetryInput.some((item) => item.type === "reasoning"), true);
       assert.equal(lunaInput.some((item) => item.type === "reasoning" || item.type === "compaction"), false);
-      assert.ok(app.requests.every(([request]) => request.service_tier === "default"));
+      assert.ok(app.requests.every(([request]) => request.service_tier === (request.model === EXPECTED_PRIMARY_MODEL ? "fast" : "default")));
       assert.deepEqual(app.incidents, ["fallback"]);
       assert.equal(await app.status(), "degraded");
     });
@@ -456,29 +456,29 @@ test("configured Luna remains usable while background probes recover Terra for l
       assert.deepEqual(app.requests.map(([request]) => request.model), [
         EXPECTED_PRIMARY_MODEL, "gpt-6-luna", EXPECTED_PRIMARY_MODEL, "gpt-6-luna", EXPECTED_PRIMARY_MODEL, EXPECTED_PRIMARY_MODEL,
       ]);
-      assert.ok(app.requests.every(([request]) => request.service_tier === "default"));
+      assert.ok(app.requests.every(([request]) => request.service_tier === (request.model === EXPECTED_PRIMARY_MODEL ? "fast" : "default")));
       assert.equal(app.records.filter((entry) => entry.status === "pending").length, 4);
     });
 });
 
-test("text and voice advisor rounds request Standard and retain the actual served tier", async (t) => {
+test("text and voice advisor rounds request Fast and retain the actual served tier", async (t) => {
   for (const mode of ["text", "voice"]) {
     await t.test(mode, async () => {
       const first = toolRound();
       const last = terminal();
       first.response.model = last.response.model = EXPECTED_PRIMARY_MODEL;
-      first.response.service_tier = "default";
+      first.response.service_tier = "fast";
       // A returned tier is authoritative even when it differs from the request.
-      last.response.service_tier = "fast";
+      last.response.service_tier = "default";
       const app = setup([events(first), events(last)]);
       const reply = await app.run(undefined, { mode });
       assert.equal(app.requests.length, 2);
       assert.ok(app.requests.every(([request]) =>
-        request.model === app.primaryModel && request.service_tier === "default" &&
-        request.reasoning.effort === "low" && request.store === false));
+        request.model === app.primaryModel && request.service_tier === "fast" &&
+        request.reasoning.effort === "medium" && request.store === false));
       assert.deepEqual(app.records.filter((entry) => entry.status === "completed")
-        .map((entry) => entry.serviceTier), ["default", "fast"]);
-      assert.equal(reply.serviceTier, "fast");
+        .map((entry) => entry.serviceTier), ["fast", "default"]);
+      assert.equal(reply.serviceTier, "default");
     });
   }
 });
@@ -764,7 +764,7 @@ test("single-advisor recovery keeps capped backoff and probes only the configure
   assert.deepEqual(app.incidents, ["healthy"]);
   assert.ok(app.requests.every(([request]) =>
     request.model === app.primaryModel && request.input === "Call report_api_health with ok set to true." &&
-    request.reasoning.effort === "medium" && request.service_tier === "default" &&
+    request.reasoning.effort === "medium" && request.service_tier === "fast" &&
     request.store === false));
 });
 
@@ -777,7 +777,7 @@ test("recovery exercises the advisor's strict streamed function envelope without
   const [request, options] = app.requests[0];
   assert.equal(request.model, app.primaryModel);
   assert.equal(request.stream, true);
-  assert.equal(request.service_tier, "default");
+  assert.equal(request.service_tier, "fast");
   assert.equal(request.reasoning.effort, "medium");
   assert.equal(request.max_output_tokens, 1024);
   assert.equal(request.store, false);
@@ -1004,7 +1004,7 @@ test("suspended service probes both models with capped backoff and resumes on fa
   assert.equal(app.requests.slice(2).every(([request]) => request.input === "Call report_api_health with ok set to true."), true);
   assert.equal(app.requests.slice(2).every(([request]) => request.max_output_tokens === 1024), true);
   assert.equal(app.requests.slice(2).every(([request]) => request.reasoning.effort === "medium"), true);
-  assert.equal(app.requests.slice(2).every(([request]) => request.service_tier === "default" && request.store === false), true);
+  assert.equal(app.requests.slice(2).every(([request]) => request.service_tier === (request.model === EXPECTED_PRIMARY_MODEL ? "fast" : "default") && request.store === false), true);
 });
 
 test("a later provider round falls back using prior tool results without replaying the action", async () => {

@@ -38,12 +38,11 @@ import {
   type ProductConfigurationResult,
 } from "../../shared/product-configuration";
 import {
-  parseMeasurementCall,
+  parseApplyMeasurementsCall,
   parseApplyMeasurementsCommand,
   parseApplyMeasurementsResult,
   type ApplyMeasurementsResult,
 } from "../../shared/measurements";
-import { getMeasurementDraft } from "../measurements/service.server";
 import {
   parseProductGuidesCall,
   parseProductGuidesResult,
@@ -86,28 +85,6 @@ interface BrowserWaiter {
 }
 const waiting = new Map<string, BrowserWaiter>();
 
-async function resolveMeasurements(conversationId: string, input: unknown) {
-  const call = parseMeasurementCall("get_measurements", input);
-  const draft = await getMeasurementDraft(
-    conversationId,
-    call.arguments.productPath,
-  );
-  if (!draft)
-    throw new ConversationError(
-      409,
-      "Save explicit order dimensions before applying measurements.",
-    );
-  return {
-    name: "apply_measurements" as const,
-    arguments: {
-      ...parseApplyMeasurementsCommand({
-        productPath: call.arguments.productPath,
-        draft,
-      }),
-    },
-  };
-}
-
 export async function requestBrowserTool(
   conversationId: string,
   assistantId: string,
@@ -138,7 +115,7 @@ export async function requestBrowserTool(
                   arguments: parseProductGuidesCall(input),
                 }
               : name === "apply_measurements"
-                ? await resolveMeasurements(conversationId, input)
+                ? { name: "apply_measurements" as const, arguments: parseApplyMeasurementsCall(input) }
                 : name === "navigate"
                   ? {
                       name: "navigate" as const,

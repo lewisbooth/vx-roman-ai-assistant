@@ -71,6 +71,7 @@ import { isConversationStorefront } from "../../../shared/storefronts";
 import type { ConversationClient, ConversationClientState } from "./types";
 import { createConversationHistory } from "./history";
 import { followReplyEvents } from "./reply-events";
+import { markReply, replyPerformance } from "../reply-performance";
 import { persistWelcomeState } from "../welcome-state";
 import {
   createVoiceConnection,
@@ -541,6 +542,7 @@ export function createConversationClient(
     connections: number;
     healthy: boolean;
     sawProse?: boolean;
+    refreshAt?: number;
     controller?: AbortController;
     retryTimer?: number;
   } | undefined;
@@ -962,6 +964,11 @@ export function createConversationClient(
     const query = requestedVersion
       ? `?revision=${requestedVersion.revision}&streamRevision=${requestedVersion.streamRevision}`
       : "";
+    const requestedStream = requestedVersion && replyStream;
+    const timing = requestedStream && replyPerformance();
+    const refreshAt = timing ? requestedStream?.refreshAt : undefined;
+    if (requestedStream && timing) requestedStream.refreshAt = undefined;
+    const requestedAt = timing ? timing.now() : undefined;
     const result = await rawApi(`${path}${query}`, body);
     const version =
       record(result) &&
@@ -1030,8 +1037,19 @@ export function createConversationClient(
           result.busy !== state.conversation?.busy);
       if (voiceActivity) voiceActivityVersion++;
       history.merge(result.history, version ?? { revision: result.revision, streamRevision: 0 }, result.historyUpdates);
+      const messages = history.messages();
+      if (timing && requestedStream && replyStream === requestedStream && result.status === "active" &&
+          messages.some(row => row.id === requestedStream.assistantId && row.status === "complete")) {
+        // Refresh frames are generic. Attribute only a wake seen before this
+        // read started, and keep timestamps only when this read settles the turn.
+        if (refreshAt !== undefined)
+          markReply(timing, "roman:reply-wake", requestedStream.assistantId, refreshAt);
+        else timing.clearMarks("roman:reply-wake");
+        markReply(timing, "roman:reply-snapshot-request", requestedStream.assistantId, requestedAt);
+        markReply(timing, "roman:reply-snapshot-applied", requestedStream.assistantId);
+      }
       update({
-        conversation: { ...result, messages: history.messages() },
+        conversation: { ...result, messages },
         historyBefore: history.before,
         ...(voiceActivity ? { voiceIdleWarningAt: null } : {}),
         ...(acknowledged ? { optimisticMessage: null } : {}),
@@ -1375,6 +1393,7 @@ export function createConversationClient(
         if (stream.connections > 1 && state.replyDraft) update({ replyDraft: null });
       }
       if (event.type === "refresh") {
+        stream.refreshAt = replyPerformance()?.now();
         requestStreamRefresh();
         return;
       }
@@ -1383,10 +1402,8 @@ export function createConversationClient(
       if (!stream.sawProse && event.draft?.text.trim()) {
         stream.sawProse = true;
         // A journey browser opts in before loading Roman. Retain one receipt without content.
-        if (window.performance?.getEntriesByName?.("roman:measure-replies", "mark").length) {
-          window.performance.clearMarks("roman:first-sse-prose");
-          window.performance.mark("roman:first-sse-prose", { detail: assistantId });
-        }
+        const timing = replyPerformance();
+        if (timing) markReply(timing, "roman:first-sse-prose", assistantId);
       }
       update({ replyDraft: event.draft && { ...event.draft, assistantId, attempt: event.attempt } });
     }).catch(() => {

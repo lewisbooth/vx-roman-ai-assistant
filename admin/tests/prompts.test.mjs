@@ -253,7 +253,12 @@ test("measurement entry and explicit cart actions retain their shared tool contr
   assert.deepEqual(save.parameters.properties.kind.enum, ["window", "order"]);
   assert.deepEqual(applyMeasurementsToolDefinition.parameters.required, [
     "productPath",
+    "readings",
   ]);
+  const [saved, newPair] = applyMeasurementsToolDefinition.parameters.properties.readings.anyOf;
+  assert.deepEqual(saved, { type: "null" });
+  assert.deepEqual(newPair.required, ["width", "height", "unit", "mount"]);
+  assert.equal(newPair.additionalProperties, false);
   assert.equal(
     applyMeasurementsToolDefinition.parameters.additionalProperties,
     false,
@@ -262,11 +267,11 @@ test("measurement entry and explicit cart actions retain their shared tool contr
   assert.match(save.description, /exact width and drop in one common unit/);
   assert.match(
     applyMeasurementsToolDefinition.description,
-    /No separate confirmation/,
+    /authorized native entry/,
   );
   assert.match(
     applyMeasurementsToolDefinition.description,
-    /verified entered pair/,
+    /verified native dimensions, options and settled quote/,
   );
   assert.match(applyMeasurementsToolDefinition.description, /native limits/i);
   assert.deepEqual(

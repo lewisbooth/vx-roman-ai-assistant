@@ -32,7 +32,8 @@ test("configuration owns current-state dependencies and consumers reuse its evid
   assert.match(configuration, /Saved measurement readings and applied native dimensions are distinct/);
   assert.doesNotMatch(configuration, /After every.*read configuration again/);
   assert.match(guides, /without another configuration read/);
-  assert.match(measuring, /verified post-change configuration under Product configuration/);
+  assert.match(measuring, /authorized entry under Product configuration/);
+  assert.match(measuring, /Recap from the returned native configuration/);
   // Behavioral dependency/price/polling cases live in configuration.mjs; this
   // test protects ownership and composition without prescribing reply wording.
 });

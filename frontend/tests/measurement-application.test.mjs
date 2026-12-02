@@ -829,6 +829,10 @@ function quoteTheme(ctx, outcome = "ready") {
           });
           if (outcome === "unhandled") return;
           event.preventDefault();
+          if (outcome === "delayed") {
+            ctx.form.classList.add("loading");
+            return;
+          }
           ctx.form.querySelector('[data-pdp-form-screen="post-price"]').hidden =
             false;
           ctx.form.querySelector("[data-instant-price-button]").hidden = true;
@@ -842,6 +846,9 @@ function quoteTheme(ctx, outcome = "ready") {
       }
     },
   );
+  if (outcome === "prevented")
+    ctx.form.querySelector("[data-instant-price-button]")
+      .addEventListener("click", (event) => event.preventDefault());
   return submissions;
 }
 
@@ -876,8 +883,54 @@ test("confirmed dimensions advance the exact native quote submitter and wait for
   );
 });
 
-test("a blocked or unhandled quote truthfully reports filled dimensions needing configuration", async (t) => {
-  for (const outcome of ["blocked", "unhandled"])
+test("the quote waits for asynchronous post-price controls and returns the exact native quote", async (t) => {
+  const ctx = setup(t),
+    submissions = quoteTheme(ctx, "delayed");
+  const configuration = ctx.createProductConfigurationTools();
+  const executor = ctx.createStorefrontExecutor({
+    execute: (name, { productPath }, signal) => {
+      assert.equal(name, "get_product_configuration");
+      return configuration.getProductConfiguration(productPath, signal);
+    },
+  });
+  t.after(() => configuration.dispose());
+  t.after(() => executor.dispose());
+  const marks = new Map();
+  Object.assign(ctx.window.performance, {
+    getEntriesByName: (name) => name === "roman:measure-replies" ? [{}] : [],
+    clearMarks: (name) => marks.delete(name),
+    mark: (name, { detail }) => marks.set(name, detail),
+  });
+
+  const pending = executor.execute("apply_measurements", {
+    productPath: draft.productPath,
+    draft: { ...draft, width: 500, height: 700 },
+  });
+  assert.equal(await Promise.race([pending, setImmediate("pending")]), "pending");
+  assert.equal(submissions.length, 1);
+  assert.equal(submissions[0].guarded, true);
+  const screen = ctx.form.querySelector('[data-pdp-form-screen="post-price"]');
+  assert.equal(screen.hidden, true);
+  screen.hidden = false;
+  ctx.form.parentElement.insertAdjacentHTML("beforeend", '<span data-dynamic-price>£84.22</span>');
+  ctx.form.classList.remove("loading", "variant-loading");
+
+  const result = await pending;
+  assert.equal(result.status, "applied");
+  assert.equal(result.configuration.configuredPrice, "£84.22");
+  assert.equal(result.configuration.measurements.width, 500);
+  assert.equal(result.configuration.measurements.height, 700);
+  assert.equal(submissions.length, 1);
+  const receipt = marks.get("roman:native-quote");
+  assert.equal(receipt.outcome, "ready");
+  assert.ok(receipt.submittedMs <= receipt.busyMs);
+  assert.ok(receipt.busyMs <= receipt.idleMs);
+  assert.ok(receipt.postPriceMs <= receipt.settledMs);
+  assert.deepEqual(Object.keys(receipt).sort(), ["busyMs", "idleMs", "outcome", "postPriceMs", "settledMs", "submittedMs"]);
+});
+
+test("a blocked or prevented quote truthfully reports filled dimensions needing configuration", async (t) => {
+  for (const outcome of ["blocked", "prevented"])
     await t.test(outcome, async (t) => {
       const ctx = setup(t),
         submissions = quoteTheme(ctx, outcome);
@@ -887,24 +940,68 @@ test("a blocked or unhandled quote truthfully reports filled dimensions needing 
       );
       assert.equal(result.status, "applied");
       assert.match(result.message, /still needs product configuration/);
-      assert.equal(submissions.length, 1);
-      assert.equal(submissions[0].guarded, true);
+      assert.equal(submissions.length, outcome === "blocked" ? 1 : 0);
+      if (outcome === "blocked") assert.equal(submissions[0].guarded, true);
     });
 });
 
-test("quote wait cancellation, changed fields and timeout cannot become successful measurement results", async (t) => {
-  for (const outcome of ["abort", "edited", "timeout"])
+function captureQuoteTimers(ctx) {
+  const timers = new Map();
+  ctx.window.setTimeout = (callback, delay) => {
+    timers.set(delay, callback);
+    return delay;
+  };
+  ctx.window.clearTimeout = (delay) => timers.delete(delay);
+  return timers;
+}
+
+test("a fresh terminal quote error resolves without waiting for the pricing timeout", async (t) => {
+  const ctx = setup(t);
+  quoteTheme(ctx, "delayed");
+  const timers = captureQuoteTimers(ctx);
+  const pending = ctx.applyMeasurements(draft, new ctx.window.AbortController().signal);
+  timers.get(250)();
+  assert.equal(await Promise.race([pending, setImmediate("pending")]), "pending");
+  ctx.form.classList.add("has-error");
+  ctx.form.classList.remove("loading");
+  const result = await Promise.race([pending, setImmediate("pending")]);
+  assert.equal(result.status, "uncertain");
+  assert.equal(ctx.form.classList.contains("variant-loading"), true);
+  assert.equal(timers.size, 0);
+});
+
+test("a previous native block does not reject a newly submitted asynchronous quote", async (t) => {
+  const ctx = setup(t);
+  const submissions = quoteTheme(ctx, "unhandled");
+  ctx.form.classList.add("blocking");
+  const timers = captureQuoteTimers(ctx);
+  const pending = ctx.applyMeasurements(draft, new ctx.window.AbortController().signal);
+  ctx.form.classList.add("adding");
+  await setImmediate();
+  ctx.form.classList.remove("adding");
+  timers.get(250)();
+  assert.equal(await Promise.race([pending, setImmediate("pending")]), "pending");
+  ctx.form.querySelector('[data-pdp-form-screen="post-price"]').hidden = false;
+  ctx.form.classList.remove("blocking", "variant-loading");
+  assert.equal((await pending).status, "applied");
+  assert.equal(submissions.length, 1);
+  assert.equal(timers.size, 0);
+});
+
+test("quote wait cancellation, changed forms or fields and timeout cannot become successful measurement results", async (t) => {
+  for (const outcome of ["abort", "edited", "duplicate form", "timeout", "unhandled"])
     await t.test(outcome, async (t) => {
       const ctx = setup(t),
         controller = new ctx.window.AbortController();
-      quoteTheme(ctx, outcome === "timeout" ? "timeout" : "ready");
-      if (outcome === "timeout") {
+      quoteTheme(ctx, outcome === "timeout" || outcome === "unhandled" ? outcome : "ready");
+      if (outcome === "timeout" || outcome === "unhandled") {
         const setTimeout = ctx.window.setTimeout.bind(ctx.window);
         ctx.window.setTimeout = (fn, delay) =>
           setTimeout(fn, delay === 15000 ? 20 : delay);
       }
       const pending = ctx.applyMeasurements(draft, controller.signal);
       if (outcome === "abort") controller.abort();
+      if (outcome === "duplicate form") ctx.form.after(ctx.form.cloneNode(true));
       if (outcome === "edited")
         ctx.form.querySelector(
           "[data-active-input-measurement] [data-width-input]",

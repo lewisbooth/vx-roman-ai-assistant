@@ -65,6 +65,13 @@ const dimensionSchema = {
   maximum: Number.MAX_SAFE_INTEGER,
 } as const;
 
+const readingProperties = {
+  width: dimensionSchema,
+  height: dimensionSchema,
+  unit: { type: "string", enum: ["mm", "cm", "in"] },
+  mount: { type: "string", enum: ["recess", "exact", "unknown"] },
+} as const;
+
 export const measurementToolDefinitions = [
   {
     type: "function",
@@ -76,11 +83,8 @@ export const measurementToolDefinitions = [
       type: "object",
       properties: {
         productPath: productPathSchema,
-        width: dimensionSchema,
-        height: dimensionSchema,
-        unit: { type: "string", enum: ["mm", "cm", "in"] },
+        ...readingProperties,
         kind: { type: "string", enum: ["window", "order"] },
-        mount: { type: "string", enum: ["recess", "exact", "unknown"] },
       },
       required: ["productPath", "width", "height", "unit", "kind", "mount"],
       additionalProperties: false,
@@ -105,12 +109,25 @@ export const applyMeasurementsToolDefinition = {
   type: "function",
   name: "apply_measurements",
   description:
-    "Enter, correct or restore the chosen product's saved order dimensions. Metric entry rounds each dimension down to the whole millimetre in the saved mm or cm unit. Native inch fractions stay exact. Returns the verified entered pair, options and settled quote. Native limits still apply. No separate confirmation, fitting allowance or cart addition.",
+    "For authorized native entry, supply new or corrected order readings to save and apply together. Use readings:null to apply the existing order draft unchanged. Metric entry rounds down to whole millimetres; native inch fractions stay exact. Returns verified native dimensions, options and settled quote. Native limits still apply. No cart addition.",
   strict: true,
   parameters: {
     type: "object",
-    properties: { productPath: productPathSchema },
-    required: ["productPath"],
+    properties: {
+      productPath: productPathSchema,
+      readings: {
+        anyOf: [
+          { type: "null" },
+          {
+            type: "object",
+            properties: readingProperties,
+            required: ["width", "height", "unit", "mount"],
+            additionalProperties: false,
+          },
+        ],
+      },
+    },
+    required: ["productPath", "readings"],
     additionalProperties: false,
   },
 } as const;
@@ -177,6 +194,27 @@ export function parseMeasurementDraft(input: unknown): MeasurementDraft {
   if (call.name !== "set_measurements")
     throw new Error("Invalid measurement draft.");
   return { ...call.arguments, updatedAt: timestamp(updatedAt) };
+}
+
+export function parseApplyMeasurementsCall(input: unknown): {
+  productPath: string;
+  readings: Omit<MeasurementInput, "productPath" | "kind"> | null;
+} {
+  const value = object(input);
+  const productPath = parseProductPath(value.productPath);
+  if (Object.keys(value).length === 1 || (Object.keys(value).length === 2 && value.readings === null))
+    return { productPath, readings: null };
+  const readings = object(value.readings);
+  if (Object.keys(value).length !== 2 ||
+      Object.keys(readings).length !== 4 ||
+      !["width", "height", "unit", "mount"].every(key => Object.hasOwn(readings, key)))
+    throw new Error("Supply one complete order pair or use the saved order draft.");
+  const call = parseMeasurementCall("set_measurements", {
+    productPath, ...readings, kind: "order",
+  });
+  if (call.name !== "set_measurements") throw new Error("Invalid order dimensions.");
+  const { width, height, unit, mount } = call.arguments;
+  return { productPath, readings: { width, height, unit, mount } };
 }
 
 export function parseApplyMeasurementsCommand(

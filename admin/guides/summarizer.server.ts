@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import OpenAI from "openai";
 import type { ResponseInputFile } from "openai/resources/responses/responses";
-import { PRIMARY_TEXT_MODEL, TEXT_SERVICE_TIER } from "../conversations/availability.server";
+import { PRIMARY_TEXT_MODEL } from "../conversations/availability.server";
 import type { ModelUsageUpdate } from "../usage/contracts";
 import { responseUsage } from "../usage/response.server";
 import { guideSummarySchema, parseGuideSummary, type GuideSummary } from "./summary.server";
@@ -33,7 +33,7 @@ export async function summarizeGuidePdf(
     requestSignal.throwIfAborted();
     response = await client.responses.create({
       model: PRIMARY_TEXT_MODEL,
-      service_tier: TEXT_SERVICE_TIER,
+      service_tier: "default",
       reasoning: { effort: "medium" },
       instructions: prompt,
       input: [{

@@ -15,7 +15,7 @@ import {
   parseProductConfigurationResult,
   type ProductConfiguration,
 } from "../../shared/product-configuration";
-import { parseMeasurementCall } from "../../shared/measurements";
+import { parseApplyMeasurementsCall, parseMeasurementCall } from "../../shared/measurements";
 import type { MeasurementOrderAxis, MeasurementQuestionRange } from "../../shared/questions";
 import { parseCatalogCall } from "../../shared/catalog-tools";
 import type { BrowserToolOutcome } from "./browser-tools.server";
@@ -100,11 +100,10 @@ export function parseStorefrontCall(
       return { name, arguments: parseStoreSupportCall(input) };
     case "navigate":
       return { name, arguments: resolveModelNavigationCall(input, backgroundPath, chosenProductPath) };
-    case "apply_measurements":
-      return {
-        name,
-        arguments: parseMeasurementCall("get_measurements", input).arguments,
-      };
+    case "apply_measurements": {
+      const { productPath, readings } = parseApplyMeasurementsCall(input);
+      return { name, arguments: { productPath, ...(readings ? { readings } : {}) } };
+    }
     case "get_measurements":
     case "set_measurements":
       return parseMeasurementCall(name, input);

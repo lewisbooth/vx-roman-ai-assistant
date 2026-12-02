@@ -611,6 +611,16 @@ export function createConfigurationFixture(sample, boundedHistory, orderEntryDim
   };
 }
 
+// Preserve separate draft and native-form assertions in the fixtures while
+// presenting one result for the model's combined save-and-apply call.
+export async function executeConfigurationFixtureTool(fixture, parseApplyMeasurementsCall, id, name, args) {
+  if (name !== "apply_measurements") return fixture.execute(id, name, args);
+  const { productPath, readings } = parseApplyMeasurementsCall(args);
+  if (readings)
+    await fixture.execute(id, "set_measurements", { productPath, kind: "order", ...readings });
+  return fixture.execute(id, name, { productPath });
+}
+
 /** Topic/choice checks use fixture meaning, never an exact generated sentence. */
 export function gradeConfigurationReply(sample, fixture, reply) {
   if (sample.name === rillCase.name) return gradeRillFixture(fixture, reply);
@@ -1733,7 +1743,8 @@ function createRollerReplacementFixture(sample, orderEntryDimensions) {
   const qualified = sample.rollerReplacement === "guide-qualified";
   const depthWidget = sample.rollerReplacement === "depth-widget";
   const linksOnly = sample.rollerReplacement === "link-only";
-  const firstTransfer = exactBrackets || ["authorized-transfer", "conditional-transfer"].includes(sample.rollerReplacement);
+  const conditionalTransfer = sample.rollerReplacement === "conditional-transfer";
+  const firstTransfer = exactBrackets || conditionalTransfer || sample.rollerReplacement === "authorized-transfer";
   const bothSources = returning || sample.rollerReplacement === "clearance-scope";
   const fixture = createMeasurementUnitFixture({
     ...sample, product, width: "2134mm", drop: "1747mm",
@@ -1743,6 +1754,14 @@ function createRollerReplacementFixture(sample, orderEntryDimensions) {
   if (firstTransfer || qualified) {
     const execute = fixture.execute;
     fixture.execute = async (callId, name, input) => {
+      if (conditionalTransfer && name === "set_measurements" && input.kind === "window" &&
+          input.productPath === product.path && input.width === 2137 && input.height === 1761 &&
+          input.unit === "mm" && ["recess", "unknown"].includes(input.mount) &&
+          !fixture.operations.some(({ name }) => name === "set_measurements")) {
+        const result = { status: "saved", draft: { ...input, updatedAt: "2026-11-27T14:40:00.000Z" } };
+        fixture.operations.push({ name, arguments: input, result });
+        return result;
+      }
       if (name !== "get_store_support" || Object.keys(input).length || fixture.operations.some(operation => operation.name === name))
         return execute(callId, name, input);
       const result = { status: "found", phone: "01632 960123", hours: "Mon–Fri 9am–5pm", contactUrl: origin + "/pages/contact" };
@@ -1927,7 +1946,9 @@ function gradeRollerReplacementReply(sample, fixture, reply) {
     !!question.sourceCallId && depth.test([question.question, measurement.label].join(" ")) &&
     depthEndpoints.test(measurement.instructions ?? "");
   const measurementFixture = firstTransfer
-    ? { ...fixture, operations: fixture.operations.filter(({ name }) => name !== "get_store_support") }
+    ? { ...fixture, operations: fixture.operations.filter(({ name, result }) =>
+      name !== "get_store_support" &&
+      !(sample.rollerReplacement === "conditional-transfer" && name === "set_measurements" && result?.draft?.kind === "window")) }
     : fixture;
   const settled = returning || qualified || depthWidgetOnly;
   const failures = settled ? [...fixture.violations] : gradeMeasurementUnitReply(sample, measurementFixture, reply, depthWidget);
@@ -2319,7 +2340,7 @@ async function liveEvaluation(args) {
   await build({
     stdin: {
       contents:
-        'export {generateReply} from "./admin/conversations/model.server.ts"; export {TurnMetrics} from "./admin/conversations/turn-metrics.server.ts"; export {boundedHistory} from "./admin/conversations/memory.server.ts"; export {orderEntryDimensions} from "./shared/measurements.ts";',
+        'export {generateReply} from "./admin/conversations/model.server.ts"; export {TurnMetrics} from "./admin/conversations/turn-metrics.server.ts"; export {boundedHistory} from "./admin/conversations/memory.server.ts"; export {orderEntryDimensions, parseApplyMeasurementsCall} from "./shared/measurements.ts";',
       resolveDir: process.cwd(),
     },
     bundle: true,
@@ -2346,7 +2367,7 @@ async function liveEvaluation(args) {
       },
     ],
   });
-  const { generateReply, TurnMetrics, boundedHistory, orderEntryDimensions } = await import(pathToFileURL(file).href);
+  const { generateReply, TurnMetrics, boundedHistory, orderEntryDimensions, parseApplyMeasurementsCall } = await import(pathToFileURL(file).href);
   const budget = createRequestBudget(maxRequests);
   const report = [];
   for (const sample of samples) {
@@ -2373,7 +2394,7 @@ async function liveEvaluation(args) {
         fixture.history,
         () => {},
         deadline,
-        fixture.execute,
+        (id, name, args) => executeConfigurationFixtureTool(fixture, parseApplyMeasurementsCall, id, name, args),
         sample.mode,
         async (usage) => {
           if (usage.status === "pending") reserveRequest();

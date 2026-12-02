@@ -108,10 +108,12 @@ import {
   type ProductConfigurationResult,
 } from "../../shared/product-configuration";
 import {
+  parseApplyMeasurementsCall,
   parseApplyMeasurementsCommand,
   parseApplyMeasurementsResult,
   type ApplyMeasurementsResult,
 } from "../../shared/measurements";
+import { readDraft, writeDraft } from "../measurements/service.server";
 import { isStorefrontPagePath } from "../../shared/journey";
 import { projectConversationTimeline } from "../../shared/conversation-timeline";
 import {
@@ -2941,13 +2943,16 @@ export async function createToolInvocation(
 ): Promise<BrowserToolInvocation> {
   if (!input.providerCallId || input.providerCallId.length > 200)
     throw new ConversationError(400, "Invalid storefront call ID.");
-  let call;
+  let call: ReturnType<typeof storedBrowserCall> | undefined;
+  let measurements: ReturnType<typeof parseApplyMeasurementsCall> | undefined;
   try {
-    call = storedBrowserCall(input.name, input.arguments);
+    if (input.name === "apply_measurements" && !("draft" in input.arguments))
+      measurements = parseApplyMeasurementsCall(input.arguments);
+    else
+      call = storedBrowserCall(input.name, input.arguments);
   } catch {
     throw new ConversationError(400, "Invalid storefront tool arguments.");
   }
-  const argumentsJson = JSON.stringify(call.arguments);
   return prisma.$transaction(async (transaction) => {
     const conversation = await loadConversation(transaction, id);
     pendingAssistant(conversation, assistantId);
@@ -2955,11 +2960,20 @@ export async function createToolInvocation(
       (tool) => tool.providerCallId === input.providerCallId,
     );
     if (existing) {
-      if (
-        existing.assistantId !== assistantId ||
-        existing.name !== call.name ||
-        existing.argumentsJson !== argumentsJson
-      )
+      if (existing.assistantId !== assistantId || existing.name !== input.name)
+        throw new ConversationError(400, "This storefront call ID already has a different request.");
+      let matches = existing.argumentsJson === JSON.stringify(call?.arguments);
+      if (measurements) {
+        const { productPath, readings } = measurements;
+        const saved = parseApplyMeasurementsCommand(JSON.parse(existing.argumentsJson));
+        matches = saved.productPath === productPath && (readings
+          ? readings.width === saved.draft.width &&
+            readings.height === saved.draft.height &&
+            readings.unit === saved.draft.unit &&
+            readings.mount === saved.draft.mount
+          : (await readDraft(transaction, id, productPath))?.updatedAt === saved.draft.updatedAt);
+      }
+      if (!matches)
         throw new ConversationError(
           400,
           "This storefront call ID already has different arguments.",
@@ -2980,6 +2994,18 @@ export async function createToolInvocation(
         429,
         "This reply has reached its storefront action limit.",
       );
+    // Save and reserve the exact browser command together. Native entry follows
+    // later, and the claim verifies the draft has not changed in the meantime.
+    if (measurements) {
+      const { productPath, readings } = measurements;
+      const draft = readings
+        ? await writeDraft(transaction, id, { productPath, kind: "order", ...readings })
+        : await readDraft(transaction, id, productPath);
+      if (!draft || draft.kind !== "order")
+        throw new ConversationError(409, "Save explicit order dimensions before applying measurements.");
+      call = { name: "apply_measurements", arguments: { productPath, draft } };
+    }
+    if (!call) throw new ConversationError(400, "Invalid storefront tool arguments.");
     const tool = await transaction.toolInvocation.create({
       data: {
         id: randomUUID(),
@@ -2987,7 +3013,7 @@ export async function createToolInvocation(
         assistantId,
         providerCallId: input.providerCallId,
         name: call.name,
-        argumentsJson,
+        argumentsJson: JSON.stringify(call.arguments),
       },
     });
     await transaction.conversation.update({

@@ -15,6 +15,7 @@ const require = createRequire(import.meta.url);
 const bundle = await build({
   stdin: {
     contents: `export * from "./admin/conversations/repository.server.ts";
+      export {executeManualMeasurementTool, executeMeasurementTool, getMeasurementDraft} from "./admin/measurements/service.server.ts";
       export {saveLibraryDiscovery, bindLibrarySource, clearLibrarySession, readLibraryGuides} from "./admin/guides/library.server.ts";
       export {latestProductPage} from "./admin/guides/product-page.server.ts";
       export {PRIMARY_TEXT_MODEL} from "./admin/conversations/availability.server.ts";`,
@@ -1141,6 +1142,114 @@ test("timeout, End and restart preserve claimed cart uncertainty and unclaimed c
           `${name}/${cleanup}/${claimed}`,
         );
       }
+});
+
+async function measurementTurn(text = "Enter these dimensions for my blind.") {
+  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { assistantId } = await repository.beginTurn(id, {
+    requestId: randomUUID(), text,
+  });
+  return { id, assistantId };
+}
+
+test("combined measurement readings save exactly and publish one idempotent browser action", async () => {
+  const { id, assistantId } = await measurementTurn();
+  const productPath = "/products/shade";
+  const readings = { width: 300.2, height: 400.7, unit: "mm", mount: "recess" };
+  const input = {
+    providerCallId: "save-and-apply",
+    name: "apply_measurements",
+    arguments: { productPath, readings },
+  };
+  const before = await repository.getSnapshot(id);
+  const tool = await repository.createToolInvocation(id, assistantId, input);
+  const draft = await repository.getMeasurementDraft(id, productPath);
+  assert.deepEqual(draft, { productPath, ...readings, kind: "order", updatedAt: draft.updatedAt });
+  assert.equal(tool.name, "apply_measurements");
+  assert.deepEqual(tool.arguments, { productPath, draft });
+  const reserved = await repository.getSnapshot(id);
+  assert.equal(reserved.revision, before.revision + 1);
+  assert.deepEqual(reserved.tools, [tool]);
+  assert.equal(await database.toolInvocation.count({ where: { conversationId: id } }), 1);
+
+  assert.deepEqual(await repository.createToolInvocation(id, assistantId, input), tool);
+  await assert.rejects(repository.createToolInvocation(id, assistantId, {
+    ...input,
+    arguments: { productPath, readings: { ...readings, width: 301.2 } },
+  }), { status: 400, message: /different arguments/ });
+  assert.deepEqual(await repository.getMeasurementDraft(id, productPath), draft);
+  assert.deepEqual(await repository.getSnapshot(id), reserved);
+
+  const corrected = await repository.executeManualMeasurementTool(id, randomUUID(), "set_measurements", {
+    ...readings, productPath, kind: "order", height: 420.3,
+  });
+  assert.notEqual(corrected.draft.updatedAt, draft.updatedAt);
+  assert.deepEqual(await repository.createToolInvocation(id, assistantId, input), tool,
+    "a transport retry must not replace a subsequent edit");
+  await assert.rejects(repository.claimToolInvocation(id, tool.id, executor()), {
+    status: 409, message: /saved measurements changed/,
+  });
+  assert.deepEqual(await repository.getMeasurementDraft(id, productPath), corrected.draft);
+  assert.deepEqual((await repository.getSnapshot(id)).tools, [tool]);
+});
+
+test("combined measurement writes roll back if the browser command cannot be created", async () => {
+  const { id, assistantId } = await measurementTurn();
+  const productPath = "/products/shade";
+  const original = await repository.executeManualMeasurementTool(id, randomUUID(), "set_measurements", {
+    productPath, width: 30, height: 40, unit: "cm", kind: "order", mount: "exact",
+  });
+  const before = await repository.getSnapshot(id);
+  const input = {
+    providerCallId: "rollback-apply",
+    name: "apply_measurements",
+    arguments: { productPath, readings: { width: 32, height: 44, unit: "cm", mount: "exact" } },
+  };
+  await database.$executeRawUnsafe(`CREATE TRIGGER reject_apply_measurements BEFORE INSERT ON ToolInvocation
+    WHEN NEW.name = 'apply_measurements' BEGIN SELECT RAISE(ABORT, 'test command reservation failed'); END`);
+  try {
+    await assert.rejects(repository.createToolInvocation(id, assistantId, input));
+    assert.deepEqual(await repository.getMeasurementDraft(id, productPath), original.draft);
+    assert.deepEqual(await repository.getSnapshot(id), before);
+  } finally {
+    await database.$executeRawUnsafe("DROP TRIGGER reject_apply_measurements");
+  }
+  const tool = await repository.createToolInvocation(id, assistantId, input);
+  assert.equal(tool.arguments.draft.width, 32);
+  assert.deepEqual(await repository.claimToolInvocation(id, tool.id, executor()), { claimed: true });
+});
+
+test("apply rejects missing, window-only, or invalid dimensions and does not rewrite a saved order", async () => {
+  const { id, assistantId } = await measurementTurn("Save these notes for now.");
+  const productPath = "/products/shade";
+  const readings = { width: 30, height: 40, unit: "cm", mount: "unknown" };
+  const apply = (value) => repository.createToolInvocation(id, assistantId, {
+    providerCallId: "apply-saved",
+    name: "apply_measurements",
+    arguments: { productPath, readings: value },
+  });
+  const empty = await repository.getSnapshot(id);
+  await assert.rejects(apply(null), { status: 409 });
+  assert.equal(await repository.getMeasurementDraft(id, productPath), null);
+  assert.deepEqual(await repository.getSnapshot(id), empty);
+
+  const save = (kind) => repository.executeMeasurementTool(id, assistantId, `save-${kind}`, "set_measurements", {
+    productPath, ...readings, kind,
+  });
+  const window = await save("window");
+  const withWindow = await repository.getSnapshot(id);
+  assert.deepEqual(withWindow.tools, [], "save-only must not start a browser operation");
+  await assert.rejects(apply(null), { status: 409 });
+  await assert.rejects(apply({ ...readings, width: -1 }), { status: 400 });
+  assert.deepEqual(await repository.getMeasurementDraft(id, productPath), window.draft);
+  assert.deepEqual(await repository.getSnapshot(id), withWindow);
+
+  const order = await save("order");
+  assert.deepEqual((await repository.getSnapshot(id)).tools, [],
+    "a draft explicitly saved without application still does not open the product form");
+  const tool = await apply(null);
+  assert.deepEqual(tool.arguments, { productPath, draft: order.draft });
+  assert.deepEqual(await repository.getMeasurementDraft(id, productPath), order.draft);
 });
 
 test("measurement application uses an ordinary claim bound to the exact order draft and result fingerprint", async () => {

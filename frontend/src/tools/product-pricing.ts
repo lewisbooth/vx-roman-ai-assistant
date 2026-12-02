@@ -6,10 +6,12 @@ import {
 import {
   controlVisible,
   currentProductForm,
-  isCurrentProduct,
+  findCurrentProductForm,
+  isProductFormUpdating,
 } from "./product-controls";
 
-type PriceOutcome = "ready" | "needs_configuration" | "uncertain";
+type PriceRejection = "needs_configuration" | "uncertain";
+type PriceOutcome = "ready" | PriceRejection;
 type PricingElement = HTMLElement & {
   _instantPriceButton?: unknown;
   _addToCartButtons?: unknown;
@@ -210,7 +212,8 @@ export async function settleProductPrice(
   const button = buttons[0];
   const postPrice = () =>
     [...product.querySelectorAll('[data-pdp-form-screen="post-price"]')].some(
-      controlVisible,
+      (screen) => screen.closest("dynamic-pricing") === product &&
+        controlVisible(screen),
     );
   if (
     multistep &&
@@ -222,9 +225,27 @@ export async function settleProductPrice(
     return "needs_configuration";
   if (signal.aborted) return "uncertain";
   return new Promise((resolve) => {
-    let settled = false,
-      submitted = false;
+    const perf = window.performance;
+    const timing = perf?.getEntriesByName?.("roman:measure-replies", "mark").length
+      ? {
+          started: perf.now(),
+          submittedMs: null as number | null,
+          busyMs: null as number | null,
+          idleMs: null as number | null,
+          postPriceMs: null as number | null,
+        }
+      : undefined;
+    let settled = false;
+    let submitted = false;
     let debounceElapsed = false;
+    const rejection = (): PriceRejection | null => {
+      if (form.classList.contains("has-error") || product.classList.contains("has-error"))
+        return "uncertain";
+      if (form.classList.contains("blocking") || product.classList.contains("blocking"))
+        return "needs_configuration";
+      return null;
+    };
+    let previousRejection = rejection();
     const finish = (outcome: PriceOutcome) => {
       if (settled) return;
       settled = true;
@@ -235,26 +256,47 @@ export async function settleProductPrice(
       window.removeEventListener("pagehide", onLeave);
       document.removeEventListener("roman:navigation", onLeave);
       resolve(outcome);
+      if (timing) {
+        const { started, ...detail } = timing;
+        perf.clearMarks?.("roman:native-quote");
+        perf.mark?.("roman:native-quote", {
+          detail: { ...detail, outcome, settledMs: perf.now() - started },
+        });
+      }
     };
     const onLeave = () => finish("uncertain");
     const check = () => {
       if (
-        !form.isConnected ||
         form.parentElement !== product ||
-        !isCurrentProduct(productPath) ||
+        findCurrentProductForm(productPath) !== form ||
         signal.aborted
       )
         return finish("uncertain");
+      const loading = form.classList.contains("loading") ||
+        product.classList.contains("loading");
+      const rejected = rejection();
+      if (loading || rejected !== previousRejection) previousRejection = null;
+      if (timing) {
+        const elapsed = perf.now() - timing.started;
+        if (loading) {
+          timing.busyMs ??= elapsed;
+          timing.idleMs = null;
+        } else if (timing.busyMs !== null) {
+          timing.idleMs ??= elapsed;
+        }
+        if (multistep && timing.postPriceMs === null && postPrice())
+          timing.postPriceMs = elapsed;
+      }
       // Theme input handling schedules pricing after 150 ms. Do not mistake the
       // brief gap before that request for a settled quote.
-      if (
-        !debounceElapsed ||
-        form.matches(".loading,.adding,.adding-sample") ||
-        product.classList.contains("loading")
-      )
+      if (!debounceElapsed || isProductFormUpdating(form)) return;
+      if (rejected) {
+        // A fresh terminal error can leave variant-loading set. An old error or
+        // block, still visible after a new submit, proves nothing about that submit.
+        if (!previousRejection || (!submitted && rejected === "needs_configuration"))
+          finish(rejected);
         return;
-      if (form.classList.contains("blocking") || product.classList.contains("blocking"))
-        return finish("needs_configuration");
+      }
       if (
         (!multistep || postPrice()) &&
         !form.classList.contains("variant-loading") &&
@@ -288,6 +330,7 @@ export async function settleProductPrice(
           return;
         }
         submitted = true;
+        if (timing) timing.submittedMs = perf.now() - timing.started;
       };
       let failed = false;
       const onError = () => {
@@ -304,7 +347,9 @@ export async function settleProductPrice(
         window.removeEventListener("error", onError);
       }
       if (failed) finish("uncertain");
-      else if (!submitted || !postPrice()) finish("needs_configuration");
+      else if (!submitted) finish("needs_configuration");
+      // The native handler may reveal its post-price screen asynchronously.
+      // Only the observer can confirm completion after an accepted submit.
     }
     check();
   });

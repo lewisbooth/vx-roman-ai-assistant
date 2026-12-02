@@ -1477,6 +1477,13 @@ test("a streamed reply brings settled quick answers into view", async (t) => {
       const ctx = await setup(t, {
         state: { conversation: engagedConversation([customer]) },
         beforeImport(window) {
+          const marks = new Map();
+          Object.assign(window.performance, {
+            getEntriesByName: name => marks.has(name) ? [marks.get(name)] : [],
+            clearMarks: name => marks.delete(name),
+            mark: (name, { detail } = {}) => marks.set(name, { detail, startTime: window.performance.now() }),
+          });
+          window.performance.mark("roman:measure-replies");
           window.ResizeObserver = class {
             constructor(callback) { this.callback = callback; }
             observe(element) {
@@ -1497,6 +1504,8 @@ test("a streamed reply brings settled quick answers into view", async (t) => {
               const top = this.classList.contains("roman-question") ? panelTop : 250;
               return new window.DOMRect(0, top - this.closest(".roman-chat-scroll").scrollTop, 354, 100);
             }
+            if (this.matches(".roman-question button"))
+              return new window.DOMRect(12, panelTop + 40 - this.closest(".roman-chat-scroll").scrollTop, 90, 34);
             return native.call(this);
           };
         },
@@ -1521,24 +1530,34 @@ test("a streamed reply brings settled quick answers into view", async (t) => {
       const top = ctx.container.querySelector("[data-reply-draft]").getBoundingClientRect().top;
       assert.equal(top, 250);
       height = 1200;
-      const finalRows = [customer, message("reply", "assistant", finalText), questionMessage()];
+      const finalReply = message("reply", "assistant", finalText);
+      finalReply.parts.push(...questionMessage().parts);
+      const finalRows = [customer, finalReply];
+      const timing = ctx.window.performance;
+      const mark = name => timing.getEntriesByName(`roman:reply-${name}`)[0];
+      timing.mark("roman:reply-snapshot-applied", { detail: finalReply.id });
       ctx.update({
         conversation: engagedConversation(finalRows),
         replyDraft: null,
       });
       await until(() => ctx.container.querySelector(".roman-question"), "No committed controls");
       assert.equal(!!ctx.container.querySelector(".roman-reply-reservation"), !reduced && !fullyStreamed);
+      assert.equal(mark("dom-committed")?.detail, finalReply.id);
+      assert.equal(mark("reveal-complete")?.detail, reduced || fullyStreamed ? finalReply.id : undefined);
       if (reduced) {
         const panel = ctx.container.querySelector(".roman-question");
         assert.equal(panel.getBoundingClientRect().bottom, flow.getBoundingClientRect().bottom - 16);
         assert.equal(frames.size, 0, "Reduced motion must bring the controls into view without animation");
+        assert.equal(mark("controls-visible")?.detail, finalReply.id);
         return;
       }
+      assert.equal(mark("controls-visible"), undefined, "A mounted but offscreen control is not visible");
       const reply = ctx.container.querySelector(".roman-reply-layout");
       assert.equal(reply.getBoundingClientRect().top, top);
       await delay(60);
       assert.equal(reply.getBoundingClientRect().top, top);
       await until(() => frames.size === 1, "Settled quick answers were not brought into view");
+      assert.equal(mark("reveal-complete")?.detail, finalReply.id);
       assert.equal(flow.scrollTop, 0, "The handoff must not jump to the target in the settlement frame");
       const [id, step] = [...frames][0];
       frames.delete(id);
@@ -1552,6 +1571,8 @@ test("a streamed reply brings settled quick answers into view", async (t) => {
       ctx.update({ conversation: engagedConversation([...finalRows]) });
       await until(() => frames.size === 0, "The obsolete scroll survived a resize that made the panel visible");
       assert.equal(flow.scrollTop, partiallyScrolled);
+      assert.equal(mark("controls-visible")?.detail, finalReply.id);
+      assert.ok(mark("controls-visible").startTime >= mark("reveal-complete").startTime);
 
       // A long transcript can grow by thousands of pixels when its lines rewrap.
       ctx.input().focus();

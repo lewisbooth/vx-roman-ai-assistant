@@ -1254,8 +1254,8 @@ test("reply events stream provisional text and retract retries before committing
   const marks = [];
   Object.assign(ctx.window.performance, {
     getEntriesByName: (name, type) => name === "roman:measure-replies" && type === "mark" ? [{}] : [],
-    clearMarks: (name) => assert.equal(name, "roman:first-sse-prose"),
-    mark: (name, { detail }) => marks.push({ name, detail }),
+    clearMarks() {},
+    mark: (name, { detail, startTime = ctx.window.performance.now() }) => marks.push({ name, detail, startTime }),
   });
   const notification = (text, attempt) => ({
     type: "draft", assistantId: pending.messages[1].id, attempt,
@@ -1271,15 +1271,30 @@ test("reply events stream provisional text and retract retries before committing
   await until(() => ctx.client.getSnapshot().replyDraft === null, "Retracted draft survived");
   event(notification("A corrected answer", 2));
   await until(() => ctx.client.getSnapshot().replyDraft?.text === "A corrected answer", "Next attempt was discarded");
-  assert.deepEqual(marks, [{ name: "roman:first-sse-prose", detail: pending.messages[1].id }]);
+  assert.deepEqual(marks.map(({ name, detail }) => ({ name, detail })),
+    [{ name: "roman:first-sse-prose", detail: pending.messages[1].id }]);
+  event({ type: "refresh" });
+  await until(() => ctx.calls.length === 5, "Intermediate refresh did not read the pending turn");
+  ctx.respond(4, { id: conversationId, revision: 1, streamRevision: 0, unchanged: true });
+  await delay(0);
+  assert.equal(marks.length, 1, "A non-settling refresh must not count as the final wake");
+  const beforeFinal = ctx.window.performance.now();
   event({ type: "refresh" });
   stream.close();
-  await until(() => ctx.calls.length === 5, "Final refresh did not read the committed turn");
+  await until(() => ctx.calls.length === 6, "Final refresh did not read the committed turn");
   assert.equal(ctx.client.getSnapshot().replyDraft.text, "A corrected answer");
-  ctx.respond(4, complete);
+  ctx.respond(5, complete);
   await until(() => ctx.client.getSnapshot().conversation.messages[1].status === "complete", "Final reply was lost");
   assert.equal(ctx.client.getSnapshot().replyDraft, null);
   assert.equal(ctx.client.getSnapshot().conversation.messages[1].parts[0].text, "Hello from Roman.");
+  const finalMarks = marks.slice(1);
+  assert.deepEqual(finalMarks.map(mark => mark.name), [
+    "roman:reply-wake", "roman:reply-snapshot-request", "roman:reply-snapshot-applied",
+  ]);
+  assert.ok(finalMarks.every(mark => mark.detail === pending.messages[1].id));
+  assert.ok(finalMarks[0].startTime >= beforeFinal);
+  assert.ok(finalMarks[0].startTime <= finalMarks[1].startTime);
+  assert.ok(finalMarks[1].startTime <= finalMarks[2].startTime);
   assert.ok(![...ctx.timers.values()].some((timer) => timer.ms === 250 || timer.ms === 1000));
 });
 

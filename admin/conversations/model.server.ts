@@ -286,7 +286,7 @@ export async function generateReply(
   guideReuse?: GuideReuse,
   libraryReuse?: LibraryReuse,
   onToolActivity?: (name: string, active: boolean) => void,
-  reasoningEffort: "low" | "medium" = "low",
+  reasoningEffort: "low" | "medium" = "medium",
   memory?: ModelMemory,
   recallHistory?: ModelMemory["recall"],
   visualizations?: VisualizationTurn,
@@ -563,7 +563,7 @@ export async function generateReply(
         const stream = await client.responses.create(
           {
             model,
-            service_tier: TEXT_SERVICE_TIER,
+            service_tier: model === PRIMARY_TEXT_MODEL ? TEXT_SERVICE_TIER : "default",
             reasoning: { effort: reasoningEffort },
             instructions:
               mode === "voice"
