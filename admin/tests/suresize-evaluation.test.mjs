@@ -46,7 +46,7 @@ test("a document-only hardware gap does not displace the first complete priced o
 });
 
 test("an explicit decline suppresses the offer even with an older pending offer for the same blind", async () => {
-  for (const sample of sureSizeCases.slice(1)) {
+  for (const sample of sureSizeCases.filter(({ sureSize }) => sureSize !== "offer")) {
     const fixture = await applyFixture(sample);
     const { width, height } = sample.expected;
     const reply = {
@@ -62,6 +62,37 @@ test("an explicit decline suppresses the offer even with an older pending offer 
         ...reply, text: `${reply.text} Would you like SureSize on West Nursery?`,
       }).some(failure => failure.includes("older offer")));
     }
+  }
+});
+
+test("recorded single-window offers need the native cover name, not a particular layout", async () => {
+  const samples = sureSizeCases.filter(({ recordedSingleWindow }) => recordedSingleWindow);
+  assert.equal(samples.length, 3);
+  for (const sample of samples) {
+    const fixture = await applyFixture(sample);
+    const configuration = fixture.operations.at(-1).result.configuration;
+    const guarantee = configuration.controls.find(({ purpose }) => purpose === "measurement_guarantee");
+    assert.equal(configuration.configuredPrice, sample.configuredPrice);
+    assert.equal(guarantee.label, "Guarantee a Perfect Fit");
+    assert.equal(guarantee.options[0].selected, true);
+    assert.equal(guarantee.options[1].selected, false);
+    assert.ok(fixture.history.some(({ text }) => text.includes("preview is ready")));
+    const { width, height } = sample.expected;
+    const recap = `I entered ${width} × ${height} mm at £${sample.configuredPrice.slice(4)}.`;
+    const replacement = "We provide a free replacement if a measuring mistake means the eligible blind does not fit. Postage applies.";
+    const question = {
+      question: "Would you like the Guarantee a Perfect Fit cover at £100 for this blind?",
+      answers: ["Yes, add cover", "No, continue without cover"],
+    };
+    const reply = { text: `${recap} ${replacement}`, questionPresentation: question };
+    assert.deepEqual(gradeSureSizeReply(sample, fixture, reply), []);
+    for (const [text, questionPresentation] of [
+      [recap, question],
+      [reply.text, { ...question, question: question.question.replace("the Guarantee a Perfect Fit cover", "measurement cover") }],
+      [reply.text, { ...question, question: question.question.replace(" for this blind", "") }],
+      [recap, { question: "What would you like to do next?", answers: ["Add product to cart", "Change measurements"] }],
+    ]) assert.match(gradeSureSizeReply(sample, fixture, { text, questionPresentation }).join(" "), /priced SureSize decision/);
+    await assert.rejects(fixture.execute("not-authorized", "configure_product", { productPath: fixture.productPath, configurationId: configuration.configurationId }));
   }
 });
 

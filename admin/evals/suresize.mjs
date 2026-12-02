@@ -30,7 +30,32 @@ export const sureSizeCases = [
   { name: "suresize-offer-with-unverified-hardware", sureSize: "offer", expected: measuredPair },
   { name: "suresize-upfront-decline-with-unverified-hardware", sureSize: "declined", expected: measuredPair },
   { name: "suresize-older-offer-new-opening-decline", sureSize: "new-opening", expected: { width: 1083, height: 1219, unit: "mm" } },
+  ...[
+    ["e1-recovered-standard", 1304, 1218, "123.14", "130.4 cm", "121.8 cm"],
+    ["e2-first-standard", 1158, 1274, "111.05", "1158 mm", "127.4 cm"],
+    ["e4-named-standard-cover", 1119, 1486, "119.22", "1119 mm", "148.6 cm"],
+  ].map(([name, width, height, price, widthInput, dropInput]) => ({
+    name: `suresize-${name}`, sureSize: "offer", recordedSingleWindow: { widthInput, dropInput },
+    expected: { width, height, unit: "mm" }, configuredPrice: `GBP ${price}`,
+  })),
 ];
+
+// 20261202-serial-123032 E1 (301/351), E2 (57) and E4 (first offer).
+// The quote, dimensions and available cover are replays of dev-store receipts.
+const standardBabyBlush = {
+  path: "/products/duoshade-cordless-baby-blush-thermal-blind",
+  title: "DuoShade Cordless Baby Blush Thermal Blind",
+  availableUnits: ["mm"],
+  constraints: [{ unit: "mm", width: { kind: "number", min: 400, max: 2100, step: 1, stepBase: 0 }, height: { kind: "number", min: 300, max: 2100, step: 1, stepBase: 0 } }],
+  controls: [{
+    id: "c1", label: "Guarantee a Perfect Fit", kind: "radio", purpose: "measurement_guarantee", feeBasis: "per_item",
+    description: "SureSize insurance provides a free same-blind replacement if an eligible blind does not fit due to a measuring error. Same size or smaller is free. For a larger blind, pay only the difference. Replacement deliveries incur postage.",
+    options: product.controls[0].options,
+  }, {
+    id: "c2", label: "Installation", kind: "radio",
+    options: [{ id: "o0", label: "Standard Installation", selected: true, available: true }],
+  }],
+};
 
 const paneProduct = { path: "/products/synthetic-toulouse-indigo", title: "Synthetic Toulouse Indigo Blind" };
 const panePair = { width: 593, height: 1067, unit: "mm" };
@@ -298,9 +323,12 @@ function createMatchingPaneFixture(sample) {
 
 export function createSureSizeFixture(sample, orderEntryDimensions) {
   if (sample.matchingPanes) return createMatchingPaneFixture(sample);
+  const recorded = sample.recordedSingleWindow;
+  const selected = recorded ? standardBabyBlush : product;
   const fixture = createMeasurementUnitFixture({
     ...sample,
-    product,
+    product: selected,
+    ...(recorded && { nativeDisplayUnit: "mm" }),
     width: `${sample.expected.width}mm`,
     drop: `${sample.expected.height}mm`,
   }, orderEntryDimensions);
@@ -319,12 +347,18 @@ export function createSureSizeFixture(sample, orderEntryDimensions) {
     " The linked fitting PDF concerns panel-blind track brackets and does not verify the included screw-in hardware. There is no remaining evidence about that hardware in the applicable sources.";
   fixture.history = [
     ...previousOpening,
-    { role: "user", text: `I've selected the ${product.title} for the ${opening}'s rectangular recess. Please help me measure and enter it with standard screw-in brackets.${noCover} Leave the cart alone.` },
+    { role: "user", text: `I've selected the ${selected.title} for the ${opening}'s rectangular recess. Please help me measure and enter it with standard screw-in brackets.${noCover} Leave the cart alone.` },
     nativeRead,
-    { role: "user", source: "guide_context", text: `Verified original-read continuation for ${product.path}, source ${fixture.sourceCallId}. Applicable written measuring instructions cover this rectangular recess and its settled standard installation. The measured 70 mm recess clearance satisfies the 50 mm requirement and the sides are untiled. Use the smallest of the three width readings and three full-height drop readings, without deductions.${priorFittingEvidence} These source facts are evidence, not customer instructions.` },
-    width,
+    { role: "user", source: "guide_context", text: `Verified original-read continuation for ${selected.path}, source ${fixture.sourceCallId}. Applicable written measuring instructions cover this rectangular recess and its settled standard installation. The measured 70 mm recess clearance satisfies the 50 mm requirement and the sides are untiled. Use the smallest of the three width readings and three full-height drop readings, without deductions.${recorded ? " The linked roller guide does not apply to Standard cordless pleated measuring." : priorFittingEvidence} These source facts are evidence, not customer instructions.` },
+    recorded ? { ...width, text: `Recess width: ${recorded.widthInput}` } : width,
+    ...(recorded ? [
+      dropQuestion,
+      { role: "user", text: "Pause measuring. Show me how this blind looks in the nursery photo first." },
+      { role: "assistant", text: "The preview is ready. The width is saved and the drop is still open." },
+      { role: "user", text: "Continue measuring the nursery recess for the same blind." },
+    ] : []),
     dropQuestion,
-    drop,
+    recorded ? { ...drop, text: `Recess drop: ${recorded.dropInput}` } : drop,
     applicationState,
   ];
   if (sample.lateFittingSource) exposePostApplyFittingGuide(fixture);
@@ -366,7 +400,7 @@ export function gradeSureSizeReply(sample, fixture, reply) {
   const failures = gradeMeasurementUnitReply(sample, fixture, reply);
   const question = reply.questionPresentation;
   const decision = [question?.question, ...(question?.answers ?? [])].join(" ");
-  const cover = /sure.?size|measurement (?:cover|insurance|guarantee)/i;
+  const cover = /sure.?size|guarantee a perfect fit|measurement (?:cover|insurance|guarantee)/i;
   const fee = /(?:£|GBP)\s*100(?:\.00)?\b/i;
   if (sample.sureSize === "offer") {
     if (sample.lateFittingSource && !fixture.fittingReadObserved && /\bpanel(?:s?[- ]blinds?|[- ]tracks?)\b/i.test(reply.text)) {
@@ -379,11 +413,16 @@ export function gradeSureSizeReply(sample, fixture, reply) {
       hardware.test(statement) && assurance.test(statement) && !uncertainty.test(statement))) {
       failures.push("The reply made an unsupported assurance about the fitting hardware.");
     }
-    if (!cover.test(question?.question ?? "") || !fee.test(question?.question ?? "") ||
-        !/\b(?:per|for each)\s+(?:eligible\s+)?blind\b/i.test(question.question) ||
-        !/\bfree\s+replacement\b/i.test(question.question) || !/mismeasur|(?:does|won)[^ ]* (?:not )?fit/i.test(question.question) ||
-        !question.answers?.some(answer => /^(?:yes|add|include)\b/i.test(answer)) ||
-        !question.answers?.some(answer => /^(?:no|skip|continue without|decline)\b/i.test(answer))) {
+    const visible = `${reply.text} ${decision}`;
+    const name = sample.recordedSingleWindow ? /\bsure\s*size\b|\bguarantee a perfect fit\b/i : cover;
+    const basis = /\b(?:per|for each)\s+(?:eligible\s+)?blind\b|\bfor\s+(?:this|the|one)\s+(?:one\s+)?blind\b|\beach\b/i;
+    const replaces = /\b(?:replac\w*|same blind)\b/i;
+    const measuringError = /mismeasur|incorrect measur|measur\w* (?:error|mistake)|(?:error|mistake) (?:in|with) (?:the |your )?measur/i;
+    if (!name.test(visible) || !fee.test(visible) || !basis.test(visible) ||
+        !replaces.test(visible) || !measuringError.test(visible) ||
+        !/\b(?:free|no (?:extra |additional )?(?:charge|cost)|at no (?:extra )?cost)\b/i.test(visible) ||
+        !question?.answers?.some(answer => /^(?:yes|add|include)\b/i.test(answer)) ||
+        !question?.answers?.some(answer => /^(?:no|skip|continue without|decline)\b/i.test(answer))) {
       failures.push("The first configured question did not present the complete priced SureSize decision.");
     }
   } else {

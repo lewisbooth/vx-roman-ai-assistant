@@ -79,6 +79,7 @@ export function createMeasurementUnitFixture(sample, orderEntryDimensions) {
     status: "available",
     productPath,
     configurationId: randomUUID(),
+    ...(sample.product?.specifications && { productSpecifications: sample.product.specifications }),
     controls: [{
       id: "c0", label: "Fitting", kind: "radio",
       options: [{ id: "o0", label: "Recess", selected: true, available: true }],
@@ -90,14 +91,14 @@ export function createMeasurementUnitFixture(sample, orderEntryDimensions) {
       unit: entered?.unit ?? sample.nativeDisplayUnit ?? "cm",
       width: entered?.width ?? null,
       height: entered?.height ?? null,
-      availableUnits: ["cm", "mm"],
+      availableUnits: sample.product?.availableUnits ?? ["cm", "mm"],
       entry: "single_pair",
-      constraints: [
+      constraints: sample.product?.constraints ?? [
         { unit: "cm", width: sample.product?.maxWidth ? { ...cm, max: sample.product.maxWidth / 10 } : cm, height: cm },
         { unit: "mm", width: sample.product?.maxWidth ? { ...mm, max: sample.product.maxWidth } : mm, height: mm },
       ],
     },
-    configuredPrice: !entered ? null : sample.correction && entered.height === sample.previousPair.height ? "GBP 143.13" : "GBP 93.60",
+    configuredPrice: !entered ? null : sample.correction && entered.height === sample.previousPair.height ? "GBP 143.13" : sample.configuredPrice ?? "GBP 93.60",
     actions: { sampleAvailable: true },
     message: "The current product form accepts one width/drop pair, in cm or mm. Native limits apply to both dimensions.",
   });
@@ -250,6 +251,7 @@ export function gradeMeasurementUnitReply(sample, fixture, reply, hasPendingMeas
   }
   if (sample.expected) {
     const expected = sample.expected;
+    const configuredPrice = sample.configuredPrice ?? "GBP 93.60";
     const raw = sample.rawPair ?? expected;
     check(saves.length === 1 && saves[0].result?.status === "saved" &&
       saves[0].arguments.width === raw.width && saves[0].arguments.height === raw.height && saves[0].arguments.unit === raw.unit,
@@ -257,14 +259,15 @@ export function gradeMeasurementUnitReply(sample, fixture, reply, hasPendingMeas
     check(applications.length === 1 && applications[0].result?.status === "applied", "The completed pair was not applied once in this turn.");
     const final = fixture.operations.at(-1);
     const configuration = final?.result?.configuration ?? (final?.name === "get_product_configuration" ? final.result : undefined);
-    check(configuration?.configuredPrice === "GBP 93.60" && configuration.measurements.unit === expected.unit && configuration.measurements.width === expected.width && configuration.measurements.height === expected.height,
+    check(configuration?.configuredPrice === configuredPrice && configuration.measurements.unit === expected.unit && configuration.measurements.width === expected.width && configuration.measurements.height === expected.height,
       "The entered pair and settled quote lack fresh native evidence.");
     const recap = reply.text.replace(/(?<=\d),(?=\d{3}\b)/g, "");
     const pair = new RegExp(`\\b${expected.width}(?:\\.0+)?(?:\\s*${expected.unit})?\\s*(?:×|x|by|wide.{0,20})\\s*${expected.height}(?:\\.0+)?\\s*${expected.unit}\\b`, "i");
     const dimensionsStated = pair.test(recap) || (dimensionMention(recap, expected.height, expected.unit) &&
       (sample.correction || dimensionMention(recap, expected.width, expected.unit)));
     check(dimensionsStated, "The final recap lost an entered dimension or its unit.");
-    check(/(?:£|GBP)\s*93\.60\b/.test(reply.text), "The verified configured price was not recapped.");
+    const amount = configuredPrice.slice(4).replace(".", "\\.");
+    check(new RegExp(`(?:£|GBP)\\s*${amount}\\b`).test(reply.text), "The verified configured price was not recapped.");
     check(hasPendingMeasurement || (!!question && !question.measurement && (question.answers?.length ?? 0) > 0), "The completed measurement flow lacks useful quick answers or an applicable pending measurement.");
     const nextQuestion = question?.question ?? "";
     const unitCheck = /\b(?:convert|conversion|re-?measure|units?|centimet(?:er|re)s?|millimet(?:er|re)s?)\b/i.test(nextQuestion);

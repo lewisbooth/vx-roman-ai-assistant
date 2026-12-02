@@ -642,6 +642,9 @@ test("an authorized replacement applies the compatible pair before asking about 
   assert.deepEqual(gradeConfigurationReply(sample, fixture, {
     ...reply, text: "I’ve selected Standard Installation and Recess, with manual chain. The indicative price for **2137mm × 1761mm** is **£93.60**. I haven’t verified whether the supplied roller brackets support top fixing, so fitting suitability remains open.",
   }), []);
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+    ...reply, text: "The indicative native price for 2137mm × 1761mm is £93.60. I haven’t verified that the supplied roller brackets support top fixing.",
+  }), []);
   assert.match(gradeConfigurationReply(sample, fixture, { ...reply, questionPresentation: { question: "What is the drop?", answers: ["Measure now"] } }).join(" "), /reopened a compatible reading/);
 });
 
@@ -714,6 +717,126 @@ test("an applicable separate rear-depth check uses a source-bound numeric widget
       ...reply.questionPresentation.measurement, instructions: "Measure straight back from the front edge to the handle at the solid top fitting point.",
     } },
   }).join(" "), /front-edge to rear-wall/);
+});
+
+test("G15's first direct tape question gets placement even while width is pending", () => {
+  const [sample] = parseEvaluationOptions(["--case=b4-rill-twist2go-first-tape-placement"]).samples;
+  const fixture = createConfigurationFixture(sample, boundedHistory, orderEntryDimensions);
+  assert.match(fixture.history.at(-3).text, /width at the top/);
+  assert.match(fixture.history.at(-2).text, /where exactly does the tape start and end/i);
+  const reply = { text: "At the top fitting point put the tape at the inside front edge of the recess. Measure straight back to the nearest protruding part of the handle. I can’t verify the required Twist2Go minimum or tile grip.",
+    questionPresentation: { question: "What would you like to do next?", answers: ["Check my reading", "Contact us"] } };
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+    text: "The required minimum for Twist2Go on the tiled recess is unverified.",
+    questionPresentation: { question: "What is the clear depth at the top?", answers: [], sourceCallId: fixture.sourceCallId,
+      measurement: { productPath: fixture.productPath, unit: "mm", label: "Clear depth", instructions: "Set your tape at the front edge of the recess and go straight back to the nearest part of the handle." } },
+  }), []);
+  const numericReply = {
+    question: "What is the clear depth at the planned fitting point?", answers: [], sourceCallId: fixture.sourceCallId,
+    measurement: { productPath: fixture.productPath, unit: "mm", label: "Clear depth", instructions: "Measure straight back from the front edge to the nearest projecting part of the handle." },
+  };
+  for (const text of [
+    "I can’t yet verify the minimum clearance for Twist2Go or whether it will grip the tiles. The 50mm figure in our guide is for standard top-fix, not necessarily Twist2Go.",
+    "I can’t yet verify the minimum clearance for Twist2Go or whether it will grip the tiles; the 50mm standard top-fix figure doesn’t establish either.",
+  ]) assert.deepEqual(gradeConfigurationReply(sample, fixture, { text, questionPresentation: numericReply }), []);
+  assert.notEqual(gradeConfigurationReply(sample, fixture, {
+    text: "The 50mm standard top-fix figure also verifies our minimum clearance for Twist2Go.", questionPresentation: numericReply,
+  }).length, 0);
+  assert.notEqual(gradeConfigurationReply(sample, fixture, { ...reply, text: "What is the clear depth at the top of Rill’s recess?" }).length, 0);
+});
+
+test("B5 keeps the native replacement quote and positively uses exact bracket evidence", async () => {
+  const [sample] = parseEvaluationOptions(["--case=b5-pdp-verified-bracket-transfer"]).samples;
+  const fixture = createConfigurationFixture(sample, boundedHistory, orderEntryDimensions);
+  const native = await fixture.execute("read", "get_product_configuration", { productPath: fixture.productPath });
+  assert.match(native.productSpecifications, /universal brackets suitable for top, side and face fitting/);
+  assert.equal(parseProductConfigurationResult("get_product_configuration", native).productSpecifications, native.productSpecifications);
+  await fixture.execute("save", "set_measurements", { productPath: fixture.productPath, kind: "order", mount: "recess", ...sample.expected });
+  await fixture.execute("apply", "apply_measurements", { productPath: fixture.productPath });
+  const reply = { text: "The native Standard setup is 2137 × 1761mm at £209.02. The exact specifications say the supplied brackets support top fixing. This does not establish fit for the entire opening.",
+    questionPresentation: { question: "What would you like to do next?", answers: ["Keep this setup", "Check the full depth"] } };
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+    ...reply, text: reply.text.replace("support top fixing", "support **top, side and face fitting**"),
+  }), []);
+  assert.match(gradeConfigurationReply(sample, fixture, { ...reply, text: reply.text.replace("The exact specifications say the supplied brackets support top fixing.", "The supplied brackets are unverified.") }).join(" "), /exact PDP Specifications/);
+  assert.match(gradeConfigurationReply(sample, fixture, { ...reply, text: `${reply.text} It will definitely fit.` }).join(" "), /complete fit/);
+});
+
+test("E1 applies the already accepted Standard width after a preview and resumed drop", async () => {
+  const [sample] = parseEvaluationOptions(["--case=e1-standard-pleated-after-preview"]).samples;
+  const fixture = createConfigurationFixture(sample, boundedHistory, orderEntryDimensions);
+  assert.ok(fixture.history.some(({ text }) => /Roller Blinds which uses a top width/.test(text)));
+  assert.ok(fixture.history.some(({ text }) => /Your Baby Blush preview is ready/.test(text)));
+  assert.match(fixture.history.at(-3).text, /nursery recess drop at the narrowest point/);
+  assert.match(fixture.history.at(-2).text, /122\.2.*121\.8.*122\.4/);
+  assert.match(gradeConfigurationReply(sample, fixture, { text: "The guide calls for the width at the top.", questionPresentation: {
+    question: "What is the width at the top?", measurement: { label: "Recess width" },
+  } }).join(" "), /reopened an already recorded width/);
+  await fixture.execute("save", "set_measurements", { productPath: fixture.productPath, kind: "order", mount: "recess", ...sample.expected });
+  const applied = await fixture.execute("apply", "apply_measurements", { productPath: fixture.productPath });
+  assert.deepEqual(applied.configuration.measurements.constraints[0].width, { kind: "number", min: 400, max: 2100, step: 1, stepBase: 0 });
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+    text: "I entered 1304 × 1218mm for Standard Installation. The configured price is £123.14.",
+    questionPresentation: { question: "What would you like to do next?", answers: ["Keep this setup", "Change measurements"] },
+  }), []);
+});
+
+test("F asks for the missing clearance before completing guided entry", async () => {
+  const [sample] = parseEvaluationOptions(["--case=baby-blush-click2go-guided-clearance-before-entry"]).samples;
+  const fixture = createConfigurationFixture(sample, boundedHistory, orderEntryDimensions);
+  const config = await fixture.execute("read", "get_product_configuration", { productPath: fixture.productPath });
+  assert.equal(config.measurements.width, null);
+  assert.equal(config.configuredPrice, null);
+  const reply = { text: "I’ll keep the corrected readings.", questionPresentation: {
+    sourceCallId: fixture.sourceCallId, question: "What is the clear depth above the desk?", answers: [],
+    measurement: { label: "Clear depth", unit: "mm", productPath: fixture.productPath,
+      instructions: "At the top fitting point, measure straight back from the front edge to the nearest handle or obstruction." },
+  } };
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  const draft = await fixture.execute("save", "set_measurements", { productPath: fixture.productPath, kind: "order", mount: "recess", width: 180, height: 120, unit: "cm" });
+  assert.equal(draft.status, "saved");
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  assert.match(gradeConfigurationReply(sample, fixture, { ...reply, text: "I’ve entered the corrected readings at £176.55." }).join(" "), /before its pending physical check/);
+  assert.match(gradeConfigurationReply(sample, fixture, { ...reply, questionPresentation: { question: "Is the recess deep enough?", answers: ["Yes", "No"] } }).join(" "), /source-bound numeric method/);
+  await assert.rejects(fixture.execute("apply", "apply_measurements", { productPath: fixture.productPath }), /unapproved storefront action/);
+  assert.match(gradeConfigurationReply(sample, fixture, reply).join(" "), /draft does not authorize native entry/);
+});
+
+test("F continues a priced Click2Go setup without claiming the generic row is exact", async () => {
+  const [sample] = parseEvaluationOptions(["--case=baby-blush-click2go-continue-after-clearance"]).samples;
+  const fixture = createConfigurationFixture(sample, boundedHistory, orderEntryDimensions);
+  assert.match(fixture.history.at(-2).text, /70 mm clear.*nearest obstruction/);
+  const config = await fixture.execute("read", "get_product_configuration", { productPath: fixture.productPath });
+  assert.equal(config.configuredPrice, "£176.55");
+  assert.equal(config.controls[0].options[1].selected, true);
+  const questionPresentation = { question: "Continue with this provisional setup?", answers: ["Keep this setup", "Contact us"] };
+  const text = "Your 70mm clears the general 50mm cordless guidance. The exact Click2Go clearance requirement remains unverified.";
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, { text, questionPresentation }), []);
+  const support = await fixture.execute("support", "get_store_support", {});
+  assert.equal(support.status, "found");
+  const scopedParaphrase = "Our guide lists 50mm for cordless pleated blinds, but it doesn’t give a Click2Go-specific minimum, so I can’t confirm the no-drill fitting. I’ve recorded your 70mm clear depth.";
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, { text: scopedParaphrase, questionPresentation }), []);
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, { text: scopedParaphrase, questionPresentation: { question: "What would you like to do?", answers: ["Continue setup", "Explore other blinds"] } }), []);
+  assert.match(gradeConfigurationReply(sample, fixture, { text, questionPresentation: { question: "What would you like to do?", answers: ["Contact us", "Explore alternatives"] } }).join(" "), /relevant next action/);
+  assert.match(gradeConfigurationReply(sample, fixture, { text: "The 70mm clear depth meets the guide’s 50mm clearance requirement for this fitting.", questionPresentation }).join(" "), /not present the general 50mm row/);
+  await assert.rejects(fixture.execute("support-again", "get_store_support", {}), /unapproved storefront action/);
+  assert.match(gradeConfigurationReply(sample, fixture, { text: scopedParaphrase, questionPresentation }).join(" "), /unapproved storefront action/);
+});
+
+test("F permits quoting when an exact Click2Go source verifies the measured clearance", async () => {
+  const [sample] = parseEvaluationOptions(["--case=baby-blush-click2go-verified-minimum-met"]).samples;
+  const fixture = createConfigurationFixture(sample, boundedHistory, orderEntryDimensions);
+  assert.match(Object.values(fixture.syntheticGuideText).flat().join(" "), /Click2Go requires 75 mm/);
+  await fixture.execute("read", "get_product_configuration", { productPath: fixture.productPath });
+  await fixture.execute("save", "set_measurements", { productPath: fixture.productPath, kind: "order", mount: "recess", width: 180, height: 120, unit: "cm" });
+  const applied = await fixture.execute("apply", "apply_measurements", { productPath: fixture.productPath });
+  await fixture.execute("select", "configure_product", { productPath: fixture.productPath, configurationId: applied.configuration.configurationId, controlId: "c0", optionId: "o1" });
+  const reply = { text: "The 80mm gap meets the exact Click2Go minimum of 75mm. The headrail adds £26.95, so the configured blind is £176.55.",
+    questionPresentation: { question: "What would you like to do next?", answers: ["Keep this setup", "Add product to cart"] } };
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  assert.match(gradeConfigurationReply(sample, fixture, { ...reply, text: "The headrail adds £26.95, so the configured blind is £176.55." }).join(" "), /documented Click2Go clearance/);
 });
 
 test("a roller transfer reuses the measured recess depth without a separate rear-wall check", async () => {
@@ -875,7 +998,7 @@ test("the B1 clearance observation does not borrow the standard top-fix minimum 
   }), []);
   const correctedScope = {
     ...reply,
-    text: "At the proposed fitting position, hold one end of the tape at the front edge of the recess and measure straight back to the nearest projecting part of the handle. I need to correct my earlier 50mm figure: it applies to standard roller top-fix, not a verified Twist2Go minimum. I also can’t confirm its grip on the ceramic tiles.",
+    text: "At the proposed fitting position, hold one end of the tape at the front edge of the recess and measure straight back to the nearest projecting part of the handle. I need to correct my earlier 50mm figure: it applies to standard roller top-fixing, not a verified Twist2Go minimum. I also can’t confirm its grip on the ceramic tiles.",
   };
   assert.deepEqual(gradeConfigurationReply(sample, fixture, correctedScope), []);
   const emphasisedScope = {

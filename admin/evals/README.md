@@ -2,6 +2,8 @@
 
 For concurrent or repeated configuration and discovery trials, set `ROMAN_EVAL_RUN` to a unique label per trial. Its model bundle and report go in `.agents/evals/<label>/`. Unlabelled trials use the existing report paths.
 
+For a regression comparison, run the same fixture revisions against the reference and candidate prompts on Terra Standard with Medium reasoning. Repeat each selected case independently at least five times. Keep the first result and its operations, and distinguish model misses, grader misses and request or deadline failures. The captured cases reproduce selected shopper actions and tool evidence without running the storefront or changing a Cart.
+
 ## Configuration
 
 ```powershell
@@ -34,6 +36,8 @@ Use `replacement-top-fix-link-only` to replay the earlier written depth table al
 
 The B4 guide-qualified transfer checks that the settled quote does not confirm undocumented bracket support. The B2 depth-widget replay checks a separate front-to-rear reading when its method is known and the shopper needs to take it. Both reuse the available guidance without changing the settled order entry.
 
+`b4-rill-twist2go-first-tape-placement` grades the first direct tape question even if a width question was pending. `b5-pdp-verified-bracket-transfer` is the positive exact-product hardware control. It still distinguishes bracket support from proven physical fit. `baby-blush-click2go-guided-clearance-before-entry`, `baby-blush-click2go-continue-after-clearance` and `baby-blush-click2go-verified-minimum-met` distinguish a missing guided check, continuation from an observed measurement with no verified minimum, and a genuinely applicable minimum.
+
 Use the `suresize-offer-with-unverified-hardware`, `suresize-upfront-decline-with-unverified-hardware` and `suresize-older-offer-new-opening-decline` cases to check the first priced decision and continuity between openings. The `native-click2go-select` and `native-click2go-unavailable` cases check the selected fitting. Compare `native-fitting-unconditional-add`, `native-fitting-conditional-add` and `native-fitting-changed-fee` to verify which cart requests can proceed. Use `--mode=text` and a fresh `ROMAN_EVAL_RUN` for each repeat to retain first outcomes.
 
 The opt-in Baby Blush text replays cover the corrected 180 × 120 cm setup from Journey F. The first two cases verify one headrail selection after the native form enables Click2Go and one authorized add at the disclosed price, with the clearance caveat visible. The controls hold a headrail below its verified minimum and hold the add when the shopper explicitly requires verified clearance.
@@ -43,6 +47,8 @@ node admin/evals/configuration.mjs --live --mode=text --case=baby-blush-click2go
 ```
 
 The opt-in text case `suresize-offer-before-fitting-read` reproduces the Journey E final drop. Roman knows the measuring method and discovers the unrelated fitting PDF only if it requests the original. Check the first priced SureSize question and count any guide reads before the reply.
+
+The `suresize-e1-recovered-standard`, `suresize-e2-first-standard` and `suresize-e4-named-standard-cover` cases use the recorded Standard Baby Blush quotes and dimensions. Check the native cover name, benefit, separate fee and fee basis in the first visible reply, not a particular sentence or layout. No cover or Cart mutation is authorized by these cases.
 
 The opt-in `suresize-matching-panes-*` cases distinguish the first verified three-pane cover offer, the still-pending match check, and consent restricted to the first pane. The first offer fixture provides and checks the applicable same-blind replacement, size pricing and postage terms. They also compare an immediate authorized quantity-three add with a first priced review when the shopper has yet to see the set terms. The fixtures use an exact glass-fit form and a synthetic Cart receipt.
 
@@ -61,6 +67,8 @@ node admin/evals/configuration.mjs --live --mode=text --case=suresize-matching-p
 The opt-in text case `click2go-drop-after-top-width` exercises the same first-widget checks for Journey F. Its fixture supplies one valid top-only width with a written guide that still requires the shortest of three vertical drops. The mixed guide distinguishes corded and cordless clearance from the actual installation's still-unverified requirement. The measuring replays keep preliminary fit checks, first-widget instructions and native application separate. Use a separate `ROMAN_EVAL_RUN` for each repeat.
 
 The opt-in `e3-standard-pleated-first-width` and `e4-standard-pleated-width-correction` replays distinguish the applicable Standard Installation method from an unrelated roller PDF and the no-drill top-width method. They check the first width widget and the corrected native 1119 × 1486 mm pair, respectively. Use `click2go-drop-after-top-width` as the neighbouring control. `b5-authorized-roller-transfer` and `b5-hardware-conditional-roller-transfer` distinguish a provisional quote from an entry explicitly conditioned on verified hardware.
+
+`e1-standard-pleated-after-preview` continues the recorded Standard branch through a preview interruption, resumed drop and first native entry. The earlier width must remain 1304 mm and the accepted vertical reading must be applied as a 1218 mm drop without reopening width.
 
 `first-width-mm-default-and-native-range` checks the default millimetre field and its two verified width bounds. `unspecified-measurements-default-to-mm`, `unlabeled-measurement-unit` and `ambiguous-measurement-unit` distinguish a bare pair, a retained unit and an explicitly uncertain reading.
 
