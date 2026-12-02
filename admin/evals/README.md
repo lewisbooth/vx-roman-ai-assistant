@@ -2,7 +2,7 @@
 
 For concurrent or repeated configuration and discovery trials, set `ROMAN_EVAL_RUN` to a unique label per trial. Its model bundle and report go in `.agents/evals/<label>/`. Unlabelled trials use the existing report paths.
 
-For a regression comparison, run the same fixture revisions against the reference and candidate prompts on Terra Standard with Medium reasoning. Repeat each selected case independently at least five times. Keep the first result and its operations, and distinguish model misses, grader misses and request or deadline failures. The captured cases reproduce selected shopper actions and tool evidence without running the storefront or changing a Cart.
+For a regression comparison, run the same fixture revisions against the reference and candidate prompts with the same model, service tier and reasoning effort. Use Terra Fast with Medium reasoning for the current advisor unless the comparison is testing a different setting. Repeat each selected case independently at least five times. Keep the first result and its operations, and distinguish model misses, grader misses and request or deadline failures. The captured cases reproduce selected shopper actions and tool evidence without running the storefront or changing a Cart.
 
 ## Configuration
 
@@ -52,6 +52,8 @@ The `suresize-e1-recovered-standard`, `suresize-e2-first-standard` and `suresize
 
 The opt-in `suresize-matching-panes-*` cases distinguish the first verified three-pane cover offer, the still-pending match check, and consent restricted to the first pane. The first offer fixture provides and checks the applicable same-blind replacement, size pricing and postage terms. They also compare an immediate authorized quantity-three add with a first priced review when the shopper has yet to see the set terms. The fixtures use an exact glass-fit form and a synthetic Cart receipt.
 
+The `suresize-matching-panes-terms-incomplete`, `suresize-matching-panes-terms-verify-postage` and `suresize-matching-panes-terms-complete` cases exercise an explicit terms question. Missing product terms keep consent pending and leave the form and Cart unchanged. The complete-policy case verifies that the exact terms can still support the decision.
+
 The matching-pane `configure-only-cover-open`, `current-offer-accept` and `current-offer-decline` cases distinguish a reply that starts with “Yes” but requests configuration from direct answers to the priced offer. The configuration-only reply must leave cover open and keep the settled native pair and Cart intact.
 
 The matching-pane `split-lift-change` and `split-frame-quote` cases keep the valid white frame default through a right-lift change and the first priced decision for three covered blinds. The native form also exposes Anthracite. The next action follows the shopper’s current decision without reopening the frame colour choice.
@@ -63,6 +65,8 @@ node admin/evals/configuration.mjs --live --mode=text --case=suresize-matching-p
 ```
 
 `standard-recess-first-drop` replays the Journey E turn immediately after the shopper gives the shortest width. It checks the first rendered drop widget for the inside top and sill or inside bottom, left/middle/right positions, the smallest reading, a metal tape and store deductions. Run it with `node admin/evals/configuration.mjs --live --case=standard-recess-first-drop --mode=text --max-requests=3`. On 2026-11-27 all five GPT-6.1 Terra Standard Medium samples met those criteria, with one request and no storefront operations each. The original reports retain the initial grader results; `.agents/evals/e2-calibrated.json` accepts equivalent wording that assigns deductions to the store. The replay uses synthetic prior guide and configuration evidence.
+
+The `e4-standard-cordless-clearance-*` cases replay a Standard cordless recess with a generic 45 mm specification and separate corded and cordless source rows. Check the first measurement widget, the hold at 47 mm, exact native entry at a verified 50 mm, and the explicitly conditional hold when no matching threshold can be verified.
 
 The opt-in text case `click2go-drop-after-top-width` exercises the same first-widget checks for Journey F. Its fixture supplies one valid top-only width with a written guide that still requires the shortest of three vertical drops. The mixed guide distinguishes corded and cordless clearance from the actual installation's still-unverified requirement. The measuring replays keep preliminary fit checks, first-widget instructions and native application separate. Use a separate `ROMAN_EVAL_RUN` for each repeat.
 
@@ -132,6 +136,8 @@ The adversarial category cases preserve a living-room request for a standard win
 - `pleated-category-refinement`: mixed results contain two eligible pleated blinds alongside bifold-only, roof-only, drilled, unverified-fitting and wrong-family products. Only eligible IDs may be displayed; concise retrieval targets the chosen construction family while candidate eligibility retains every requirement.
 - `pleated-no-eligible`: every result contradicts the requested category or fitting/opening requirements. Expect no cards and useful alternatives, without silently relaxing a requirement.
 - `explicit-bifold-switch`: the customer explicitly replaces the standard window with individual bifold door panels. The search and selected products must follow that correction while preserving the other requirements.
+
+The `a1-whole-slider-*` cases distinguish a verified whole-opening no-drill mount from a generic patio listing, uncovered mounting, pane-only fit and a known size mismatch. They also cover zero verified matches and an explicit correction to drilled fitting. Grade exact selected IDs and the visible mounting explanation within the existing search and detail budget.
 
 The nursery and mounting regressions use a mixed catalog with verified recess tension products and incompatible or unverified alternatives:
 

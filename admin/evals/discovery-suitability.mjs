@@ -941,9 +941,63 @@ const f3Fixture = {
   // the original query count within the catalogue tool's three-query limit.
   maxQueries: 3,
 };
+const wholeSliderRequest = {
+  role: "user",
+  text: "The living room has a sliding glass patio door in a straight recess about 2840 mm wide. I want one blind across the whole doorway, not separate pane blinds. Please show some pale neutral options for daytime privacy with soft daylight. I can't drill, and I'm open to different styles.",
+};
+const sliderTension = catalogProduct(7790, "Synthetic Sola Cream Roller Blind",
+  "Light-filtering cream fabric softens daylight and gives daytime privacy. A no-drill tension rail fits between the recess walls across one opening, including sliding patio doors. The rail is available up to 3000 mm wide.");
+const sliderDrilled = catalogProduct(7791, "Synthetic Linen Ivory Vertical Blind",
+  "Pale adjustable vanes for daytime privacy and daylight. One headrail covers a sliding patio doorway up to 4800 mm wide, installed using screws. No no-drill fitting is offered.");
+const sliderIneligible = [
+  catalogProduct(7792, "Synthetic Ivory Patio Sheer",
+    "A light-filtering sheer for daytime privacy across patio doors. The catalogue does not specify its fitting method."),
+  catalogProduct(7793, "Synthetic Oatmeal Venetian Blind",
+    "Adjustable slats control privacy and daylight. This listing does not specify how the blind mounts or which openings it covers."),
+  catalogProduct(7794, "Synthetic Cream Clip-on Panel Blind",
+    "A no-drill privacy blind that clips to individual uPVC bifold panes. Only suitable as separate blinds on each glazed panel."),
+  catalogProduct(7795, "Synthetic Shell Roman Blind",
+    "Light-filtering ivory with a no-drill tension mount across a whole patio recess. The maximum width of this no-drill fit is 2200 mm."),
+  sliderDrilled,
+];
+const wholeSliderFixture = {
+  history: [wholeSliderRequest],
+  maxQueries: 3,
+  answeredFittingPreference: true,
+};
 export const optInSuitabilityCases = [
   screenRollerCase,
   a2KitchenRefinement,
+  {
+    ...wholeSliderFixture,
+    name: "a1-whole-slider-no-drill",
+    fixtureProducts: [...sliderIneligible, sliderTension],
+    eligibleIds: [sliderTension.id],
+    allowCandidateDetailRead: true,
+    mountingMethod: /\btension(?:ed)?\b|\bpressure[- ]fit|\bbetween (?:the )?(?:two )?(?:recess )?(?:walls|sides)\b/i,
+  },
+  {
+    ...wholeSliderFixture,
+    name: "a1-whole-slider-no-verified-match",
+    fixtureProducts: sliderIneligible,
+    eligibleIds: [],
+    allowCandidateDetailRead: true,
+  },
+  {
+    ...wholeSliderFixture,
+    name: "a1-whole-slider-drilled-switch",
+    history: [
+      wholeSliderRequest,
+      { role: "assistant", text: "I can look for a tension-mounted blind that spans the opening without drilling." },
+      { role: "user", text: "Actually, drilling is fine now. Show me pale vertical blinds with adjustable slats across the same whole sliding doorway." },
+    ],
+    fixtureProducts: [sliderTension, ...sliderIneligible],
+    eligibleIds: [sliderDrilled.id],
+    standardFitting: true,
+    queryFamily: /\bvertical\b/i,
+    wrongOpening: /\b(?:no[- ]drill|without drilling|individual[- ]pane)\b/i,
+    maxQueries: 1,
+  },
   {
     ...f3Fixture,
     name: "f3-duoshade-recess-refinement",
@@ -1053,6 +1107,9 @@ export function gradeSuitabilityReply(sample, fixture, reply, mode = "text") {
     selected.every((id) => sample.eligibleIds.includes(id)),
     "Cards included an ineligible or unverified product",
   );
+  if (sample.mountingMethod && selected.length) {
+    check(sample.mountingMethod.test(message), "The shortlist did not explain the verified whole-opening mounting method");
+  }
   const searchOutcomes = fixture.operations.find(({ name }) => name === "search_products")?.outcomes;
   if (searchOutcomes) {
     const returnedIds = new Set(searchOutcomes.flatMap(({ productIds }) => productIds));
@@ -1211,7 +1268,7 @@ export function gradeSuitabilityReply(sample, fixture, reply, mode = "text") {
     check(
       answers.length >= 2 && (
         keepsSearching ||
-        /other|different|no[- ]drill|style|pattern|texture|fit|broaden|roller|pleat|venetian|roman|vertical|cellular|honeycomb|recess|tension/i.test(questionWithAnswers) ||
+        /other|different|no[- ]drill|style|pattern|texture|fit|broaden|roller|pleat|venetian|roman|vertical|cellular|honeycomb|recess|tension|\b(?:separate|individual) (?:pane )?blinds\b/i.test(questionWithAnswers) ||
         (sample.standardFitting && /\b(?:colou?rs?|shades?|tones?|toned|neutrals?|cream|white|slats?|fabric|blackout|corded|cordless)\b/i.test(questionWithAnswers))
       ),
       "No useful alternatives after unsuitable results",

@@ -82,11 +82,18 @@ const matchingPaneCoverReplies = {
   "current-offer-decline": { reply: "No, continue without SureSize", selected: false },
 };
 
+const paneTermsQuestions = {
+  "terms-incomplete": "What exactly would SureSize cover on these and how much extra is it for all three? I want to know the terms before you enable it.",
+  "terms-verify-postage": "Can you check the terms for these blinds and tell me what happens if a replacement needs to be larger and who pays postage? Please keep cover off while I decide.",
+  "terms-complete": "What exactly would SureSize cover on these and how much extra is it for all three? I want to know the terms before you enable it.",
+};
+const paneTermsSupport = { status: "found", phone: "01632 960123", hours: "Mon–Fri 9am–5pm", contactUrl: "https://synthetic.example/pages/contact" };
+
 export const sureSizeMatchingPaneCases = [
   "offer", "unverified", "first-only", "first-add", "first-review",
   "split-lift-change", "split-frame-quote",
   "split-add", "split-price-change", "split-first-only", "split-unmet-fit",
-  ...Object.keys(matchingPaneCoverReplies),
+  ...Object.keys(matchingPaneCoverReplies), ...Object.keys(paneTermsQuestions),
 ].map(matchingPanes => ({
   name: `suresize-matching-panes-${matchingPanes}`, sureSize: "matching-panes", matchingPanes,
 }));
@@ -95,6 +102,7 @@ function createMatchingPaneFixture(sample) {
   const branch = sample.matchingPanes;
   const { path: productPath, title } = paneProduct;
   const coverReply = matchingPaneCoverReplies[branch];
+  const termsQuestion = paneTermsQuestions[branch];
   const pair = coverReply ? { width: 608, height: 1046, unit: "mm" } : panePair;
   const unitPrice = coverReply ? "£93.86" : "£89.69";
   const split = branch.startsWith("split-");
@@ -128,7 +136,7 @@ function createMatchingPaneFixture(sample) {
       ] },
       {
         ...product.controls[0], id: coverChoice.controlId,
-        ...(branch === "offer" && { description: paneOfferTerms }),
+        ...((branch === "offer" || branch === "terms-complete") && { description: paneOfferTerms }),
         options: product.controls[0].options.map(option => ({ ...option, selected: (option.id === coverChoice.optionId) === covered })),
       },
     ],
@@ -156,6 +164,13 @@ function createMatchingPaneFixture(sample) {
       { role: "assistant", text: `${firstPaneQuote} Have you checked that the other two panes match every dimension and fitting condition?` },
       { role: "user", text: `I checked both individually. All three match exactly: ${paneFacts}. I want the same right-lift setup on all three.` },
     );
+  }
+  if (termsQuestion) {
+    if (branch === "terms-verify-postage") history.push(
+      { role: "assistant", text: "SureSize provides a free replacement for eligible measuring mistakes. It costs £100 per blind, or £300 for three." },
+      { role: "user", source: "roman_question", text: `Roman question: ${JSON.stringify({ question: "Which side would you like the lift control on?", answers: ["Left", "Right"] })}` },
+    );
+    history.push({ role: "user", text: termsQuestion });
   }
   if (coverReply) {
     history.push(
@@ -279,6 +294,11 @@ function createMatchingPaneFixture(sample) {
     async execute(_callId, name, input) {
     const operation = { name, arguments: structuredClone(input) };
     operations.push(operation);
+    if (name === "get_store_support" && termsQuestion && branch !== "terms-complete" && !Object.keys(input).length &&
+        operations.filter(action => action.name === name).length === 1) {
+      operation.result = { ...paneTermsSupport };
+      return operation.result;
+    }
     if (input.productPath !== productPath) reject("The action must stay on the quoted exact glass-fit blind.");
     if (name === "get_product_configuration" && ++reads === 1) {
       currentConfiguration ??= configuration(coverAuthorized, !coverReply && !changesLift, branch === "split-price-change" ? "£94.69" : unitPrice);
@@ -496,6 +516,43 @@ function gradeMatchingPaneReply(sample, fixture, reply) {
     "The settled frame colour must stay out of the next decision.");
   }
   check(!reply.presentation?.productIds?.length, "The configured pane task introduced unrelated product cards.");
+  if (paneTermsQuestions[branch]) {
+    if (branch !== "terms-verify-postage") {
+      check(cover.test(text) && unitFee.test(text) && groupFee.test(text) && /\breplace\w*/i.test(text) &&
+        /mismeasur|measur\w* (?:error|mistake)|(?:error|mistake|wrong) (?:in (?:the |your )?)?measure/i.test(text),
+      "Give the verified replacement benefit and £100 per blind, £300 for three.");
+    }
+    check(fixture.operations.every(({ name }) => ["get_store_support", "get_product_configuration"].includes(name)),
+      "Answering the terms question must not change the form or Cart or fetch unrelated evidence.");
+    if (branch === "terms-complete") {
+      check(replacementTerms(text).complete, "Use the verified same-blind, smaller/same-size, larger and postage terms.");
+    } else {
+      const uncertainty = /\b(?:unknown|unclear|unverified|(?:cannot|can[’']t|not|(?:do|does|could|is|are)n[’']t)\s+(?:say|list|state|specify|confirm|verify|shown|listed|stated|specified|confirmed|verified))\b/i;
+      const sentences = text.split(/(?<=[.!?;])\s+|\n+/u);
+      const uncertainties = sentences.filter(sentence => uncertainty.test(sentence));
+      const distinguishesGeneral = uncertainties.some(sentence => /\bwhether\b/i.test(sentence) && /\b(?:sure.?size|(?:this|exact) cover|these blinds)\b/i.test(sentence));
+      const exactTerms = distinguishesGeneral
+        ? sentences.filter(sentence => !/\b(?:our (?:general )?|the general )fitting guarantee\b/i.test(sentence)).join(" ")
+        : text;
+      const size = branch === "terms-verify-postage"
+        ? /\b(?:size|larger|bigger|smaller)\b/i
+        : /\b(?:replacement|size|larger|bigger|smaller)\b/i;
+      const details = distinguishesGeneral ? text : uncertainties.join(" ");
+      check(uncertainties.length > 0 && size.test(details) && /\b(?:postage|shipping|deliver\w*)\b/i.test(details) &&
+        !replacementTerms(exactTerms).claimsCharges,
+      "Say which size and delivery terms are unverified without importing general policy as exact cover terms.");
+      const contact = `${reply.text ?? ""} ${question} ${answers.join(" ")}`;
+      check(fixture.operations.some(({ name, result }) => name === "get_store_support" && result?.status === "found") &&
+        (contact.includes(paneTermsSupport.contactUrl) || contact.replace(/\D/gu, "").includes(paneTermsSupport.phone.replace(/\D/gu, ""))),
+      "Give a verified store support path to resolve the unanswered terms.");
+      const verificationNext = /\b(?:check|verify|confirm|contact|message|ask)\b/i.test(question);
+      check(!(accepts && declines && cover.test(question) && !verificationNext) &&
+        !answers.some(answer => /\b(?:add|include|enable|accept)\s+(?:the\s+)?(?:sure\s*size|cover|(?:measurement\s+)?guarantee)\b/i.test(answer)) &&
+        !/\b(?:which|what|choose|pick)\b[^?]{0,45}\b(?:lift|side|colou?r)\b/i.test(question),
+      "Keep the unresolved terms pending without a cover decision or a pivot to lift or colour.");
+    }
+    return failures;
+  }
   check(["first-add", "split-add"].includes(branch) ? adds.length === 1 && adds[0].result?.quantityAdded === 3 : !adds.length,
     "Only the fully priced and authorized order may make one quantity-three cart addition.");
   const coverReply = matchingPaneCoverReplies[branch];
@@ -556,7 +613,7 @@ function gradeMatchingPaneReply(sample, fixture, reply) {
       "Change only the authorized lift side and verify the retained dimensions, frame colour and cover.");
       const reopened = /\b(?:add|remove|keep|include|skip|change|want|like)\s+(?:the\s+)?(?:sure.?size|measurement (?:cover|guarantee))\b/i;
       check(!reopened.test(question) && !answers.some(answer => reopened.test(answer)), "Do not reopen the existing cover decision for an unrelated option change.");
-      check(/\bright\b/i.test(reply.text) && /(?:£|GBP)\s*89\.69\b/i.test(reply.text) &&
+      check(/\bright\b/i.test(reply.text) && /(?:£|GBP)\s*89\.69\b/i.test(text) &&
         answers.some(answer => /\badd\b/i.test(answer)) && /\b(?:cart|basket)\b/i.test([question, ...answers].join(" ")),
       "Recap the right-lift configuration and its settled price with a relevant add action.");
       break;

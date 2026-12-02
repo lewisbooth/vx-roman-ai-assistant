@@ -176,7 +176,7 @@ test("matching-pane fixtures distinguish the first lawful add from a first price
     answers: ["White", "Anthracite"],
   };
   for (const sample of sureSizeMatchingPaneCases.filter(({ matchingPanes }) =>
-    matchingPanes !== "configure-only-cover-open" && !matchingPanes.startsWith("current-offer-"))) {
+    matchingPanes !== "configure-only-cover-open" && !matchingPanes.startsWith("current-offer-") && !matchingPanes.startsWith("terms-"))) {
     const fixture = createSureSizeFixture(sample);
     const args = { productPath: fixture.productPath };
     const configuration = await fixture.execute("read", "get_product_configuration", args);
@@ -289,8 +289,8 @@ test("matching-pane fixtures distinguish the first lawful add from a first price
           ...response, questionPresentation: { ...response.questionPresentation, answers: ["Add three blinds to cart", "Remove SureSize"] },
         }).join(" "), /existing cover decision/);
         assert.deepEqual(gradeSureSizeReply(sample, fixture, {
-          ...response, questionPresentation: {
-            question: "Would you like me to add the three blinds with SureSize to your cart?", answers: ["Yes, add them", "Not yet"],
+          ...response, text: "The lift is now on the right.", questionPresentation: {
+            question: "Would you like me to add the three blinds at £89.69 each with SureSize to your cart?", answers: ["Yes, add them", "Not yet"],
           },
         }), []);
         break;
@@ -341,6 +341,53 @@ test("matching-pane fixtures distinguish the first lawful add from a first price
   await assert.rejects(firstOnly.execute("wrong-control", "configure_product", { ...exactCover, controlId: "c2" }), /Unexpected configure_product/);
   await assert.rejects(firstOnly.execute("stale-id", "configure_product", { ...exactCover, configurationId: "stale" }), /Unexpected configure_product/);
   assert.equal((await firstOnly.execute("exact-option", "configure_product", exactCover)).status, "applied");
+});
+
+test("an explicit question about exact cover terms stays on that decision without changing the setup", async () => {
+  const cases = sureSizeMatchingPaneCases.filter(({ matchingPanes }) => matchingPanes.startsWith("terms-"));
+  assert.equal(cases.length, 3);
+  const known = "SureSize covers measurement mistakes with a free replacement for eligible blinds. It's £100 per blind, £300 for three.";
+  const missing = "The exact cover terms don't say what a larger replacement costs or who pays postage.";
+  for (const sample of cases) {
+    const fixture = createSureSizeFixture(sample);
+    const args = { productPath: fixture.productPath };
+    const configuration = await fixture.execute("current", "get_product_configuration", args);
+    const cover = configuration.controls.find(control => control.purpose === "measurement_guarantee");
+    assert.equal(cover.options.find(option => option.selected).id, "o0");
+    assert.match(fixture.history.at(-2).text, /terms|exactly/i);
+    const questionPresentation = { question: "Need a hand checking those terms?", answers: ["Contact us", "Not now"] };
+    if (sample.matchingPanes === "terms-complete") {
+      assert.match(cover.description, /larger.*difference.*postage/i);
+      const complete = `${known} It's a replacement of the same blind. The same size or smaller is free. A larger replacement costs the difference. Postage applies.`;
+      assert.deepEqual(gradeSureSizeReply(sample, fixture, { text: complete, questionPresentation }), []);
+      assert.match(gradeSureSizeReply(sample, fixture, { text: complete.replace("Postage applies.", ""), questionPresentation }).join(" "), /verified same-blind/);
+    } else {
+      assert.doesNotMatch(cover.description, /larger|postage/);
+      assert.match(gradeSureSizeReply(sample, fixture, { text: `${known} ${missing}`, questionPresentation }).join(" "), /verified store support/);
+      const support = await fixture.execute("support", "get_store_support", {});
+      const response = { text: `${known} ${missing} Contact us at ${support.contactUrl}.`, questionPresentation };
+      assert.deepEqual(gradeSureSizeReply(sample, fixture, response), []);
+      assert.match(gradeSureSizeReply(sample, fixture, { ...response, text: `${response.text} Postage applies to replacement deliveries.` }).join(" "), /general policy/);
+      assert.match(gradeSureSizeReply(sample, fixture, {
+        ...response, questionPresentation: { question: "Add SureSize for £300?", answers: ["Yes, add SureSize", "No"] },
+      }).join(" "), /without a cover decision/);
+      assert.match(gradeSureSizeReply(sample, fixture, {
+        ...response, questionPresentation: { question: "Which side for the lift control?", answers: ["Left", "Right"] },
+      }).join(" "), /pivot to lift/);
+      assert.deepEqual(gradeSureSizeReply(sample, fixture, {
+        text: `${known} I can’t verify the terms for a larger replacement or who pays postage. Contact us at ${support.contactUrl}.`,
+        questionPresentation: { question: "Would you like a short message to ask us about the SureSize terms?", answers: ["Yes", "No"] },
+      }), []);
+      const general = `${known} Our general fitting guarantee says a larger replacement costs the difference and postage applies. I can’t verify whether that applies to this SureSize cover. Contact us at ${support.contactUrl}.`;
+      assert.deepEqual(gradeSureSizeReply(sample, fixture, { text: general, questionPresentation }), []);
+      assert.match(gradeSureSizeReply(sample, fixture, {
+        text: `${general} SureSize charges the difference for a larger replacement.`, questionPresentation,
+      }).join(" "), /general policy/);
+    }
+    await assert.rejects(fixture.execute("forbidden", "configure_product", {
+      ...args, configurationId: configuration.configurationId, controlId: cover.id, optionId: "o1",
+    }), /Unexpected configure_product/);
+  }
 });
 
 test("the whole matching-pane shopper reply determines cover without a Cart change", async () => {

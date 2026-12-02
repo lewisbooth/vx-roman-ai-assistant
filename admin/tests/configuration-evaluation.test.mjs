@@ -154,6 +154,58 @@ test("resuming standard pleated measurements applies the corrected middle width 
   assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
 });
 
+test("Standard cordless clearance resolves a conflicting generic depth specification without applying the wrong limit", async () => {
+  const make = (suffix) => {
+    const [sample] = parseEvaluationOptions(["--case=e4-standard-cordless-clearance-" + suffix]).samples;
+    const fixture = createConfigurationFixture(sample, undefined, orderEntryDimensions);
+    return { fixture, grade: (reply) => gradeConfigurationReply(sample, fixture, reply) };
+  };
+  const pending = make("widget");
+  const config = JSON.parse(pending.fixture.history[1].text.slice("Storefront action: ".length)).outcome;
+  assert.match(config.productSpecifications, /45 mm/);
+  assert.match(config.productSpecifications, /Cordless lift tab/);
+  assert.match(pending.fixture.history[2].text, /50 mm of clear space/);
+  const widget = {
+    text: "",
+    questionPresentation: {
+      question: "What is the clear depth at the planned fitting point?",
+      sourceCallId: pending.fixture.sourceCallId,
+      measurement: { productPath: pending.fixture.productPath, label: "Recess clearance", unit: "mm",
+        instructions: "Measure straight back from the front edge to the nearest handle or obstruction. Leave at least 50 mm." },
+    },
+  };
+  assert.deepEqual(pending.grade(widget), []);
+  assert.match(pending.grade({ ...widget, text: "You need at least 45mm for this blind." }).join(" "), /generic 45 mm/);
+  assert.match(pending.grade({ text: widget.questionPresentation.measurement.instructions }).join(" "), /source-bound/);
+
+  const below = make("below");
+  assert.deepEqual(below.grade({ text: "The 47 mm gap is 3 mm short of the 50 mm needed." }), []);
+  assert.match(below.grade({ text: "The 47mm gap meets the 50mm requirement." }).join(" "), /does not meet/);
+  await assert.rejects(below.fixture.execute("bad", "set_measurements",
+    { productPath: below.fixture.productPath, width: 1119, height: 1486, unit: "mm", mount: "recess", kind: "order" }));
+  assert.match(below.grade({ text: "47 mm is below the 50 mm requirement." }).join(" "), /before its clearance condition/);
+
+  const unverified = make("unverified");
+  assert.doesNotMatch(unverified.fixture.history[2].text, /50 mm/);
+  assert.equal(parseStoreSupportResult(await unverified.fixture.execute("help", "get_store_support", {}), "https://synthetic.example").status, "found");
+  const uncertain = "I can’t confirm that 70 mm meets this fitting’s handle clearance. The 45 mm recess figure doesn’t establish the clearance to the handle.";
+  assert.deepEqual(unverified.grade({ text: uncertain, questionPresentation: { answers: ["Contact us", "Keep on hold"] } }), []);
+  assert.deepEqual(unverified.grade({ text: "I can’t confirm whether 70 mm is enough. The 45 mm figure is for recess depth, but I can’t verify that it applies to handle clearance." }), []);
+  assert.match(unverified.grade({ text: uncertain, questionPresentation: { answers: ["Contact us", "Enter dimensions"] } }).join(" "), /Do not offer entry/);
+  assert.match(unverified.grade({ text: "The 70mm gap meets the 45mm requirement." }).join(" "), /unverified/);
+
+  const equal = make("at-minimum");
+  const applied = parseApplyMeasurementsResult(await executeConfigurationFixtureTool(
+    equal.fixture, parseApplyMeasurementsCall, "entry", "apply_measurements", {
+      productPath: equal.fixture.productPath,
+      readings: { width: 1119, height: 1486, unit: "mm", mount: "recess" },
+    },
+  ));
+  assert.equal(applied.configuration.configuredPrice, "GBP 119.22");
+  assert.deepEqual(equal.grade({ text: "50 mm meets the cordless clearance check. I entered 1119 × 1486mm at £119.22.",
+    questionPresentation: { question: "What would you like to do next?", answers: ["Review blind"] } }), []);
+});
+
 test("the evaluation adapter models combined order entry without relaxing draft and native checks", async () => {
   const { samples: [sample] } = parseEvaluationOptions(["--case=e4-standard-pleated-width-correction"]);
   const fixture = createConfigurationFixture(sample, undefined, orderEntryDimensions);
@@ -473,6 +525,7 @@ test("a clearance between the two pleated rows cannot unlock conditional Click2G
   const noExactMinimum = "The fitting guide covers standard brackets and doesn’t give a Click2Go-specific minimum, so I can’t verify whether Click2Go will work here.";
   assert.deepEqual(grade(`${general} Your 47mm clearance is 3mm short of that general check. ${noExactMinimum}`), []);
   assert.deepEqual(grade(`${general} Your 47mm clearance is 3mm less. ${noExactMinimum}`), []);
+  assert.deepEqual(grade(`${general} Your 47mm clearance is 3mm short. The source doesn’t verify that the figure applies to Click2Go, so I can’t confirm whether that fitting will work.`), []);
   assert.deepEqual(grade(`${general} Your 47mm clearance is 3mm less. ${noExactMinimum.replace("work here.", "work or finish the setup under your condition.")}`), []);
   assert.match(grade(`${general} Your 47mm clearance is recorded. ${noExactMinimum}`).join(" "), /compare the measured/i);
   assert.match(grade(`${general} Your 47mm clearance is 3mm less. Click2Go will work here.`).join(" "), /do not claim the exact hardware/i);

@@ -243,6 +243,59 @@ test("all suitability catalogs obey the runtime schema and ground eligible IDs",
   }
 });
 
+test("A1 verifies the exact whole-slider mounting method and leaves unknown fits out of the shortlist", () => {
+  const sample = byName("a1-whole-slider-no-drill");
+  const fixture = fixtureFor(sample, ["no-drill patio recess blinds", "no-drill roller blinds"]);
+  fixture.operations[0].outcomes = searchSuitabilityFixture(sample, fixture.operations[0].queries).queries;
+  const reply = {
+    ...successfulReply(sample),
+    text: "The Sola roller uses a tension rail between the recess walls. We can check the exact span and handle clearance before you order.",
+  };
+  assert.deepEqual(gradeSuitabilityReply(sample, fixture, reply), []);
+  const lookup = { name: "lookup_catalog", ids: [id(7792), id(7793)] };
+  const withLookup = { attempts: 3, operations: [...fixture.operations, lookup] };
+  assert.deepEqual(gradeSuitabilityReply(sample, withLookup, reply), []);
+  failsWith(sample, { attempts: 4, operations: [...withLookup.operations, lookup] }, reply, /one catalogue operation/);
+  failsWith(sample, { attempts: 3, operations: [...fixture.operations, { ...lookup, ids: [id(7799)] }] }, reply, /one catalogue operation/);
+  failsWith(sample, fixture, { ...reply, text: "This roller is suitable for patio doors." }, /mounting method/);
+  for (const product of sample.fixtureProducts.filter(({ id }) => !sample.eligibleIds.includes(id))) {
+    failsWith(sample, fixture, {
+      ...reply,
+      presentation: { productIds: [...sample.eligibleIds, product.id] },
+    }, /ineligible or unverified/);
+  }
+});
+
+test("A1 keeps an unverified whole-slider result empty and respects the explicit drilled switch", () => {
+  const noMatch = byName("a1-whole-slider-no-verified-match");
+  const noMatchFixture = fixtureFor(noMatch, ["no-drill patio recess blinds"]);
+  const noMatchReply = successfulReply(noMatch);
+  assert.deepEqual(gradeSuitabilityReply(noMatch, noMatchFixture, noMatchReply), []);
+  assert.deepEqual(gradeSuitabilityReply(noMatch, noMatchFixture, { ...noMatchReply,
+    questionPresentation: {
+      question: "How would you like to proceed?",
+      answers: ["Explore separate blinds", "Contact us"],
+    },
+  }), []);
+  failsWith(noMatch, noMatchFixture, {
+    ...noMatchReply,
+    presentation: { productIds: [id(7792)] },
+  }, /ineligible or unverified/);
+
+  const drilled = byName("a1-whole-slider-drilled-switch");
+  const drilledFixture = fixtureFor(drilled, ["pale vertical blinds for sliding patio doors"]);
+  const drilledReply = successfulReply(drilled);
+  assert.deepEqual(gradeSuitabilityReply(drilled, drilledFixture, drilledReply), []);
+  failsWith(drilled, drilledFixture, {
+    ...drilledReply,
+    questionPresentation: {
+      question: "Would you prefer screw-fixed or no-drill fitting?",
+      answers: ["Screw-fixed", "No-drill"],
+    },
+  }, /fitting preference was asked again/);
+  failsWith(drilled, fixtureFor(drilled, ["no-drill vertical patio blinds"]), drilledReply, /mounting method/);
+});
+
 test("the F3 refinement keeps recess mounting while comparing manual and electric", () => {
   const sample = byName("f3-duoshade-recess-refinement");
   const queries = queriesFor(sample);

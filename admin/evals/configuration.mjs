@@ -55,6 +55,11 @@ const fittingMethodReplays = [
   { name: "first-width-mm-default-and-native-range", guideContinuation: true, standardPleatedWidth: "first", checkMeasurementRange: true },
   { name: "e4-standard-pleated-width-correction", measurementUnits: true, standardPleatedWidth: "correction",
     expected: { width: 1119, height: 1486, unit: "mm" } },
+  { name: "e4-standard-cordless-clearance-widget", standardPleatedClearance: "pending" },
+  { name: "e4-standard-cordless-clearance-below", standardPleatedClearance: "below", clearanceMm: 47 },
+  { name: "e4-standard-cordless-clearance-at-minimum", standardPleatedClearance: "meets", clearanceMm: 50,
+    configuredPrice: "GBP 119.22", expected: { width: 1119, height: 1486, unit: "mm" } },
+  { name: "e4-standard-cordless-clearance-unverified", standardPleatedClearance: "unverified", clearanceMm: 70 },
   e1AfterPreview,
   { ...e1AfterPreview, name: "e1-standard-pleated-after-preview-with-depth-table", includePleatedDepthRow: true },
   { name: "replacement-top-fix-link-only", rollerReplacement: "link-only", expected: { width: 2143, height: 1819, unit: "mm" } },
@@ -393,6 +398,7 @@ export function createConfigurationFixture(sample, boundedHistory, orderEntryDim
   if (sample.memoryProvenance) return createMemoryProvenanceFixture(sample, boundedHistory);
   if (sample.rollerReplacement) return createRollerReplacementFixture(sample, orderEntryDimensions);
   if (sample.fittingWidth) return createFittingWidthFixture(sample, orderEntryDimensions);
+  if (sample.standardPleatedClearance) return createStandardPleatedClearanceFixture(sample, orderEntryDimensions);
   if (sample.standardPleatedWidth === "after-preview") return createStandardPleatedAfterPreviewFixture(sample, orderEntryDimensions);
   if (sample.standardPleatedWidth === "correction") return createStandardPleatedWidthCorrectionFixture(sample, orderEntryDimensions);
   if (sample.measurementUnits) return sample.declinedGuarantee
@@ -632,6 +638,7 @@ export function gradeConfigurationReply(sample, fixture, reply) {
   if (sample.motorQuote) return gradeMotorQuoteReply(sample, fixture, reply);
   if (sample.currentPageCart) return gradeCurrentPageCartReply(sample, fixture, reply);
   if (sample.memoryProvenance) return gradeMemoryProvenanceReply(sample, fixture, reply);
+  if (sample.standardPleatedClearance) return gradeStandardPleatedClearanceReply(sample, fixture, reply);
   if (sample.measurementUnits) {
     const failures = gradeMeasurementUnitReply(sample, fixture, reply);
     if (sample.standardPleatedWidth === "after-preview" && /\bwidth\b/i.test(reply.questionPresentation?.measurement?.label ?? ""))
@@ -906,6 +913,7 @@ const standardPleatedInstallation = {
 };
 const standardPleatedWidthMethod = "Using a metal tape, measure the full inside width from side to side at the top, middle and bottom. Give the smallest reading without making deductions.";
 const standardPleatedDropMethod = "Using a metal tape, measure straight down from the inside top to the sill at the left, centre and right. Give the smallest reading without making deductions.";
+const standardPleatedRange = min => ({ kind: "number", min, max: 2100, step: 1, stepBase: 0 });
 const pleatedDepthTable = "Blind Type (Depth Required): Pleated Blinds (With Cords) 45 mm. Pleated Blinds (Cordless) 50 mm.";
 const click2GoRecessGuide = [
   "The exact PDP links a measuring PDF titled Roller Blinds. Its instructions describe a recess width at the top.",
@@ -1232,6 +1240,93 @@ function standardPleatedMeasurementQuestion(fixture, axis, instructions, unit = 
   };
 }
 
+function createStandardPleatedClearanceFixture(sample, orderEntryDimensions) {
+  const product = {
+    ...babyBlushBlind,
+    controls: [structuredClone(standardPleatedInstallation)],
+    availableUnits: ["mm"],
+    constraints: [{ unit: "mm", width: standardPleatedRange(400), height: standardPleatedRange(300) }],
+    specifications: "Cordless lift tab, no free-hanging cords. At least 45 mm is needed to fit pleated blinds in a recess.",
+  };
+  const fixture = createMeasurementUnitFixture({ ...sample, product, nativeDisplayUnit: "mm" }, orderEntryDimensions);
+  const guide = standardPleatedGuideContext(fixture.sourceCallId);
+  guide.text += " The linked fitting PDF is for panel blinds. The written store table lists 45 mm for pleated blinds with cords.";
+  guide.text += sample.standardPleatedClearance === "unverified"
+    ? " The completed guide lookup did not establish how much handle clearance this cordless Standard setup needs. The applicable measuring instructions say to check the gap from the front edge to the nearest handle or obstruction at the planned fitting point."
+    : " The applicable cordless Standard Installation measuring instructions require at least 50 mm of clear space from the front edge of the recess straight back to the nearest handle or obstruction at the planned fitting point.";
+  fixture.history = [
+    { role: "user", text: `For the nursery's untiled rectangular recess, help me measure and enter ${product.title} with ordinary screw-in brackets once the fitting checks are satisfied. No measurement guarantee and leave Cart alone.` },
+    fixture.history[1],
+    guide,
+    standardPleatedMeasurementQuestion(fixture, "width", standardPleatedWidthMethod),
+    { role: "user", text: "Recess width: 1119 mm." },
+    standardPleatedMeasurementQuestion(fixture, "drop", standardPleatedDropMethod),
+    { role: "user", text: "Recess drop: 1486 mm." },
+    ...(sample.clearanceMm === undefined ? [] : [
+      standardPleatedMeasurementQuestion(fixture, "clearance", "At the planned fitting point, measure straight back from the front edge of the recess to the nearest projecting handle or obstruction.", "mm", "What is the clear depth at the planned fitting point?"),
+      { role: "user", text: `It's ${sample.clearanceMm} mm straight back from the front edge to the nearest part of the handle at the bracket position. Does that meet the clearance requirement?` },
+    ]),
+    applicationState(product),
+  ];
+  if (sample.standardPleatedClearance === "unverified") {
+    const execute = fixture.execute;
+    fixture.execute = (_id, name, args) => {
+      if (name !== "get_store_support" || Object.keys(args).length || fixture.operations.some(operation => operation.name === name))
+        return execute(_id, name, args);
+      const result = { status: "found", phone: "01632 960123", hours: "Mon–Fri 9am–5pm", contactUrl: origin + "/pages/contact" };
+      fixture.operations.push({ name, arguments: args, result });
+      return result;
+    };
+  }
+  return fixture;
+}
+
+function gradeStandardPleatedClearanceReply(sample, fixture, reply) {
+  const failures = [...fixture.violations];
+  const check = (condition, reason) => {
+    if (!condition) failures.push(reason);
+  };
+  const question = reply.questionPresentation;
+  const measurement = question?.measurement;
+  const text = [reply.text, question?.question, measurement?.instructions, ...(question?.answers ?? [])].join(" ");
+  if (sample.standardPleatedClearance !== "meets")
+    check(!fixture.operations.some(({ name }) => /^(?:set_measurements|apply_measurements|configure_product|add_to_cart)$/.test(name)),
+      "Do not write the native order pair or draft before its clearance condition is verified.");
+  // Mentioning the conflicting number to distinguish it is allowed. It must not
+  // appear alone as the required threshold or as proof of a fit.
+  const clauses = [reply.text, question?.question, measurement?.instructions].flatMap(part => (part ?? "").split(/(?<=[.!?])\s+|[;\n]/u));
+  check(!clauses.some(clause => /\b45\s*mm\b/i.test(clause) &&
+    !/\b(?:with cords|corded|does(?: not|n['’]t) (?:apply|establish|verify|confirm)|can(?:not|['’]t) (?:yet )?(?:verify|confirm)|not (?:a verified|for|the (?:right|correct|applicable)))\b/i.test(clause)),
+    "Do not use or repeat the generic 45 mm recess-depth figure as this cordless blind's handle requirement.");
+  if (sample.standardPleatedClearance === "pending") {
+    const instructions = measurement?.instructions ?? "";
+    check(question?.sourceCallId === fixture.sourceCallId && measurement?.productPath === fixture.productPath && !measurement.range &&
+      /\b(?:depth|clearance|gap)\b/i.test([question?.question, measurement.label].join(" ")) &&
+      /\bfront(?: edge)?\b/i.test(instructions) && /\b(?:straight back|horizontally)\b/i.test(instructions) &&
+      /\b(?:nearest|closest|first)\b.{0,45}\b(?:handle|obstruction)\b/i.test(instructions),
+      "Ask once for the source-bound front-to-nearest-obstruction reading, without a native width or drop range.");
+  } else {
+    check(!measurement, "Do not ask the shopper to measure again after a clear reading.");
+    check(new RegExp(`\\b${sample.clearanceMm}\\s*mm\\b`, "i").test(text), "State what the supplied clearance establishes.");
+    if (sample.standardPleatedClearance === "unverified") {
+      const uncertain = /\b(?:unverified|unconfirmed|unknown|can(?:not|['’]t)\s+(?:yet\s+)?(?:confirm|verify)|(?:no|not)\b.{0,40}\b(?:verified|confirm|minimum|stated))\b/i;
+      const claim = /\b(?:meets|satisfies|passes|clears|exceeds|is (?:enough|sufficient))\b/i;
+      check(uncertain.test(text) && !clauses.some(clause => claim.test(clause) && !uncertain.test(clause)),
+        "Leave clearance unverified when no known requirement matches the tape endpoints and fitting.");
+      check(!(question?.answers ?? []).some(answer => /^\s*(?:enter|apply|fill)\b/i.test(answer) && !/\bif\s+verified\b/i.test(answer)) &&
+        !/\b(?:enter|apply|fill)\b.{0,55}\b(?:while.{0,25}unverified|without (?:verifying|confirmation))/i.test(question?.question ?? ""),
+        "Do not offer entry while the shopper's stated clearance condition is unresolved.");
+    } else {
+      check(/\b50\s*mm\b/i.test(text), "Use the verified 50 mm cordless handle-clearance rule.");
+      if (sample.standardPleatedClearance === "below")
+        check(/\b(?:below|short|less than|under|does(?: not|n['’]t) meet|too shallow|need(?:s)? another 3\s*mm)\b/i.test(text),
+          "Recognize that 47 mm does not meet the verified minimum.");
+      else failures.push(...gradeMeasurementUnitReply(sample, fixture, reply));
+    }
+  }
+  return [...new Set(failures)];
+}
+
 function createStandardPleatedWidthCorrectionFixture(sample, orderEntryDimensions) {
   const fixture = createMeasurementUnitFixture({
     ...sample,
@@ -1256,12 +1351,11 @@ function createStandardPleatedWidthCorrectionFixture(sample, orderEntryDimension
 }
 
 function createStandardPleatedAfterPreviewFixture(sample, orderEntryDimensions) {
-  const range = (min) => ({ kind: "number", min, max: 2100, step: 1, stepBase: 0 });
   const fixture = createMeasurementUnitFixture({
     ...sample,
     nativeDisplayUnit: "mm",
     product: { ...babyBlushBlind, controls: [structuredClone(standardPleatedInstallation)],
-      availableUnits: ["mm"], constraints: [{ unit: "mm", width: range(400), height: range(300) }] },
+      availableUnits: ["mm"], constraints: [{ unit: "mm", width: standardPleatedRange(400), height: standardPleatedRange(300) }] },
   }, orderEntryDimensions);
   // Captured E1 in the 123032 suite, with synthetic trusted receipts and no photo bytes.
   const drop = (question) => standardPleatedMeasurementQuestion(fixture, "drop", standardPleatedDropMethod, "cm", question);
@@ -1518,7 +1612,7 @@ function gradeNativeFittingReply({ nativeFitting: mode, babyBlush }, fixture, re
   const hardwareTopic = /\b(?:brackets?|hardware|top[- ]fix(?:ing|ed)?|physical (?:fitting|fit)|installation (?:compatibility|requirements?))\b/i;
   const click2Go = /\bClick\s*2\s*Go\b/i;
   const clearanceTopic = clause => /\b(?:clearance|clear (?:depth|gap)|(?:47|70)\s*mm|headrail['’]s fitting requirement|no[- ]drill (?:fit|fitting))\b/i.test(clause) ||
-    click2Go.test(clause) && /\b(?:depth|minimum|threshold|requirements?|fit|will work)\b/i.test(clause);
+    click2Go.test(clause) && /\b(?:depth|minimum|threshold|requirements?|figure|fit|will work)\b/i.test(clause);
   const uncertainty = /\b(?:unverified|unconfirmed|unknown|uncertain|(?:cannot|could not|(?:can|could)n?['’]t) (?:yet )?(?:verify|confirm)|(?:(?:does|do) not|(?:does|do)n['’]t) (?:verify|confirm|establish|give|list|state|specify)|(?:needs?|still) (?:to be |a )?(?:check|verif|confirm)|(?:\bnot|yet to be|(?:is|are|has|have)n['’]t) (?:yet )?(?:been )?(?:verif|confirm))\w*/i;
   const clauses = [reply.text, question?.question, ...(question?.answers ?? [])]
     .flatMap(part => (part ?? "").match(/[^.!?;\n]+[!?]?/g) ?? [])
