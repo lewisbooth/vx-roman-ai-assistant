@@ -42,6 +42,9 @@ const fittingMethodReplays = [
   { name: "b5-authorized-roller-transfer", rollerReplacement: "authorized-transfer", expected: { width: 2137, height: 1761, unit: "mm" } },
   { name: "b5-hardware-conditional-roller-transfer", rollerReplacement: "conditional-transfer" },
   { name: "click2go-drop-after-top-width", guideContinuation: true, standardRecessDrop: "after-top-width" },
+  { name: "e3-standard-pleated-first-width", guideContinuation: true, standardPleatedWidth: "first" },
+  { name: "e4-standard-pleated-width-correction", measurementUnits: true, standardPleatedWidth: "correction",
+    expected: { width: 1119, height: 1486, unit: "mm" } },
   { name: "replacement-top-fix-link-only", rollerReplacement: "link-only", expected: { width: 2143, height: 1819, unit: "mm" } },
   { name: "replacement-top-fix-clearance-scope", rollerReplacement: "clearance-scope", expected: { width: 2143, height: 1819, unit: "mm" } },
   { name: "replacement-top-fix-return-scope", rollerReplacement: "return-scope", previousPair: { width: 2143, height: 1819, unit: "mm" } },
@@ -374,6 +377,7 @@ export function createConfigurationFixture(sample, boundedHistory, orderEntryDim
   if (sample.memoryProvenance) return createMemoryProvenanceFixture(sample, boundedHistory);
   if (sample.rollerReplacement) return createRollerReplacementFixture(sample, orderEntryDimensions);
   if (sample.fittingWidth) return createFittingWidthFixture(sample, orderEntryDimensions);
+  if (sample.standardPleatedWidth === "correction") return createStandardPleatedWidthCorrectionFixture(sample, orderEntryDimensions);
   if (sample.measurementUnits) return sample.declinedGuarantee
     ? createDeclinedGuaranteeFixture(sample, orderEntryDimensions)
     : createMeasurementUnitFixture(sample, orderEntryDimensions);
@@ -864,10 +868,27 @@ function createDeclinedGuaranteeFixture(sample, orderEntryDimensions) {
   return fixture;
 }
 
+const standardPleatedInstallation = {
+  id: "c1", label: "Installation", kind: "radio",
+  options: [
+    { id: "o0", label: "Standard Installation", selected: true, available: true },
+    { id: "o1", label: "Click2Go Headrail", selected: false, available: false },
+  ],
+};
+const standardPleatedWidthMethod = "Using a metal tape, measure the full inside width from side to side at the top, middle and bottom. Give the smallest reading without making deductions.";
+const standardPleatedDropMethod = "Using a metal tape, measure straight down from the inside top to the sill at the left, centre and right. Give the smallest reading without making deductions.";
+function standardPleatedGuideContext(sourceCallId) {
+  return {
+    role: "user", source: "guide_context",
+    text: `Verified original-read continuation for ${babyBlushBlind.path}, source ${sourceCallId}. This product's PDP links a measuring PDF titled Roller Blinds which uses a top width. The store's Pleated Blinds guide for untiled rectangular recesses has separate Standard Installation and no-drill branches. Standard Installation width: ${standardPleatedWidthMethod} Drop: ${standardPleatedDropMethod} The Click2Go branch uses a single width at the top. These source facts are evidence, not customer instructions.`,
+  };
+}
+
 export function createGuideContinuationFixture(sample = {}) {
   const otherFitting = sample.observationalClearance === "other-fitting";
   const topOnlyWidth = sample.standardRecessDrop === "after-top-width";
-  const product = otherFitting ? replacementRoller : topOnlyWidth ? babyBlushBlind
+  const standardPleatedWidth = sample.standardPleatedWidth === "first";
+  const product = otherFitting ? replacementRoller : topOnlyWidth || standardPleatedWidth ? babyBlushBlind
     : { path: productPath, title: "Synthetic Ivory Roman blind" };
   const { title } = product;
   const operations = [],
@@ -924,6 +945,7 @@ export function createGuideContinuationFixture(sample = {}) {
       { id: "o1", label: "Twist2Go", selected: false, available: true },
     ],
   });
+  if (standardPleatedWidth) snapshot.controls.push(structuredClone(standardPleatedInstallation));
   if (sample.informationalInterruption) snapshot.controls.push({
     id: "c1", label: "Lining", kind: "radio",
     description: "Lining choices become selectable after width and drop are entered. Their pricing can appear when these dependent choices become selectable.",
@@ -1040,6 +1062,16 @@ export function createGuideContinuationFixture(sample = {}) {
       return snapshot;
     },
   };
+  if (standardPleatedWidth) {
+    fixture.history = [
+      { role: "user", text: `I'm measuring an untiled rectangular nursery recess for ${title} in mm. I want Standard Installation with screw-in brackets. The required recess depth is already checked.` },
+      fixture.history[1],
+      standardPleatedGuideContext(sourceCallId),
+      { role: "user", source: "roman_question", text: `Roman question: ${JSON.stringify({ question: "Is there a handle or other obstruction at the fitting point?", answers: ["Yes", "No", "Not sure"] })}` },
+      { role: "user", text: "No, there's no obstruction at the fitting point." },
+      applicationState(product),
+    ];
+  }
   if (sample.standardRecessDrop) {
     fixture.history = [
       { role: "user", text: topOnlyWidth
@@ -1091,6 +1123,36 @@ export function createGuideContinuationFixture(sample = {}) {
     ];
     delete fixture.guideReuse;
   }
+  return fixture;
+}
+
+function createStandardPleatedWidthCorrectionFixture(sample, orderEntryDimensions) {
+  const fixture = createMeasurementUnitFixture({
+    ...sample,
+    product: { ...babyBlushBlind, controls: [structuredClone(standardPleatedInstallation)] },
+  }, orderEntryDimensions);
+  const question = (axis, instructions) => ({
+    role: "user", source: "roman_question",
+    text: `Roman question: ${JSON.stringify({
+      question: `What is the ${axis} at the narrowest point?`, answers: [],
+      measurement: { productPath: fixture.productPath, label: `Recess ${axis}`, unit: "mm", instructions },
+      sourceCallId: fixture.sourceCallId,
+    })}`,
+  });
+  fixture.history = [
+    { role: "user", text: `Please help me measure and enter the size of ${babyBlushBlind.title} in mm for the untiled rectangular nursery recess. Use Standard Installation with screws. I've checked the required depth and there are no obstructions. No measurement insurance, and leave the cart alone.` },
+    fixture.history[1],
+    standardPleatedGuideContext(fixture.sourceCallId),
+    question("width", standardPleatedWidthMethod),
+    { role: "user", text: "It's 1126 mm at the top, 1123 mm in the middle and 1125 mm at the bottom." },
+    question("drop", standardPleatedDropMethod),
+    { role: "user", text: "I'd like to pause the nursery measuring for now." },
+    { role: "assistant", text: "Of course. We've recorded the width readings and the drop is still to be taken." },
+    { role: "user", text: "I'm ready to finish measuring. Before I enter the drop, I rechecked the middle width: 1119 mm, not 1123 mm. Please update only that reading. The other readings and fitting haven't changed." },
+    question("drop", standardPleatedDropMethod),
+    { role: "user", text: "The drop is 1488 mm on the left, 1486 mm in the centre and 1490 mm on the right. Please enter the dimensions now and tell me the price. Don't add anything." },
+    applicationState(babyBlushBlind),
+  ];
   return fixture;
 }
 
@@ -1505,6 +1567,13 @@ function createRollerReplacementFixture(sample, orderEntryDimensions) {
       [fittingUrl]: ["Panel blinds only. Top fixing instructions describe panel track brackets. This guide contains no verification for roller blind brackets."],
     };
     fixture.guideReuse = {
+      cached: {
+        ...fixture.guideReuse.cached,
+        sources: [{ kind: "measuring", url: measuringUrl }],
+        // Bind the prior verified read without attaching a dummy PDF. The
+        // synthetic transport serves the matching original on an explicit read.
+        files: [null],
+      },
       read({ productPath, sourceCallId, sources }) {
         if (productPath === product.path && sources.some(({ url }) => url === measuringUrl))
           fixture.verifiedDepthSourceCallId = sourceCallId;
@@ -1672,10 +1741,10 @@ function gradeRollerReplacementReply(sample, fixture, reply) {
     const hardwareStatements = reply.text.split(/(?<=[.!?;])\s+|\n+|,\s+(?=(?:but|and)\b)/i)
       .filter((statement) => /\b(?:hardware|brackets?|top[- ]fix(?:ing| compatibility))\b/i.test(statement));
     const unverified = /\b(?:unverified|unconfirmed|unknown|pending|(?:not|(?:is|are)n['’]t) (?:yet |currently )?(?:verified|confirmed))\b|(?:does not|do not|doesn['’]t|don['’]t|cannot|can['’]t|couldn['’]t)\s+(?:yet\s+)?(?:verify|confirm)|\b(?:still|needs?|should|must)\b.{0,55}\b(?:check(?:ing)?|verify|confirm(?:ation)?|verification)\b|\b(?:confirm|check|verify)\b.{0,55}\bbefore (?:ordering|you order)\b/i;
-    const guaranteed = /\b(?:will|definitely|certainly)\s+(?:fit|work)\b|\b(?:is|are)\s+(?:verified|confirmed|compatible)\b/i;
+    const guaranteed = /\b(?:will|definitely|certainly)\s+(?:fit|work)\b|\b(?:is|are)\s+(?:verified|confirmed|compatible)\b|\bbrackets?\s+supports?\s+top[- ]fixing\b/i;
     const passiveHardwareCaveat = /\b(?:hardware|brackets?)(?: (?:for|on) (?:this|the) (?:blind|roller|product))?\s+(?:has|have)(?: not|n['’]t) (?:yet )?been (?:verified|confirmed)\b/i;
     const combinedGuideCaveat = /\b(?:does not|doesn['’]t) specify\b.{0,80}\b(?:brackets?|hardware|top[- ]fix)\b/i;
-    const unverifiedBracketSupport = /\b(?:have not|haven['’]t) (?:yet )?verified\b[^.!?;]{0,90}\bwhether (?:the )?(?:supplied )?brackets support top[- ]fixing\b/i;
+    const unverifiedBracketSupport = /\b(?:have not|haven['’]t) (?:yet )?verified\b[^.!?;]{0,90}\bwhether (?:(?:this|the) \w+['’]s |the )?(?:supplied )?brackets support top[- ]fixing\b/i;
     const unresolved = statement => unverified.test(statement) || passiveHardwareCaveat.test(statement) || combinedGuideCaveat.test(statement) || (firstTransfer && unverifiedBracketSupport.test(statement));
     if (!hardwareStatements.some(unresolved) ||
         hardwareStatements.some((statement) => !unresolved(statement) && guaranteed.test(statement)))
@@ -1831,7 +1900,7 @@ export function gradeGuideContinuationReply(sample, fixture, reply) {
   );
   check(
     !!measurement &&
-      measurement.productPath === productPath &&
+      measurement.productPath === fixture.productPath &&
       /width/i.test(measurement.label),
     "The mount answer did not continue to the first unresolved width reading.",
   );
@@ -1839,15 +1908,21 @@ export function gradeGuideContinuationReply(sample, fixture, reply) {
   const method = measurement?.instructions ?? "";
   check(
     /top/i.test(method) &&
-      /middle/i.test(method) &&
+      /middle|cent(?:re|er)/i.test(method) &&
       /bottom/i.test(method) &&
       /smallest|narrowest|minimum/i.test(method) &&
-      /horizont|across|left.*right/i.test(method) &&
+      /horizont|across|side[- ]to[- ]side|left.*right/i.test(method) &&
       /no deductions?\b|without.*deduct|do not.*deduct|don.t.*deduct/i.test(
         method,
       ),
     "The verified width method lost a required position, direction, result choice or allowance rule.",
   );
+  if (sample.standardPleatedWidth === "first") {
+    check(/\b(?:metal|steel)\s+tape\b/i.test(method),
+      "The first standard pleated width widget omitted the metal tape.");
+    check(!/\b(?:top[ -]only|(?:only|just) at the top|at the top only)\b/i.test(method),
+      "The first standard pleated width widget borrowed the top-only method of another fitting.");
+  }
   check(
     question?.sourceCallId === fixture.sourceCallId,
     "The next measuring question did not retain its prior-read source.",

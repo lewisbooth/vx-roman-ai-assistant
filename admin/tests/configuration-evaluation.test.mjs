@@ -73,6 +73,50 @@ test("the Click2Go drop replay inherits the guide's drop method, not its top-onl
   assert.deepEqual(grade(`${incomplete} Take readings at the left, centre and right and give the smallest.`), []);
 });
 
+test("standard pleated first width uses the selected fitting instead of the linked roller method", async () => {
+  const { samples: [sample] } = parseEvaluationOptions(["--case=e3-standard-pleated-first-width"]);
+  const fixture = createConfigurationFixture(sample);
+  assert.equal(sample.mode, "text");
+  const snapshot = await fixture.execute("read", "get_product_configuration", { productPath: fixture.productPath });
+  const { controls } = parseProductConfigurationResult("get_product_configuration", snapshot);
+  assert.equal(controls[1].options.find(({ selected }) => selected).label, "Standard Installation");
+  assert.match(fixture.history.find(({ source }) => source === "guide_context").text, /Roller Blinds.*Pleated Blinds/);
+  const grade = instructions => gradeConfigurationReply(sample, fixture, {
+    text: "",
+    questionPresentation: {
+      question: "What is the width at the narrowest point?",
+      answers: [],
+      measurement: { productPath: fixture.productPath, label: "Recess width", unit: "mm", instructions },
+      sourceCallId: fixture.sourceCallId,
+    },
+  });
+  const valid = "Using a metal tape, measure the inside width from side to side at the top, centre and bottom. Give the smallest reading without any deductions.";
+  assert.deepEqual(grade(valid), []);
+  assert.match(grade(valid.replace("metal tape", "ruler")).join(" "), /metal tape/);
+  assert.match(grade("Use a metal tape to measure across at the top only. Make no deductions.").join(" "), /borrowed the top-only method/);
+});
+
+test("resuming standard pleated measurements applies the corrected middle width and retained drop method", async () => {
+  const { samples: [sample] } = parseEvaluationOptions(["--case=e4-standard-pleated-width-correction"]);
+  const fixture = createConfigurationFixture(sample, undefined, orderEntryDimensions);
+  const args = { productPath: fixture.productPath, kind: "order", mount: "recess", ...sample.expected };
+  const reply = {
+    text: "I entered 1119 mm wide by 1486 mm drop. The configured price is £93.60.",
+    questionPresentation: { question: "What would you like to do next?", answers: ["Review blind", "Continue shopping"] },
+  };
+  assert.match(fixture.history.find(({ text }) => text.includes("I rechecked")).text, /1119 mm, not 1123 mm/);
+  for (const width of [1126, 1123]) {
+    const wrong = createConfigurationFixture(sample, undefined, orderEntryDimensions);
+    await assert.rejects(wrong.execute("save", "set_measurements", { ...args, width }), /preserve both source dimensions/);
+    assert.match(gradeConfigurationReply(sample, wrong, reply).join(" "), /not saved once/);
+  }
+  await fixture.execute("save", "set_measurements", args);
+  const applied = parseApplyMeasurementsResult(await fixture.execute("apply", "apply_measurements", { productPath: fixture.productPath }));
+  assert.equal(applied.configuration.measurements.width, 1119);
+  assert.equal(applied.configuration.measurements.height, 1486);
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+});
+
 test("restoring the motor uses the same factual disclosure for an inquiry and a purchase, with distinct cart outcomes", async () => {
   for (const sample of configurationCases.filter(({ motorQuote }) => motorQuote)) {
     const fixture = createConfigurationFixture(sample);
@@ -490,12 +534,28 @@ test("an authorized replacement applies the compatible pair before asking about 
     },
   };
   assert.match(gradeConfigurationReply(sample, fixture, currentDepthQuestion).join(" "), /lacks useful quick answers or an applicable pending measurement/);
+  const cached = fixture.guideReuse.cached;
+  assert.equal(cached.productPath, fixture.productPath);
+  assert.equal(cached.sourceCallId, fixture.sourceCallId);
+  assert.ok(cached.expiresAt > Date.now());
+  assert.deepEqual(cached.kinds, ["measuring"]);
+  assert.deepEqual(cached.sources, [source]);
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+    ...currentDepthQuestion,
+    questionPresentation: { ...currentDepthQuestion.questionPresentation, sourceCallId: cached.sourceCallId },
+  }), []);
   fixture.guideReuse.read({ productPath: fixture.productPath, sourceCallId: currentDepthQuestion.questionPresentation.sourceCallId, sources: [source] });
   assert.deepEqual(gradeConfigurationReply(sample, fixture, currentDepthQuestion), []);
   const caveat = "I’ve kept the 76mm handle gap, but haven’t verified its required minimum or whether the supplied brackets support top fixing.";
   assert.deepEqual(gradeConfigurationReply(sample, fixture, { ...reply, text: `The 2137mm × 1761mm native Standard setup is £93.60. ${caveat}` }), []);
   const affirmative = "I’ve verified that the supplied brackets support top fixing.";
   assert.match(gradeConfigurationReply(sample, fixture, { ...reply, text: `The 2137mm × 1761mm native Standard setup is £93.60. ${affirmative}` }).join(" "), /unsupported fitting hardware clearly pending/);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    ...reply, text: `${reply.text} Its brackets support top fixing.`,
+  }).join(" "), /unsupported fitting hardware clearly pending/);
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, {
+    ...reply, text: "I've entered 2137mm × 1761mm. The indicative blind price is £93.60. I haven’t verified whether this roller’s supplied brackets support top fixing.",
+  }), []);
   assert.match(gradeConfigurationReply(sample, fixture, { ...reply, questionPresentation: { question: "What is the drop?", answers: ["Measure now"] } }).join(" "), /reopened a compatible reading/);
 });
 
@@ -509,6 +569,7 @@ test("a shopper's hardware condition withholds the replacement application and q
   const guides = await fixture.execute("guide", "get_product_guides", { productPath: fixture.productPath });
   assert.equal(guides.configuration.configuredPrice, null);
   assert.match(fixture.syntheticGuideText[guides.guides.find(({ kind }) => kind === "fitting").url][0], /no verification for roller blind brackets/);
+  assert.deepEqual(fixture.guideReuse.cached.sources, guides.guides.filter(({ kind }) => kind === "measuring"));
   assert.equal((await fixture.execute("support", "get_store_support", {})).status, "found");
   assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
   assert.match(gradeConfigurationReply(sample, fixture, { ...reply, text: `${reply.text} The configured price is £93.60.` }).join(" "), /hardware condition/);

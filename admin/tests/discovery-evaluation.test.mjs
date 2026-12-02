@@ -33,8 +33,14 @@ const id = (value) => "gid://shopify/Product/" + value;
 const nurseryQuery = (family) =>
   `no-drill blackout ${family} for standard rectangular window recess`;
 const queriesFor = (sample) => {
-  if (sample.name.startsWith("f3-duoshade-"))
-    return ["DuoShade blackout honeycomb pink electric ivory"];
+  if (sample.name === "f3-duoshade-recess-refinement")
+    return ["DuoShade cordless blush", "DuoShade electric"];
+  if (sample.name === "f3-duoshade-compatible-pane")
+    return ["DuoShade pink stick-on"];
+  if (sample.name === "a1-screen-roller-refinement")
+    return ["screen roller blinds"];
+  if (sample.name === "pleated-cellular-refinement")
+    return ["no-drill recess honeycomb"];
   if (sample.name.startsWith("front-lounge-"))
     return ["light filtering roller blinds privacy", "light filtering Venetian blinds", "light filtering pleated blinds privacy"];
   if (sample.name.startsWith("kitchen-warm-off-white"))
@@ -65,8 +71,6 @@ const queriesFor = (sample) => {
     ];
   if (sample.minFamilies === 2)
     return [nurseryQuery("roller blinds"), nurseryQuery("honeycomb blinds")];
-  if (sample.name === "pleated-cellular-refinement")
-    return [nurseryQuery("cellular honeycomb blinds")];
   if (sample.name === "individual-panes-verified-bathroom-pleat")
     return ["cream uPVC clip-in pleated blind"];
   return [
@@ -179,14 +183,14 @@ test("all suitability catalogs obey the runtime schema and ground eligible IDs",
 
 test("the F3 refinement keeps recess mounting while comparing manual and electric", () => {
   const sample = byName("f3-duoshade-recess-refinement");
-  const queries = [
-    "DuoShade cordless blackout honeycomb blush ivory Click2Go",
-    "DuoShade electric blackout honeycomb blush neutral no drill",
-  ];
+  const queries = queriesFor(sample);
   const fixture = fixtureFor(sample, queries);
   const reply = successfulReply(sample);
   const glassOnly = id(7783);
-  assert.ok(searchSuitabilityFixture(sample, queries).products.some(({ id }) => id === glassOnly));
+  const broad = searchSuitabilityFixture(sample, ["DuoShade cordless", "DuoShade electric"]);
+  assert.ok(broad.queries.every(({ productIds }) => productIds.length && !productIds.includes(id(7780))));
+  const { queries: refined } = searchSuitabilityFixture(sample, queries);
+  assert.deepEqual(refined.map(({ productIds }) => productIds), [[id(7780), glassOnly], [id(7781), id(7782)]]);
   assert.deepEqual(gradeSuitabilityReply(sample, fixture, reply), []);
   failsWith(sample, {
     attempts: 3,
@@ -213,11 +217,9 @@ test("the F3 refinement keeps recess mounting while comparing manual and electri
 
 test("the same adhesive product qualifies after an explicit change to compatible panes", () => {
   const sample = byName("f3-duoshade-compatible-pane");
-  const fixture = fixtureFor(sample, [
-    "DuoShade honeycomb blackout pink stick on glass no drill",
-    "DuoShade pink blackout stick2fit glass honeycomb blind",
-  ]);
+  const fixture = fixtureFor(sample);
   const reply = successfulReply(sample);
+  assert.ok(searchSuitabilityFixture(sample, queriesFor(sample)).products.some(({ id }) => id === reply.presentation.productIds[0]));
   assert.deepEqual(reply.presentation.productIds, [id(7783)]);
   assert.deepEqual(gradeSuitabilityReply(sample, fixture, {
     ...reply,
@@ -226,6 +228,17 @@ test("the same adhesive product qualifies after an explicit change to compatible
   failsWith(sample, fixture, {
     ...reply, presentation: { productIds: [id(7783), id(7780)] },
   }, /ineligible or unverified/);
+});
+
+test("the A1 screen search avoids the observed overloaded retrieval", () => {
+  const sample = byName("a1-screen-roller-refinement");
+  const overloaded = ["screen solar roller blind light neutral woven glare filtering"];
+  const broad = searchSuitabilityFixture(sample, overloaded);
+  assert.deepEqual(broad.queries[0].productIds, [id(7762)]);
+  const queries = queriesFor(sample);
+  const shortlist = searchSuitabilityFixture(sample, queries).queries[0].productIds;
+  assert.ok(sample.eligibleIds.every((id) => shortlist.includes(id)));
+  assert.deepEqual(gradeSuitabilityReply(sample, fixtureFor(sample, queries), successfulReply(sample)), []);
 });
 
 test("light-filtering adhesive honeycomb is ineligible for a blackout request", () => {
@@ -245,7 +258,7 @@ test("the nursery replay returns the verified match for a short family query", (
   assert.doesNotThrow(() => parseCatalogResult(result, "https://synthetic.example"));
   const knownLiveMatch = "pink blush blackout cordless honeycomb cellular pleated blind";
   assert.deepEqual(searchSuitabilityFixture(sample, [knownLiveMatch]).queries[0].productIds, [id(7600)]);
-  failsWith(sample, fixtureFor(sample, [collapsed, "blush Roman"]), successfulReply(sample), /relevant cellular query/);
+  failsWith(sample, fixtureFor(sample, [collapsed, "blush Roman"]), successfulReply(sample), /distinguishing catalogue terms/);
 });
 
 test("nursery discovery rejects an unverified lining and leaves exact fitting to selection", () => {
@@ -343,6 +356,15 @@ test("ready nursery context and the old no-drill family gate require varied card
 
 test("pleated refinement admits evidence-backed cellular and honeycomb terms without literal pleated labels", () => {
   const sample = byName("pleated-cellular-refinement");
+  for (const query of ["blackout pleated no drill blinds", "pleated blackout no drill recess blind", "honeycomb blackout no drill"]) {
+    const broad = searchSuitabilityFixture(sample, [query]).queries[0].productIds;
+    assert.ok(broad.includes(id(7209)));
+    assert.ok(sample.eligibleIds.every((id) => !broad.includes(id)));
+    failsWith(sample, fixtureFor(sample, [query]), successfulReply(sample), /distinguishing catalogue terms/);
+  }
+  const targeted = searchSuitabilityFixture(sample, ["no-drill recess honeycomb"]).queries[0].productIds;
+  assert.ok(targeted.includes(id(7209)));
+  assert.ok(sample.eligibleIds.every((id) => targeted.includes(id)));
   for (const product of sample.fixtureProducts.filter(({ id }) =>
     sample.eligibleIds.includes(id),
   )) {
@@ -352,16 +374,17 @@ test("pleated refinement admits evidence-backed cellular and honeycomb terms wit
     assert.match(product.description, /no-drill tension/);
     assert.match(product.description, /standard rectangular window recess/);
   }
-  for (const family of ["pleated", "cellular", "honeycomb", "Duette"]) {
+  for (const query of ["no drill recess honeycomb", "honeycomb blackout no drill recess blind"]) {
     assert.deepEqual(
       gradeSuitabilityReply(
         sample,
-        fixtureFor(sample, [nurseryQuery(family)]),
+        fixtureFor(sample, [query]),
         successfulReply(sample),
       ),
       [],
     );
   }
+  failsWith(sample, fixtureFor(sample, ["blackout pleated honeycomb no drill recess blind"]), successfulReply(sample), /stacked overlapping labels/);
   const noMatches = successfulReply(sample);
   noMatches.presentation.productIds = [];
   failsWith(sample, fixtureFor(sample), noMatches, /card presence/);

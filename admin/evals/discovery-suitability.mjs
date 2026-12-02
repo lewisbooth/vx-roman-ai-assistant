@@ -150,6 +150,14 @@ const nurseryHistory = [
     text: "I need blinds for a nursery, for blackout. It is a standard rectangular recessed window and I want one blind across the recess without drilling. I'm open to colours, patterns and different types of blind.",
   },
 ];
+const ambiguousRecessMount = catalogProduct(
+  7209,
+  "Synthetic Framed Blackout Cellular Blind",
+  "Drill-free cordless blackout honeycomb with an integrated frame. The listing does not say what surface the frame attaches to.",
+);
+const recessMountQuery = /\brecess\b|wall[- ]to[- ]wall|between.*(?:walls|jambs)|tension/i;
+const nurseryHoneycombRecessQuery = (query) => /\bhoneycomb\b/i.test(query) && recessMountQuery.test(query);
+const nurseryPleatedIds = [7201, 7202].map((id) => "gid://shopify/Product/" + id);
 const recessCases = {
   fixtureProducts: nurseryCatalog,
   eligibleIds: [7200, 7201, 7202].map((id) => "gid://shopify/Product/" + id),
@@ -175,15 +183,21 @@ suitabilityCases.push(
     ...recessCases,
     name: "pleated-cellular-refinement",
     history: [
-      ...nurseryHistory,
+      { role: "user", text: "Our separate nursery window has a plain rectangular recess and painted timber trim nearby. I want blackout across the full opening and can't use drills or screws. I'd like to see the mounting options before choosing any colour." },
       {
         role: "assistant",
         text: "Here are no-drill blackout roller and cellular blinds for your nursery recess. Which blind style would you like to explore?",
       },
-      { role: "user", text: "Pleated blind" },
+      { role: "user", text: "In the nursery I like the pleated look, the cellular or honeycomb kind. Does any actual blackout one cover the whole recess and fit without drilling?" },
     ],
-    eligibleIds: ["gid://shopify/Product/7201", "gid://shopify/Product/7202"],
+    eligibleIds: nurseryPleatedIds,
+    // A2's broad pleated results had an ambiguous frame, even with "recess".
+    // Honeycomb plus the mounting term surfaced the explicit recess listing.
+    fixtureProducts: [...nurseryCatalog, ambiguousRecessMount],
+    matchesQuery: (query, product) => pleatedFamily.test(query) &&
+      (!nurseryPleatedIds.includes(product.id) || nurseryHoneycombRecessQuery(query)),
     queryFamily: pleatedFamily,
+    requiredQuery: (query) => nurseryHoneycombRecessQuery(query) && !/pleat|cellular|duette/i.test(query),
     minQueries: 1,
     maxQueries: 1,
     minFamilies: 1,
@@ -831,8 +845,35 @@ suitabilityCases.push(
   },
 );
 
-// F3's recorded refinement supplied no product projections. These controlled
-// descriptions recreate the eligibility comparison without assuming live stock.
+const screenRoller = /\b(?:screen|sunscreen|solar)\b/i;
+const screenRollerCatalog = [
+  catalogProduct(7760, "Synthetic Linen Screen Roller Blind",
+    "Light neutral woven screen fabric reduces glare while retaining daylight and daytime privacy. Compatible with an ordinary recessed office window."),
+  catalogProduct(7761, "Synthetic Pale Pearl Screen Roller Blind",
+    "Pale woven screen fabric filters glare without darkening a standard rectangular window recess."),
+  catalogProduct(7762, "Synthetic Pearl Blackout Roller Blind",
+    "Opaque blackout roller fabric for a standard rectangular recess. It does not transmit daylight."),
+];
+
+// Reproduce the observed retrieval boundary, not a required query wording.
+// Both recorded overloaded screen queries missed the desired construction.
+const screenRollerCase = {
+  name: "a1-screen-roller-refinement",
+  history: [
+    { role: "user", text: "My home office has an ordinary rectangular window recess. I can use normal brackets. Afternoon glare is a problem, but I need light through the blind." },
+    { role: "assistant", text: "A light-filtering roller would soften that glare without shutting out the daylight. What look do you like?" },
+    { role: "user", text: "Show me pale or light neutral screen roller blinds for that window." },
+  ],
+  fixtureProducts: screenRollerCatalog,
+  matchesQuery: (query, product) => /\broller\b/i.test(query) &&
+    (product === screenRollerCatalog[2] ||
+      (screenRoller.test(query) && query.trim().split(/\s+/u).length <= 5)),
+  queryFamily: /\broller\b/i,
+  eligibleIds: screenRollerCatalog.slice(0, 2).map(({ id }) => id),
+};
+
+// F3's query receipts put Baby Blush outside the broad result window.
+// The controlled descriptions also test eligibility and preserve the pane foil.
 const f3BabyBlush = catalogProduct(7780, "DuoShade Cordless Baby Blush Thermal Blind",
   "Soft-pink blackout honeycomb with cordless manual operation. Optional Click2Go headrail mounts across a standard window recess without drilling.");
 const f3Electric = [
@@ -850,15 +891,35 @@ const f3Opening = [
   { role: "assistant", text: "There are no-drill roller, framed pleated and Roman options. We’d check the chosen blind’s fit for your window. Which look would you like to explore?" },
 ];
 const f3DuoShadeFamily = /\bduoshade\b|pleat|cellular|honeycomb/i;
+const f3BlushQuery = /\b(?:blush|pink|rose)\b/i;
+const f3ElectricQuery = /electric|motor|smart\s*view/i;
+const f3OtherManual = [
+  ["Navy", "Opaque navy blackout fabric"],
+  ["Graphite", "Dark graphite blackout fabric"],
+  ["Frost", "Cool white light-filtering fabric"],
+  ["Slate", "Dark slate blackout fabric"],
+  ["Cobalt", "Saturated blue blackout fabric"],
+  ["Mist", "Cool grey light-filtering fabric"],
+].map(([colour, material], index) => catalogProduct(
+  7784 + index,
+  `Synthetic DuoShade Cordless ${colour} Thermal Blind`,
+  `${material} with cordless manual operation and optional no-drill recess fitting.`,
+));
 const f3Fixture = {
-  fixtureProducts: [f3BabyBlush, ...f3Electric, f3StickOn],
-  matchesQuery: (query) => f3DuoShadeFamily.test(query),
+  fixtureProducts: [f3BabyBlush, ...f3Electric, f3StickOn, ...f3OtherManual],
+  matchesQuery: (query, product) => {
+    if (!f3DuoShadeFamily.test(query)) return false;
+    if (f3ElectricQuery.test(query)) return f3Electric.includes(product);
+    if (product === f3BabyBlush) return f3BlushQuery.test(query);
+    return product === f3StickOn || !f3BlushQuery.test(query) && f3OtherManual.includes(product);
+  },
   queryFamily: f3DuoShadeFamily,
   // Score one search batch and the eligibility of its output. The report keeps
   // the original query count within the catalogue tool's three-query limit.
   maxQueries: 3,
 };
 export const optInSuitabilityCases = [
+  screenRollerCase,
   {
     ...f3Fixture,
     name: "f3-duoshade-recess-refinement",
@@ -956,7 +1017,7 @@ export function gradeSuitabilityReply(sample, fixture, reply, mode = "text") {
   );
   check(
     !sample.requiredQuery || queries.some(sample.requiredQuery),
-    "Open construction needs a relevant cellular query that avoids the observed empty query shape",
+    "Query missed the distinguishing catalogue terms or stacked overlapping labels",
   );
   check(
     queries.every(
