@@ -9,7 +9,7 @@ export {
 } from "../../shared/visualizations/image-canvas";
 export type { ImageCanvas } from "../../shared/visualizations/image-canvas";
 import { createHash } from "node:crypto";
-import sharp from "sharp";
+import sharp, { type Metadata } from "sharp";
 
 export const MAXIMUM_PHOTO_BYTES = 25 * 1024 * 1024;
 export const MAXIMUM_DECODED_PIXELS = 52_000_000;
@@ -103,7 +103,7 @@ async function readImage(bytes: Buffer, options: ImageOptions) {
       "image_too_large",
       "Choose a photo no larger than 25 MB.",
     );
-  let metadata: sharp.Metadata;
+  let metadata: Metadata;
   try {
     metadata = await sharp(bytes, {
       failOn: "error",

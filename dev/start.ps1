@@ -69,12 +69,19 @@ function Find-TaggableImage($Container) {
     }
 }
 
-function Test-AdminReady($Container) {
+function Test-AdminReady($Container, [string]$ImageId) {
     if ($null -eq $Container -or $Container.Status -ne 'running') { return $false }
 
-    # The listener starts after the container entry command applies migrations.
-    # Probing inside this container cannot pick up another app on the host port.
-    $probe = @'
+    # Older local SQL/Blob images predate the dedicated readiness route.
+    $readinessPath = Get-ImageLabel (Get-ImageLabels $ImageId) 'org.vx.roman.readiness'
+    if ($readinessPath -ceq '/health/ready') {
+        $probe = @'
+fetch('http://127.0.0.1:3000/health/ready', { redirect: 'error', signal: AbortSignal.timeout(6000) })
+  .then(response => { if (response.status === 200) process.stdout.write('ready'); })
+  .catch(() => { process.exitCode = 1; });
+'@
+    } elseif (!$readinessPath) {
+        $probe = @'
 fetch('http://127.0.0.1:3000/', { redirect: 'error', signal: AbortSignal.timeout(2000) })
   .then(async response => {
     if (response.status === 200 && (await response.text()).includes('Roman AI Assistant')) {
@@ -82,6 +89,7 @@ fetch('http://127.0.0.1:3000/', { redirect: 'error', signal: AbortSignal.timeout
     }
   }).catch(() => { process.exitCode = 1; });
 '@
+    } else { throw 'Unknown Roman image readiness path.' }
     try {
         $response = Invoke-Docker container exec $Container.Id node -e $probe
     } catch {
@@ -92,6 +100,15 @@ fetch('http://127.0.0.1:3000/', { redirect: 'error', signal: AbortSignal.timeout
     $current = Get-AdminContainer
     return $null -ne $current -and $current.Id -eq $Container.Id -and $current.Image -eq $Container.Image -and $current.ComposeImage -eq $Container.ComposeImage -and
         $current.Status -eq 'running' -and $current.StartedAt -eq $Container.StartedAt
+}
+
+function Wait-AdminReady([string]$ImageId) {
+    for ($attempt = 1; $attempt -le 30; $attempt++) {
+        $admin = Get-AdminContainer
+        if ($admin -and ($ImageId -in @($admin.Image, $admin.ComposeImage)) -and (Test-AdminReady $admin $ImageId)) { return }
+        if ($attempt -lt 30) { Start-Sleep -Seconds 1 }
+    }
+    throw 'Roman admin did not become ready. See docker compose logs --tail 100 admin.'
 }
 
 function Remove-UnusedDeploymentImage([string]$ImageId) {
@@ -133,11 +150,12 @@ try {
     $oldAdmin = Get-AdminContainer
     $oldAdminImage = Find-TaggableImage $oldAdmin
     $previous = if (Test-CompatibleImage $oldPrevious) { $oldPrevious }
-    if ((Test-CompatibleImage $oldAdminImage) -and (Test-AdminReady $oldAdmin)) { $previous = $oldAdminImage }
+    if ((Test-CompatibleImage $oldAdminImage) -and (Test-AdminReady $oldAdmin $oldAdminImage)) { $previous = $oldAdminImage }
     # Pin the serving image until readiness succeeds, including across an interrupted start.
     if ($previous -and $previous -ne $oldPrevious) { Invoke-Docker image tag $previous $previousTag | Out-Host }
 
     $candidate = $null
+    $replacing = $false
     try {
         if ($Rollback) {
             Invoke-Docker image tag $oldRollback $latestTag | Out-Host
@@ -148,25 +166,24 @@ try {
         if (!$candidate) { throw "No candidate image is tagged $latestTag." }
         Assert-CompatibleImage $candidate
         Invoke-Docker compose up -d --wait --wait-timeout 180 sql azurite | Out-Host
+        $replacing = $true
         Invoke-Docker compose up -d --no-build --pull never admin | Out-Host
-
-        for ($attempt = 1; $attempt -le 30; $attempt++) {
-            $admin = Get-AdminContainer
-            if ($admin -and ($candidate -in @($admin.Image, $admin.ComposeImage)) -and (Test-AdminReady $admin)) { break }
-            if ($attempt -eq 30) {
-                throw 'Roman admin did not become ready. See docker compose logs --tail 100 admin.'
-            }
-            Start-Sleep -Seconds 1
-        }
+        Wait-AdminReady $candidate
     } catch {
         $restore = if ($previous) { $previous } elseif (Test-CompatibleImage $oldRollback) { $oldRollback } elseif (Test-CompatibleImage $oldLatest) { $oldLatest }
         if ($restore) {
             try {
                 if ((Get-ImageId $latestTag) -ne $restore) { Invoke-Docker image tag $restore $latestTag | Out-Host }
+                if ($replacing -and $previous -and $restore -ne $candidate) {
+                    Invoke-Docker compose up -d --no-build --pull never admin | Out-Host
+                    Wait-AdminReady $restore
+                    Write-Warning "Start failed. The previous image is serving again on $restore."
+                } else {
+                    Write-Warning "Start failed. $latestTag points to the prior image."
+                }
                 if ($candidate -and $candidate -ne $restore) { Remove-UnusedDeploymentImage $candidate }
-                Write-Warning "Start failed. $latestTag points to the prior image. Run ./dev/start.ps1 -SkipBuild to start it."
             } catch {
-                Write-Warning "Could not restore $latestTag to $restore. $($_.Exception.Message)"
+                Write-Warning "Prior-image recovery failed. Inspect docker compose logs admin. $($_.Exception.Message)"
             }
         }
         throw

@@ -40,11 +40,69 @@ jobs:
           --health-timeout 3s
           --health-retries 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
       - run: npm ci
+      - name: Check responsive gallery selection in Chrome
+        run: node --test dev/testing/responsive-gallery.test.mjs
+      - name: Check promotion source and artifact integrity
+        run: bash .github/scripts/select-release.test.sh
       - run: npm run check
+      - name: Check deployment and rollback scenarios
+        shell: pwsh
+        run: ./dev/start.test.ps1
       - run: npm run build
+      - name: Build the deployable OCI image
+        shell: bash
+        run: |
+          mkdir "$RUNNER_TEMP/roman-release"
+          docker buildx create --driver docker-container --use
+          docker buildx build --platform linux/amd64 --provenance=false \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --output "type=oci,dest=$RUNNER_TEMP/roman-release/admin.oci.tar" .
+      - name: Install OCI image tools
+        run: sudo apt-get update && sudo apt-get install -y skopeo
+      - name: Exercise the release image against disposable SQL and Blob services
+        env:
+          SERVICE_NETWORK: ${{ job.services.sql.network }}
+          SQL_CONTAINER: ${{ job.services.sql.id }}
+          AZURITE_CONTAINER: ${{ job.services.azurite.id }}
+        run: |
+          skopeo copy "oci-archive:$RUNNER_TEMP/roman-release/admin.oci.tar" docker-daemon:roman-ci:smoke
+          bash .github/scripts/smoke-image.sh roman-ci:smoke
+      - name: Inventory and scan the release image
+        shell: bash
+        run: |
+          reports="$RUNNER_TEMP/roman-release"
+          options=(--rm --mount "type=bind,source=$reports/admin.oci.tar,target=/image.tar,readonly")
+          docker run "${options[@]}" --network none -e SYFT_CHECK_FOR_APP_UPDATE=false \
+            anchore/syft:v1.57.2@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a \
+            scan oci-archive:/image.tar -o spdx-json > "$reports/sbom.spdx.json"
+          docker run "${options[@]}" anchore/grype:v0.122.1@sha256:661583704a253c0448ed63998b5ea2cd9d5a76ee71eedc4aed439b8ce3e93a1c \
+            oci-archive:/image.tar --fail-on high -o json > "$reports/scan.json"
+      - name: Retain security findings for triage
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: roman-image-security-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/roman-release/scan.json
+            ${{ runner.temp }}/roman-release/sbom.spdx.json
+          if-no-files-found: ignore
+      - name: Pair the scanned backend with its built storefront
+        if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
+        shell: bash
+        run: python3 .github/scripts/package-release.py
+      - name: Save immutable release candidate
+        if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: roman-release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/roman-release/
+          if-no-files-found: error
+          compression-level: 0

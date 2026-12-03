@@ -49,19 +49,21 @@ export function getMediaContainer(env = processEnv) {
   return container;
 }
 
-export async function ensurePrivateMediaContainer({ initialize = false, env = processEnv } = {}) {
+export async function ensurePrivateMediaContainer({ initialize = false, env = processEnv, abortSignal = timeout() } = {}) {
   const container = getMediaContainer(env);
-  if (initialize) await container.createIfNotExists({ abortSignal: timeout() });
-  const properties = await container.getProperties({ abortSignal: timeout() });
+  if (initialize) await container.createIfNotExists({ abortSignal });
+  const properties = await container.getProperties({ abortSignal });
   if (properties.publicAccess) throw new Error("Roman's image container must not allow anonymous access.");
   return container;
 }
 
-/** @param {import('@azure/storage-blob').BlockBlobClient} blob @param {Buffer} bytes */
-export async function uploadMediaBlob(blob, bytes) {
+/** @param {import('@azure/storage-blob').BlockBlobClient} blob @param {Buffer} bytes @param {Date} [deadline] */
+export async function uploadMediaBlob(blob, bytes, deadline) {
   if (!bytes.length || bytes.length > MAX_MEDIA_BYTES) throw new Error("Invalid private image size.");
+  const remaining = deadline ? Math.min(20_000, deadline.getTime() - Date.now()) : 20_000;
+  if (remaining <= 0) throw new Error("The private image write deadline expired.");
   await blob.upload(bytes, bytes.length, {
-    abortSignal: timeout(),
+    abortSignal: AbortSignal.timeout(remaining),
     conditions: { ifNoneMatch: "*" },
     blobHTTPHeaders: { blobContentType: JPEG },
   });

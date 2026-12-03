@@ -2,8 +2,10 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createRequire } from "node:module";
 import path from "node:path";
+import process from "node:process";
 import { PrismaClient } from "@prisma/client";
 import { ensurePrivateMediaContainer } from "../admin/visualizations/blob-client.server.mjs";
+import { MigrationCompatibilityError, verifyMigrationLedger } from "./schema-compatibility.mjs";
 
 const require = createRequire(import.meta.url);
 class StartupError extends Error {}
@@ -87,14 +89,27 @@ async function preparePrivateMedia(url) {
 }
 
 async function main() {
+  const [command = "serve", ...extra] = process.argv.slice(2);
+  if (!["serve", "migrate"].includes(command) || extra.length) {
+    throw new StartupError("Use the serve or migrate command.");
+  }
   const local = process.env.ROMAN_LOCAL_SQL === "1";
   const url = local ? localDatabaseUrl("Roman") : process.env.DATABASE_URL;
   if (!url?.startsWith("sqlserver://")) throw new StartupError("Set DATABASE_URL to a SQL Server connection string.");
   if (local) await prepareLocalDatabase();
   process.env.DATABASE_URL = url;
   await verifyDatabase(url);
-  const result = await childRun(require.resolve("prisma/build/index.js"), ["migrate", "deploy"]);
-  if (result !== 0) return result;
+  if (local || command === "migrate") {
+    const result = await childRun(require.resolve("prisma/build/index.js"), ["migrate", "deploy"]);
+    if (result !== 0) return result;
+  }
+  try {
+    await withDatabase(url, verifyMigrationLedger);
+  } catch (error) {
+    if (error instanceof MigrationCompatibilityError) throw new StartupError(error.message);
+    throw new StartupError("Cannot read the SQL migration ledger. Check the migration job and the runtime identity's SELECT permission.");
+  }
+  if (command === "migrate") return 0;
   await preparePrivateMedia(url);
   const serve = path.join(require.resolve("@react-router/serve/package.json"), "../dist/cli.js");
   return childRun(serve, ["./build/server/index.js"]);

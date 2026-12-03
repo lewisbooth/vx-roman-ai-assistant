@@ -1,24 +1,30 @@
-FROM node:22-alpine AS build
-RUN apk add --no-cache openssl
+FROM node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a AS base
+RUN apk add --no-cache --upgrade 'openssl>=3.5.10-r0' 'busybox>=1.37.0-r32' 'zlib>=1.4-r0'
 WORKDIR /app
+
+FROM base AS build
 ENV DATABASE_URL=sqlserver://sql:1433;database=Roman
 COPY package.json package-lock.json ./
 RUN npm ci
 COPY . .
 RUN npm run build:admin && npm prune --omit=dev
 
-FROM node:22-alpine AS runtime
+FROM base AS runtime
+# The serving and migration entry points run Node directly. Package managers belong to the builder.
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-* \
+    && rm -f /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg
 LABEL org.vx.roman.persistence=sqlserver-blob
-RUN apk add --no-cache openssl
-WORKDIR /app
+LABEL org.vx.roman.readiness=/health/ready
 ENV NODE_ENV=production
 ENV PORT=3000
-COPY --from=build --chown=node:node /app/node_modules ./node_modules
-COPY --from=build --chown=node:node /app/build ./build
-COPY --from=build --chown=node:node /app/prisma ./prisma
-COPY --from=build --chown=node:node /app/dev/docker-start.mjs ./dev/
-COPY --from=build --chown=node:node /app/admin/visualizations/blob-client.server.mjs ./admin/visualizations/
-COPY --from=build --chown=node:node /app/package.json /app/package-lock.json ./
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/build ./build
+COPY --from=build /app/prisma ./prisma
+COPY --from=build /app/dev/docker-start.mjs /app/dev/schema-compatibility.mjs ./dev/
+COPY --from=build /app/admin/visualizations/blob-client.server.mjs ./admin/visualizations/
+COPY --from=build /app/package.json /app/package-lock.json ./
 USER node
 EXPOSE 3000
+HEALTHCHECK --interval=30s --timeout=6s --start-period=60s --retries=3 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:' + process.env.PORT + '/health/ready', {redirect:'error', signal:AbortSignal.timeout(5000)}).then(r=>process.exit(r.status===200?0:1),()=>process.exit(1))"]
 CMD ["node", "dev/docker-start.mjs"]

@@ -60,6 +60,12 @@ function Set-ExistingDeployment {
 
 function Start-Sleep {}
 
+# Local SQL initialization is outside these image lifecycle tests, including on a clean CI checkout.
+function Test-Path([string]$LiteralPath) {
+  if ([IO.Path]::GetFileName($LiteralPath) -eq '.env.sql') { return $true }
+  Microsoft.PowerShell.Management\Test-Path -LiteralPath $LiteralPath
+}
+
 function Reject-Mock([string]$Message) {
   $fixture.Violations.Add($Message)
   throw $Message
@@ -76,6 +82,7 @@ function docker {
     '^image inspect --format \{\{json \.Config\.Labels\}\} sha256:[a-f0-9]{64}$' {
       $labels = @{}
       if ($args[-1] -notin $fixture.IncompatibleImages) { $labels['org.vx.roman.persistence'] = 'sqlserver-blob' }
+      if ($args[-1] -eq $nextImage) { $labels['org.vx.roman.readiness'] = '/health/ready' }
       $labels | ConvertTo-Json -Compress
       return
     }
@@ -101,6 +108,7 @@ function docker {
     }
     '^container exec [0-9]{64} node -e ' {
       if ($args[2] -ne $fixture.Container) { Reject-Mock "Probed unknown container: $command" }
+      if (($fixture.Image -eq $nextImage) -ne $command.Contains('/health/ready')) { Reject-Mock "Incorrect readiness probe for image $($fixture.Image)." }
       $fixture.Events.Add("probe $($fixture.Image)")
       if ($fixture.Image -in $fixture.ReadyImages) { 'ready' }
       else { $global:LASTEXITCODE = 1 }
@@ -132,7 +140,7 @@ function docker {
       if ($fixture.StartImage) { $image = $fixture.StartImage }
       if ($image -ne $fixture.Image) { $fixture.Container = $newContainer }
       $fixture.Image = $image
-      if ($fixture.StartFails) { $global:LASTEXITCODE = 1 }
+      if ($fixture.StartFails -and $image -eq $fixture.BuildImage) { $global:LASTEXITCODE = 1 }
       return
     }
     '^image inspect --format \{\{len \.RepoTags\}\} \{\{len \.RepoDigests\}\} sha256:[a-f0-9]{64}$' {
@@ -246,7 +254,10 @@ foreach ($failureMode in @('build', 'dependencies', 'compose', 'readiness', 'wro
     Assert-Equal $runningImage $fixture.Image 'A failed dependency must not replace the serving image.'
     Assert-Equal $false $fixture.Events.Contains('compose up -d --no-build --pull never admin') 'Admin must not start before both dependencies are healthy.'
   }
-  if ($failureMode -in @('compose', 'readiness')) { Assert-Retired $nextImage $false }
+  if ($failureMode -in @('compose', 'readiness')) {
+    Assert-Equal $runningImage $fixture.Image 'A failed cutover must restore the verified serving image.'
+    Assert-Equal 2 @($fixture.Events | Where-Object { $_ -eq "probe $runningImage" }).Count 'The restored instance must pass its own readiness probe.'
+  }
 }
 
 Reset-Fixture

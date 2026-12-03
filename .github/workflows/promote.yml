@@ -1,0 +1,78 @@
+name: Promote release artifacts
+run-name: Prepare ${{ inputs.environment }} release from CI ${{ inputs.ci_run }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment receiving the release artifacts
+        type: choice
+        options: [dev, sit, production]
+        required: true
+      ci_run:
+        description: Successful default-branch CI run ID
+        required: true
+      image_digest:
+        description: Exact sha256 image digest from that CI run
+        required: true
+      previous_run:
+        description: Successful promotion run ID in the preceding environment (SIT and production)
+        required: false
+      shopify_version:
+        description: Intended release version for this environment's Shopify registration
+        required: true
+      evidence_url:
+        description: HTTPS change record (for production, include SIT rollback and client compatibility results)
+        required: true
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  prepare:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: roman-promotion-${{ inputs.environment }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Verify the CI release and previous promotion
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          TARGET_ENVIRONMENT: ${{ inputs.environment }}
+          CI_RUN: ${{ inputs.ci_run }}
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+          PREVIOUS_RUN: ${{ inputs.previous_run }}
+        run: bash .github/scripts/select-release.sh
+      - name: Install OCI image tools
+        run: sudo apt-get update && sudo apt-get install -y skopeo
+      - name: Publish the image and record the storefront pairing
+        env:
+          TARGET_ENVIRONMENT: ${{ inputs.environment }}
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+          SHOPIFY_VERSION: ${{ inputs.shopify_version }}
+          EVIDENCE_URL: ${{ inputs.evidence_url }}
+          PREVIOUS_RUN: ${{ inputs.previous_run }}
+          IMAGE_REPOSITORY: ${{ vars.ROMAN_IMAGE_REPOSITORY }}
+          SHOPIFY_CONFIG: ${{ vars.ROMAN_SHOPIFY_CONFIG }}
+          SHOPIFY_API_KEY: ${{ vars.SHOPIFY_API_KEY }}
+          REGISTRY_USERNAME: ${{ secrets.ROMAN_REGISTRY_USER }}
+          REGISTRY_PASSWORD: ${{ secrets.ROMAN_REGISTRY_PASSWORD }}
+        run: bash .github/scripts/promote-release.sh
+      - name: Store the environment receipt and verified storefront
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: roman-promotion-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/roman-release/promotion.json
+            ${{ runner.temp }}/roman-release/release.json
+            ${{ runner.temp }}/roman-release/storefront.tar.gz
+            ${{ runner.temp }}/roman-release/scan.json
+            ${{ runner.temp }}/roman-release/sbom.spdx.json
+          if-no-files-found: error

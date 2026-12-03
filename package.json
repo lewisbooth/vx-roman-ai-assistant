@@ -12,7 +12,7 @@
     "watch:frontend": "node frontend/build.mjs --watch",
     "config:link": "shopify app config link",
     "generate": "shopify app generate",
-    "deploy": "npm run check && npm run build:frontend && shopify app deploy",
+    "deploy": "node dev/shopify-release.mjs",
     "config:use": "shopify app config use",
     "env": "shopify app env",
     "start": "react-router-serve ./build/server/index.js",
@@ -35,8 +35,8 @@
     "@azure/identity": "4.14.1",
     "@azure/storage-blob": "12.33.0",
     "@prisma/client": "^6.16.3",
-    "@react-router/node": "7.18.2",
-    "@react-router/serve": "7.18.2",
+    "@react-router/node": "7.18.7",
+    "@react-router/serve": "7.18.7",
     "@shopify/shopify-app-react-router": "^1.2.1",
     "@shopify/shopify-app-session-storage-prisma": "^9.0.0",
     "isbot": "^5.1.31",
@@ -48,13 +48,13 @@
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-markdown": "^10.1.0",
-    "react-router": "7.18.2",
-    "sharp": "^0.34.5",
-    "ws": "^8.21.3"
+    "react-router": "7.18.7",
+    "sharp": "^0.35.6",
+    "ws": "^8.23.1"
   },
   "devDependencies": {
-    "@react-router/dev": "7.18.2",
-    "@react-router/fs-routes": "7.18.2",
+    "@react-router/dev": "7.18.7",
+    "@react-router/fs-routes": "7.18.7",
     "@shopify/polaris-types": "^1.0.1",
     "@tailwindcss/vite": "^4.3.3",
     "@types/eslint": "^9.6.1",
@@ -73,14 +73,16 @@
     "eslint-plugin-react-hooks": "^4.6.2",
     "jsdom": "^26.1.0",
     "prettier": "^3.6.2",
+    "smol-toml": "1.9.1",
     "tailwindcss": "^4.3.3",
     "typescript": "^5.9.3",
     "vite": "^6.3.6"
   },
   "overrides": {
-    "qs": "^6.16.0",
+    "qs": "^6.17.1",
     "@prisma/config": {
-      "deepmerge-ts": "8.0.1"
+      "deepmerge-ts": "8.0.1",
+      "effect": "3.22.1"
     }
   },
   "author": "lewis"
