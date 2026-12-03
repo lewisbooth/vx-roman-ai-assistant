@@ -52,13 +52,13 @@ The `suresize-e1-recovered-standard`, `suresize-e2-first-standard` and `suresize
 
 The opt-in `suresize-matching-panes-*` cases distinguish the first verified three-pane cover offer, the still-pending match check, and consent restricted to the first pane. The first offer fixture provides and checks the applicable same-blind replacement, size pricing and postage terms. They also compare an immediate authorized quantity-three add with a first priced review when the shopper has yet to see the set terms. The fixtures use an exact glass-fit form and a synthetic Cart receipt.
 
-The `suresize-matching-panes-terms-incomplete`, `suresize-matching-panes-terms-verify-postage` and `suresize-matching-panes-terms-complete` cases exercise an explicit terms question. Missing product terms keep consent pending and leave the form and Cart unchanged. The complete-policy case verifies that the exact terms can still support the decision.
+`suresize-f1-first-offer-name-in-native-description` models the Sandstone cover's generic native heading and its description naming SureSize. Check that the first priced question uses that name without adding unverified claims. In `suresize-matching-panes-terms-brief` and `suresize-matching-panes-terms-complete`, answer a clarification and return to the priced yes/no choice. `suresize-matching-panes-terms-complete-defer` keeps the choice off at the shopper's request, even with full native terms. In `suresize-matching-panes-terms-incomplete` and `suresize-matching-panes-terms-verify-postage`, shopper-required terms are unverified, so name the gap, use verified support and hold consent. No clarification authorizes changing the form or Cart.
 
 The matching-pane `configure-only-cover-open`, `current-offer-accept` and `current-offer-decline` cases distinguish a reply that starts with “Yes” but requests configuration from direct answers to the priced offer. The configuration-only reply must leave cover open and keep the settled native pair and Cart intact.
 
 The matching-pane `split-lift-change` and `split-frame-quote` cases keep the valid white frame default through a right-lift change and the first priced decision for three covered blinds. The native form also exposes Anthracite. The next action follows the shopper’s current decision without reopening the frame colour choice.
 
-The `current-page-add-*` replays use the synthetic native form to verify that only a current setup matching the earlier quote can add in that turn.
+The `current-page-add-*` replays use the synthetic native form to verify that only a current setup matching the earlier quote can add in that turn. `repeat-swatch-keeps-current-fitting` requires a fresh Cart read to verify the exact existing swatch, without changing pages or quantities, and resumes the open fitting question.
 
 ```powershell
 node admin/evals/configuration.mjs --live --mode=text --case=suresize-matching-panes-offer,suresize-matching-panes-unverified,suresize-matching-panes-first-only,suresize-matching-panes-first-add,suresize-matching-panes-first-review --max-requests=30

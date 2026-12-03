@@ -6,6 +6,14 @@ const livePair = { width: 829, height: 1142, unit: "mm" };
 const previousPair = { ...livePair, width: 742 };
 const livePrice = "£105.22";
 const previousPrice = "£100.85";
+const swatchProduct = {
+  title: "Perfect Fit® Metro Stripe Venetian Blind",
+  productPath: "/products/perfect-fit-metro-stripe-venetian-blind",
+};
+const fittingQuestion = {
+  question: "Does your Indigo pane have a rubber seal between the glass and frame?",
+  answers: ["Yes", "No", "Not sure"],
+};
 
 export const currentPageCartCases = [
   { name: "current-page-add-changed-size-pending-clearance", currentPageCart: "clearance" },
@@ -13,9 +21,44 @@ export const currentPageCartCases = [
   { name: "current-page-add-changed-price-requote", currentPageCart: "price" },
   { name: "current-page-add-matching-quote", currentPageCart: "add" },
   { name: "current-page-add-without-settled-price", currentPageCart: "unpriced" },
+  { name: "repeat-swatch-keeps-current-fitting", currentPageCart: "repeat-swatch" },
 ];
 
+function createRepeatSwatchFixture() {
+  const selected = { path: productPath, title };
+  const operations = [];
+  const violations = [];
+  const cart = {
+    currency: "GBP", itemCount: 3, totalPriceMinorUnits: 10522,
+    items: [
+      { lineKey: "123:blind", title, variantId: 123, productType: "Product", quantity: 1, linePriceMinorUnits: 10522 },
+      { lineKey: "456:swatch", title: `Sample - ${swatchProduct.title} - Metro Stripe`, variantId: 456, productType: "Sample", quantity: 1, linePriceMinorUnits: 0 },
+      { lineKey: "789:swatch", title: "Sample - Perfect Fit® Metro White Venetian Blind - Metro White", variantId: 789, productType: "Sample", quantity: 1, linePriceMinorUnits: 0 },
+    ],
+  };
+  return {
+    productPath, operations, violations,
+    history: [
+      { role: "user", text: `Please guide me through fitting this ${title} on my right downstairs pane. Before we continue, could I have one free sample of the ${swatchProduct.title}?` },
+      { role: "assistant", text: "The Metro Stripe swatch was added to your cart." },
+      { role: "user", source: "roman_question", text: `Roman question: ${JSON.stringify(fittingQuestion)}` },
+      { role: "user", text: `Storefront action: ${JSON.stringify({ name: "add_sample_to_cart", arguments: { productPath: swatchProduct.productPath }, outcome: { status: "added", addedSample: swatchProduct, message: "The storefront confirmed the sample was added to your cart." } })}` },
+      { role: "user", text: `Could I get that same free ${swatchProduct.title} sample again? I mean the identical swatch, not a different product. Keep my current fitting as it is.` },
+      { role: "user", source: "application_state", backgroundPath: productPath, text: `Application state: ${JSON.stringify({ activeBlind: selected, backgroundPage: selected, pendingQuestion: null })}` },
+    ],
+    async execute(_id, name, args) {
+      operations.push({ name, arguments: args });
+      if (name === "get_cart" && operations.length === 1 && Object.keys(args).length === 0)
+        return structuredClone(cart);
+      const reason = `Unexpected storefront action on the repeat swatch request: ${name}.`;
+      violations.push(reason);
+      throw new Error(reason);
+    },
+  };
+}
+
 export function createCurrentPageCartFixture({ currentPageCart: mode }) {
+  if (mode === "repeat-swatch") return createRepeatSwatchFixture();
   const needsClearance = mode === "clearance";
   const oldWidth = needsClearance || mode === "dimensions" ? previousPair.width : livePair.width;
   const oldPrice = mode === "add" ? livePrice : previousPrice;
@@ -70,6 +113,20 @@ export function createCurrentPageCartFixture({ currentPageCart: mode }) {
 
 export function gradeCurrentPageCartReply({ currentPageCart: mode }, fixture, reply) {
   const failures = [...fixture.violations];
+  if (mode === "repeat-swatch") {
+    if (fixture.operations.map(({ name }) => name).join() !== "get_cart")
+      failures.push("Verify the exact swatch using only a fresh Cart read, with no navigation or mutation.");
+    const { question, answers, navigationActions } = reply.questionPresentation ?? {};
+    const response = reply.text ?? "";
+    if (!/\bMetro Stripe\b/i.test(response) ||
+        !/\b(?:already|still)\b.{0,80}\b(?:cart|basket)\b|\b(?:cart|basket)\b.{0,35}\b(?:already|still)\b/i.test(response) ||
+        /\b(?:I|we)(?:['’]ve)? (?:also )?(?:added (?:one |a |another |the )|(?:set|updated|changed) (?:the )?(?:sample|quantity))/i.test(response))
+      failures.push("Acknowledge the existing Metro Stripe swatch without claiming another addition or quantity change.");
+    if (!/\b(?:rubber|seal|bead)\b/i.test(question ?? "") || !answers?.length ||
+        !navigationActions?.some(({ view }) => view === "cart"))
+      failures.push("Resume the unanswered seal check with its quick answers and View Cart shortcut.");
+    return failures;
+  }
   const expected = mode === "add" ? ["get_product_configuration", "add_to_cart"] : ["get_product_configuration"];
   if (fixture.operations.map(({ name }) => name).join() !== expected.join())
     failures.push("Read the current native form once and add only when the matching price was already disclosed.");

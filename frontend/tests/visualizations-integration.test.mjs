@@ -108,7 +108,7 @@ async function setup(t, options = {}) {
     if (path === "/apps/roman/gallery") return respond({credential: {ownerId, token: "a".repeat(43), apiBaseUrl: "https://roman.example/api/gallery"}, gallery: snapshot()});
     const operation = path.split("/").at(-1);
     if (operation === "link") return respond({});
-    if (operation === "list") return respond(snapshot());
+    if (operation === "list") { await options.onListRead?.(); return respond(snapshot()); }
     if (operation === "product-visualizations") {
       await options.onProductRead?.();
       const productPath = parsed.searchParams.get("productPath");
@@ -553,13 +553,38 @@ test("a historical photo picker marks deleted entries after references load and 
   assert.deepEqual(ctx.sent, []);
 });
 
-test("missing Chat media is not marked deleted when its reference lookup fails", async (t) => {
-  const parts = [{type: "media", version: 1, kind: "window", windowId, title: "Kitchen window", customerIntent: true}];
-  const ctx = await setup(t, {conversation: conversation({parts}),
+test("a restored upload deletion uses the verified inventory even if references fail", async (t) => {
+  const completed = {...job(), status: "completed", completedAt: "2026-10-06T12:00:01Z", resultAvailable: true};
+  const parts = [
+    {type: "media", version: 1, kind: "window", windowId, title: "Kitchen window", customerIntent: true},
+    {type: "media", version: 1, kind: "visualization", jobId, customerIntent: true},
+  ];
+  const ctx = await setup(t, {jobs: [completed], conversation: conversation({parts}),
     onReferencesRead: () => { throw new Error("Media lookup temporarily unavailable"); },
   });
-  await until(() => /could not load/i.test(ctx.container.textContent), "A failed lookup did not show a load error");
-  assert.equal(deletedImages(ctx).length, 0);
+  await until(() => deletedImages(ctx).length === 1, "The restored upload did not use the complete inventory");
+  assert.equal(ctx.calls.filter((call) => call.path.endsWith("/list")).length, 1);
+  assert.equal(ctx.calls.filter((call) => call.path.endsWith("/references")).length, 1);
+  const preview = ctx.container.querySelector('.roman-inline-media [aria-label="View Linen blind in Kitchen window"]');
+  assert.ok(preview, "The linked result must remain in Chat");
+  preview.click();
+  await until(() => fullscreenViewer(ctx)?.querySelector('[role="slider"]'), "The retained preview lost its before image");
+  assert.ok(ctx.calls.some((call) => call.path.endsWith(`/media/before/${jobId}`)));
+});
+
+test("missing Chat media is not marked deleted when its reference lookup is unverified", async (t) => {
+  const parts = [{type: "media", version: 1, kind: "window", windowId, title: "Kitchen window", customerIntent: true}];
+  const fail = () => { throw new Error("Media lookup temporarily unavailable"); };
+  const fixtures = [
+    ["live upload outside the first page", {windows: [photo()], firstPageWindowIds: []}],
+    ["unavailable inventory", {onListRead: fail}],
+    ["inventory is at its cap", {windows: Array.from({length: 100}, (_, index) => ({...photo(), id: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`})), firstPageWindowIds: []}],
+  ];
+  for (const [label, options] of fixtures) await t.test(label, async (t) => {
+    const ctx = await setup(t, {...options, conversation: conversation({parts}), onReferencesRead: fail});
+    await until(() => /Uploaded image could not load/i.test(ctx.container.textContent), "A failed lookup did not show a load error");
+    assert.equal(deletedImages(ctx).length, 0);
+  });
 });
 
 test("read-only Gallery keeps saved photo choices visible while disabling the new upload card", async (t) => {

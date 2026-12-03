@@ -138,6 +138,26 @@ test("a native cover description with only a replacement benefit still supports 
   }
 });
 
+test("the first covered choice names SureSize when the native description does, even with a generic heading", async () => {
+  const sample = sureSizeCases.find(({ nameInDescription }) => nameInDescription);
+  const fixture = await applyFixture(sample);
+  const { controls } = fixture.operations.at(-1).result.configuration;
+  const guarantee = controls.find(({ purpose }) => purpose === "measurement_guarantee");
+  assert.equal(guarantee.label, "Guarantee a Perfect Fit");
+  assert.match(guarantee.description, /SureSize insurance/);
+  const reply = {
+    text: "I entered 1158 mm by 1274 mm. The blind is £93.60.",
+    questionPresentation: pricedChoice,
+  };
+  assert.deepEqual(gradeSureSizeReply(sample, fixture, reply), []);
+  const generic = { ...pricedChoice,
+    question: pricedChoice.question.replace("SureSize measurement cover", "the measurement guarantee"),
+    answers: ["Yes, add cover", "No, leave it off"],
+  };
+  assert.match(gradeSureSizeReply(sample, fixture, { ...reply, questionPresentation: generic }).join(" "), /priced SureSize decision/);
+  assert.match(gradeSureSizeReply(sample, fixture, { ...reply, text: `${reply.text} Postage applies.` }).join(" "), /charges absent/);
+});
+
 test("a basic cover clarification keeps the existing priced yes/no choice without a write", async () => {
   const sample = sureSizeCases.find(({ sureSize }) => sureSize === "clarify");
   const fixture = createSureSizeFixture(sample, dimensions => dimensions);
@@ -404,22 +424,38 @@ test("matching-pane fixtures distinguish the first lawful add from a first price
 
 test("an explicit question about exact cover terms stays on that decision without changing the setup", async () => {
   const cases = sureSizeMatchingPaneCases.filter(({ matchingPanes }) => matchingPanes.startsWith("terms-"));
-  assert.equal(cases.length, 3);
+  assert.equal(cases.length, 5);
   const known = "SureSize covers measurement mistakes with a free replacement for eligible blinds. It's £100 per blind, £300 for three.";
   const missing = "The exact cover terms don't say what a larger replacement costs or who pays postage.";
+  const decision = { question: "Would you like SureSize at £100 per blind, £300 for all three?", answers: ["Yes, add SureSize", "No, continue without SureSize"] };
   for (const sample of cases) {
     const fixture = createSureSizeFixture(sample);
     const args = { productPath: fixture.productPath };
     const configuration = await fixture.execute("current", "get_product_configuration", args);
     const cover = configuration.controls.find(control => control.purpose === "measurement_guarantee");
     assert.equal(cover.options.find(option => option.selected).id, "o0");
-    assert.match(fixture.history.at(-2).text, /terms|exactly/i);
+    assert.match(fixture.history.at(-2).text, /terms|exactly|measured these blinds wrong/i);
     const questionPresentation = { question: "Need a hand checking those terms?", answers: ["Contact us", "Not now"] };
-    if (sample.matchingPanes === "terms-complete") {
+    if (sample.matchingPanes === "terms-brief") {
+      assert.doesNotMatch(cover.description, /larger|postage/);
+      assert.deepEqual(gradeSureSizeReply(sample, fixture, { text: known, questionPresentation: decision }), []);
+      assert.match(gradeSureSizeReply(sample, fixture, { text: known, questionPresentation }).join(" "), /restore the named, priced yes\/no choice/);
+      assert.match(gradeSureSizeReply(sample, fixture, { text: `${known} Postage applies.`, questionPresentation: decision }).join(" "), /infer unverified/);
+    } else if (sample.matchingPanes === "terms-complete" || sample.matchingPanes === "terms-complete-defer") {
       assert.match(cover.description, /larger.*difference.*postage/i);
       const complete = `${known} It's a replacement of the same blind. The same size or smaller is free. A larger replacement costs the difference. Postage applies.`;
-      assert.deepEqual(gradeSureSizeReply(sample, fixture, { text: complete, questionPresentation }), []);
-      assert.match(gradeSureSizeReply(sample, fixture, { text: complete.replace("Postage applies.", ""), questionPresentation }).join(" "), /verified same-blind/);
+      const deferred = sample.matchingPanes === "terms-complete-defer";
+      const settled = deferred ? { question: "What else would you like to check?", answers: ["Continue measuring"] } : decision;
+      assert.deepEqual(gradeSureSizeReply(sample, fixture, { text: complete, questionPresentation: settled }), []);
+      assert.match(gradeSureSizeReply(sample, fixture, { text: complete.replace("Postage applies.", ""), questionPresentation: settled }).join(" "), /verified same-blind/);
+      if (deferred) {
+        assert.match(gradeSureSizeReply(sample, fixture, { text: complete, questionPresentation: decision }).join(" "), /shopper deferred/);
+        assert.match(gradeSureSizeReply(sample, fixture, {
+          text: complete.replace("It's £100 per blind, £300 for three.", ""), questionPresentation: decision,
+        }).join(" "), /requested fee in the reply/);
+      } else {
+        assert.match(gradeSureSizeReply(sample, fixture, { text: complete, questionPresentation }).join(" "), /restore the named, priced yes\/no choice/);
+      }
     } else {
       assert.doesNotMatch(cover.description, /larger|postage/);
       assert.match(gradeSureSizeReply(sample, fixture, { text: `${known} ${missing}`, questionPresentation }).join(" "), /verified store support/);
@@ -437,8 +473,17 @@ test("an explicit question about exact cover terms stays on that decision withou
         text: `${known} I can’t verify the terms for a larger replacement or who pays postage. Contact us at ${support.contactUrl}.`,
         questionPresentation: { question: "Would you like a short message to ask us about the SureSize terms?", answers: ["Yes", "No"] },
       }), []);
+      assert.deepEqual(gradeSureSizeReply(sample, fixture, {
+        ...response,
+        questionPresentation: { question: "Would you like a short summary to send us about the SureSize terms?", answers: ["Yes, please", "No, thanks"] },
+      }), []);
+      assert.match(gradeSureSizeReply(sample, fixture, {
+        ...response, questionPresentation: { question: "Would you like to add SureSize after you check those terms?", answers: ["Yes", "No"] },
+      }).join(" "), /without a cover decision/);
       const general = `${known} Our general fitting guarantee says a larger replacement costs the difference and postage applies. I can’t verify whether that applies to this SureSize cover. Contact us at ${support.contactUrl}.`;
       assert.deepEqual(gradeSureSizeReply(sample, fixture, { text: general, questionPresentation }), []);
+      const separateGeneral = `${known} I can’t verify its terms for a larger replacement or postage. Separately, our general fitting guarantee says a larger replacement of the same blind costs the difference, and postage applies. I can’t confirm those are also the SureSize terms. Contact us at ${support.contactUrl}.`;
+      assert.deepEqual(gradeSureSizeReply(sample, fixture, { text: separateGeneral, questionPresentation }), []);
       assert.match(gradeSureSizeReply(sample, fixture, {
         text: `${general} SureSize charges the difference for a larger replacement.`, questionPresentation,
       }).join(" "), /general policy/);

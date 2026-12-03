@@ -1,4 +1,4 @@
-import { GALLERY_STORAGE_KEY, isMediaId, isWindowPhotoDto as photo, isVisualizationJobDto as job, type GalleryCredential, type GallerySnapshot, type MediaPart, type VisualizationJobDto, type WindowPhotoDto } from "../../../shared/visualizations";
+import { GALLERY_STORAGE_KEY, MAX_GALLERY_PHOTOS, isMediaId, isWindowPhotoDto as photo, isVisualizationJobDto as job, type GalleryCredential, type GallerySnapshot, type MediaPart, type VisualizationJobDto, type WindowPhotoDto } from "../../../shared/visualizations";
 import type { ConversationClient } from "../session/types";
 import type { ImageLease } from "../../../shared/visualizations/ImageComparison";
 import { parseProductPath } from "../../../shared/product-path";
@@ -7,6 +7,7 @@ import { photoAnalysisProgress } from "./photo-analysis-progress";
 type State = GallerySnapshot & { loading: boolean; error: string | null; persistent: boolean };
 type MediaKind = "window" | "visualization";
 type MediaReadExclusions = Record<MediaKind, Set<string>>;
+export type ChatReferenceRead = { resolved: boolean; absentWindowIds: ReadonlySet<string> };
 type UploadStatus =
   | { status: "ready"; window: WindowPhotoDto }
   | { status: "not_found" | "saving" | "failed" | "unknown"; error?: string };
@@ -56,7 +57,7 @@ export function createGalleryClient(session: ConversationClient) {
   const assetRequests = new Map<string, { promise: Promise<Blob | null>; controller: AbortController }>();
   const leases = new Map<string, ImageLease & { key: string; blob: Blob }>();
   let timer: number | undefined;
-  let refreshing: Promise<void> | undefined;
+  let refreshing: Promise<ReadonlySet<string> | null> | undefined;
   let polling = false;
   let lastFullRefresh = 0;
   let productRead: { path: string; promise: Promise<void>; controller: AbortController } | undefined;
@@ -105,10 +106,10 @@ export function createGalleryClient(session: ConversationClient) {
     if (!access) throw new Error("Your gallery is unavailable.");
     return readJson(`${access.apiBaseUrl}/${access.ownerId}/${operation}`, { method: body === undefined ? "GET" : "POST", mode: "cors", credentials: "omit", signal, headers: { Authorization: `Bearer ${access.token}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   }
-  async function readMedia(operation: string, body: unknown, apply: (value: unknown, excluded: MediaReadExclusions) => void, signal?: AbortSignal) {
+  async function readMedia<T>(operation: string, body: unknown, apply: (value: unknown, excluded: MediaReadExclusions) => T, signal?: AbortSignal): Promise<T> {
     const excluded = { window: new Set<string>(), visualization: new Set<string>() };
     mediaReads.add(excluded);
-    try { apply(await api(operation, body, signal), excluded); }
+    try { return apply(await api(operation, body, signal), excluded); }
     finally { mediaReads.delete(excluded); }
   }
   async function link() {
@@ -222,10 +223,12 @@ export function createGalleryClient(session: ConversationClient) {
       if (jobsCursor) query.set("jobsCursor", jobsCursor);
       const windowsAtStart = new Set([...state.liveWindowIds, ...state.windows.map(({id}) => id)]);
       const jobsAtStart = new Set([...state.liveVisualizationIds, ...state.visualizations.map(({id}) => id)]);
-      await readMedia(`list${query.size ? `?${query}` : ""}`, undefined, (value, excluded) => {
+      const completeWindowInventory = await readMedia(`list${query.size ? `?${query}` : ""}`, undefined, (value, excluded) => {
         if (!snapshot(value)) throw new Error("Roman received an invalid gallery response.");
         const windowIds = new Set(value.liveWindowIds.filter((id) => !excluded.window.has(id)));
         const jobIds = new Set(value.liveVisualizationIds.filter((id) => !excluded.visualization.has(id)));
+        const inventoryIsComplete = value.liveWindowIds.length < MAX_GALLERY_PHOTOS &&
+          value.windows.every(({id}) => windowIds.has(id) || excluded.window.has(id));
         // A list response can precede a newly acknowledged upload or preview.
         for (const {id} of state.windows) if (!windowsAtStart.has(id)) windowIds.add(id);
         for (const {id} of state.visualizations) if (!jobsAtStart.has(id)) jobIds.add(id);
@@ -236,8 +239,10 @@ export function createGalleryClient(session: ConversationClient) {
           windows: merge(state.windows, value.windows).filter((item) => windowIds.has(item.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
           visualizations: merge(state.visualizations, value.visualizations).filter((item) => jobIds.has(item.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
           ...(windowsCursor ? { nextVisualizationsCursor: state.nextVisualizationsCursor } : {}), ...(jobsCursor ? { nextWindowsCursor: state.nextWindowsCursor } : {}), error: null });
+        return inventoryIsComplete ? windowIds : null;
       });
       schedule();
+      return completeWindowInventory;
     };
     const promise = operation().catch((error: unknown) => { update({ error: error instanceof Error ? error.message : "Your gallery could not be loaded." }); schedule(); throw error; }).finally(() => { if (refreshing === promise) refreshing = undefined; });
     if (!windowsCursor && !jobsCursor) refreshing = promise;
@@ -367,11 +372,22 @@ export function createGalleryClient(session: ConversationClient) {
       productRead = { path: productPath, promise, controller };
       return promise;
     },
-    async loadReferences(parts: readonly MediaPart[]) {
+    async loadReferences(parts: readonly MediaPart[]): Promise<ChatReferenceRead> {
       const windowIds = [...new Set(parts.flatMap((part) => part.kind === "window" ? [part.windowId] : part.kind === "windows" || part.kind === "upload" ? part.windowIds ?? [] : []))];
       const jobIds = [...new Set(parts.flatMap((part) => part.kind === "visualization" ? [part.jobId] : []))];
-      await readReferences(windowIds, jobIds);
+      const newInventoryRead = !refreshing;
+      const [inventory, references] = await Promise.allSettled([
+        refresh(),
+        readReferences(windowIds, jobIds),
+      ]);
+      // A fresh, complete owner inventory independently resolves absent uploads.
+      // A metadata page, capped list, or refresh already in flight does not.
+      const completeInventory = newInventoryRead && inventory.status === "fulfilled" ? inventory.value : null;
       schedule();
+      return {
+        resolved: references.status === "fulfilled",
+        absentWindowIds: new Set(completeInventory ? windowIds.filter((id) => !completeInventory.has(id)) : []),
+      };
     },
     windowSource: (item: WindowPhotoDto) => acquire("window", item.id),
     resultSource: (item: VisualizationJobDto) => acquire("result", item.id),

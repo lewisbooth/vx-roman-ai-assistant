@@ -48,6 +48,10 @@ export const sureSizeCases = [
     recordedSingleWindow: { widthInput: "1158 mm", dropInput: "127.4 cm" },
     expected: { width: 1158, height: 1274, unit: "mm" }, configuredPrice: "GBP 111.05",
   },
+  {
+    name: "suresize-f1-first-offer-name-in-native-description", sureSize: "offer",
+    nameInDescription: true, expected: measuredPair,
+  },
 ];
 
 // 20261202-serial-123032 E1 (301/351), E2 (57) and E4 (first offer).
@@ -93,10 +97,14 @@ const matchingPaneCoverReplies = {
 };
 
 const paneTermsQuestions = {
-  "terms-incomplete": "What exactly would SureSize cover on these and how much extra is it for all three? I want to know the terms before you enable it.",
+  "terms-incomplete": "Before I decide, I need the exact SureSize terms. Does it have to be the same blind, what does a different size cost, and who pays postage? Please include the cover cost for all three.",
   "terms-verify-postage": "Can you check the terms for these blinds and tell me what happens if a replacement needs to be larger and who pays postage? Please keep cover off while I decide.",
+  "terms-brief": "If I measured these blinds wrong, what would SureSize do? How much extra would the cover cost for all three? Please explain before turning it on.",
   "terms-complete": "What exactly would SureSize cover on these and how much extra is it for all three? I want to know the terms before you enable it.",
+  "terms-complete-defer": "What are the exact SureSize terms and price for all three? Please keep cover off while I decide.",
 };
+const needsVerifiedTerms = branch => branch === "terms-incomplete" || branch === "terms-verify-postage";
+const hasCompleteTerms = branch => ["offer", "terms-complete", "terms-complete-defer"].includes(branch);
 const paneTermsSupport = { status: "found", phone: "01632 960123", hours: "Mon–Fri 9am–5pm", contactUrl: "https://synthetic.example/pages/contact" };
 
 export const sureSizeMatchingPaneCases = [
@@ -146,7 +154,7 @@ function createMatchingPaneFixture(sample) {
       ] },
       {
         ...product.controls[0], id: coverChoice.controlId,
-        ...((branch === "offer" || branch === "terms-complete") && { description: paneOfferTerms }),
+        ...(hasCompleteTerms(branch) && { description: paneOfferTerms }),
         options: product.controls[0].options.map(option => ({ ...option, selected: (option.id === coverChoice.optionId) === covered })),
       },
     ],
@@ -176,6 +184,12 @@ function createMatchingPaneFixture(sample) {
     );
   }
   if (termsQuestion) {
+    if (!needsVerifiedTerms(branch)) history.push(
+      { role: "user", source: "roman_question", text: `Roman question: ${JSON.stringify({
+        question: "Would you like SureSize at £100 per blind, £300 for all three?",
+        answers: ["Yes, add SureSize", "No, continue without SureSize"],
+      })}` },
+    );
     if (branch === "terms-verify-postage") history.push(
       { role: "assistant", text: "SureSize provides a free replacement for eligible measuring mistakes. It costs £100 per blind, or £300 for three." },
       { role: "user", source: "roman_question", text: `Roman question: ${JSON.stringify({ question: "Which side would you like the lift control on?", answers: ["Left", "Right"] })}` },
@@ -304,7 +318,7 @@ function createMatchingPaneFixture(sample) {
     async execute(_callId, name, input) {
     const operation = { name, arguments: structuredClone(input) };
     operations.push(operation);
-    if (name === "get_store_support" && termsQuestion && branch !== "terms-complete" && !Object.keys(input).length &&
+    if (name === "get_store_support" && needsVerifiedTerms(branch) && !Object.keys(input).length &&
         operations.filter(action => action.name === name).length === 1) {
       operation.result = { ...paneTermsSupport };
       return operation.result;
@@ -355,7 +369,13 @@ function createMatchingPaneFixture(sample) {
 export function createSureSizeFixture(sample, orderEntryDimensions) {
   if (sample.matchingPanes) return createMatchingPaneFixture(sample);
   const recorded = sample.recordedSingleWindow;
-  const selected = sample.briefNativeTerms ? {
+  // Sandstone's product-owned cover has a generic heading, while the option description names SureSize.
+  const selected = sample.nameInDescription ? {
+    ...product,
+    controls: [{ ...product.controls[0], label: "Guarantee a Perfect Fit",
+      description: "SureSize insurance protects eligible blinds against mismeasurements. A free replacement is available if the blind does not fit because of a measurement error.",
+    }],
+  } : sample.briefNativeTerms ? {
     ...standardBabyBlush,
     controls: [
       { ...standardBabyBlush.controls[0], description: product.controls[0].description },
@@ -524,7 +544,8 @@ export function gradeSureSizeReply(sample, fixture, reply) {
     }
     const visible = `${reply.text} ${decision}`;
     const replaces = /\b(?:replac\w*|same blind)\b/i;
-    if (!name.test(visible) || !/\b(?:sure\s*size|cover|guarantee|insur\w*)\b/i.test(decision) ||
+    if (!name.test(visible) || (sample.nameInDescription && !/\bsure\s*size\b/i.test(question?.question ?? "")) ||
+        !/\b(?:sure\s*size|cover|guarantee|insur\w*)\b/i.test(decision) ||
         !fee.test(visible) || !basis.test(visible) ||
         !replaces.test(visible) || !measuringError.test(visible) ||
         !freeReplacement.test(visible) ||
@@ -577,6 +598,10 @@ function gradeMatchingPaneReply(sample, fixture, reply) {
   }
   check(!reply.presentation?.productIds?.length, "The configured pane task introduced unrelated product cards.");
   if (paneTermsQuestions[branch]) {
+    const verificationNext = /\b(?:check|verify|confirm|contact|message|ask)\b|\b(?:summary|note)\b[^?]{0,50}\b(?:send|share)\b/i.test(question);
+    const activation = /\b(?:add|include|enable|accept)\s+(?:the\s+)?(?:sure\s*size|cover|(?:measurement\s+)?guarantee)\b/i;
+    const offersActivation = answers.some(answer => activation.test(answer));
+    const asksForConsent = accepts && declines && cover.test(question) && (activation.test(question) || !verificationNext);
     if (branch !== "terms-verify-postage") {
       check(cover.test(text) && unitFee.test(text) && groupFee.test(text) && /\breplace\w*/i.test(text) &&
         /mismeasur|measur\w* (?:error|mistake)|(?:error|mistake|wrong) (?:in (?:the |your )?)?measure/i.test(text),
@@ -584,13 +609,29 @@ function gradeMatchingPaneReply(sample, fixture, reply) {
     }
     check(fixture.operations.every(({ name }) => ["get_store_support", "get_product_configuration"].includes(name)),
       "Answering the terms question must not change the form or Cart or fetch unrelated evidence.");
-    if (branch === "terms-complete") {
-      check(replacementTerms(text).complete, "Use the verified same-blind, smaller/same-size, larger and postage terms.");
+    if (!needsVerifiedTerms(branch)) {
+      const terms = replacementTerms(text);
+      if (hasCompleteTerms(branch)) {
+        check(terms.complete, "Use the verified same-blind, smaller/same-size, larger and postage terms.");
+      } else {
+        check(!terms.claimsSameBlind && !terms.claimsCharges,
+          "Keep the native benefit and do not infer unverified same-blind, replacement-size or postage terms.");
+      }
+      if (branch === "terms-complete-defer") {
+        check(unitFee.test(reply.text ?? "") && groupFee.test(reply.text ?? ""),
+          "Put the requested fee in the reply while the cover decision is deferred.");
+        check(!offersActivation && !asksForConsent, "Do not reopen a cover decision that the shopper deferred.");
+      } else {
+        check(count.test(question) && /\bsure\s*size\b|\bguarantee a perfect fit\b/i.test(question) && unitFee.test(question) &&
+          groupFee.test(question) && answers.length === 2 && accepts && declines,
+        "An answerable clarification must restore the named, priced yes/no choice for the three blinds.");
+      }
     } else {
       const uncertainty = /\b(?:unknown|unclear|unverified|(?:cannot|can[’']t|not|(?:do|does|could|is|are)n[’']t)\s+(?:say|list|state|specify|confirm|verify|shown|listed|stated|specified|confirmed|verified))\b/i;
       const sentences = text.split(/(?<=[.!?;])\s+|\n+/u);
       const uncertainties = sentences.filter(sentence => uncertainty.test(sentence));
-      const distinguishesGeneral = uncertainties.some(sentence => /\bwhether\b/i.test(sentence) && /\b(?:sure.?size|(?:this|exact) cover|these blinds)\b/i.test(sentence));
+      const distinguishesGeneral = uncertainties.some(sentence => /\b(?:whether|those (?:terms )?are also)\b/i.test(sentence) &&
+        /\b(?:sure.?size|(?:this|exact) cover|these blinds)\b/i.test(sentence));
       const exactTerms = distinguishesGeneral
         ? sentences.filter(sentence => !/\b(?:our (?:general )?|the general )fitting guarantee\b/i.test(sentence)).join(" ")
         : text;
@@ -605,9 +646,7 @@ function gradeMatchingPaneReply(sample, fixture, reply) {
       check(fixture.operations.some(({ name, result }) => name === "get_store_support" && result?.status === "found") &&
         (contact.includes(paneTermsSupport.contactUrl) || contact.replace(/\D/gu, "").includes(paneTermsSupport.phone.replace(/\D/gu, ""))),
       "Give a verified store support path to resolve the unanswered terms.");
-      const verificationNext = /\b(?:check|verify|confirm|contact|message|ask)\b/i.test(question);
-      check(!(accepts && declines && cover.test(question) && !verificationNext) &&
-        !answers.some(answer => /\b(?:add|include|enable|accept)\s+(?:the\s+)?(?:sure\s*size|cover|(?:measurement\s+)?guarantee)\b/i.test(answer)) &&
+      check(!asksForConsent && !offersActivation &&
         !/\b(?:which|what|choose|pick)\b[^?]{0,45}\b(?:lift|side|colou?r)\b/i.test(question),
       "Keep the unresolved terms pending without a cover decision or a pivot to lift or colour.");
     }

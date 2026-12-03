@@ -1,4 +1,4 @@
-﻿import assert from "node:assert/strict";
+import assert from "node:assert/strict";
 import process from "node:process";
 import { test } from "node:test";
 import { build } from "esbuild";
@@ -61,7 +61,7 @@ test("upsell policy separates research leads, paid choice consent and guarantee 
   );
   assert.match(upsell, /upfront .*no measurement cover.*before any offer or price disclosure/);
   assert.match(upsell, /keep decisions for their stated blind, opening or subset/i);
-  assert.match(upsell, /resume a pending offer only when the shopper returns to that setup and task/i);
+  assert.match(upsell, /resume an open offer only when the shopper returns to that setup and task/i);
   assert.match(upsell, /priced offer.*guarantee fee or material terms change/);
   assert.ok(upsell.includes("configuredPrice"));
   assert.ok(upsell.includes("feeBasis"));

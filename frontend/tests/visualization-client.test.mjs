@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { randomUUID } from "node:crypto";
+import { cwd } from "node:process";
 import { setImmediate as nextTick } from "node:timers/promises";
 import { build } from "esbuild";
 
-const bundle = await build({ stdin: { contents: "export {createGalleryClient} from './frontend/src/visualizations/client'", resolveDir: process.cwd() }, bundle: true, write: false, format: "cjs", platform: "browser" });
+const bundle = await build({ stdin: { contents: "export {createGalleryClient} from './frontend/src/visualizations/client'", resolveDir: cwd() }, bundle: true, write: false, format: "cjs", platform: "browser" });
 const ownerId = randomUUID();
 const photoId = randomUUID();
 const photo = { id: photoId, title: "Kitchen", revision: 1, cleanup: true, width: 1024, height: 1024, createdAt: "2026-10-06T12:00:00Z" };
@@ -138,6 +139,35 @@ test("Gallery refresh removes photos deleted elsewhere and rejects late private-
   assert.equal(fetch.init.signal.aborted, true);
   finishImage(new Response(new Uint8Array([1, 2, 3]), { headers: { "Content-Type": "image/jpeg" } }));
   assert.equal(await image, null, "A response completing after deletion must not create a cached object URL");
+});
+test("A chat restore does not treat an earlier in-flight inventory as proof of deletion", async (t) => {
+  let finishList;
+  const earlierInventory = new Promise((resolve) => { finishList = resolve; });
+  const { client, calls } = setup(t, async (url) => {
+    if (url.endsWith("/references")) throw new TypeError("Reference lookup interrupted");
+    assert.ok(url.endsWith("/list"));
+    return earlierInventory;
+  });
+  await client.initialize();
+  const earlier = client.refresh();
+  await nextTick();
+  const restored = client.loadReferences([{type: "media", version: 1, kind: "window", windowId: photoId, title: photo.title, customerIntent: true}]);
+  finishList(Response.json({ ...gallery, liveWindowIds: [], windows: [] }));
+  await earlier;
+  assert.equal(calls.filter(({url}) => url.endsWith("/list")).length, 1);
+  const result = await restored;
+  assert.equal(result.resolved, false);
+  assert.equal(result.absentWindowIds.has(photoId), false);
+});
+test("A chat restore does not infer deletion from inconsistent Gallery metadata", async (t) => {
+  const { client } = setup(t, async (url) => {
+    if (url.endsWith("/references")) throw new TypeError("Reference lookup interrupted");
+    assert.ok(url.endsWith("/list"));
+    return Response.json({ ...gallery, liveWindowIds: [] });
+  });
+  const result = await client.loadReferences([{type: "media", version: 1, kind: "window", windowId: photoId, title: photo.title, customerIntent: true}]);
+  assert.equal(result.resolved, false);
+  assert.equal(result.absentWindowIds.has(photoId), false);
 });
 test("Awaiting-product preflight claims once and returns immutable target references", async (t) => {
   const id = randomUUID();

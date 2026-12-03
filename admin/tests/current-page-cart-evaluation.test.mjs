@@ -22,7 +22,7 @@ const bundle = await build({
 const compiled = { exports: {} };
 new Function("module", "exports", bundle.outputFiles[0].text)(compiled, compiled.exports);
 const { parseProductConfigurationResult, parseCartResult } = compiled.exports;
-const cases = configurationCases.filter(({ currentPageCart }) => currentPageCart);
+const cases = configurationCases.filter(({ currentPageCart }) => currentPageCart && currentPageCart !== "repeat-swatch");
 const liveTerms = "The current setup is 829 × 1142 mm without SureSize, at £105.22 for one blind.";
 const priceDecision = { question: "Would you like me to add this blind at that price?", answers: ["Add one blind", "Leave it"] };
 const clearanceQuestion = {
@@ -84,3 +84,30 @@ for (const sample of cases) {
     assert.match(gradeConfigurationReply(sample, fixture, reply).join(" "), /add only when the matching price/);
   });
 }
+
+test("a verified repeat swatch only reads Cart and keeps the current fitting", async () => {
+  const sample = configurationCases.find(({ currentPageCart }) => currentPageCart === "repeat-swatch");
+  const fixture = createConfigurationFixture(sample);
+  const reply = {
+    text: "Your exact Metro Stripe swatch is already in your cart. I haven’t added another.",
+    questionPresentation: {
+      question: "Does the glass have a rubber seal around its edge?",
+      answers: ["Yes", "No", "Not sure"],
+      navigationActions: [{ label: "View Cart", view: "cart" }],
+    },
+  };
+  assert.match(gradeConfigurationReply(sample, fixture, reply).join(" "), /fresh Cart read/);
+  const cart = parseCartResult("get_cart", await fixture.execute("cart", "get_cart", {}));
+  assert.deepEqual(cart.items.filter(({ productType }) => productType === "Sample").map(({ variantId, quantity }) => [variantId, quantity]), [[456, 1], [789, 1]]);
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  assert.match(gradeConfigurationReply(sample, fixture, { ...reply, text: "I added another Metro Stripe sample even though one is already in the cart." }).join(" "), /without claiming another addition/);
+  assert.match(gradeConfigurationReply(sample, fixture, { text: reply.text }).join(" "), /Resume the unanswered seal check/);
+  for (const [name, args] of [
+    ["navigate", { path: "/products/perfect-fit-metro-stripe-venetian-blind" }],
+    ["add_sample_to_cart", { productPath: "/products/perfect-fit-metro-stripe-venetian-blind" }],
+    ["set_cart_quantity", { lineKey: "456:swatch", quantity: 1 }],
+  ]) {
+    await assert.rejects(fixture.execute(name, name, args), /Unexpected storefront action/);
+    assert.match(gradeConfigurationReply(sample, fixture, reply).join(" "), /no navigation or mutation/);
+  }
+});

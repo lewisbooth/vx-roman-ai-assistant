@@ -5,7 +5,7 @@ import { DEFAULT_UPLOAD_TITLE, isCustomerMediaIntent, windowTitle, type MediaPar
 import { imageCanvasForPhoto } from "../../../shared/visualizations/image-canvas";
 import { ImageViewer } from "../../../shared/visualizations/ImageViewer";
 import type { ConversationClient } from "../session/types";
-import { createGalleryClient } from "./client";
+import { createGalleryClient, type ChatReferenceRead } from "./client";
 import { UploadModal, type UploadDraft } from "./UploadModal";
 import { VisualizationGallery } from "./VisualizationGallery";
 import { VisualizationCard } from "./VisualizationCard";
@@ -68,8 +68,18 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
   const advisorStarted = useRef(new Set<string>());
   const failedProductRead = useRef<string | null>(null);
   const sourceVersion = JSON.stringify(conversation?.messages.flatMap((message) => message.parts.filter((part) => part.type === "media")) ?? []);
-  const [loadedReferences, setLoadedReferences] = useState("[]");
-  const [referenceError, setReferenceError] = useState<string | null>(null);
+  const referenceRequest = useRef<{ client: typeof client; sourceVersion: string; promise: Promise<void> } | null>(null);
+  const [referenceRead, setReferenceRead] = useState<(ChatReferenceRead & { sourceVersion: string }) | null>(null);
+  const currentReferenceRead = referenceRead?.sourceVersion === sourceVersion ? referenceRead : null;
+  const readReferences = useCallback(() => {
+    const existing = referenceRequest.current;
+    if (existing?.client === client && existing.sourceVersion === sourceVersion) return existing.promise;
+    const promise = client.loadReferences(JSON.parse(sourceVersion) as MediaPart[]).then((outcome) => {
+      if (mounted.current && referenceRequest.current?.promise === promise) setReferenceRead({ sourceVersion, ...outcome });
+    }).finally(() => { if (referenceRequest.current?.promise === promise) referenceRequest.current = null; });
+    referenceRequest.current = { client, sourceVersion, promise };
+    return promise;
+  }, [client, sourceVersion]);
   useEffect(() => {
     mounted.current = true;
     void client.initialize().catch(() => undefined);
@@ -104,28 +114,19 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
     void client.initialize().then(() => client.link()).catch(() => undefined);
   }, [client, conversation?.id]);
   useEffect(() => {
-    let disposed = false;
-    const parts = JSON.parse(sourceVersion) as MediaPart[];
-    setReferenceError(null);
-    if (parts.length) void Promise.all([client.refresh(), client.loadReferences(parts)]).then(() => {
-      if (!disposed) setLoadedReferences(sourceVersion);
-    }).catch(() => { if (!disposed) setReferenceError(sourceVersion); });
-    else setLoadedReferences(sourceVersion);
-    return () => { disposed = true; };
-  }, [client, sourceVersion]);
+    if (sourceVersion !== "[]") void readReferences();
+  }, [readReferences, sourceVersion]);
   useEffect(() => {
     if (view !== "gallery") return;
     let disposed = false;
-    const parts = JSON.parse(sourceVersion) as MediaPart[];
-    void Promise.all([client.refresh(), parts.length ? client.loadReferences(parts) : Promise.resolve()]).then(async () => {
-      if (!disposed) { setLoadedReferences(sourceVersion); setReferenceError(null); }
+    void readReferences().then(async () => {
       if (!disposed && selectedProductPath && failedProductRead.current === selectedProductPath) {
         await client.loadProductVisualizations(selectedProductPath);
         if (!disposed) failedProductRead.current = null;
       }
-    }).catch(() => { if (!disposed) setReferenceError(sourceVersion); });
+    }).catch(() => undefined);
     return () => { disposed = true; };
-  }, [client, view, sourceVersion, selectedProductPath]);
+  }, [client, view, readReferences, selectedProductPath]);
   useEffect(() => { setSelectedWindow(currentWindowId); }, [currentWindowId]);
   useEffect(() => {
     if (!selectedProductPath) return;
@@ -332,13 +333,14 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
       setSelectedWindow((current) => current === viewer.photo.id ? null : current);
     } else await client.deleteVisualization(viewer.job);
   };
+  const isDeletedUpload = (id: string) => currentReferenceRead?.resolved === true || currentReferenceRead?.absentWindowIds.has(id) === true;
   const referencedWindows = (ids: readonly string[]) => ids.flatMap<WindowCarouselItem>((id) => {
     const photo = gallery.windows.find((item) => item.id === id);
     if (photo) return [photo];
-    return loadedReferences === sourceVersion && referenceError !== sourceVersion ? [{id, deleted: true}] : [];
+    return isDeletedUpload(id) ? [{id, deleted: true}] : [];
   });
   const renderMedia = (part: MediaPart, messageCreatedAt: string): ReactNode => {
-    const missing = (label: string) => referenceError === sourceVersion ? `${label} could not load. Open Gallery to retry.` : loadedReferences !== sourceVersion ? `Loading your ${label.toLowerCase()}…` : deletedImageText;
+    const missing = (label: string, deleted = currentReferenceRead?.resolved) => deleted ? deletedImageText : currentReferenceRead ? `${label} could not load. Open Gallery to retry.` : `Loading your ${label.toLowerCase()}…`;
     if (part.kind === "renamed" || part.kind === "outcome") return null;
     if (part.kind === "upload") {
       // Each saved picker owns the uploads offered at that moment. Keep current
@@ -356,7 +358,7 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
     }
     if (part.kind === "window") {
       const photo = gallery.windows.find((item) => item.id === part.windowId);
-      return photo ? <div className="roman-inline-window"><WindowCard photo={photo} source={() => client.windowSource(photo)} analysisProgress={photoAnalysisProgress(photo.analysis, analysisNow)} onSelect={() => selectForReview(photo)} /></div> : <p className="roman-inline-event">{missing("Uploaded image")}</p>;
+      return photo ? <div className="roman-inline-window"><WindowCard photo={photo} source={() => client.windowSource(photo)} analysisProgress={photoAnalysisProgress(photo.analysis, analysisNow)} onSelect={() => selectForReview(photo)} /></div> : <p className="roman-inline-event">{missing("Uploaded image", isDeletedUpload(part.windowId))}</p>;
     }
     const job = gallery.visualizations.find((item) => item.id === part.jobId);
     const retryConversation = gallery.enabled && conversation?.status === "active" && job && gallery.liveWindowIds.includes(job.windowId) ? conversation.id : null;
