@@ -33,6 +33,35 @@ model Session {
   refreshTokenExpires DateTime?
 }
 
+model RomanQuotaSettings {
+  id              Int     @id
+  sessionsPerHour Int
+  softSpendUsd    Decimal @db.Decimal(11, 2)
+  hardSpendUsd    Decimal @db.Decimal(11, 2)
+  sessionSpendUsd Decimal @db.Decimal(11, 2)
+  revision        Int     @default(1)
+}
+
+model RomanProfile {
+  id            String         @id @db.NVarChar(36)
+  shop          String         @db.NVarChar(255)
+  origin        String         @db.NVarChar(Max)
+  tokenHash     String         @unique @db.NVarChar(64)
+  sessions      RomanSession[]
+  conversations Conversation[]
+}
+
+model RomanSession {
+  id             String       @id @db.NVarChar(36)
+  profileId      String       @db.NVarChar(36)
+  profile        RomanProfile @relation(fields: [profileId], references: [id], onUpdate: NoAction)
+  startedAt      DateTime
+  lastActivityAt DateTime
+
+  @@index([profileId, startedAt])
+  @@index([startedAt])
+}
+
 model Conversation {
   id                    String                    @id @db.NVarChar(36)
   shop                  String                    @db.NVarChar(255)
@@ -57,13 +86,17 @@ model Conversation {
   measurementWrites     MeasurementWriteReceipt[]
   contexts              ConversationContext[]
   galleryOwnerId        String?                   @db.NVarChar(36)
+  romanProfileId        String?                   @db.NVarChar(36)
+  romanProfile          RomanProfile?             @relation(fields: [romanProfileId], references: [id], onUpdate: NoAction)
   galleryOwner          GalleryOwner?             @relation(fields: [galleryOwnerId], references: [id], onUpdate: NoAction)
   selectedWindowPhotoId String?                   @db.NVarChar(36)
   windowPhotos          WindowPhoto[]
   visualizationJobs     VisualizationJob[]
   imageAttempts         ImageGenerationAttempt[]
+  pendingTurnExpiresAt  DateTime?
 
   @@index([shop, createdAt])
+  @@index([romanProfileId])
 }
 
 model GalleryOwner {
@@ -82,40 +115,44 @@ model GalleryOwner {
 }
 
 model WindowPhoto {
-  id                  String             @id @db.NVarChar(36)
-  ownerId             String             @db.NVarChar(36)
-  owner               GalleryOwner       @relation(fields: [ownerId], references: [id], onUpdate: NoAction)
-  conversationId      String             @db.NVarChar(36)
-  conversation        Conversation       @relation(fields: [conversationId], references: [id], onUpdate: NoAction)
-  requestId           String             @db.NVarChar(36)
-  requestHash         String             @db.NVarChar(64)
-  title               String             @db.NVarChar(Max)
-  revision            Int                @default(1)
-  assetKey            String             @db.NVarChar(Max)
-  sha256              String             @db.NVarChar(64)
-  width               Int
-  height              Int
-  bytes               Int
-  cleanup             Boolean            @default(true)
-  consentVersion      String             @db.NVarChar(Max)
-  consentAt           DateTime
-  uploadStatus        String             @default("saving") @db.NVarChar(32)
-  createdAt           DateTime           @default(now())
-  updatedAt           DateTime           @updatedAt
-  deletedAt           DateTime?
-  analysisStatus      String?            @db.NVarChar(32)
-  analysisVersion     String?            @db.NVarChar(Max)
-  analysisQueuedAt    DateTime?
-  analysisStartedAt   DateTime?
-  analysisCompletedAt DateTime?
-  analysisAttempts    Int                @default(0)
-  analysisUsageId     String?            @db.NVarChar(36)
-  analysisJson        String?            @db.NVarChar(Max)
-  jobs                VisualizationJob[]
+  id                     String             @id @db.NVarChar(36)
+  ownerId                String             @db.NVarChar(36)
+  owner                  GalleryOwner       @relation(fields: [ownerId], references: [id], onUpdate: NoAction)
+  conversationId         String             @db.NVarChar(36)
+  conversation           Conversation       @relation(fields: [conversationId], references: [id], onUpdate: NoAction)
+  requestId              String             @db.NVarChar(36)
+  requestHash            String             @db.NVarChar(64)
+  title                  String             @db.NVarChar(Max)
+  revision               Int                @default(1)
+  assetKey               String             @db.NVarChar(Max)
+  sha256                 String             @db.NVarChar(64)
+  width                  Int
+  height                 Int
+  bytes                  Int
+  cleanup                Boolean            @default(true)
+  consentVersion         String             @db.NVarChar(Max)
+  consentAt              DateTime
+  uploadStatus           String             @default("saving") @db.NVarChar(32)
+  uploadLeaseExpiresAt   DateTime?
+  createdAt              DateTime           @default(now())
+  updatedAt              DateTime           @updatedAt
+  deletedAt              DateTime?
+  analysisStatus         String?            @db.NVarChar(32)
+  analysisVersion        String?            @db.NVarChar(Max)
+  analysisQueuedAt       DateTime?
+  analysisStartedAt      DateTime?
+  analysisLeaseExpiresAt DateTime?
+  analysisCompletedAt    DateTime?
+  analysisAttempts       Int                @default(0)
+  analysisUsageId        String?            @db.NVarChar(36)
+  analysisJson           String?            @db.NVarChar(Max)
+  jobs                   VisualizationJob[]
 
   @@unique([ownerId, requestId])
   @@index([ownerId, createdAt, id])
   @@index([analysisStatus, analysisQueuedAt])
+  @@index([uploadStatus, uploadLeaseExpiresAt])
+  @@index([analysisLeaseExpiresAt])
 }
 
 model VisualizationJob {
@@ -188,6 +225,7 @@ model ImageGenerationAttempt {
 
   @@unique([jobId, ordinal])
   @@index([conversationId, createdAt])
+  @@index([createdAt, conversationId])
 }
 
 // Provider-owned compacted windows are private and model-specific. The original
@@ -204,25 +242,28 @@ model ConversationContext {
 }
 
 model ConversationMessage {
-  id              String           @id @db.NVarChar(128)
-  conversationId  String           @db.NVarChar(36)
-  conversation    Conversation     @relation(fields: [conversationId], references: [id], onDelete: Cascade, onUpdate: NoAction)
-  requestId       String           @db.NVarChar(128)
-  sequence        Int
-  role            String           @db.NVarChar(32)
-  status          String           @db.NVarChar(32)
-  partsJson       String           @default("[]") @db.NVarChar(Max)
-  error           String?          @db.NVarChar(Max)
-  model           String?          @db.NVarChar(128)
-  serviceTier     String?          @db.NVarChar(32)
-  createdAt       DateTime         @default(now())
-  completedAt     DateTime?
-  toolInvocations ToolInvocation[]
-  modelUsage      ModelUsage[]
+  id                  String                    @id @db.NVarChar(128)
+  conversationId      String                    @db.NVarChar(36)
+  conversation        Conversation              @relation(fields: [conversationId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  requestId           String                    @db.NVarChar(128)
+  sequence            Int
+  role                String                    @db.NVarChar(32)
+  status              String                    @db.NVarChar(32)
+  partsJson           String                    @default("[]") @db.NVarChar(Max)
+  error               String?                   @db.NVarChar(Max)
+  model               String?                   @db.NVarChar(128)
+  serviceTier         String?                   @db.NVarChar(32)
+  createdAt           DateTime                  @default(now())
+  completedAt         DateTime?
+  toolInvocations     ToolInvocation[]
+  modelUsage          ModelUsage[]
+  streamStateJson     String?                   @db.NVarChar(Max)
+  streamSubscriptions ReplyStreamSubscription[]
 
   @@unique([conversationId, requestId, role])
   @@unique([conversationId, sequence])
   @@index([conversationId, completedAt, sequence])
+  @@index([conversationId, createdAt])
 }
 
 model ToolInvocation {
@@ -243,6 +284,7 @@ model ToolInvocation {
   error          String?             @db.NVarChar(Max)
   createdAt      DateTime            @default(now())
   completedAt    DateTime?
+  deliveryJson   String?             @db.NVarChar(Max)
 
   @@unique([conversationId, providerCallId])
   @@index([conversationId, status])
@@ -291,9 +333,30 @@ model VoiceSession {
   closedAt           DateTime?
   error              String?           @db.NVarChar(Max)
   transcripts        VoiceTranscript[]
+  commands           VoiceCommand[]
 
   // The migration additionally enforces one starting/active session per conversation.
+  ownerId            String?           @db.NVarChar(36)
+
+  @@index([status, leaseExpiresAt])
   @@index([conversationId, status])
+  @@index([conversationId, createdAt])
+  @@index([createdAt, conversationId])
+}
+
+model VoiceCommand {
+  id          BigInt       @id @default(autoincrement())
+  voiceId     String       @db.NVarChar(36)
+  voice       VoiceSession @relation(fields: [voiceId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  kind        String       @db.NVarChar(16)
+  payload     String?      @db.NVarChar(Max)
+  state       String       @db.NVarChar(12)
+  expiresAt   DateTime
+  result      String?      @db.NVarChar(Max)
+  errorStatus Int?
+
+  @@index([voiceId, state, id])
+  @@index([expiresAt])
 }
 
 model ModelUsage {
@@ -315,6 +378,8 @@ model ModelUsage {
   completedAt           DateTime?
 
   @@index([conversationId, createdAt])
+  @@index([createdAt, conversationId])
+  @@index([assistantId, createdAt])
 }
 
 model VoiceTranscript {
@@ -337,6 +402,9 @@ model VoiceTranscript {
 }
 
 model ApiIncident {
+  probeAfter    DateTime?
+  probeToken    String?   @db.NVarChar(36)
+  probeFailures Int       @default(0)
   id            String    @id @db.NVarChar(36)
   kind          String    @db.NVarChar(32)
   startedAt     DateTime
@@ -366,4 +434,14 @@ model GuidePdfSummary {
   leaseExpiresAt DateTime?
 
   @@id([sha256, formatVersion])
+}
+
+model ReplyStreamSubscription {
+  id          String              @id @db.NVarChar(36)
+  assistantId String              @db.NVarChar(128)
+  assistant   ConversationMessage @relation(fields: [assistantId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  expiresAt   DateTime
+
+  @@index([assistantId, expiresAt])
+  @@index([expiresAt])
 }
