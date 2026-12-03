@@ -28,29 +28,36 @@ export async function getSessionMetrics(
     new Date(`${range.to}T00:00:00.000Z`).getTime() + 86_400_000,
   );
   const [total] = await prisma.$queryRaw<SessionTotals[]>(Prisma.sql`
-    SELECT COUNT(*) AS sessions,
-      COALESCE(SUM(EXISTS (
-        SELECT 1 FROM "VoiceSession" v
-        WHERE v."conversationId" = c."id" AND (
+    WITH sessionActivity AS (
+      SELECT CASE WHEN EXISTS (
+        SELECT 1 FROM [VoiceSession] v
+        WHERE v.[conversationId] = c.[id] AND (
           EXISTS (
-            SELECT 1 FROM "ConversationMessage" m
-            WHERE m."conversationId" = c."id" AND m."role" = 'context'
-              AND m."requestId" = 'voice:' || v."id" || ':started'
-              AND m."status" = 'complete'
+            SELECT 1 FROM [ConversationMessage] m
+            WHERE m.[conversationId] = c.[id] AND m.[role] = 'context'
+              AND m.[requestId] = CONCAT('voice:', v.[id], ':started')
+              AND m.[status] = 'complete'
           ) OR EXISTS (
-            SELECT 1 FROM "VoiceTranscript" x WHERE x."voiceId" = v."id"
+            SELECT 1 FROM [VoiceTranscript] x WHERE x.[voiceId] = v.[id]
           )
         )
-      )), 0) AS voiceSessions,
-      COALESCE(SUM(EXISTS (
-        SELECT 1 FROM "VisualizationJob" j
-        WHERE j."conversationId" = c."id"
-      )), 0) AS visualizerSessions,
-      COALESCE(SUM(${addedToCart("add_sample_to_cart")}), 0) AS sampleCartSessions,
-      COALESCE(SUM(${addedToCart("add_to_cart")}), 0) AS productCartSessions
-    FROM "Conversation" c
-    WHERE c."shop" = ${shop}
-      AND c."createdAt" >= ${from} AND c."createdAt" < ${toExclusive}`);
+      ) THEN 1 ELSE 0 END AS voiceStarted,
+      CASE WHEN EXISTS (
+        SELECT 1 FROM [VisualizationJob] j
+        WHERE j.[conversationId] = c.[id]
+      ) THEN 1 ELSE 0 END AS visualizationStarted,
+      CASE WHEN ${addedToCart("add_sample_to_cart")} THEN 1 ELSE 0 END AS sampleAdded,
+      CASE WHEN ${addedToCart("add_to_cart")} THEN 1 ELSE 0 END AS productAdded
+      FROM [Conversation] c
+      WHERE c.[shop] = ${shop}
+        AND c.[createdAt] >= ${from} AND c.[createdAt] < ${toExclusive}
+    )
+    SELECT COUNT_BIG(*) AS sessions,
+      COALESCE(SUM(CAST(voiceStarted AS bigint)), 0) AS voiceSessions,
+      COALESCE(SUM(CAST(visualizationStarted AS bigint)), 0) AS visualizerSessions,
+      COALESCE(SUM(CAST(sampleAdded AS bigint)), 0) AS sampleCartSessions,
+      COALESCE(SUM(CAST(productAdded AS bigint)), 0) AS productCartSessions
+    FROM sessionActivity`);
   const sessions = Number(total.sessions);
   const voiceSessions = Number(total.voiceSessions);
   return {
@@ -64,11 +71,12 @@ export async function getSessionMetrics(
 }
 
 function addedToCart(name: "add_to_cart" | "add_sample_to_cart") {
+  // SQL Server pads string comparisons. The suffix keeps the receipt status exact.
   return Prisma.sql`EXISTS (
-    SELECT 1 FROM "ToolInvocation" t
-    WHERE t."conversationId" = c."id" AND t."name" = ${name}
-      AND t."status" = 'complete' AND t."error" IS NULL
-      AND json_extract(CASE WHEN json_valid(t."resultJson")
-        THEN t."resultJson" ELSE '{}' END, '$.status') = 'added'
+    SELECT 1 FROM [ToolInvocation] t
+    WHERE t.[conversationId] = c.[id] AND t.[name] = ${name}
+      AND t.[status] = 'complete' AND t.[error] IS NULL
+      AND CONCAT(JSON_VALUE(CASE WHEN ISJSON(t.[resultJson]) = 1
+        THEN t.[resultJson] ELSE '{}' END, '$.status'), '|') = 'added|'
   )`;
 }

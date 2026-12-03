@@ -1,22 +1,18 @@
 import assert from "node:assert/strict";
 import {Buffer} from "node:buffer";
 import {randomUUID} from "node:crypto";
-import {mkdtemp, rm} from "node:fs/promises";
 import {createRequire} from "node:module";
-import {tmpdir} from "node:os";
-import path from "node:path";
 import {after, before, test} from "node:test";
 import {PrismaClient} from "@prisma/client";
 import {build} from "esbuild";
-import { migrateTestDatabase } from "./helpers/database.mjs";
+import { createTestDatabase } from "./helpers/database.mjs";
 
 const require = createRequire(import.meta.url), previousGlobal = global.prismaGlobal;
 const bundle = await build({entryPoints: ["admin/conversations/memory-history.server.ts"], bundle: true, write: false, format: "cjs", platform: "node", external: ["@prisma/client"]});
-let directory, database, recall;
+let fixture, database, recall;
 before(async () => {
-  directory = await mkdtemp(path.join(tmpdir(), "roman-memory-history-"));
-  const databaseUrl = `file:${path.join(directory, "test.sqlite").replaceAll("\\", "/")}`;
-  await migrateTestDatabase(databaseUrl);
+  fixture = await createTestDatabase();
+  const databaseUrl = fixture.url;
   database = new PrismaClient({datasourceUrl: databaseUrl});
   global.prismaGlobal = database;
   const module = {exports: {}};
@@ -25,7 +21,7 @@ before(async () => {
 });
 after(async () => {
   await database?.$disconnect();
-  if (directory) await rm(directory, {recursive: true, force: true});
+  await fixture?.dispose();
   global.prismaGlobal = previousGlobal;
 });
 async function conversation() {

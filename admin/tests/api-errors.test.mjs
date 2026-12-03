@@ -1,13 +1,11 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import path from "node:path";
+import process from "node:process";
 import { after, before, beforeEach, test } from "node:test";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
-import { migrateTestDatabase } from "./helpers/database.mjs";
+import { createTestDatabase } from "./helpers/database.mjs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
@@ -35,14 +33,13 @@ const viewBundle = await build({
   external: ["react", "react/jsx-runtime"],
 });
 const previousGlobal = global.prismaGlobal;
-let directory;
+let fixture;
 let database;
 let repository;
 
 before(async () => {
-  directory = await mkdtemp(path.join(tmpdir(), "roman-api-errors-"));
-  const databaseUrl = `file:${path.join(directory, "test.sqlite").replaceAll("\\", "/")}`;
-  await migrateTestDatabase(databaseUrl);
+  fixture = await createTestDatabase();
+  const databaseUrl = fixture.url;
   database = new PrismaClient({
     datasourceUrl: databaseUrl,
   });
@@ -62,7 +59,7 @@ beforeEach(async () => {
 
 after(async () => {
   await database?.$disconnect();
-  if (directory) await rm(directory, { recursive: true, force: true });
+  await fixture?.dispose();
   global.prismaGlobal = previousGlobal;
 });
 
@@ -113,6 +110,20 @@ test("report groups global fallback and outage starts and exposes only categoric
     new Date("2026-09-23T14:00:00.000Z"),
   );
   assert.deepEqual(earlier, { from: "2026-08-25", to: "2026-09-23" });
+});
+
+test("concurrent incident writers converge without overlapping open intervals", async () => {
+  for (const state of ["fallback", "outage", "healthy"]) {
+    await Promise.all(Array.from({ length: 6 }, () => repository.setApiAvailability(state)));
+    assert.equal(await repository.getApiAvailability(), state);
+  }
+
+  const rows = await database.apiIncident.findMany({ orderBy: { startedAt: "asc" } });
+  assert.equal(rows.length, 2);
+  const fallback = rows.find(({ kind }) => kind === "fallback");
+  const outage = rows.find(({ kind }) => kind === "outage");
+  assert.equal(fallback.endedAt.getTime(), outage.startedAt.getTime());
+  assert.ok(outage.endedAt >= outage.startedAt);
 });
 
 test("dashboard presents an accessible outage chart and the selected UTC date range", async () => {

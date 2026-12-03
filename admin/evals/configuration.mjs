@@ -2543,7 +2543,7 @@ async function liveEvaluation(args) {
     JSON.stringify(
       {
         fixture:
-          "Synthetic configuration and history; dense Maple cases use an isolated SQLite test database. No storefront, browser or Live audio. Topic checks require human review.",
+          "Synthetic configuration and history; dense Maple cases use a disposable SQL Server test database. No storefront, browser or Live audio. Topic checks require human review.",
         providerRequests: budget.total,
         maxRequests,
         defaultSampleRequestCap: MAX_SAMPLE_REQUESTS,

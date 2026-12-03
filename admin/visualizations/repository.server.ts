@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { Prisma, VisualizationJob } from "@prisma/client";
+import { Prisma, type VisualizationJob } from "@prisma/client";
 import prisma from "../db.server";
-import { ConversationError } from "../conversations/errors.server";
+import { ConversationError, prismaWriteConflictCode } from "../conversations/errors.server";
+import { lockSqlResource } from "../sql-lock.server";
 import type { GalleryIdentity } from "./auth.server";
 import { readAsset, removeAsset, writeAsset } from "./storage.server";
 import {
@@ -55,6 +56,40 @@ export function jobDto(job: VisualizationJob): VisualizationJobDto {
 }
 const notFound = () =>
   new ConversationError(404, "This image is no longer available.");
+
+// Only Gallery mutations share this lock. The global storage and active-job
+// limits need one reservation decision across owners, and media deletion must
+// not race a selection, new reference or result publication. Keep provider and
+// file I/O outside this transaction. A deadlock victim can retry only its DB work.
+export async function withGalleryWrite<T>(work: (tx: Prisma.TransactionClient) => Promise<T>) {
+  const run = () => prisma.$transaction(async (tx) => {
+    await lockSqlResource(tx, "RomanGalleryCapacity");
+    return work(tx);
+  });
+  try {
+    return await run();
+  } catch (error) {
+    if (!prismaWriteConflictCode(error)) throw error;
+    return run();
+  }
+}
+
+export async function activeGalleryConversation(
+  tx: Prisma.TransactionClient,
+  id: string,
+  ownerId: string,
+  shop?: string,
+) {
+  // Hold the chat row through the media admission, so End Chat cannot commit
+  // between checking the active conversation and accepting the new media.
+  const [conversation] = await tx.$queryRaw<{ id: string; selectedWindowPhotoId: string | null }[]>`
+    SELECT [id], [selectedWindowPhotoId] FROM [dbo].[Conversation] WITH (UPDLOCK, ROWLOCK)
+    WHERE [id] = ${id} AND [galleryOwnerId] = ${ownerId} AND [status] = N'active'
+      ${shop === undefined ? Prisma.empty : Prisma.sql`AND [shop] = ${shop}`}
+  `;
+  return conversation;
+}
+
 export async function ownedPhoto(
   ownerId: string,
   id: string,
@@ -101,11 +136,9 @@ export async function selectWindow(
   windowId: string,
   namedTitle?: string,
 ) {
-  return prisma.$transaction(async (tx) => {
+  return withGalleryWrite(async (tx) => {
     const photo = await ownedPhoto(ownerId, windowId, tx);
-    const conversation = await tx.conversation.findFirst({
-      where: { id: conversationId, galleryOwnerId: ownerId, status: "active" },
-    });
+    const conversation = await activeGalleryConversation(tx, conversationId, ownerId);
     if (!conversation)
       throw new ConversationError(
         409,
@@ -233,31 +266,23 @@ export async function galleryCapacity(
   owner: GalleryIdentity,
   extra: number,
 ) {
-  const [photos, jobs, allPhotos, allJobs] = await Promise.all([
-    tx.windowPhoto.aggregate({
-      where: { ownerId: owner.id },
-      _sum: { bytes: true },
-    }),
-    tx.visualizationJob.aggregate({
-      where: { ownerId: owner.id },
-      _sum: { resultBytes: true, reservedBytes: true },
-    }),
-    tx.windowPhoto.aggregate({ _sum: { bytes: true } }),
-    tx.visualizationJob.aggregate({
-      _sum: { resultBytes: true, reservedBytes: true },
-    }),
-  ]);
+  // The service can hold 20 GiB even though each item fits a SQL int. Cast
+  // before summing so storage checks still work beyond 2 GiB.
+  const [totals] = await tx.$queryRaw<{ ownerBytes: bigint; storeBytes: bigint }[]>`
+    SELECT COALESCE(SUM(CASE WHEN [ownerId] = ${owner.id} THEN [bytes] ELSE 0 END), 0) AS [ownerBytes],
+           COALESCE(SUM([bytes]), 0) AS [storeBytes]
+    FROM (
+      SELECT [ownerId], CAST([bytes] AS bigint) AS [bytes]
+        FROM [dbo].[WindowPhoto] WHERE [bytes] > 0
+      UNION ALL
+      SELECT [ownerId], CAST(COALESCE([resultBytes], 0) AS bigint) + [reservedBytes]
+        FROM [dbo].[VisualizationJob] WHERE [resultBytes] > 0 OR [reservedBytes] > 0
+    ) AS [media]
+  `;
+  const extraBytes = BigInt(extra);
   if (
-    (photos._sum.bytes ?? 0) +
-      (jobs._sum.resultBytes ?? 0) +
-      (jobs._sum.reservedBytes ?? 0) +
-      extra >
-      MAX_GALLERY_BYTES ||
-    (allPhotos._sum.bytes ?? 0) +
-      (allJobs._sum.resultBytes ?? 0) +
-      (allJobs._sum.reservedBytes ?? 0) +
-      extra >
-      MAX_STORE_BYTES
+    totals.ownerBytes + extraBytes > BigInt(MAX_GALLERY_BYTES) ||
+    totals.storeBytes + extraBytes > BigInt(MAX_STORE_BYTES)
   )
     throw new ConversationError(
       429,
@@ -328,15 +353,8 @@ export async function saveWindow(
   const { image } = await normalizeRoomPhoto(input.bytes, {
     contentType: input.contentType,
   });
-  const reserved = await prisma.$transaction(async (tx) => {
-    const conversation = await tx.conversation.findFirst({
-      where: {
-        id: conversationId,
-        galleryOwnerId: owner.id,
-        shop: owner.shop,
-        status: "active",
-      },
-    });
+  const reserved = await withGalleryWrite(async (tx) => {
+    const conversation = await activeGalleryConversation(tx, conversationId, owner.id, owner.shop);
     if (!conversation)
       throw new ConversationError(
         409,
@@ -395,7 +413,7 @@ export async function saveWindow(
   if (!reserved.created) return photoDto(photo);
   try {
     await writeAsset(image.bytes, photo.assetKey);
-    const saved = await prisma.$transaction(async (tx) => {
+    const saved = await withGalleryWrite(async (tx) => {
       const allowed = await tx.windowPhoto.updateMany({
         where: { id: photo.id, deletedAt: null, uploadStatus: "saving" },
         data: {
@@ -490,7 +508,7 @@ export async function renameWindow(
       400,
       "The current window revision is required.",
     );
-  return prisma.$transaction(async (tx) => {
+  return withGalleryWrite(async (tx) => {
     const previous = await ownedPhoto(ownerId, id, tx);
     if (previous.revision !== revision)
       throw new ConversationError(
@@ -530,7 +548,7 @@ export async function renameWindow(
   });
 }
 export async function deleteWindow(ownerId: string, id: string) {
-  await prisma.$transaction(async (tx) => {
+  await withGalleryWrite(async (tx) => {
     await ownedPhoto(ownerId, id, tx);
     const now = new Date();
     await tx.windowPhoto.update({ where: { id }, data: {
@@ -545,7 +563,7 @@ export async function deleteWindow(ownerId: string, id: string) {
   await cleanupDeletedMedia();
 }
 export async function deleteVisualization(ownerId: string, id: string) {
-  await prisma.$transaction(async (tx) => {
+  await withGalleryWrite(async (tx) => {
     const job = await tx.visualizationJob.findFirst({
       where: { ownerId, id, deletedAt: null },
     });
@@ -667,7 +685,7 @@ export async function expirePreparations(transaction?: Prisma.TransactionClient)
     deadlineAt: { lte: now },
   };
   // The background pass stays read-only when there is nothing to expire. An
-  // admission already owns the writer and applies the deadline before quotas.
+  // admission already holds the Gallery lock and applies the deadline before quotas.
   if (!transaction && !await prisma.visualizationJob.findFirst({ where, select: { id: true } })) return;
   await (transaction ?? prisma).visualizationJob.updateMany({
     where,

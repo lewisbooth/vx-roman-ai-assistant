@@ -1,21 +1,17 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import process from "node:process";
 import { after, before, test } from "node:test";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
-import { migrateTestDatabase } from "./helpers/database.mjs";
+import { createTestDatabase } from "./helpers/database.mjs";
 
 const previousDb = global.prismaGlobal;
-let directory, db, sameQuotedConfiguration, wasRequestedQuoteDisclosed;
+let fixture, db, sameQuotedConfiguration, wasRequestedQuoteDisclosed;
 before(async () => {
-  directory = await mkdtemp(path.join(tmpdir(), "roman-quoted-configuration-"));
-  const datasourceUrl = "file:" + path.join(directory, "fixture.sqlite").replaceAll("\\", "/");
-  await migrateTestDatabase(datasourceUrl);
+  fixture = await createTestDatabase();
+  const datasourceUrl = fixture.url;
   global.prismaGlobal = db = new PrismaClient({ datasourceUrl });
   const bundle = await build({
     stdin: { contents: 'export * from "./admin/conversations/quoted-configuration.server"; export * from "./admin/conversations/quoted-configuration";', resolveDir: process.cwd() },
@@ -28,7 +24,7 @@ before(async () => {
 after(async () => {
   global.prismaGlobal = previousDb;
   await db?.$disconnect();
-  if (directory) await rm(directory, { recursive: true, force: true });
+  await fixture?.dispose();
 });
 
 function nativeQuote() {

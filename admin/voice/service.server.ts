@@ -152,7 +152,7 @@ interface EarlyProgress {
 }
 
 // Ephemeral connections belong to this one server process; captions and leases
-// belong to SQLite. A restart expires old leases rather than replaying work.
+// belong to SQL Server. A restart expires old leases rather than replaying work.
 const owners = new Map<string, VoiceOwner>();
 const maxConnections = 50;
 const DELEGATION_TRANSCRIPT_WAIT_MS = 2_000;

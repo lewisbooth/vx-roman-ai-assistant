@@ -1,14 +1,11 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import process from "node:process";
 import { after, before, beforeEach, test } from "node:test";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
-import { migrateTestDatabase } from "./helpers/database.mjs";
+import { createTestDatabase } from "./helpers/database.mjs";
 
 const require = createRequire(import.meta.url);
 const bundle = await build({
@@ -26,7 +23,7 @@ const bundle = await build({
 });
 const shop = "hd-dev-multi.myshopify.com";
 const origin = `https://${shop}`;
-let directory;
+let fixture;
 let database;
 let repository;
 let recordedQueries;
@@ -45,9 +42,8 @@ function loadRepository() {
 }
 
 before(async () => {
-  directory = await mkdtemp(path.join(tmpdir(), "roman-conversations-"));
-  const databaseUrl = `file:${path.join(directory, "test.sqlite").replaceAll("\\", "/")}`;
-  await migrateTestDatabase(databaseUrl);
+  fixture = await createTestDatabase();
+  const databaseUrl = fixture.url;
   database = new PrismaClient({
     datasourceUrl: databaseUrl,
     log: [{ emit: "event", level: "query" }],
@@ -76,13 +72,13 @@ beforeEach(async () => {
 
 after(async () => {
   await database?.$disconnect();
-  if (directory) await rm(directory, { recursive: true, force: true });
+  await fixture?.dispose();
   global.prismaGlobal = previousGlobal;
   if (previousAppUrl === undefined) delete process.env.SHOPIFY_APP_URL;
   else process.env.SHOPIFY_APP_URL = previousAppUrl;
 });
 
-test("a quiet conversation snapshot does not acquire SQLite's write transaction", async () => {
+test("a quiet conversation snapshot does not acquire an interactive transaction", async () => {
   const { conversationId: id } = await repository.createConversation(shop, origin);
   const queries = [];
   recordedQueries = queries;
@@ -94,7 +90,7 @@ test("a quiet conversation snapshot does not acquire SQLite's write transaction"
     recordedQueries = undefined;
   }
   assert.ok(queries.some((query) => query.includes("Conversation")));
-  assert.ok(!queries.some((query) => /^BEGIN/i.test(query)));
+  assert.ok(!queries.some((query) => /^(?:BEGIN|START TRANSACTION)\b/i.test(query)));
 });
 
 test("a snapshot read interleaved with a committed timeline write returns one coherent revision", async () => {

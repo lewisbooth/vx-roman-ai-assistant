@@ -138,6 +138,7 @@ import {
   recoverVoiceSessions,
 } from "../voice/repository.server";
 import prisma from "../db.server";
+import { withConversationWrite } from "./transaction.server";
 import {
   latestProductPage,
   scanProductVisit,
@@ -1109,6 +1110,7 @@ export async function getSnapshot(id: string): Promise<ConversationSnapshot> {
   // Do not repeat optimistic reads under churn or return mixed revisions.
   return prisma.$transaction(async (transaction) =>
     readSnapshot(transaction, await readHead(transaction)),
+    { isolationLevel: "Snapshot" },
   );
 }
 
@@ -1195,7 +1197,7 @@ export async function getGuideProductPage(id: string) {
     });
     if (!conversation) return undefined;
     return (await readGuideProductVisit(transaction, conversation)).page;
-  });
+  }, { isolationLevel: "Snapshot" });
 }
 
 /** Current facts remain independent of whichever transcript pages are loaded. */
@@ -1368,7 +1370,7 @@ export async function getHistoryPage(id: string, before: number) {
       before: start || null,
       entries: conversationEntries({ ...conversation, messages, voiceTranscripts, toolInvocations: photoPickerOwners }).map(publicEntry),
     } satisfies ConversationHistoryPage };
-  });
+  }, { isolationLevel: "Snapshot" });
 }
 
 /** Probe only revision/recovery metadata before loading any transcript history. */
@@ -1472,7 +1474,7 @@ export async function getModelHistory(id: string) {
   return prisma.$transaction(async (transaction) => {
     const conversation = await transaction.conversation.findUniqueOrThrow({ where: { id } });
     return readModelHistory(transaction, conversation, await getCurrentContext(id, transaction), conversation.nextSequence - 1);
-  });
+  }, { isolationLevel: "Snapshot" });
 }
 
 /** Read one coherent transcript for voice history and its current UI state. */
@@ -1523,7 +1525,7 @@ export async function getVoiceStartupContext(id: string) {
       lastPage: currentTimeline.flatMap((message) => message.parts)
         .filter((part) => part.type === "page_view" || part.type === "navigation").at(-1)?.path,
     };
-  });
+  }, { isolationLevel: "Snapshot" });
 }
 
 type VoiceQuestionAnswerInput = VoiceSelectionInput;
@@ -1748,7 +1750,7 @@ export async function appendVoiceQuestionAnswer(
   input: VoiceQuestionAnswerInput,
 ): Promise<VoiceQuestionAnswerReceipt> {
   input = validateVoiceQuestionAnswer(id, voiceId, input);
-  return prisma.$transaction(async (transaction) => {
+  return withConversationWrite(id, async (transaction) => {
     const conversation = await loadConversation(transaction, id);
     const receipt = await voiceQuestionAnswerReceipt(
       transaction,
@@ -1989,7 +1991,8 @@ export async function beginTurn(
       );
     }
   }
-  const admitted = await write(() => prisma.$transaction(async (transaction): Promise<StartedTurn | TurnClaim> => {
+  // Bound the wait for a pooled SQL connection separately from transaction work.
+  const admitted = await write(() => withConversationWrite(id, async (transaction): Promise<StartedTurn | TurnClaim> => {
     await expireVoiceSessions(transaction, id);
     // Voice and explicit card selections can refer to older source rows. Plain
     // text needs only the conversation head and the exact admission guards.
@@ -2086,7 +2089,7 @@ export async function beginTurn(
         (previous && (voiceTurn.offsetMs <= previous.offsetMs || voiceTurn.throughSequence <= previous.throughSequence)))
         throw new ConversationError(409, "This voice turn has no fresh matching speech.");
     }
-    const [updated] = await transaction.conversation.updateManyAndReturn({
+    const claimed = await transaction.conversation.updateMany({
       where: {
         id,
         status: "active",
@@ -2100,11 +2103,12 @@ export async function beginTurn(
         revision: { increment: 1 },
       },
     });
-    if (!updated)
+    if (claimed.count !== 1)
       throw new ConversationError(
         409,
         "Roman is still replying. Wait for that reply before sending another message.",
       );
+    const updated = await transaction.conversation.findUniqueOrThrow({ where: { id } });
     const assistantId = randomUUID();
     const now = new Date();
     await transaction.conversationMessage.createMany({
@@ -2149,7 +2153,7 @@ export async function beginTurn(
     if (voiceId || updated.galleryOwnerId || updated.selectedWindowPhotoId)
       return prepareAdmittedTurn(transaction, claim);
     return claim;
-  }), "admission");
+  }, { maxWait: 10_000 }), "admission");
   if (!("conversation" in admitted)) return admitted;
 
   try {
@@ -2167,7 +2171,7 @@ export async function beginTurn(
       const conversation = await transaction.conversation.findFirst({ where: ownsClaim });
       if (!conversation) throw new ConversationError(409, "This reply is no longer pending.");
       return prepareAdmittedTurn(transaction, { ...admitted, conversation });
-    }), "continuation");
+    }, { isolationLevel: "Snapshot" }), "continuation");
   } catch (error) {
     // Never retry the claim after commit. Close out only this exact undispatched reply.
     await write(() => finishTurn(id, admitted.assistantId, {
@@ -2367,7 +2371,7 @@ export async function finishTurn(
     resumeQuestionId?: string;
   },
 ): Promise<boolean> {
-  return prisma.$transaction(async (transaction) => {
+  return withConversationWrite(id, async (transaction) => {
     const conversation = await transaction.conversation.findUnique({ where: { id } });
     if (!conversation)
       throw new ConversationError(404, "This chat could not be found. Start a new chat.");
@@ -2825,7 +2829,7 @@ export async function failPending(id: string): Promise<void> {
     }))
   )
     return;
-  await prisma.$transaction(async (transaction) => {
+  await withConversationWrite(id, async (transaction) => {
     const abandoned = await transaction.conversationMessage.findMany({
       where: {
         conversationId: id,
@@ -2888,7 +2892,7 @@ export async function appendJourney(
       400,
       "Send a valid recent page view with a title of up to 200 characters.",
     );
-  return prisma.$transaction(async (transaction) => {
+  return withConversationWrite(id, async (transaction) => {
     const conversation = await loadConversation(transaction, id);
     requireActive(conversation);
     if (!isStorefrontPagePath(input.path, conversation.origin))
@@ -2945,7 +2949,7 @@ export async function appendJourney(
 export async function endConversation(
   id: string,
 ): Promise<ConversationSnapshot> {
-  return prisma.$transaction(async (transaction) => {
+  return withConversationWrite(id, async (transaction) => {
     const conversation = await loadConversation(transaction, id);
     if (conversation.status === "ended") return snapshot(conversation);
     await transaction.conversation.update({
@@ -3049,7 +3053,7 @@ export async function createToolInvocation(
   } catch {
     throw new ConversationError(400, "Invalid storefront tool arguments.");
   }
-  return prisma.$transaction(async (transaction) => {
+  return withConversationWrite(id, async (transaction) => {
     const conversation = await transaction.conversation.findUnique({
       where: { id },
       include: { messages: { where: { id: assistantId } } },
@@ -3129,7 +3133,7 @@ export async function claimToolInvocation(
   claim: ToolClaim,
 ): Promise<{ claimed: boolean }> {
   validateClaim(claim);
-  return prisma.$transaction(async (transaction) => {
+  return withConversationWrite(id, async (transaction) => {
     const conversation = await loadConversation(transaction, id);
     requireActive(conversation);
     const tool = invocation(conversation, invocationId);
@@ -3215,7 +3219,7 @@ export async function completeToolInvocation(
     throw new ConversationError(400, "Invalid storefront completion.");
   const productIdsJson = JSON.stringify(result.productIds);
   const error = result.error ?? null;
-  await prisma.$transaction(async (transaction) => {
+  await withConversationWrite(id, async (transaction) => {
     const conversation = await loadConversation(transaction, id);
     requireActive(conversation);
     const tool = invocation(conversation, invocationId);
@@ -3434,7 +3438,7 @@ export async function failToolInvocation(
 ) {
   if (!reason.trim() || reason.length > 500)
     throw new ConversationError(400, "Invalid storefront failure reason.");
-  return prisma.$transaction(async (transaction) => {
+  return withConversationWrite(id, async (transaction) => {
     const failed = await failToolInvocations(
       transaction,
       { id: invocationId, conversationId: id },

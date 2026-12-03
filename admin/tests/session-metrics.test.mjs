@@ -1,15 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import { performance } from "node:perf_hooks";
 import process from "node:process";
 import { after, before, beforeEach, test } from "node:test";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
-import { migrateTestDatabase } from "./helpers/database.mjs";
+import { createTestDatabase } from "./helpers/database.mjs";
+import { assertFixtureIndex, fixtureSeries } from "./helpers/sql-server-fixtures.mjs";
 
 const require = createRequire(import.meta.url);
 const bundle = await build({
@@ -38,15 +36,14 @@ const empty = {
   productCartSessions: 0,
 };
 const previousGlobal = global.prismaGlobal;
-let directory;
+let fixture;
 let database;
 let repository;
 const queries = [];
 
 before(async () => {
-  directory = await mkdtemp(path.join(tmpdir(), "roman-session-metrics-"));
-  const databaseUrl = `file:${path.join(directory, "test.sqlite").replaceAll("\\", "/")}`;
-  await migrateTestDatabase(databaseUrl);
+  fixture = await createTestDatabase();
+  const databaseUrl = fixture.url;
   database = new PrismaClient({
     datasourceUrl: databaseUrl,
     log: [{ emit: "event", level: "query" }],
@@ -76,7 +73,7 @@ beforeEach(async () => {
 
 after(async () => {
   await database?.$disconnect();
-  if (directory) await rm(directory, { recursive: true, force: true });
+  await fixture?.dispose();
   global.prismaGlobal = previousGlobal;
 });
 
@@ -299,6 +296,7 @@ test("only started voice and confirmed activities count once, including later ac
     { status: "failed" },
     { error: "Not confirmed" },
     { resultJson: '{"status":"uncertain"}' },
+    { resultJson: '{"status":"added "}' },
     { resultJson: '{"status":"already_in_cart"}', name: "add_sample_to_cart" },
     { resultJson: "invalid JSON" },
     { resultJson: null },
@@ -325,32 +323,27 @@ test("only started voice and confirmed activities count once, including later ac
   );
 });
 
-test("10,000 sessions use one indexed aggregate over 200,000 unrelated tools", async (context) => {
+test("10,000 sessions use one aggregate over 200,000 unrelated tools", async (context) => {
   const sessions = 10_000;
-  const timestamp = at.getTime();
-  await database.$executeRawUnsafe(
-    `WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<?)
-    INSERT INTO Conversation (id,shop,origin,credentialHash,credentialExpiresAt,createdAt,updatedAt)
-    SELECT printf('session-%05d',i),?,?,'synthetic-'||i,0,?,? FROM seq`,
-    sessions,
-    shop,
-    `https://${shop}`,
-    timestamp,
-    timestamp,
-  );
-  await database.$executeRawUnsafe(
-    `INSERT INTO ConversationMessage (id,conversationId,requestId,sequence,role,status,createdAt)
-    SELECT id,id,'synthetic-assistant',1,'assistant','complete',? FROM Conversation`,
-    timestamp,
-  );
-  await database.$executeRawUnsafe(
-    `WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<?)
-    INSERT INTO ToolInvocation (id,conversationId,assistantId,providerCallId,name,argumentsJson,resultJson,status,createdAt)
-    SELECT 'tool-'||i,printf('session-%05d',1+((i-1)/20)),printf('session-%05d',1+((i-1)/20)),
-    'call-'||i,'get_product','{}','{"status":"available"}','complete',? FROM seq`,
-    200_000,
-    timestamp,
-  );
+  await database.$executeRaw`
+    ${fixtureSeries(sessions)}
+    INSERT INTO [Conversation] ([id],[shop],[origin],[credentialHash],[credentialExpiresAt],[createdAt],[updatedAt])
+    SELECT CONCAT('session-', RIGHT(CONCAT('00000', n), 5)), ${shop}, ${`https://${shop}`},
+      CONCAT('synthetic-', n), ${new Date(0)}, ${at}, ${at}
+    FROM seq
+  `;
+  await database.$executeRaw`
+    INSERT INTO [ConversationMessage] ([id],[conversationId],[requestId],[sequence],[role],[status],[createdAt])
+    SELECT [id],[id],'synthetic-assistant',1,'assistant','complete',${at} FROM [Conversation]
+  `;
+  await database.$executeRaw`
+    ${fixtureSeries(200_000)}
+    INSERT INTO [ToolInvocation] ([id],[conversationId],[assistantId],[providerCallId],[name],
+      [argumentsJson],[resultJson],[status],[createdAt])
+    SELECT CONCAT('tool-', n), parent.id, parent.id,
+      CONCAT('call-', n),'get_product','{}','{"status":"available"}','complete',${at}
+    FROM seq CROSS APPLY (SELECT CONCAT('session-', RIGHT(CONCAT('00000', 1 + (n - 1) / 20), 5))) parent(id)
+  `;
   // A customer's Gallery photo can be reused in subsequent conversations.
   const room = await photo("session-00001");
   const jobs = Array.from({ length: 2000 }, (_, index) =>
@@ -362,25 +355,24 @@ test("10,000 sessions use one indexed aggregate over 200,000 unrelated tools", a
     await database.visualizationJob.createMany({
       data: jobs.slice(offset, offset + 500),
     });
-  await database.$executeRawUnsafe(
-    `INSERT INTO ToolInvocation (id,conversationId,assistantId,providerCallId,name,argumentsJson,resultJson,status,createdAt)
-    SELECT 'added-'||id,id,id,'synthetic-added','add_to_cart','{}',
-    '{"status":"added","message":"Added."}','complete',? FROM Conversation
-    WHERE (CAST(substr(id,9) AS INTEGER)-1)%10=0`,
-    timestamp,
-  );
-  await database.$executeRawUnsafe(
-    `INSERT INTO VoiceSession (id,conversationId,clientId,providerId,leaseExpiresAt,status,createdAt)
-    SELECT 'voice-'||id,id,'synthetic-client','synthetic-provider',?,'closed',? FROM Conversation
-    WHERE (CAST(substr(id,9) AS INTEGER)-1)%3=0`,
-    timestamp,
-    timestamp,
-  );
-  await database.$executeRawUnsafe(
-    `INSERT INTO ConversationMessage (id,conversationId,requestId,sequence,role,status,createdAt)
-    SELECT 'started-'||id,conversationId,'voice:'||id||':started',2,'context','complete',? FROM VoiceSession`,
-    timestamp,
-  );
+  await database.$executeRaw`
+    INSERT INTO [ToolInvocation] ([id],[conversationId],[assistantId],[providerCallId],[name],
+      [argumentsJson],[resultJson],[status],[createdAt])
+    SELECT CONCAT('added-', [id]),[id],[id],'synthetic-added','add_to_cart','{}',
+      '{"status":"added","message":"Added."}','complete',${at} FROM [Conversation]
+    WHERE (CAST(SUBSTRING([id], 9, 5) AS int) - 1) % 10 = 0
+  `;
+  await database.$executeRaw`
+    INSERT INTO [VoiceSession] ([id],[conversationId],[clientId],[providerId],[leaseExpiresAt],[status],[createdAt])
+    SELECT CONCAT('voice-', [id]),[id],'synthetic-client','synthetic-provider',${at},'closed',${at}
+    FROM [Conversation]
+    WHERE (CAST(SUBSTRING([id], 9, 5) AS int) - 1) % 3 = 0
+  `;
+  await database.$executeRaw`
+    INSERT INTO [ConversationMessage] ([id],[conversationId],[requestId],[sequence],[role],[status],[createdAt])
+    SELECT CONCAT('started-', [id]),[conversationId],CONCAT('voice:', [id], ':started'),
+      2,'context','complete',${at} FROM [VoiceSession]
+  `;
   queries.length = 0;
   const start = performance.now();
   const metrics = await repository.getSessionMetrics(shop, range);
@@ -394,26 +386,14 @@ test("10,000 sessions use one indexed aggregate over 200,000 unrelated tools", a
     productCartSessions: 1000,
   });
   assert.equal(queries.length, 1);
-  const reportQuery = queries[0];
-  const plan = await database.$queryRawUnsafe(
-    `EXPLAIN QUERY PLAN ${reportQuery.query}`,
-    ...JSON.parse(reportQuery.params),
-  );
-  const details = plan.map((row) => row.detail).join("\n");
-  assert.match(details, /Conversation_shop_createdAt_idx/);
-  assert.match(details, /VisualizationJob_conversationId_idx/);
-  assert.equal(
-    (details.match(/ToolInvocation_conversationId_name_status_idx/g) ?? [])
-      .length,
-    2,
-  );
-  assert.match(
-    details,
-    /ConversationMessage_conversationId_requestId_role_key/,
-  );
-  assert.match(details, /VoiceTranscript_voiceId_providerEventId_key/);
-  assert.doesNotMatch(details, /SCAN [jtmxv]\b/);
+  assert.match(queries[0].query, /COUNT_BIG\(\*\) AS sessions/i);
+  assert.doesNotMatch(queries[0].query, /partsJson/);
+  await assertFixtureIndex(database, "Conversation", ["shop", "createdAt"]);
+  await assertFixtureIndex(database, "VisualizationJob", ["conversationId"]);
+  await assertFixtureIndex(database, "ToolInvocation", ["conversationId", "name", "status"]);
+  await assertFixtureIndex(database, "ConversationMessage", ["conversationId", "requestId", "role"]);
+  await assertFixtureIndex(database, "VoiceTranscript", ["voiceId"]);
   context.diagnostic(
-    `10,000 sessions and 201,000 tools: ${duration.toFixed(1)} ms, one database aggregate and indexed activity lookups. Synthetic local timing, not a production guarantee.`,
+    `10,000 sessions and 201,000 tools: ${duration.toFixed(1)} ms in one aggregate. Synthetic local timing, not a production guarantee.`,
   );
 });

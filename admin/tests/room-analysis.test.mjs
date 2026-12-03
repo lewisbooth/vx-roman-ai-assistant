@@ -10,7 +10,7 @@ import { setTimeout as pause } from "node:timers/promises";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
 import sharp from "sharp";
-import { migrateTestDatabase } from "./helpers/database.mjs";
+import { createTestDatabase } from "./helpers/database.mjs";
 
 const require = createRequire(import.meta.url);
 const observation = {
@@ -33,7 +33,7 @@ const envNames = ["ROMAN_MEDIA_ROOT", "ROMAN_VISUALIZATIONS_ENABLED", "ROMAN_VIS
 const savedEnv = Object.fromEntries(envNames.map(name => [name, process.env[name]]));
 const savedPrisma = global.prismaGlobal;
 const savedProvider = global.__roomAnalysis;
-let directory, database, api, bytes, calls, provider;
+let databaseFixture, directory, database, api, bytes, calls, provider;
 function gate() { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; }
 async function until(check) { for (let i = 0; i < 200; i++) { if (await check()) return; await pause(10); } throw new Error("Analysis did not settle."); }
 async function settled(id) {
@@ -50,8 +50,8 @@ async function fixture() {
 }
 before(async () => {
   directory = await mkdtemp(path.join(tmpdir(), "roman-room-analysis-"));
-  const datasourceUrl = `file:${path.join(directory, "test.sqlite").replaceAll("\\", "/")}`;
-  await migrateTestDatabase(datasourceUrl);
+  databaseFixture = await createTestDatabase();
+  const datasourceUrl = databaseFixture.url;
   database = new PrismaClient({ datasourceUrl }); global.prismaGlobal = database;
   Object.assign(process.env, { ROMAN_MEDIA_ROOT: path.join(directory, "media"), ROMAN_VISUALIZATIONS_ENABLED: "true", ROMAN_VISUALIZATIONS_SHOPS: "", OPENAI_API_KEY: "synthetic" });
   bytes = await sharp({ create: { width: 64, height: 64, channels: 3, background: "#e0d0c0" } }).jpeg().toBuffer();
@@ -67,7 +67,9 @@ beforeEach(async () => {
   api = load();
 });
 after(async () => {
-  await database?.$disconnect(); if (directory) await rm(directory, { recursive: true, force: true });
+  await database?.$disconnect();
+  await databaseFixture?.dispose();
+  if (directory) await rm(directory, { recursive: true, force: true });
   global.prismaGlobal = savedPrisma; global.__roomAnalysis = savedProvider;
   for (const key of envNames) { if (savedEnv[key] === undefined) delete process.env[key]; else process.env[key] = savedEnv[key]; }
 });

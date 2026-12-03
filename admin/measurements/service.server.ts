@@ -13,6 +13,7 @@ import { parseProductPath } from "../../shared/product-path";
 import prisma from "../db.server";
 import { ConversationError } from "../conversations/errors.server";
 import { MAX_TURN_TOOL_CALLS } from "../conversations/limits.server";
+import { lockConversationWrite, withConversationWrite } from "../conversations/transaction.server";
 
 const processStartedAt = new Date();
 const maxProductDrafts = 20;
@@ -157,6 +158,8 @@ export async function executeManualMeasurementTool(
     throw new ConversationError(400, "Send a requestId UUID.");
   const call = parseCall(name, args);
   return prisma.$transaction(async (transaction) => {
+    if (call.name === "set_measurements")
+      await lockConversationWrite(transaction, conversationId);
     await requireActive(transaction, conversationId);
     if (call.name === "get_measurements")
       return executeCall(transaction, conversationId, call);
@@ -210,7 +213,7 @@ export async function executeMeasurementTool(
     throw new ConversationError(400, "Invalid measurement call ID.");
   const call = parseCall(name, args);
   const argumentsJson = JSON.stringify(call.arguments);
-  return prisma.$transaction(async (transaction) => {
+  return withConversationWrite(conversationId, async (transaction) => {
     const conversation = await requireActive(transaction, conversationId);
     const existing = await transaction.toolInvocation.findUnique({
       where: {

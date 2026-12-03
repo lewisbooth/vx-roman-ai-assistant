@@ -1,13 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
-import { migrateTestDatabase } from "./helpers/database.mjs";
+import { createTestDatabase } from "./helpers/database.mjs";
 
 const require = createRequire(import.meta.url);
 const { outputFiles } = await build({
@@ -19,7 +16,7 @@ const { outputFiles } = await build({
   external: ["@prisma/client"],
 });
 const previousGlobal = global.prismaGlobal;
-let directory;
+let fixture;
 let database;
 let secondConnection;
 let repository;
@@ -37,9 +34,8 @@ function loadRepository(client) {
 }
 
 before(async () => {
-  directory = await mkdtemp(path.join(tmpdir(), "roman-guide-summary-"));
-  const databaseUrl = `file:${path.join(directory, "test.sqlite").replaceAll("\\", "/")}`;
-  await migrateTestDatabase(databaseUrl);
+  fixture = await createTestDatabase();
+  const databaseUrl = fixture.url;
   database = new PrismaClient({ datasourceUrl: databaseUrl });
   secondConnection = new PrismaClient({ datasourceUrl: databaseUrl });
   repository = loadRepository(database);
@@ -53,7 +49,7 @@ beforeEach(async () => {
 
 after(async () => {
   await Promise.all([database?.$disconnect(), secondConnection?.$disconnect()]);
-  if (directory) await rm(directory, { recursive: true, force: true });
+  await fixture?.dispose();
   global.prismaGlobal = previousGlobal;
 });
 
@@ -86,7 +82,7 @@ test("recent URL aliases share a completed summary across database connections",
   assert.deepEqual(records.get(guideUrl).verifiedAt, verifiedAt);
   assert.ok(records.get(guideUrl).summarizedAt instanceof Date);
   assert.equal(await database.guidePdfSummary.count(), 1);
-  const source = await database.guidePdfSource.findUniqueOrThrow({ where: { url: guideUrl } });
+  const source = await database.guidePdfSource.findFirstOrThrow({ where: { url: guideUrl } });
   assert.deepEqual(source.lastModified, lastModified);
   assert.equal(source.etag, etag);
   assert.equal((await repository.lookupGuideSummaries([guideUrl], formatVersion, newerVerification)).size, 0);

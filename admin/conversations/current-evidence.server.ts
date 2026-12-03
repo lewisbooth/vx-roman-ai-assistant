@@ -3,11 +3,8 @@ import { Prisma, type ConversationMessage } from "@prisma/client";
 type MessageFact = "navigation" | "page" | "question" | "customer" | "speech" | "mediaIntent";
 
 const pageEvidence = Prisma.sql`
-  "status" = 'complete'
-  AND ("partsJson" LIKE '%"type":"navigation"%' OR "partsJson" LIKE '%"type":"page_view"%')
-`;
-const indexedPageMessages = Prisma.sql`
-  "ConversationMessage" INDEXED BY "ConversationMessage_current_page_idx"
+  [status] = N'complete'
+  AND ([partsJson] LIKE N'%"type":"navigation"%' OR [partsJson] LIKE N'%"type":"page_view"%')
 `;
 
 /** Scan only completed context page events when reconstructing a guide visit. */
@@ -18,58 +15,52 @@ export function readPageObservationRows(
   limit: number,
 ) {
   return transaction.$queryRaw<ConversationMessage[]>(Prisma.sql`
-    SELECT * FROM ${indexedPageMessages}
-    WHERE "conversationId" = ${id} AND "role" = 'context' AND ${pageEvidence}
-      ${before === undefined ? Prisma.empty : Prisma.sql`AND "sequence" < ${before}`}
-    ORDER BY "sequence" DESC LIMIT ${limit}
+    SELECT TOP (${limit}) * FROM [ConversationMessage]
+    WHERE [conversationId] = ${id} AND [role] = N'context' AND ${pageEvidence}
+      ${before === undefined ? Prisma.empty : Prisma.sql`AND [sequence] < ${before}`}
+    ORDER BY [sequence] DESC
   `);
 }
 
-/** Find the latest source row for each fact without scanning or rewriting the timeline. */
+/** Read only this conversation and return the original latest row for each fact. */
 export async function readCurrentEvidence(
   transaction: Prisma.TransactionClient,
   id: string,
   includeMediaIntent: boolean,
 ) {
-  // The literal LIKE predicates match the previous Prisma contains lookups and
-  // the partial indexes in the current conversation evidence migration. Pin
-  // those indexes so SQLite cannot choose a full conversation scan when stats
-  // are absent. The caller still validates and projects the original parts.
+  const mediaSequence = includeMediaIntent
+    ? Prisma.sql`MAX(CASE WHEN [status] = N'complete' AND [partsJson] LIKE N'%"customerIntent":true%'
+                THEN [sequence] END)`
+    : Prisma.sql`CAST(NULL AS int)`;
+  // Azure SQL cannot filter an index with LIKE. Evaluate all predicates in one
+  // conversation-scoped pass and project only their original timeline rows.
   const [messages, caption] = await Promise.all([
     transaction.$queryRaw<Array<ConversationMessage & { fact: MessageFact }>>(Prisma.sql`
-      WITH evidence(fact, id) AS (
-        VALUES ('navigation', (
-          SELECT "id" FROM "ConversationMessage" INDEXED BY "ConversationMessage_current_navigation_idx"
-          WHERE "conversationId" = ${id} AND "status" = 'complete'
-            AND "partsJson" LIKE '%"type":"navigation"%'
-          ORDER BY "sequence" DESC LIMIT 1
-        )), ('page', (
-          SELECT "id" FROM ${indexedPageMessages}
-          WHERE "conversationId" = ${id} AND ${pageEvidence}
-          ORDER BY "sequence" DESC LIMIT 1
-        )), ('question', (
-          SELECT "id" FROM "ConversationMessage" INDEXED BY "ConversationMessage_current_question_idx"
-          WHERE "conversationId" = ${id} AND "status" = 'complete'
-            AND "partsJson" LIKE '%"type":"question"%'
-          ORDER BY "sequence" DESC LIMIT 1
-        )), ('customer', (
-          SELECT "id" FROM "ConversationMessage"
-          WHERE "conversationId" = ${id} AND "role" = 'user'
-          ORDER BY "sequence" DESC LIMIT 1
-        )), ('speech', (
-          SELECT "id" FROM "ConversationMessage" INDEXED BY "ConversationMessage_current_speech_idx"
-          WHERE "conversationId" = ${id} AND "role" = 'context'
-            AND "partsJson" LIKE '%"type":"voice_turn"%'
-          ORDER BY "sequence" DESC LIMIT 1
-        )), ('mediaIntent', CASE WHEN ${includeMediaIntent} THEN (
-          SELECT "id" FROM "ConversationMessage" INDEXED BY "ConversationMessage_current_media_intent_idx"
-          WHERE "conversationId" = ${id} AND "status" = 'complete'
-            AND "partsJson" LIKE '%"customerIntent":true%'
-          ORDER BY "sequence" DESC LIMIT 1
-        ) END)
+      WITH latest AS (
+        SELECT [conversationId],
+          MAX(CASE WHEN [status] = N'complete' AND [partsJson] LIKE N'%"type":"navigation"%'
+              THEN [sequence] END) AS [navigation],
+          MAX(CASE WHEN ${pageEvidence} THEN [sequence] END) AS [page],
+          MAX(CASE WHEN [status] = N'complete' AND [partsJson] LIKE N'%"type":"question"%'
+              THEN [sequence] END) AS [question],
+          MAX(CASE WHEN [role] = N'user' THEN [sequence] END) AS [customer],
+          MAX(CASE WHEN [role] = N'context' AND [partsJson] LIKE N'%"type":"voice_turn"%'
+              THEN [sequence] END) AS [speech],
+          ${mediaSequence} AS [mediaIntent]
+        FROM [ConversationMessage]
+        WHERE [conversationId] = ${id}
+        GROUP BY [conversationId]
       )
-      SELECT evidence.fact, message.*
-      FROM evidence JOIN "ConversationMessage" message ON message."id" = evidence.id
+      SELECT evidence.[fact], message.*
+      FROM latest
+      CROSS APPLY (VALUES
+        (N'navigation', latest.[navigation]), (N'page', latest.[page]),
+        (N'question', latest.[question]), (N'customer', latest.[customer]),
+        (N'speech', latest.[speech]), (N'mediaIntent', latest.[mediaIntent])
+      ) AS evidence ([fact], [sequence])
+      JOIN [ConversationMessage] AS message
+        ON message.[conversationId] = latest.[conversationId]
+        AND message.[sequence] = evidence.[sequence]
     `),
     transaction.voiceTranscript.findFirst({
       where: { conversationId: id, role: "user" },

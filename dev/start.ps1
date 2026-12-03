@@ -4,6 +4,7 @@ param([switch]$SkipBuild, [switch]$Rollback)
 
 $ErrorActionPreference = 'Stop'
 if ($SkipBuild -and $Rollback) { throw 'Choose either -SkipBuild or -Rollback.' }
+. "$PSScriptRoot/sql-env.ps1"
 
 function Invoke-Docker {
     & docker @args
@@ -86,6 +87,7 @@ try {
     try { $locked = $deploymentLock.WaitOne(0) }
     catch [Threading.AbandonedMutexException] { $locked = $true }
     if (!$locked) { throw 'Another Roman start is in progress.' }
+    Initialize-RomanSqlEnvironment
 
     $oldLatest = Get-ImageId $latestTag
     $oldRollback = Get-ImageId $rollbackTag
@@ -109,6 +111,11 @@ try {
         }
         $candidate = Get-ImageId $latestTag
         if (!$candidate) { throw "No candidate image is tagged $latestTag." }
+        $labels = Invoke-Docker image inspect --format '{{json .Config.Labels}}' $candidate | ConvertFrom-Json
+        $database = if ($labels) { $labels.PSObject.Properties['org.vx.roman.database'] }
+        if (!$database -or $database.Value -ne 'sqlserver') {
+            throw 'The candidate image uses the old SQLite database. It cannot be started by the SQL Server deployment script.'
+        }
         Invoke-Docker compose up -d --no-build --pull never admin | Out-Host
 
         for ($attempt = 1; $attempt -le 30; $attempt++) {

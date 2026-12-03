@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import prisma from "../db.server";
+import { lockSqlResource } from "../sql-lock.server";
 
 export type ApiAvailability = "healthy" | "fallback" | "outage";
 type IncidentKind = Exclude<ApiAvailability, "healthy">;
@@ -65,17 +66,18 @@ export function readApiErrorRange(
 export async function setApiAvailability(state: ApiAvailability): Promise<void> {
   if (state !== "healthy" && state !== "fallback" && state !== "outage")
     throw new RangeError("Invalid API availability state.");
-  const at = new Date();
   await prisma.$transaction(async (transaction) => {
+    await lockSqlResource(transaction, "RomanApiAvailability");
     const open = await transaction.apiIncident.findFirst({
       where: { endedAt: null },
       select: { id: true, kind: true, startedAt: true },
     });
     if (open?.kind === state || (!open && state === "healthy")) return;
+    const at = new Date(Math.max(Date.now(), open?.startedAt.getTime() ?? 0));
     if (open)
       await transaction.apiIncident.update({
         where: { id: open.id },
-        data: { endedAt: new Date(Math.max(at.getTime(), open.startedAt.getTime())) },
+        data: { endedAt: at },
       });
     if (state !== "healthy")
       await transaction.apiIncident.create({

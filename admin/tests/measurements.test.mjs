@@ -1,14 +1,11 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import process from "node:process";
 import { after, before, beforeEach, test } from "node:test";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
-import { migrateTestDatabase } from "./helpers/database.mjs";
+import { createTestDatabase } from "./helpers/database.mjs";
 
 const require = createRequire(import.meta.url);
 const bundle = await build({
@@ -24,7 +21,7 @@ const bundle = await build({
   platform: "node",
   external: ["@prisma/client"],
 });
-let directory;
+let fixture;
 let database;
 let api;
 const previousGlobal = global.prismaGlobal;
@@ -48,9 +45,8 @@ function load() {
 }
 
 before(async () => {
-  directory = await mkdtemp(path.join(tmpdir(), "roman-measurements-"));
-  const databaseUrl = `file:${path.join(directory, "test.sqlite").replaceAll("\\", "/")}`;
-  await migrateTestDatabase(databaseUrl);
+  fixture = await createTestDatabase();
+  const databaseUrl = fixture.url;
   database = new PrismaClient({
     datasourceUrl: databaseUrl,
   });
@@ -65,7 +61,7 @@ beforeEach(async () => {
 after(async () => {
   await database?.$disconnect();
   global.prismaGlobal = previousGlobal;
-  if (directory) await rm(directory, { recursive: true, force: true });
+  await fixture?.dispose();
 });
 
 async function conversation(shop = "hd-dev-single.myshopify.com") {
@@ -537,7 +533,7 @@ test("a failed outcome insert rolls back the draft and revision together", async
   const id = await conversation();
   const assistantId = await assistant(id);
   await database.$executeRawUnsafe(
-    `CREATE TRIGGER reject_measurement_outcome BEFORE INSERT ON ToolInvocation BEGIN SELECT RAISE(ABORT, 'synthetic outcome failure'); END;`,
+    "ALTER TABLE dbo.ToolInvocation WITH NOCHECK ADD CONSTRAINT reject_measurement_outcome CHECK (1 = 0)",
   );
   try {
     await assert.rejects(
@@ -550,7 +546,7 @@ test("a failed outcome insert rolls back the draft and revision together", async
       ),
     );
   } finally {
-    await database.$executeRawUnsafe("DROP TRIGGER reject_measurement_outcome");
+    await database.$executeRawUnsafe("ALTER TABLE dbo.ToolInvocation DROP CONSTRAINT reject_measurement_outcome");
   }
   assert.equal(await database.measurementDraft.count(), 0);
   assert.equal(await database.toolInvocation.count(), 0);

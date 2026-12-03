@@ -1,13 +1,10 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
-import { migrateTestDatabase } from "./helpers/database.mjs";
+import { createTestDatabase } from "./helpers/database.mjs";
 
 const require = createRequire(import.meta.url);
 const bundle = await build({
@@ -18,12 +15,11 @@ const bundle = await build({
   platform: "node",
   external: ["@prisma/client"],
 });
-let directory, database, repository, conversationId, assistantId, voiceId;
+let fixture, database, repository, conversationId, assistantId, voiceId;
 const previousGlobal = global.prismaGlobal;
 before(async () => {
-  directory = await mkdtemp(path.join(tmpdir(), "roman-usage-"));
-  const databaseUrl = `file:${path.join(directory, "test.sqlite").replaceAll("\\", "/")}`;
-  await migrateTestDatabase(databaseUrl);
+  fixture = await createTestDatabase();
+  const databaseUrl = fixture.url;
   database = new PrismaClient({
     datasourceUrl: databaseUrl,
   });
@@ -69,7 +65,7 @@ beforeEach(async () => {
 });
 after(async () => {
   await database?.$disconnect();
-  if (directory) await rm(directory, { recursive: true, force: true });
+  await fixture?.dispose();
   global.prismaGlobal = previousGlobal;
 });
 const attempt = (extra = {}) => ({

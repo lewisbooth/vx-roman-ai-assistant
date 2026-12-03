@@ -8,7 +8,7 @@ import process from "node:process";
 import {after, before, test} from "node:test";
 import {PrismaClient} from "@prisma/client";
 import {build} from "esbuild";
-import { migrateTestDatabase } from "./helpers/database.mjs";
+import { createTestDatabase } from "./helpers/database.mjs";
 
 const require = createRequire(import.meta.url);
 const bundle = await build({
@@ -19,12 +19,12 @@ const bundle = await build({
 });
 const origin = "https://hd-dev-single.myshopify.com";
 const previousGlobal = global.prismaGlobal;
-let directory, database, repository;
+let databaseFixture, directory, database, repository;
 
 before(async () => {
   directory = await mkdtemp(path.join(tmpdir(), "roman-photo-projection-"));
-  const databaseUrl = `file:${path.join(directory, "test.sqlite").replaceAll("\\", "/")}`;
-  await migrateTestDatabase(databaseUrl);
+  databaseFixture = await createTestDatabase();
+  const databaseUrl = databaseFixture.url;
   database = new PrismaClient({datasourceUrl: databaseUrl});
   global.prismaGlobal = database;
   const module = {exports: {}};
@@ -33,7 +33,8 @@ before(async () => {
 });
 after(async () => {
   await database?.$disconnect();
-  if (directory) await rm(directory, {recursive: true, force: true});
+  await databaseFixture?.dispose();
+  if (directory) await rm(directory, { recursive: true, force: true });
   global.prismaGlobal = previousGlobal;
 });
 

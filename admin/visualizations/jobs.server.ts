@@ -27,6 +27,7 @@ import {
   VISUALIZATION_PROMPT_VERSION,
 } from "./prompt.server";
 import {
+  activeGalleryConversation,
   cleanupDeletedMedia,
   expirePreparations,
   galleryCapacity,
@@ -36,6 +37,7 @@ import {
   ownedJob,
   ownedPhoto,
   requestHash,
+  withGalleryWrite,
 } from "./repository.server";
 import { readAsset, removeAsset, writeAsset } from "./storage.server";
 import { fetchProductReferences, ProductImageError } from "./product-images.server";
@@ -169,15 +171,8 @@ export async function startVisualization(
       );
     return jobDto(existing);
   }
-  return prisma.$transaction(async (tx) => {
-    const conversation = await tx.conversation.findFirst({
-      where: {
-        id: conversationId,
-        galleryOwnerId: owner.id,
-        shop: owner.shop,
-        status: "active",
-      },
-    });
+  return withGalleryWrite(async (tx) => {
+    const conversation = await activeGalleryConversation(tx, conversationId, owner.id, owner.shop);
     if (!conversation)
       throw new ConversationError(
         409,
@@ -494,7 +489,7 @@ async function finishJob(
   resultKey?: string,
   resultBytes?: number,
 ) {
-  const published = await prisma.$transaction(async (tx) => {
+  const published = await withGalleryWrite(async (tx) => {
     const job = await tx.visualizationJob.findUnique({ where: { id } });
     if (!job) return false;
     if (job.deletedAt) {
@@ -637,7 +632,7 @@ async function executeJob(id: string, origin: string) {
       );
       return;
     }
-    const attempt = await prisma.$transaction(async (tx) => {
+    const attempt = await withGalleryWrite(async (tx) => {
       const allowed = await tx.visualizationJob.updateMany({
         where: {
           id,
@@ -739,6 +734,9 @@ async function executeJob(id: string, origin: string) {
           status: "saving",
           resultKey: key,
           resultBytes: result.image.bytes.length,
+          // Exchange the maximum reservation for the known image size in one
+          // write. A concurrent quota check must never count both or neither.
+          reservedBytes: 0,
         },
       });
       if (!saving.count) {

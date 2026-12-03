@@ -6,6 +6,7 @@ import type { QuestionPart } from "../../shared/questions";
 import { ROMAN_WELCOME_QUESTION } from "../prompts/shared.server";
 import prisma from "../db.server";
 import { ConversationError } from "../conversations/errors.server";
+import { withConversationWrite } from "../conversations/transaction.server";
 
 export const VOICE_LEASE_MS = 45_000;
 const processStartedAt = new Date();
@@ -68,7 +69,7 @@ function requireActiveConversation(status: string) {
     );
 }
 
-/** Reusable inside text-turn transactions so mode changes share the same DB lock. */
+/** Text and voice writers hold the conversation row before recovering its lease. */
 export function expiredVoiceSessionWhere(
   now = new Date(),
 ): Prisma.VoiceSessionWhereInput {
@@ -112,7 +113,7 @@ export async function recoverVoiceSessions(conversationId: string) {
     select: { id: true },
   });
   if (stale)
-    await prisma.$transaction((transaction) =>
+    await withConversationWrite(conversationId, (transaction) =>
       expireVoiceSessions(transaction, conversationId),
     );
 }
@@ -120,9 +121,11 @@ export async function recoverVoiceSessions(conversationId: string) {
 // Commit expiry recovery even when the requested operation then reports a conflict.
 // Other failures roll back. Each operation validates before making its own writes.
 async function voiceTransaction<T>(
+  conversationId: string,
   operation: (transaction: Prisma.TransactionClient) => Promise<T>,
 ): Promise<T> {
-  const result = await prisma.$transaction(async (transaction) => {
+  requireUuid(conversationId);
+  const result = await withConversationWrite(conversationId, async (transaction) => {
     try {
       return { value: await operation(transaction) };
     } catch (error) {
@@ -140,7 +143,7 @@ export async function reserveVoiceSession(
 ): Promise<{ session: VoiceSession; created: boolean }> {
   requireUuid(voiceId);
   requireUuid(clientId);
-  return voiceTransaction(async (transaction) => {
+  return voiceTransaction(conversationId, async (transaction) => {
     const conversation = await requireConversation(transaction, conversationId);
     const now = new Date();
     await expireVoiceSessions(transaction, conversationId, now);
@@ -212,7 +215,7 @@ export async function activateVoiceSession(
 ): Promise<VoiceSession> {
   if (typeof providerId !== "string" || !/^[\w.-]{1,200}$/.test(providerId))
     throw new ConversationError(400, "Invalid voice provider session.");
-  return voiceTransaction(async (transaction) => {
+  return voiceTransaction(conversationId, async (transaction) => {
     const conversation = await requireConversation(transaction, conversationId);
     await expireVoiceSessions(transaction, conversationId);
     const session = await requireSession(
@@ -306,7 +309,7 @@ export async function markVoiceStarted(
   clientId: string,
   offerWelcome = false,
 ): Promise<void> {
-  await voiceTransaction(async (transaction) => {
+  await voiceTransaction(conversationId, async (transaction) => {
     const conversation = await requireConversation(transaction, conversationId);
     await expireVoiceSessions(transaction, conversationId);
     const session = await requireSession(
@@ -392,21 +395,22 @@ export async function heartbeatVoiceSession(
   requireUuid(conversationId);
   requireUuid(voiceId);
   requireUuid(clientId);
-  return voiceTransaction(async (transaction) => {
-    // Read the clock after acquiring SQLite's writer. An expired lease cannot
-    // be renewed by a heartbeat that entered the queue before the deadline.
+  return voiceTransaction(conversationId, async (transaction) => {
+    // Check after locking the conversation. A heartbeat that waited for another
+    // write cannot revive a lease that has already expired.
     const now = new Date();
-    const [renewed] = await transaction.voiceSession.updateManyAndReturn({
-      where: {
-        id: voiceId,
-        conversationId,
-        clientId,
-        status: { in: activeStatuses },
-        NOT: expiredVoiceSessionWhere(now),
-        conversation: { status: "active" },
-      },
-      data: { leaseExpiresAt: new Date(now.getTime() + VOICE_LEASE_MS) },
-    });
+    const [renewed] = await transaction.$queryRaw<VoiceSession[]>`
+      UPDATE [dbo].[VoiceSession]
+      SET [leaseExpiresAt] = ${new Date(now.getTime() + VOICE_LEASE_MS)}
+      OUTPUT INSERTED.*
+      WHERE [id] = ${voiceId} AND [conversationId] = ${conversationId}
+        AND [clientId] = ${clientId} AND [status] IN (N'starting', N'active')
+        AND [leaseExpiresAt] > ${now} AND [createdAt] >= ${processStartedAt}
+        AND EXISTS (
+          SELECT 1 FROM [dbo].[Conversation]
+          WHERE [id] = ${conversationId} AND [status] = N'active'
+        );
+    `;
     if (renewed) return renewed;
 
     // Only rejected renewals need to diagnose ownership and commit recovery.
@@ -445,7 +449,7 @@ export async function closeVoiceSession(
   },
 ): Promise<VoiceSession> {
   validateCloseOutcome(outcome);
-  return voiceTransaction(async (transaction) => {
+  return voiceTransaction(conversationId, async (transaction) => {
     await requireConversation(transaction, conversationId);
     const session = await requireSession(
       transaction,
@@ -508,7 +512,7 @@ export async function cancelVoiceSession(
   requireUuid(voiceId);
   requireUuid(clientId);
   validateCloseOutcome(outcome);
-  return voiceTransaction(async (transaction) => {
+  return voiceTransaction(conversationId, async (transaction) => {
     const conversation = await requireConversation(transaction, conversationId);
     const existing = await transaction.voiceSession.findUnique({
       where: { id: voiceId },
@@ -602,7 +606,7 @@ export async function appendVoiceTranscript(
   value: unknown,
 ): Promise<VoiceTranscriptFragment> {
   const input = parseTranscript(value);
-  return voiceTransaction(async (transaction) => {
+  return voiceTransaction(conversationId, async (transaction) => {
     const conversation = await requireConversation(transaction, conversationId);
     await expireVoiceSessions(transaction, conversationId);
     const session = await requireSession(transaction, conversationId, voiceId);
@@ -638,11 +642,11 @@ export async function appendVoiceTranscript(
         ...input,
       },
     });
-    await transaction.conversation.update({
+    const updated = await transaction.conversation.updateMany({
       where: { id: conversationId },
       data: { nextSequence: { increment: 1 }, revision: { increment: 1 } },
-      select: { id: true },
     });
+    if (updated.count !== 1) throw new Error("The locked voice caption conversation disappeared.");
     return fragment(row);
   });
 }

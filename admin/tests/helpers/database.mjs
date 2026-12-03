@@ -1,74 +1,92 @@
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
-import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { PrismaClient } from "@prisma/client";
 
+const run = promisify(execFile);
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const prisma = createRequire(import.meta.url).resolve("prisma/build/index.js");
 
-function runPrisma(databaseUrl, args, sql) {
-  const env = {
-    ...process.env,
-    DATABASE_URL: databaseUrl,
-    CHECKPOINT_DISABLE: "1",
+function testServerUrl(name) {
+  const url = process.env.ROMAN_TEST_DATABASE_URL?.trim();
+  if (!url?.startsWith("sqlserver://")) {
+    throw new Error("Set ROMAN_TEST_DATABASE_URL to a SQL Server master URL on the local test instance.");
+  }
+  const firstProperty = url.indexOf(";");
+  const server = firstProperty < 0 ? url : url.slice(0, firstProperty);
+  const properties = [];
+  // Preserve braces around values such as passwords containing semicolons.
+  const token = /;\s*([^;=]+)=\s*(\{(?:[^}]|}})*\}|[^;]*)/gy;
+  let offset = server.length;
+  let databaseSeen = false;
+  while (offset < url.length && url.slice(offset) !== ";") {
+    token.lastIndex = offset;
+    const match = token.exec(url);
+    if (!match || (token.lastIndex < url.length && url[token.lastIndex] !== ";")) {
+      throw new Error("ROMAN_TEST_DATABASE_URL contains an invalid SQL Server property.");
+    }
+    offset = token.lastIndex;
+    const key = match[1].trim().toLowerCase();
+    if (key === "database" || key === "initial catalog") {
+      if (databaseSeen || !/^(?:master|\{master\})$/i.test(match[2].trim())) {
+        throw new Error("ROMAN_TEST_DATABASE_URL must select only the master database.");
+      }
+      databaseSeen = true;
+    } else {
+      properties.push(match[0]);
+    }
+  }
+  return `${server};database=${name}${properties.join("")}`;
+}
+
+// Keep the master connection separate and only drop the generated database.
+// Callers must disconnect their ordinary clients before disposing the fixture.
+export async function createTestDatabase() {
+  const name = `roman_test_${randomUUID().replaceAll("-", "")}`;
+  const url = testServerUrl(name);
+  const admin = new PrismaClient({ datasourceUrl: testServerUrl("master") });
+  let created = false;
+  const dispose = async () => {
+    try {
+      // Prisma closes its client before this, but SQL Server can still report a
+      // transient session on the exclusively owned test database. Keep both
+      // statements in one batch so no other connection takes the single slot.
+      if (created) await admin.$executeRawUnsafe(`
+        ALTER DATABASE [${name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+        DROP DATABASE [${name}];
+      `);
+    } finally {
+      created = false;
+      await admin.$disconnect();
+    }
   };
-  // Prisma's missing-file preflight relies on its default engine log level.
-  delete env.RUST_LOG;
-  return new Promise((resolve, reject) => {
-    const child = execFile(
-      process.execPath,
-      [prisma, ...args],
-      {
+
+  try {
+    await admin.$executeRawUnsafe(`CREATE DATABASE [${name}] COLLATE Latin1_General_100_BIN2`);
+    created = true;
+    await admin.$executeRawUnsafe(`ALTER DATABASE [${name}] SET ALLOW_SNAPSHOT_ISOLATION ON`);
+    await admin.$executeRawUnsafe(`ALTER DATABASE [${name}] SET READ_COMMITTED_SNAPSHOT ON`);
+    try {
+      await run(process.execPath, [prisma, "migrate", "deploy"], {
         cwd: root,
-        env,
+        env: { ...process.env, DATABASE_URL: url, CHECKPOINT_DISABLE: "1" },
         timeout: 120_000,
         maxBuffer: 1024 * 1024,
-      },
-      (error, stdout, stderr) => {
-        if (error) {
-          reject(
-            new Error(`Test database migration failed: ${stdout}\n${stderr}`, {
-              cause: error,
-            }),
-          );
-        } else {
-          resolve();
-        }
-      },
-    );
-    child.stdin.on("error", reject);
-    child.stdin.end(sql);
-  });
-}
-
-// Run migrations before creating the pooled test client. SQLite PRAGMAs and
-// table rebuilds must share the migration engine's connection, not the pool.
-export function migrateTestDatabase(databaseUrl) {
-  return runPrisma(databaseUrl, [
-    "migrate",
-    "deploy",
-    "--schema",
-    path.join(root, "prisma/schema.prisma"),
-  ]);
-}
-
-// Historical migration tests need partial histories and intentional replays.
-// Send intact scripts through Prisma instead of splitting SQL on semicolons.
-// Disconnect any existing test client before applying schema changes.
-export async function executeTestMigrations(databaseUrl, names) {
-  const scripts = await Promise.all(
-    names.map((name) =>
-      readFile(
-        path.join(root, "prisma/migrations", name, "migration.sql"),
-        "utf8",
-      ),
-    ),
-  );
-  await runPrisma(
-    databaseUrl,
-    ["db", "execute", "--url", databaseUrl, "--stdin"],
-    scripts.join("\n"),
-  );
+      });
+    } catch (error) {
+      const redact = (output = "") => output.replaceAll(url, "[test database URL]");
+      throw new Error(`Test database migration failed: ${redact(error.stdout)}\n${redact(error.stderr)}`);
+    }
+  } catch (error) {
+    try {
+      await dispose();
+    } catch (cleanup) {
+      throw new Error("SQL Server fixture setup and cleanup both failed", { cause: [error, cleanup] });
+    }
+    throw error;
+  }
+  return { url, dispose };
 }

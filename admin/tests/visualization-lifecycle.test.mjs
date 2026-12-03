@@ -14,7 +14,7 @@ import { after, before, beforeEach, test } from "node:test";
 import { setTimeout as pause } from "node:timers/promises";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
-import { migrateTestDatabase } from "./helpers/database.mjs";
+import { createTestDatabase } from "./helpers/database.mjs";
 import sharp from "sharp";
 
 // Real SQL transactions and private file I/O; only remote image dependencies are
@@ -94,7 +94,7 @@ const references = [
     alt: "Test blind",
   },
 ];
-let directory, database, api, rawPhoto, calls;
+let dbFixture, directory, database, api, rawPhoto, calls;
 const load = () => {
   const module = { exports: {} };
   new Function("require", "module", "exports", bundle.outputFiles[0].text)(
@@ -281,8 +281,8 @@ before(async () => {
   directory = await mkdtemp(
     path.join(tmpdir(), "roman-visualization-lifecycle-"),
   );
-  const databaseUrl = `file:${path.join(directory, "test.sqlite").replaceAll("\\", "/")}`;
-  await migrateTestDatabase(databaseUrl);
+  dbFixture = await createTestDatabase();
+  const databaseUrl = dbFixture.url;
   database = new PrismaClient({
     datasourceUrl: databaseUrl,
   });
@@ -333,6 +333,7 @@ beforeEach(async () => {
 });
 after(async () => {
   await database?.$disconnect();
+  await dbFixture?.dispose();
   if (directory) await rm(directory, { recursive: true, force: true });
   global.prismaGlobal = previousGlobal;
   global.__romanImageTest = previousRemote;
@@ -369,6 +370,39 @@ test("preview admission allows 50 active jobs across Galleries and one per Galle
   assert.equal(rejection.reason.status, 429);
   assert.equal(await database.visualizationJob.count({ where: { status: "awaiting_product" } }), 50);
   assert.equal(calls.length, 0);
+});
+
+test("storage quota sums account for more than 2 GiB across Galleries", async () => {
+  const caller = await fixture();
+  const occupied = await fixture();
+  const original = await database.windowPhoto.findUniqueOrThrow({ where: { id: occupied.photo.id } });
+  // Synthetic accounting rows use large byte totals to reach the service cap
+  // without allocating files or making thousands of normally sized uploads.
+  const addStoredBytes = (count) => database.windowPhoto.createMany({
+    data: Array.from({ length: count }, () => {
+      const id = randomUUID();
+      return { ...original, id, requestId: id, assetKey: `${id}.jpg`, bytes: 500 * 1024 * 1024 };
+    }),
+  });
+
+  await addStoredBytes(5);
+  await database.$transaction((tx) => api.galleryCapacity(tx, caller.owner, 1));
+
+  await addStoredBytes(36);
+  await assert.rejects(
+    database.$transaction((tx) => api.galleryCapacity(tx, caller.owner, 1)),
+    errorStatus(429),
+  );
+});
+
+test("saved photo title searches stay case-insensitive without matching another owner's photos", async () => {
+  const caller = await fixture();
+  await fixture();
+  const matches = await database.windowPhoto.findMany({ where: {
+    ownerId: caller.owner.id,
+    title: { contains: "kitchen" },
+  }, select: { id: true } });
+  assert.deepEqual(matches, [{ id: caller.photo.id }]);
 });
 
 test("window consent, owner isolation, idempotency, rename revisions and End Chat durability", async () => {
@@ -817,7 +851,7 @@ test("eligible primary failure keeps one job and two physical receipts, ambiguou
   assert.equal(calls[0].primaryResponseHeadersMs, 45_000);
   assert.equal(calls[0].room.sha256, calls[1].room.sha256);
   assert.notEqual(calls[0].requestId, calls[1].requestId);
-  global.__romanImageTest.provider = async (input, options) => {
+  global.__romanImageTest.provider = async (input) => {
     calls.push(input);
     const physical = receipt(input, "unknown", false);
     await input.onReceipt(physical);
@@ -1497,7 +1531,7 @@ test("disabling the feature allows an already dispatched receipt and result to s
 
 test("disabling the shop after primary rejection prevents a fallback dispatch", async () => {
   const f = await fixture();
-  global.__romanImageTest.provider = async (input, options) => {
+  global.__romanImageTest.provider = async (input) => {
     calls.push(input);
     const physical = receipt(input, "failed", true);
     await input.onReceipt(physical);

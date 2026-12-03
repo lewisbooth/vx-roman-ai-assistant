@@ -12,7 +12,7 @@ import type {
   ConversationReadVersion,
   SendMessageInput,
 } from "../../shared/conversation";
-import { ConversationError, prismaRequestErrorCode, prismaSqliteBusyCode, StaleMeasurementGuideError } from "./errors.server";
+import { ConversationError, prismaRequestErrorCode, prismaWriteConflictCode, StaleMeasurementGuideError } from "./errors.server";
 import { TurnMetrics, type TurnDatabaseOperation } from "./turn-metrics.server";
 import {
   assertServiceAvailable,
@@ -57,6 +57,7 @@ import {
   getSnapshot,
   getReadRevision,
   endConversation,
+  type TurnWriter,
 } from "./repository.server";
 
 interface ActiveTurn {
@@ -76,34 +77,43 @@ interface ActiveTurn {
 // survives disconnects; the bounded map owns cancellation and transient activity.
 const active = new Map<string, ActiveTurn>();
 const ending = new Set<string>();
-const MAX_CONCURRENT_TURNS = 100;
-
-// SQLite admits one writer. The active-turn cap bounds this FIFO. Model I/O,
-// browser operations and streams stay outside it.
-let turnWriteTail: Promise<void> = Promise.resolve();
-
-function writeTurn<T>(write: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-  const result = turnWriteTail.then(() => {
-    signal?.throwIfAborted();
-    return write();
-  });
-  turnWriteTail = result.then(() => undefined, () => undefined);
-  return result;
+const configuredTurnLimit = process.env.ROMAN_MAX_CONCURRENT_TURNS ?? "100";
+if (!/^[1-9]\d{0,2}$/.test(configuredTurnLimit) || Number(configuredTurnLimit) > 500) {
+  throw new Error("ROMAN_MAX_CONCURRENT_TURNS must be an integer from 1 to 500.");
 }
+const MAX_CONCURRENT_TURNS = Number(configuredTurnLimit);
 
 /** The caller owns a replay-safe write and keeps its original request or row ID. */
-async function retryDatabaseTimeout<T>(
+async function retryDatabaseConflict<T>(
   write: () => Promise<T>,
-  onRetry: (code: "P1008" | "P2010") => void,
+  onRetry: (code: "P2034" | "P2010") => void,
 ): Promise<T> {
   try {
     return await write();
   } catch (error) {
-    const code = prismaSqliteBusyCode(error);
+    const code = prismaWriteConflictCode(error);
     if (!code) throw error;
     onRetry(code);
     return write();
   }
+}
+
+// SQL Server locks the owning chat row for a lifecycle write. Unrelated chats
+// do not share an application queue; an aborted transaction gets one retry.
+function turnWriter(mode: "text" | "voice"): TurnWriter {
+  return (work, phase) => retryDatabaseConflict(work, (code) => {
+    console.warn("[Roman] Retrying a turn write after a database conflict.", { mode, code, phase });
+  });
+}
+
+const writeText = turnWriter("text");
+const writeVoice = turnWriter("voice");
+
+function finishCancelledVoiceTurn(id: string, assistantId: string) {
+  return writeVoice(() => finishTurn(id, assistantId, {
+    text: "",
+    status: "cancelled",
+  }), "continuation");
 }
 
 export function openReplyEvents(id: string, signal: AbortSignal) {
@@ -162,7 +172,7 @@ export async function startTurn(
     await existing.ready;
     if (!active.has(id)) return startTurn(id, input);
     // The repository checks the idempotency key before reporting a busy turn.
-    const replay = await beginTurn(id, input);
+    const replay = await beginTurn(id, input, undefined, undefined, undefined, writeText);
     return { ...replay.snapshot, streamRevision: 0 };
   }
   if (active.size >= MAX_CONCURRENT_TURNS) {
@@ -183,14 +193,9 @@ export async function startTurn(
   };
   active.set(id, turn);
   try {
-    await failPending(id);
+    await writeText(() => failPending(id), "admission");
     // Retry a database operation, never the preparation of an already-claimed reply.
-    const started = await beginTurn(id, input, undefined, undefined, undefined,
-      (work, phase) => retryDatabaseTimeout(
-        () => writeTurn(work),
-        (code) => console.warn("[Roman] Retrying a text turn write after a database timeout.", { code, phase }),
-      ),
-    );
+    const started = await beginTurn(id, input, undefined, undefined, undefined, writeText);
     if (!started.assistantId) {
       active.delete(id);
       return { ...started.snapshot, streamRevision: 0 };
@@ -246,13 +251,16 @@ async function completeTurn(
     const started = performance.now();
     let retried = false;
     try {
-      return await retryDatabaseTimeout(() => writeTurn(write, cancellation), (prismaCode) => {
-        cancellation?.throwIfAborted();
-        retried = true;
-        console.warn("[Roman] Retrying advisor persistence after a database timeout.", {
-          conversationId: id, assistantId, databaseOperation: operation, prismaCode,
-        });
-      });
+      return await retryDatabaseConflict(
+        () => { cancellation?.throwIfAborted(); return write(); },
+        (prismaCode) => {
+          cancellation?.throwIfAborted();
+          retried = true;
+          console.warn("[Roman] Retrying advisor persistence after a database conflict.", {
+            conversationId: id, assistantId, databaseOperation: operation, prismaCode,
+          });
+        },
+      );
     } catch (error) {
       persistenceFailure = { error, operation };
       throw error;
@@ -571,13 +579,14 @@ export async function runVoiceDelegation(
   signal.addEventListener("abort", abort, { once: true });
   active.set(id, turn);
   try {
-    const started = await writeTurn(() => beginTurn(
+    const started = await beginTurn(
       id,
       { requestId, text: "" },
       voiceId,
       options?.resumeQuestionId,
       options?.speech,
-    ));
+      writeVoice,
+    );
     const { assistantId } = started;
     turn.assistantId = assistantId;
     initialized();
@@ -585,10 +594,7 @@ export async function runVoiceDelegation(
     if (options?.resumeQuestionId) {
       const question = latestQuestion(started.snapshot.messages);
       if (question?.invocationId !== options.resumeQuestionId) {
-        await writeTurn(() => finishTurn(id, assistantId, {
-          text: "",
-          status: "cancelled",
-        }));
+        await finishCancelledVoiceTurn(id, assistantId);
         return;
       }
       const range = started.snapshot.current?.measurementRange;
@@ -597,10 +603,7 @@ export async function runVoiceDelegation(
         : question;
     }
     if (turn.controller.signal.aborted) {
-      await writeTurn(() => finishTurn(id, assistantId, {
-        text: "",
-        status: "cancelled",
-      }));
+      await finishCancelledVoiceTurn(id, assistantId);
       return;
     }
     return await completeTurn(
@@ -629,10 +632,7 @@ export async function cancelVoiceDelegation(id: string, voiceId: string) {
   const assistantId = turn.assistantId;
   if (assistantId) {
     discardLibraryTurn(id, assistantId);
-    await writeTurn(() => finishTurn(id, assistantId, {
-      text: "",
-      status: "cancelled",
-    }));
+    await finishCancelledVoiceTurn(id, assistantId);
   }
   if (active.get(id) === turn) active.delete(id);
 }

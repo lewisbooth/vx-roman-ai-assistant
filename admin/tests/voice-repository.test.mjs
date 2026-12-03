@@ -1,13 +1,10 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
-import { migrateTestDatabase } from "./helpers/database.mjs";
+import { createTestDatabase } from "./helpers/database.mjs";
 
 const require = createRequire(import.meta.url);
 const bundle = await build({
@@ -25,7 +22,7 @@ const projectionBundle = await build({
   format: "cjs",
   platform: "node",
 });
-let directory;
+let fixture;
 let database;
 let repository;
 let conversationId;
@@ -55,9 +52,8 @@ function load(source = bundle) {
 }
 
 before(async () => {
-  directory = await mkdtemp(path.join(tmpdir(), "roman-voice-"));
-  const databaseUrl = `file:${path.join(directory, "test.sqlite").replaceAll("\\", "/")}`;
-  await migrateTestDatabase(databaseUrl);
+  fixture = await createTestDatabase();
+  const databaseUrl = fixture.url;
   database = new PrismaClient({
     datasourceUrl: databaseUrl,
     log: [{ emit: "event", level: "query" }],
@@ -84,7 +80,7 @@ beforeEach(async () => {
 
 after(async () => {
   await database?.$disconnect();
-  if (directory) await rm(directory, { recursive: true, force: true });
+  await fixture?.dispose();
   global.prismaGlobal = previousGlobal;
 });
 
@@ -363,7 +359,7 @@ test("an expired heartbeat cannot revive voice, and terminal failure remains vis
   assert.equal((await reserve()).created, true);
 });
 
-test("a healthy heartbeat renews the exact lease with one SQL statement", async () => {
+test("a healthy heartbeat locks only its conversation then renews in one statement", async () => {
   const { session } = await reserve();
   clock += 20000;
   const statements = [];
@@ -378,9 +374,11 @@ test("a healthy heartbeat renews the exact lease with one SQL statement", async 
   } finally {
     queryCapture = undefined;
   }
-  const queries = statements.filter((sql) => /^(SELECT|UPDATE)\b/i.test(sql));
-  assert.equal(queries.length, 1, statements.join("\n"));
-  assert.match(queries[0], /^UPDATE\b.*\bRETURNING\b/is);
+  const queries = statements.map((sql) => sql.trimStart())
+    .filter((sql) => /^(SELECT|UPDATE)\b/i.test(sql));
+  assert.equal(queries.length, 2, statements.join("\n"));
+  assert.match(queries[0], /^SELECT\b.*\bUPDLOCK\b.*\bWHERE\b.*\bid\b/is);
+  assert.match(queries[1], /^UPDATE\b.*\bOUTPUT\s+INSERTED\.\*/is);
 });
 
 test("a heartbeat cannot renew an unexpired lease from before process startup", async () => {
@@ -455,8 +453,10 @@ test("exact captions deduplicate once and share the conversation's global sequen
   } finally {
     queryCapture = undefined;
   }
-  const conversationSql = statements.filter((sql) => /^(SELECT|UPDATE)\b/i.test(sql) && sql.includes("Conversation"));
-  assert.equal(conversationSql.length, 2, statements.join("\n"));
+  const conversationSql = statements.map((sql) => sql.trimStart())
+    .filter((sql) => /^(SELECT|UPDATE)\b/i.test(sql) && sql.includes("[dbo].[Conversation]"));
+  assert.equal(conversationSql.length, 3, statements.join("\n"));
+  assert.match(conversationSql[0], /^SELECT\b.*\bUPDLOCK\b/is);
   assert.ok(conversationSql.every((sql) => !sql.includes("memoJson")));
   assert.equal(first.sequence, 7);
   assert.equal(first.text, input.text);

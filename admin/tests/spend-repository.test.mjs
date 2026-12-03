@@ -1,14 +1,11 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import process from "node:process";
 import { after, before, beforeEach, test } from "node:test";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
-import { migrateTestDatabase } from "./helpers/database.mjs";
+import { createTestDatabase } from "./helpers/database.mjs";
 
 const require = createRequire(import.meta.url);
 const bundle = await build({
@@ -25,15 +22,14 @@ const bundle = await build({
 const shop = "hd-dev-single.myshopify.com";
 const otherShop = "hd-dev-multi.myshopify.com";
 const previousGlobal = global.prismaGlobal;
-let directory;
+let fixture;
 let database;
 let repository;
 const queries = [];
 
 before(async () => {
-  directory = await mkdtemp(path.join(tmpdir(), "roman-spend-"));
-  const databaseUrl = `file:${path.join(directory, "test.sqlite").replaceAll("\\", "/")}`;
-  await migrateTestDatabase(databaseUrl);
+  fixture = await createTestDatabase();
+  const databaseUrl = fixture.url;
   database = new PrismaClient({
     datasourceUrl: databaseUrl,
     log: [{ emit: "event", level: "query" }],
@@ -60,7 +56,7 @@ beforeEach(async () => {
 
 after(async () => {
   await database?.$disconnect();
-  if (directory) await rm(directory, { recursive: true, force: true });
+  await fixture?.dispose();
   global.prismaGlobal = previousGlobal;
 });
 
@@ -386,12 +382,12 @@ test("daily spend emits three scoped aggregate reads regardless of retained usag
   assert.equal(report.cost.pricedModelCalls, 201);
   assert.equal(queries.length, 3);
   for (const query of queries) {
-    assert.match(query, /c\."shop" = \?/);
-    assert.match(query, /u\."createdAt" >= \? AND u\."createdAt" < \?/);
-    assert.match(query, /date\(u\."createdAt" \/ 1000\.0, 'unixepoch'\)/);
+    assert.match(query, /c\.\[shop\] = @P\d+/);
+    assert.match(query, /u\.\[createdAt\] >= @P\d+ AND u\.\[createdAt\] < @P\d+/);
+    assert.match(query, /CONVERT\(char\(10\), u\.\[createdAt\], 23\)/);
     assert.match(query, /GROUP BY groupKey,/);
-    assert.match(query, /COUNT\(\*\)/);
-    assert.doesNotMatch(query, /SELECT\s+u\."id"|usageJson|partsJson|credentialHash/);
+    assert.match(query, /COUNT_BIG\(\*\)/);
+    assert.doesNotMatch(query, /SELECT\s+u\.\[id\]|usageJson|partsJson|credentialHash/);
   }
 });
 

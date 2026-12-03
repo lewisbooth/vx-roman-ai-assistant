@@ -1,4 +1,4 @@
-import type { Prisma } from "@prisma/client";
+import { Prisma } from "@prisma/client";
 import prisma from "../db.server";
 import { conversationTimeline } from "../conversations/repository.server";
 import {
@@ -51,6 +51,17 @@ const conversationSummary = {
   _count: { select: { voiceSessions: true } },
 } satisfies Prisma.ConversationSelect;
 
+interface ModelUsageTotals {
+  inputTokens: bigint | null;
+  cachedInputTokens: bigint | null;
+  cacheWriteInputTokens: bigint | null;
+  outputTokens: bigint | null;
+  reasoningTokens: bigint | null;
+  totalTokens: bigint | null;
+  modelCalls: bigint;
+  reportedModelCalls: bigint;
+}
+
 function listItem(
   row: Prisma.ConversationGetPayload<{ select: typeof conversationSummary }>,
   cost: ConversationListItem["cost"],
@@ -77,23 +88,20 @@ async function usageSummary(
   const where = {
     conversation: { shop, ...(conversationId ? { id: conversationId } : {}) },
   };
-  const [model, reportedModelCalls, voice, reportedVoiceSessions] =
+  const [[model], voice, reportedVoiceSessions] =
     await Promise.all([
-      transaction.modelUsage.aggregate({
-        where,
-        _count: true,
-        _sum: {
-          inputTokens: true,
-          cachedInputTokens: true,
-          cacheWriteInputTokens: true,
-          outputTokens: true,
-          reasoningTokens: true,
-          totalTokens: true,
-        },
-      }),
-      transaction.modelUsage.count({
-        where: { ...where, totalTokens: { not: null } },
-      }),
+      // Individual receipts use int, but a store can accumulate far more tokens.
+      transaction.$queryRaw<ModelUsageTotals[]>(Prisma.sql`
+        SELECT COUNT_BIG(*) AS modelCalls, COUNT_BIG(u.[totalTokens]) AS reportedModelCalls,
+          SUM(CAST(u.[inputTokens] AS bigint)) AS inputTokens,
+          SUM(CAST(u.[cachedInputTokens] AS bigint)) AS cachedInputTokens,
+          SUM(CAST(u.[cacheWriteInputTokens] AS bigint)) AS cacheWriteInputTokens,
+          SUM(CAST(u.[outputTokens] AS bigint)) AS outputTokens,
+          SUM(CAST(u.[reasoningTokens] AS bigint)) AS reasoningTokens,
+          SUM(CAST(u.[totalTokens] AS bigint)) AS totalTokens
+        FROM [ModelUsage] u JOIN [Conversation] c ON c.[id] = u.[conversationId]
+        WHERE c.[shop] = ${shop}
+        ${conversationId ? Prisma.sql`AND c.[id] = ${conversationId}` : Prisma.empty}`),
       transaction.voiceSession.aggregate({
         where,
         _count: true,
@@ -103,10 +111,16 @@ async function usageSummary(
         where: { ...where, usageSeconds: { not: null } },
       }),
     ]);
+  const tokenCount = (value: bigint | null) => value === null ? null : Number(value);
   return {
-    ...model._sum,
-    modelCalls: model._count,
-    reportedModelCalls,
+    inputTokens: tokenCount(model.inputTokens),
+    cachedInputTokens: tokenCount(model.cachedInputTokens),
+    cacheWriteInputTokens: tokenCount(model.cacheWriteInputTokens),
+    outputTokens: tokenCount(model.outputTokens),
+    reasoningTokens: tokenCount(model.reasoningTokens),
+    totalTokens: tokenCount(model.totalTokens),
+    modelCalls: Number(model.modelCalls),
+    reportedModelCalls: Number(model.reportedModelCalls),
     voiceSeconds: voice._sum.usageSeconds,
     voiceSessions: voice._count,
     reportedVoiceSessions,

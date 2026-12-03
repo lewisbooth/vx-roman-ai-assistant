@@ -30,6 +30,7 @@ function Reset-Fixture {
     StartFails = $false
     StartImage = $null
     BuildFails = $false
+    Database = 'sqlserver'
     ConcurrentTagImage = $null
   }
 }
@@ -68,6 +69,10 @@ function docker {
   switch -Regex ($command) {
     '^image ls --no-trunc --quiet roman-ai-admin:(latest|rollback|previous)$' {
       if ($fixture.Tags.ContainsKey($args[-1])) { $fixture.Tags[$args[-1]] }
+      return
+    }
+    '^image inspect --format \{\{json \.Config\.Labels\}\} sha256:[a-f0-9]{64}$' {
+      @{ 'org.vx.roman.database' = $fixture.Database } | ConvertTo-Json -Compress
       return
     }
     '^compose ps --all --quiet admin$' {
@@ -256,4 +261,15 @@ Invoke-Start -Option Rollback
 Assert-Equal $oldRollback $fixture.Tags[$latestTag] 'Rollback must recover a stopped service from the verified image.'
 Assert-Equal $false $fixture.Tags.ContainsKey($rollbackTag) 'The same image must only occupy the active alias.'
 
-Write-Host 'Roman image retention tests passed (12 mocked scenarios).'
+Reset-Fixture
+Set-ExistingDeployment
+$fixture.Database = 'sqlite'
+try {
+  Invoke-Start -Option Rollback
+  throw 'Expected to reject a SQLite image against the new Docker configuration.'
+} catch {
+  if ($_.Exception.Message -notlike '*old SQLite database*') { throw }
+}
+Assert-Equal $runningImage $fixture.Image 'A SQLite rollback rejection must leave the serving container unchanged.'
+
+Write-Host 'Roman image retention tests passed (13 mocked scenarios).'

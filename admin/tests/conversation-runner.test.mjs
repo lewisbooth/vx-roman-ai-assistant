@@ -388,6 +388,7 @@ function setup() {
     exports: module.exports,
     require,
     mock,
+    process: { env: {} },
     Buffer,
     URL,
     performance,
@@ -553,7 +554,7 @@ test("the global concurrency bound counts initializing owners and releases finis
   });
   assert.equal(env.calls.requests.length, 0);
   await flush();
-  assert.equal(env.calls.begins.length, 1, "only one owner enters the SQLite writer");
+  assert.equal(env.calls.begins.length, capacity, "different chats can initialize concurrently");
   gate.resolve();
   await Promise.all(starts);
   await flush();
@@ -713,14 +714,14 @@ test("model failure persists safe failed state and releases ownership without an
   await flush();
 });
 
-function sqliteTimeout() {
+function sqlWriteConflict() {
   return new Prisma.PrismaClientKnownRequestError("private database diagnostic", {
-    code: "P1008",
+    code: "P2034",
     clientVersion: Prisma.prismaVersion.client,
   });
 }
 
-function sqliteRawError(code) {
+function sqlRawError(code) {
   return new Prisma.PrismaClientKnownRequestError("private raw database diagnostic", {
     code: "P2010",
     clientVersion: Prisma.prismaVersion.client,
@@ -728,7 +729,31 @@ function sqliteRawError(code) {
   });
 }
 
-test("a SQLite admission timeout retries the same request before generating one reply", async () => {
+test("a waiting conversation admission does not queue an unrelated chat", async () => {
+  const env = setup();
+  const gate = deferred();
+  env.mock.beforeBegin = (id) => id === "one" ? gate.promise : undefined;
+  const otherReply = pendingReply();
+  const heldReply = pendingReply();
+  env.streams.push(otherReply.stream, heldReply.stream);
+  const held = env.api.startTurn("one", firstInput);
+  const other = env.api.startTurn("two", secondInput);
+  try {
+    await flush();
+    assert.equal(env.snapshot("one").busy, false);
+    assert.equal(env.snapshot("two").busy, true);
+    assert.equal(env.calls.requests.length, 1);
+  } finally {
+    gate.resolve();
+    await Promise.all([held, other]);
+    await flush();
+    otherReply.complete();
+    heldReply.complete();
+    await flush();
+  }
+});
+
+test("a SQL Server admission conflict retries the same request before generating one reply", async () => {
   const env = setup();
   const first = pendingReply();
   env.streams.push(first.stream);
@@ -736,9 +761,9 @@ test("a SQLite admission timeout retries the same request before generating one 
   first.complete();
   await flush();
 
-  const timeout = sqliteTimeout();
+  const conflict = sqlWriteConflict();
   env.mock.beforeBegin = async () => {
-    if (env.calls.begins.length === 2) throw timeout;
+    if (env.calls.begins.length === 2) throw conflict;
   };
   const second = pendingReply();
   env.streams.push(second.stream);
@@ -753,13 +778,13 @@ test("a SQLite admission timeout retries the same request before generating one 
   await flush();
 });
 
-test("a second SQLite admission timeout returns the error and releases the reply slot", async () => {
+test("a second SQL Server admission conflict returns the error and releases the reply slot", async () => {
   const env = setup();
-  const timeout = sqliteTimeout();
+  const conflict = sqlWriteConflict();
   env.mock.beforeBegin = async () => {
-    throw timeout;
+    throw conflict;
   };
-  await assert.rejects(env.api.startTurn("one", firstInput), (error) => error === timeout);
+  await assert.rejects(env.api.startTurn("one", firstInput), (error) => error === conflict);
   assert.deepEqual(env.calls.begins.map(({ input }) => input), [firstInput, firstInput]);
   assert.equal(env.calls.requests.length, 0);
   assert.deepEqual(env.snapshot("one").messages, []);
@@ -773,14 +798,26 @@ test("a second SQLite admission timeout returns the error and releases the reply
   assert.equal(env.calls.requests.length, 1);
 });
 
-test("pending raw usage retries SQLite BUSY with the same attempt before dispatching one provider request", async () => {
+test("an ambiguous database timeout does not retry admission or dispatch a model request", async () => {
+  const env = setup();
+  const timeout = new Prisma.PrismaClientKnownRequestError("private timeout", {
+    code: "P1008",
+    clientVersion: Prisma.prismaVersion.client,
+  });
+  env.mock.beforeBegin = async () => { throw timeout; };
+  await assert.rejects(env.api.startTurn("one", firstInput), (error) => error === timeout);
+  assert.equal(env.calls.begins.length, 1);
+  assert.equal(env.calls.requests.length, 0);
+});
+
+test("pending raw usage retries a SQL Server deadlock with the same attempt before one provider request", async () => {
   const env = setup();
   const usage = env.mock.usage;
   env.mock.usage = async (...args) => {
     await usage(...args);
     if (env.calls.usage.length === 1) {
       assert.equal(env.calls.requests.length, 0);
-      throw sqliteRawError("5");
+      throw sqlRawError("1205");
     }
   };
   env.streams.push(events(completed()));
@@ -797,18 +834,18 @@ test("pending raw usage retries SQLite BUSY with the same attempt before dispatc
   assert.equal(metrics.database.modelUsagePending.calls, 1);
   assert.equal(metrics.database.modelUsagePending.retries, 1);
   assert.equal(metrics.database.modelUsageTerminal.calls, 1);
-  const [, details] = env.logs.find(([message]) => message === "[Roman] Retrying advisor persistence after a database timeout.");
+  const [, details] = env.logs.find(([message]) => message === "[Roman] Retrying advisor persistence after a database conflict.");
   assert.equal(details.databaseOperation, "modelUsagePending");
   assert.equal(details.prismaCode, "P2010");
   assert.doesNotMatch(JSON.stringify(env.logs), /private raw database diagnostic/);
 });
 
-test("a non-BUSY raw usage failure does not retry or dispatch a provider request", async () => {
+test("a non-deadlock raw usage failure does not retry or dispatch a provider request", async () => {
   const env = setup();
   const usage = env.mock.usage;
   env.mock.usage = async (...args) => {
     await usage(...args);
-    throw sqliteRawError("19");
+    throw sqlRawError("2627");
   };
   await env.api.startTurn("one", firstInput);
   await flush();
@@ -820,7 +857,7 @@ test("a non-BUSY raw usage failure does not retry or dispatch a provider request
   assert.equal(metrics.database.modelUsagePending.retries, 0);
 });
 
-test("post-tool database timeouts preserve a completed action and publish one reply", async () => {
+test("post-tool database conflicts preserve a completed action and publish one reply", async () => {
   const env = setup();
   const productPath = "/products/shade";
   env.mock.executeTool = async () => ({
@@ -830,10 +867,10 @@ test("post-tool database timeouts preserve a completed action and publish one re
   const usage = env.mock.usage;
   env.mock.usage = async (...args) => {
     await usage(...args);
-    if (env.calls.usage.length === 4) throw sqliteRawError("5");
+    if (env.calls.usage.length === 4) throw sqlRawError(1205);
   };
   env.mock.beforeFinish = () => {
-    if (env.calls.finishes.length === 1) throw sqliteTimeout();
+    if (env.calls.finishes.length === 1) throw sqlWriteConflict();
   };
   env.streams.push(
     events(completed("", { output: [catalogCall("sample", "add_sample_to_cart", { productPath })] })),
@@ -862,15 +899,15 @@ test("post-tool database timeouts preserve a completed action and publish one re
   assert.equal(metrics.database.replyPublication.retries, 1);
 });
 
-test("an exhausted pending usage timeout logs its operation and leaves one safe failed reply", async () => {
+test("an exhausted pending usage conflict logs its operation and leaves one safe failed reply", async () => {
   const env = setup();
   const usage = env.mock.usage;
   env.mock.usage = async (...args) => {
     await usage(...args);
-    throw sqliteTimeout();
+    throw sqlWriteConflict();
   };
   env.mock.beforeFinish = () => {
-    if (env.calls.finishes.length === 1) throw sqliteTimeout();
+    if (env.calls.finishes.length === 1) throw sqlWriteConflict();
   };
   await env.api.startTurn("one", firstInput);
   await flush();
@@ -886,7 +923,7 @@ test("an exhausted pending usage timeout logs its operation and leaves one safe 
   const [, details] = env.logs.find(([message]) => message === "[Roman] Text reply failed.");
   assert.equal(details.assistantId, snapshot.messages[1].id);
   assert.equal(details.databaseOperation, "modelUsagePending");
-  assert.equal(details.prismaCode, "P1008");
+  assert.equal(details.prismaCode, "P2034");
   assert.doesNotMatch(JSON.stringify(env.logs), /private database diagnostic/);
   const metrics = JSON.parse(env.calls.metrics[0][1]);
   assert.equal(metrics.database.failedReplyPublication.retries, 1);

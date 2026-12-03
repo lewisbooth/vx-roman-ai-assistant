@@ -8,7 +8,7 @@ Admin-owned static assets live in `assets/` and are imported by the app. Vite ha
 
 ## Private uploads and visualizations
 
-`visualizations/` owns private photo storage, normalization, product-reference fetching, durable jobs and the image provider. A single server-only `OPENAI_API_KEY` is used for the advisor, GPT-Live, room analysis and image generation. Set `ROMAN_MEDIA_ROOT=/data/roman-media` in Docker; photos share the existing named `roman-ai-data` volume with SQLite, outside public assets. Back up both together. `ROMAN_VISUALIZATIONS_ENABLED` defaults to false and enables upload/generation after model and storage verification; existing photo reads and management remain independent of chat availability.
+`visualizations/` owns private photo storage, normalization, product-reference fetching, durable jobs and the image provider. A single server-only `OPENAI_API_KEY` is used for the advisor, GPT-Live, room analysis and image generation. Set `ROMAN_MEDIA_ROOT=/data/roman-media` in Docker. Photos stay outside public assets in the `roman-ai-data` volume. SQL Server stores their metadata. Include both in backup and restore planning. `ROMAN_VISUALIZATIONS_ENABLED` defaults to false and enables upload/generation after model and storage verification; existing photo reads and management remain independent of chat availability.
 
 Use optional `ROMAN_VISUALIZATIONS_SHOPS` (comma-separated permanent Shopify domains) for a pilot before clearing it to enable all installed stores.
 
@@ -38,7 +38,7 @@ Each newly saved photo with v2 upload consent queues a separate room analysis us
 
 This server and its embedded admin UI run together locally in Docker for now; the same image can run on one Azure VM later. Customer sidebar API routes also belong in this app, outside the merchant-only `/app` layout. They need their own customer/session authorization; storefront visitors do not have Shopify Admin sessions. Keep AI clients and data-access logic in server-only modules, with browser-safe request/response types shared only when needed.
 
-Prisma's `Session` model stores Shopify authentication. Separate `Conversation` and `ConversationMessage` models store anonymous shop-scoped chat, ordered messages, completion state and actual model/service tier. SQLite lives in the Docker volume, independently of the image. Transcripts survive app uninstall; authorization stops when the offline installation or required scope is removed.
+Prisma's `Session` model stores Shopify authentication. Separate `Conversation` and `ConversationMessage` models store anonymous shop-scoped chat, ordered messages, completion state and actual model/service tier. Local SQL Server data persists independently of the app image. The same schema and migrations target Azure SQL Database. Transcripts survive app uninstall; authorization stops when the offline installation or required scope is removed.
 
 ## Text conversations
 
@@ -107,17 +107,17 @@ The first message bootstraps through Shopify's signed `/apps/roman/bootstrap` pr
 
 Request UUIDs deduplicate input. Each tool invocation has one atomic browser claim; late, stale and mismatched results are rejected. Reloads/restarts never replay actions. Each server process accepts up to 100 concurrent advisor replies across text and voice delegation. A request beyond capacity receives HTTP 429. Standard turn limits are 90 seconds, four browser operations and 4,000 input characters. A verified native configuration read unlocks up to 12 configuration/measurement operations and 16 model rounds, including a final same-product addition after successful form work and a fresh valid, priced readback. Browser operations have an outer 45-second deadline. The demo allows 50 new conversations per shop per ten minutes.
 
-Text turn admission retries one SQLite busy error with the same request UUID before starting generation. After admission, each model-usage write or reply publication can retry once with the original attempt or assistant ID. The retry runs only the database operation, so a completed storefront action or provider request stays single-dispatch. Advisor failure logs give the Prisma code and operation when known. Turn metrics include cumulative milliseconds, calls and retries for pending usage, terminal usage and reply publication, including failed-reply publication. These timings can overlap the model interval.
+Database conflict retries reuse the same request, attempt, or assistant ID. The retry runs only the database operation, so a completed storefront action or provider request stays single-dispatch. Advisor failure logs give the Prisma code and operation when known. Turn metrics include cumulative milliseconds, calls and retries for pending usage, terminal usage and reply publication, including failed-reply publication. These timings can overlap the model interval.
 
 Model usage records its pending receipt and terminal result with separate atomic writes. A replay cannot change a terminal receipt or another reply's usage. Plain-text admission checks the exact request and claims the next sequence without loading all historical tool and voice rows. Publication and tool reservation read current-reply receipts, retaining older evidence where guide or voice validation requires it. Snapshots without Gallery state use revision-checked reads with a consistent transaction fallback when a write overlaps the read. Fresh chats with an already authorized Gallery save that link in the chat insert.
 
-Active text and voice advisor turns share one FIFO SQLite write lane bounded by the existing reply cap. No model call, storefront tool, or stream runs in the lane. Text-only chats without Gallery evidence commit the claim and message rows before reading context and assembling the reply snapshot. A revision change causes one coherent read for the same claim, and a failed preparation closes that exact reply without another dispatch. Indexed timeline evidence uses the original transcript rows, with no separate application-maintained pointers.
+SQL Server coordinates competing conversation writes in the database. Same-conversation operations contend for its row lock, while unrelated conversations no longer share a SQLite writer queue. No model call, storefront tool or stream runs inside the database transaction. Text-only chats without Gallery evidence commit the claim and message rows before reading context and assembling the reply snapshot. A revision change causes one coherent read for the same claim, and a failed preparation closes that exact reply without another dispatch. Timeline evidence uses the original transcript rows, with no separate application-maintained pointers.
 
 Product additions, removals, quantity changes and cart clearing remain limited to one mutation per reply. Two distinct explicitly requested product samples can be added serially after each native confirmation; any failed or uncertain dispatch, or failed next-product preparation, stops further writes. The sample continuation permits only identity lookup, navigation and sample addition, with six total browser operations; it cannot borrow the configuration budget or mix cart mutations. Successful form changes can be followed by the requested same-product addition after a fresh valid, priced native readback; failed or uncertain changes, navigation and unrelated cart writes cannot use that completion path. `add_to_cart` requires an explicit integer `quantity` from 1 to 999 in the model schema: the additional count of identical configured products, submitted once through the native product form with linked extras. Older persisted calls without quantity normalize to one; samples remain a separate single-sample action. `quantityAdded` reports the actual verified count. A partial or uncertain result cannot unlock another cart mutation. `remove_from_cart` accepts 1–100 unique current lineKeys and validates the complete request first within a 35-second deadline. Native line controls remain authoritative. When those controls are absent, a fresh initialized notification owner can remove the whole verified batch through its native method, including exactly linked insurance/warranty lines. Confirmation verifies removal and preservation of retained configurations; serial line-control actions check each outcome. Partial or uncertain work is never automatically replayed. Configuration permits up to three option changes and one measurement application on the same product, with fresh capabilities between changes; uncertain results block further writes. Clear customer-provided dimensions can be entered without a separate confirmation turn; unresolved units, suitability and native size limits still require resolution. The advisor converts mixed readings to a supported common unit and saves their exact values. On metric order entry, the storefront rounds width and drop down to whole millimetres, then validates both against the native controls. The reply briefly notes the conversion and recaps the entered pair with the settled quote. Explicit requests authorize item removals, quantity changes and whole-cart clearing without another approval. The browser executor prepares required hidden native cart controls automatically; switching Roman's visible Cart panel does not prepare them, and customers are never asked to monitor hidden loading. Roman Cart has no quantity editor; an unsupported native action needs store support or a deliberate return to the storefront's own controls. A needs_cart_page result proves no write was submitted; handed-off or uncertain results still require inspection without automatic replay. Paid-option choices remain separate. `measurements/` owns product-scoped drafts and idempotent writes; claim-time validation freezes the exact saved order draft before touching the native form. Theme validation remains authoritative. The live configuration read keeps Description and Specifications from the exact product page in separate fields. The existing guide lookup carries both as product evidence, independent of PDF availability. See the knowledge modules for customer workflows and the shared schemas for supported controls/results.
 
 `guides/` owns original PDF reads, durable document summaries and source bindings. `get_product_guides` uses `documentMode:available` to combine fresh native configuration, PDP links, ready summaries and optional written library guidance in one model lookup. A product and library browser read are serialized and share the reply budget. Use `summary` when a PDF is needed. A cold summary reads the validated PDF once and sends it alone to the advisor's configured primary model. The customer advisor then receives the summary with applicability, PDF pages, ordered instructions and limitations. `original` supplies the exact PDF for missing facts or diagrams. Failed summary generation leaves the original available in the same reply.
 
-The additive SQLite migration records the full versioned source URL, upstream timestamp and ETag when present, and verification time. Identical PDF bytes share one summary per SHA-256 and summary format version across URLs and products. A bounded database claim prevents concurrent duplicate generation. Ready URLs reuse the summary without a download for 30 minutes. An expired URL is rechecked when its PDF is requested. Matching bytes reuse the existing summary. Durable summaries carry no conversation, customer or native configuration data.
+The guide cache stores the full versioned source URL, upstream timestamp and ETag when present, and verification time. It indexes sources by the SHA-256 of the exact stored URL without limiting the URL to a SQL index key's maximum size. Identical PDF bytes share one summary per SHA-256 and summary format version across URLs and products. A bounded database claim prevents concurrent duplicate generation. Ready URLs reuse the summary without a download for 30 minutes. An expired URL is rechecked when its PDF is requested. Matching bytes reuse the existing summary. Durable summaries carry no conversation, customer or native configuration data.
 
 Product and library bindings still require the exact authenticated conversation, origin and uninterrupted product visit. Later replies receive applicable summaries through those live bindings. Leaving the product, explicit refresh, expiry or restart invalidates the live binding. The database keeps the document summary for the next verified lookup. Reads and cache entries never create native configuration capabilities. Measurement controls continue to require verified guide provenance.
 
@@ -149,22 +149,18 @@ Each completed turn emits one JSON metrics line. Match its assistant ID with the
 
 ### Database burst benchmark
 
-Build the app, then run the same workload against each version on the same idle host:
+Start the [local SQL service](#local-docker-backend), set `ROMAN_TEST_DATABASE_URL` as described below, and build the app. Run the same workload against each version on the same idle host:
 
 ```powershell
 npm run build:admin
 npm run bench:db -- --concurrency=30,50,100 --history-turns=0,132 --assert-clean
+npm run bench:db -- --concurrency=100,500 --history-turns=132 --sql-connections=16 --app-worker-threads=4 --assert-clean
 npm run bench:db -- --mode=bootstrap-gallery --concurrency=30,50,100 --assert-clean
 ```
 
-The benchmark starts a local production build and a fixed-delay streaming model stub. Each case migrates a disposable SQLite database and uses synthetic shops, credentials, and history. It does not contact Shopify or OpenAI. Each case reports HTTP status counts, latency percentiles in milliseconds, completed replies, and durable receipt checks. Use `--build=path/to/server/index.js` to compare a saved build, `--repeats=3` for variation, or `--pace-ms=6000` for a six-second start window. `--assert-clean` makes request or integrity failures fail the command. This workload does not certify provider quotas, voice capacity, or replica failover.
+The benchmark starts a local production build and a fixed-delay streaming model stub. Each case migrates a uniquely named SQL Server test database and uses synthetic shops, credentials, and history. It does not use the running Roman app database or call Shopify or OpenAI. Each case reports HTTP status counts, latency percentiles in milliseconds, completed replies, and durable receipt checks. Use `--build=path/to/server/index.js` to compare a saved build, `--repeats=3` for variation, or `--pace-ms=6000` for a six-second start window. `--assert-clean` makes request or integrity failures fail the command. Local SQL Server runs the Azure SQL database path but does not measure managed Azure latency, provider quotas, voice capacity, or replica failover.
 
-To test with the Linux runtime and no external network:
-
-```powershell
-docker build --target build -t roman-db-burst-local .
-docker run --rm --network none roman-db-burst-local npm run bench:db -- --assert-clean
-```
+The 100/500 command matches local Compose's 16 SQL connections and four Prisma native workers. The benchmark alone raises the active-turn limit for its disposable server. The running app defaults to 100. Admission may wait up to 10 seconds for a pool connection during a burst, without extending the transaction's execution time. SQL CPU measures the whole database container process, so run the benchmark when nothing else is querying that instance. Size the pool again for a managed Azure deployment.
 
 ## Voice conversations
 
@@ -196,7 +192,7 @@ Each server process admits up to 50 simultaneous voice connections, including st
 
 Voice also closes after 60 seconds without customer or Roman speech or customer input. Transport heartbeats do not extend this idle deadline; delegated work stays active until it finishes, then starts a fresh quiet period. Authenticated ready/heartbeat responses expose `idleExpiresAt` for diagnostics and server-relative `idleRemainingMs` so the storefront can show a warning 15 seconds before closure regardless of device clock settings. This is Roman's disconnect timeout, not OpenAI standby. Roman does not request a speech wake policy, so the spoken welcome and typed-first flow stay available without waiting for microphone speech.
 
-Healthy heartbeats renew the owned lease with one conditional write, checking expiry after acquiring SQLite's writer. Caption persistence reads only the conversation state it needs and leaves the memo out of its query.
+Healthy heartbeats renew the owned lease with a conditional write that checks expiry after acquiring the conversation lock. Caption persistence reads only the conversation state it needs and leaves the memo out of its query.
 
 ## Conversation inspection and usage
 
@@ -243,11 +239,25 @@ Install Docker Desktop with Linux containers and follow the [root setup](../READ
 docker compose logs -f admin
 ```
 
-Open localhost on the chosen port. The production-style container binds only to `127.0.0.1` (host port 3000 by default; container port always 3000) and applies Prisma migrations at startup. Compose overrides `.env`'s development database path with `file:/data/roman.sqlite` in the durable `roman-ai-data` volume. Use one server instance with SQLite. Preserve and back up this volume; future uploaded/generated files also need persistent storage outside the container's writable layer.
+Open localhost on the chosen port. The production-style app binds only to `127.0.0.1` (host port 3000 by default, container port 3000). The `sql` service in the same Compose project runs the pinned SQL Server Developer image. The app connects to `sql:1433` over Compose networking and applies Prisma migrations after SQL is healthy. For host development tools, SQL listens on `127.0.0.1:11433` by default. Set `ROMAN_SQL_PORT` in the shell if you need a different host port, so Compose and the local connection helper use the same value. This does not change the app's container-to-container connection.
 
-Run `./dev/start.ps1` after code changes. Use `./dev/start.ps1 -SkipBuild` to start `roman-ai-admin:latest` with the current `.env`, including after environment-only changes. Both commands reuse the named volume. Stop with `docker compose down` to retain it.
+`./dev/start.ps1` creates an ignored `.env.sql` containing the local SQL password if one does not exist. Keep the file private and with the local SQL volume. It belongs to local Docker, not a hosted environment. Use `./dev/start.ps1 -SkipBuild` for environment-only changes. SQL data persists in `roman-ai-sql-data` and private media remains in `roman-ai-data`. Use `docker compose down` without `--volumes` to stop the stack. Back up both volumes before moving hosts.
 
-The start script captures the serving container's image ID before replacement and checks the replacement image and loopback HTTP response before keeping the prior verified image as `roman-ai-admin:rollback`. A failed start preserves the rollback tag and restores `roman-ai-admin:latest` to the prior verified image when available. Check `docker compose logs admin` for the startup error, then use `./dev/start.ps1 -SkipBuild` to restart the restored image. Use `./dev/start.ps1 -Rollback` to start and verify the retained rollback image. The script retires only superseded image IDs with no remaining tag, registry digest or container reference.
+For an existing SQLite installation, follow the [one-time SQLite import runbook](../prisma/legacy-sqlite/README.md) before starting the new backend. Do not let the old backend write between the backup and cutover. Leave its source file and media in `roman-ai-data`.
+
+The start script captures the serving container's image ID before replacement and checks the replacement image and loopback HTTP response before keeping the prior verified image as `roman-ai-admin:rollback`. A failed start preserves the rollback tag and restores `roman-ai-admin:latest` to the prior verified image when available. Check `docker compose logs admin` for the startup error. Once both builds use SQL Server, `./dev/start.ps1 -Rollback` starts and verifies the retained image against the same database. Do not use it to run a pre-migration SQLite image against the new environment. Image rollback never reverts database writes or undoes migrations.
+
+### Local database checks
+
+For the Node.js integration tests and database benchmark, use `ROMAN_TEST_DATABASE_URL` pointing to the local SQL Server's `master` database. It needs permission to create and remove disposable fixture databases. Never use a production endpoint for this variable. Start just SQL and set the connection without printing the password.
+
+```powershell
+. ./dev/sql-env.ps1
+Initialize-RomanSqlEnvironment
+docker compose up -d --wait sql
+$env:ROMAN_TEST_DATABASE_URL = Get-RomanLocalSqlConnectionString
+npm run check
+```
 
 The `Roman AI Dev` Cloudflare Tunnel runs through the Windows `cloudflared` service. Its published application route maps `roman-ai-dev.fastlanekarting.co.uk` to `http://127.0.0.1:3100`. Shopify reaches the embedded admin, signed storefront bootstrap and webhooks at this stable public origin. After bootstrap the shopper's browser sends authenticated API requests there directly, including the pending text reply's event stream. [Cloudflare published application routes](https://developers.cloudflare.com/tunnel/concepts/routing/)
 
@@ -255,14 +265,16 @@ To check connectivity, use `Get-Service cloudflared` on the Windows host, then o
 
 ## Native hot reload
 
-As an alternative to Docker, stop its container and run:
+As an alternative to running the app in Docker, stop only the `admin` container and keep the `sql` service running. After the app database has been created, set `DATABASE_URL` to its local host endpoint, not the `master` fixture URL. Then run:
 
 ```powershell
+. ./dev/sql-env.ps1
+$env:DATABASE_URL = Get-RomanLocalSqlConnectionString Roman
 npm run setup
 npm run dev:admin
 ```
 
-This uses the root `.env` and its local SQLite path. Local HMR uses port 64999; a remote development URL must route WebSocket requests to the HMR port (8002 by default, configurable with `FRONTEND_PORT`). On stores eligible for Shopify CLI previews, `npm run dev` manages the tunnel and app URLs. `npm run dev -- --use-localhost` instead uses a locally trusted HTTPS proxy and updates only the selected store's dev preview; webhooks cannot reach that localhost endpoint. The CLI currently rejects `hd-dev-single` as an eligible store, so this mode does not resolve that installation's URL. See the root README for the separate storefront watcher.
+Local HMR uses port 64999; a remote development URL must route WebSocket requests to the HMR port (8002 by default, configurable with `FRONTEND_PORT`). On stores eligible for Shopify CLI previews, `npm run dev` manages the tunnel and app URLs. `npm run dev -- --use-localhost` instead uses a locally trusted HTTPS proxy and updates only the selected store's dev preview; webhooks cannot reach that localhost endpoint. The CLI currently rejects `hd-dev-single` as an eligible store, so this mode does not resolve that installation's URL. See the root README for the separate storefront watcher.
 
 Each protected loader or action must call `authenticate.admin(request)`; authentication in `routes/app.tsx` does not protect parallel route handlers. Keep credentials and privileged API calls in `.server.ts` files and use the authenticated `session.shop` as the store identifier.
 
@@ -277,7 +289,7 @@ The build and type check explicitly generate Prisma's client from the schema; th
 
 Run `./dev/start.test.ps1` for the mocked image retention checks. To verify the Docker build separately from the local deployment, run `docker build --tag roman-ai-admin-check:runtime .`.
 
-For a later Azure VM deployment, use the same Dockerfile and Compose service with a private `.env`, a public HTTPS reverse proxy to the chosen localhost port, and a persistent database volume. Transfer the database deliberately when moving hosts; a volume on the local machine does not move with the image.
+For Azure hosting, build the same app image and supply the hosted Azure SQL Database connection as a private `DATABASE_URL`. Leave `ROMAN_LOCAL_SQL` unset. The target database must use the `dbo` schema, `Latin1_General_100_BIN2` collation, `ALLOW_SNAPSHOT_ISOLATION ON`, and `READ_COMMITTED_SNAPSHOT ON`. The binary collation preserves case-sensitive comparisons for opaque IDs and receipts. Use TLS with certificate validation (`encrypt=true;trustServerCertificate=false`) and a database identity authorized for the startup migrations. Do not use the Compose `sa` login or restore the local SQL volume over a hosted database. Provision a persistent private media location separately. [Prisma SQL Server connection options](https://www.prisma.io/docs/orm/v6/overview/databases/sql-server)
 
 Keep the development store configuration in the ignored `shopify.app.local.toml`, copied from `shopify.app.toml` on first setup. Preserve the app identity and relative app proxy and webhook paths. Set `application_url` to the same public HTTPS origin as `SHOPIFY_APP_URL` and set `auth.redirect_urls` to that origin followed by `/auth/callback`. After a hostname change, apply the environment with `./dev/start.ps1 -SkipBuild` and release the local Shopify configuration.
 

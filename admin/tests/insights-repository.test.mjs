@@ -1,16 +1,14 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import process from "node:process";
 import { after, before, beforeEach, test } from "node:test";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
-import { migrateTestDatabase } from "./helpers/database.mjs";
+import { createTestDatabase } from "./helpers/database.mjs";
+import { fixtureSeries } from "./helpers/sql-server-fixtures.mjs";
 
 const require = createRequire(import.meta.url);
 const bundle = await build({
@@ -28,15 +26,14 @@ const shop = "hd-dev-single.myshopify.com";
 const otherShop = "hd-dev-multi.myshopify.com";
 const pricedAt = new Date("2026-09-16T12:00:00.000Z");
 const previousGlobal = global.prismaGlobal;
-let directory;
+let fixture;
 let database;
 let repository;
 const queries = [];
 
 before(async () => {
-  directory = await mkdtemp(path.join(tmpdir(), "roman-insights-"));
-  const databaseUrl = `file:${path.join(directory, "test.sqlite").replaceAll("\\", "/")}`;
-  await migrateTestDatabase(databaseUrl);
+  fixture = await createTestDatabase();
+  const databaseUrl = fixture.url;
   database = new PrismaClient({
     datasourceUrl: databaseUrl,
     log: [{ emit: "event", level: "query" }],
@@ -150,7 +147,7 @@ test("image attempts are shop-scoped, retain billed failures and unknown coverag
 });
 after(async () => {
   await database?.$disconnect();
-  if (directory) await rm(directory, { recursive: true, force: true });
+  await fixture?.dispose();
   global.prismaGlobal = previousGlobal;
 });
 
@@ -375,8 +372,8 @@ test("page cost queries are shop-scoped, bounded to requested IDs and skipped fo
   assert.ok(
     queries.every(
       (query) =>
-        /c\."shop" = \?/.test(query) &&
-        /c\."id" IN \(\?/.test(query) &&
+        /c\.\[shop\]\s*=\s*@P\d+/i.test(query) &&
+        /c\.\[id\]\s+IN\s*\(\s*@P\d+/i.test(query) &&
         /GROUP BY groupKey,/.test(query),
     ),
   );
@@ -916,36 +913,52 @@ test("database cost groups match per-call pricing across UTC boundaries, tiers a
   assert.equal(unpriced.unpricedVoiceSessions, voiceRows.length);
 });
 
+test("merchant token totals can exceed SQL Server's per-receipt integer limit", async () => {
+  const own = await conversation();
+  const reply = await message(own.id);
+  const foreign = await conversation({ shop: otherShop });
+  const foreignReply = await message(foreign.id);
+  const counts = { inputTokens: 1_500_000_000, totalTokens: 1_500_000_020 };
+  await usage(own.id, reply.id, counts);
+  await usage(own.id, reply.id, counts);
+  await usage(foreign.id, foreignReply.id, counts);
+
+  const overview = await repository.getConversationOverview(shop);
+  const inspection = await repository.getConversationInspection(shop, own.id);
+  for (const totals of [overview.summary.usage, inspection.usage]) {
+    assert.equal(totals.modelCalls, 2);
+    assert.equal(totals.reportedModelCalls, 2);
+    assert.equal(totals.inputTokens, 3_000_000_000);
+    assert.equal(totals.totalTokens, 3_000_000_040);
+  }
+});
+
 test("large retained history uses a fixed number of read statements while another connection writes", async (t) => {
   const count = 100_000;
   const conversations = count / 40;
-  const timestamp = pricedAt.getTime();
-  await database.$executeRawUnsafe(
-    `WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<?)
-    INSERT INTO Conversation (id,shop,origin,credentialHash,credentialExpiresAt,createdAt,updatedAt)
-    SELECT printf('00000000-0000-4000-a000-%012x',i),?,?,'synthetic-'||i,0,?,? FROM seq`,
-    conversations,
-    shop,
-    `https://${shop}`,
-    timestamp,
-    timestamp,
-  );
-  await database.$executeRawUnsafe(
-    `INSERT INTO ConversationMessage (id,conversationId,requestId,sequence,role,status,createdAt)
-    SELECT id,id,id,1,'assistant','complete',? FROM Conversation`,
-    timestamp,
-  );
-  await database.$executeRawUnsafe(
-    `WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<?)
-    INSERT INTO ModelUsage (id,conversationId,assistantId,model,serviceTier,status,inputTokens,cachedInputTokens,cacheWriteInputTokens,outputTokens,totalTokens,createdAt,completedAt)
-    SELECT printf('10000000-0000-4000-a000-%012x',i),printf('00000000-0000-4000-a000-%012x',1+((i-1)/40)),printf('00000000-0000-4000-a000-%012x',1+((i-1)/40)),
-    'gpt-5.6-luna','priority','completed',1000,200,0,200,1200,?,? FROM seq`,
-    count,
-    timestamp,
-    timestamp,
-  );
+  await database.$executeRaw`
+    ${fixtureSeries(conversations)}
+    INSERT INTO [Conversation] ([id],[shop],[origin],[credentialHash],[credentialExpiresAt],[createdAt],[updatedAt])
+    SELECT CONCAT('00000000-0000-4000-a000-', RIGHT(CONCAT('000000000000', n), 12)),
+      ${shop}, ${`https://${shop}`}, CONCAT('synthetic-', n), ${new Date(0)}, ${pricedAt}, ${pricedAt}
+    FROM seq
+  `;
+  await database.$executeRaw`
+    INSERT INTO [ConversationMessage] ([id],[conversationId],[requestId],[sequence],[role],[status],[createdAt])
+    SELECT [id],[id],[id],1,'assistant','complete',${pricedAt} FROM [Conversation]
+  `;
+  await database.$executeRaw`
+    ${fixtureSeries(count)}
+    INSERT INTO [ModelUsage] ([id],[conversationId],[assistantId],[model],[serviceTier],[status],
+      [inputTokens],[cachedInputTokens],[cacheWriteInputTokens],[outputTokens],[totalTokens],[createdAt],[completedAt])
+    SELECT CONCAT('10000000-0000-4000-a000-', RIGHT(CONCAT('000000000000', n), 12)),
+      parent.id,parent.id,'gpt-5.6-luna','priority','completed',1000,200,0,200,1200,${pricedAt},${pricedAt}
+    FROM seq CROSS APPLY (SELECT
+      CONCAT('00000000-0000-4000-a000-', RIGHT(CONCAT('000000000000', 1 + (n - 1) / 40), 12))
+    ) parent(id)
+  `;
   const writer = new PrismaClient({
-    datasourceUrl: `file:${path.join(directory, "test.sqlite").replaceAll("\\", "/")}`,
+    datasourceUrl: fixture.url,
   });
   await writer.$connect();
   try {
@@ -984,7 +997,7 @@ test("large retained history uses a fixed number of read statements while anothe
     );
     assert.equal(pageQueries.length, 3);
     assert.ok(
-      pageQueries.every((query) => /c\."id" IN \((?:\?,){24}\?\)/.test(query)),
+      pageQueries.every((query) => /c\.\[id\]\s+IN\s*\(\s*(?:@P\d+,\s*){24}@P\d+\s*\)/i.test(query)),
     );
     assert.ok(
       result.conversations.every((row) => row.cost.pricedModelCalls === 40),

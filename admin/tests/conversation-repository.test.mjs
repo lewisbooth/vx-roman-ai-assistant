@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
 import process from "node:process";
 import { after, before, beforeEach, test } from "node:test";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
-import { migrateTestDatabase, executeTestMigrations } from "./helpers/database.mjs";
+import { createTestDatabase } from "./helpers/database.mjs";
+import { applyLegacyMigrations } from "./helpers/legacy-sqlite.mjs";
 
 const require = createRequire(import.meta.url);
 const bundle = await build({
@@ -29,7 +31,7 @@ const bundle = await build({
 });
 const shop = "hd-dev-multi.myshopify.com";
 const origin = `https://${shop}`;
-let directory;
+let fixture, directory;
 let database;
 let repository;
 const queries = [];
@@ -52,7 +54,7 @@ async function captureProbeQueries(run) {
   // end marker drains the engine's FIFO SQL-log queue, whose delivery can lag
   // Prisma's query promise. No application query or transaction log is filtered.
   const probeDatabase = new PrismaClient({
-    datasourceUrl: `file:${path.join(directory, "test.sqlite").replaceAll("\\", "/")}`,
+    datasourceUrl: fixture.url,
     log: [{ emit: "event", level: "query" }],
   });
   const probeQueries = [];
@@ -62,7 +64,7 @@ async function captureProbeQueries(run) {
     resolveMarker = resolve;
   });
   probeDatabase.$on("query", ({ query }) => {
-    if (query === marker) resolveMarker();
+    if (query.includes(marker)) resolveMarker();
     else probeQueries.push(query);
   });
   let timeout;
@@ -95,8 +97,8 @@ async function captureProbeQueries(run) {
 
 before(async () => {
   directory = await mkdtemp(path.join(tmpdir(), "roman-conversations-"));
-  const databaseUrl = `file:${path.join(directory, "test.sqlite").replaceAll("\\", "/")}`;
-  await migrateTestDatabase(databaseUrl);
+  fixture = await createTestDatabase();
+  const databaseUrl = fixture.url;
   database = new PrismaClient({
     datasourceUrl: databaseUrl,
     log: [{ emit: "event", level: "query" }],
@@ -130,6 +132,7 @@ beforeEach(async () => {
 
 after(async () => {
   await database?.$disconnect();
+  await fixture?.dispose();
   if (directory) await rm(directory, { recursive: true, force: true });
   global.prismaGlobal = previousGlobal;
   if (previousAppUrl === undefined) delete process.env.SHOPIFY_APP_URL;
@@ -189,7 +192,7 @@ test("healthy version probes do not write or read transcript contents at the cap
   );
   assert.ok(
     probeQueries.every(
-      (query) => !/VoiceTranscript|ToolInvocation|partsJson|"text"/.test(query),
+      (query) => !/VoiceTranscript|ToolInvocation|partsJson|\[text\]/.test(query),
     ),
   );
   const recoveryQueries = await captureProbeQueries((probeRepository) =>
@@ -1061,8 +1064,7 @@ test("cart completion and its inline addition commit atomically", async () => {
       addedProduct: { productPath: "/products/shade", title: "Shade" },
     },
   };
-  await database.$executeRawUnsafe(`CREATE TRIGGER reject_add_event BEFORE INSERT ON ConversationMessage
-    WHEN NEW.role = 'context' BEGIN SELECT RAISE(ABORT, 'test event write failed'); END`);
+  await database.$executeRawUnsafe(`ALTER TABLE dbo.ConversationMessage WITH NOCHECK ADD CONSTRAINT reject_add_event CHECK ([role] <> 'context')`);
   try {
     await assert.rejects(
       repository.completeToolInvocation(id, tool.id, claim, result),
@@ -1074,7 +1076,7 @@ test("cart completion and its inline addition commit atomically", async () => {
     assert.equal(pending.status, "running");
     assert.equal(pending.resultJson, null);
   } finally {
-    await database.$executeRawUnsafe("DROP TRIGGER reject_add_event");
+    await database.$executeRawUnsafe("ALTER TABLE dbo.ConversationMessage DROP CONSTRAINT reject_add_event");
   }
   await repository.completeToolInvocation(id, tool.id, claim, result);
   assert.equal(
@@ -1205,14 +1207,13 @@ test("combined measurement writes roll back if the browser command cannot be cre
     name: "apply_measurements",
     arguments: { productPath, readings: { width: 32, height: 44, unit: "cm", mount: "exact" } },
   };
-  await database.$executeRawUnsafe(`CREATE TRIGGER reject_apply_measurements BEFORE INSERT ON ToolInvocation
-    WHEN NEW.name = 'apply_measurements' BEGIN SELECT RAISE(ABORT, 'test command reservation failed'); END`);
+  await database.$executeRawUnsafe(`ALTER TABLE dbo.ToolInvocation WITH NOCHECK ADD CONSTRAINT reject_apply_measurements CHECK ([name] <> 'apply_measurements')`);
   try {
     await assert.rejects(repository.createToolInvocation(id, assistantId, input));
     assert.deepEqual(await repository.getMeasurementDraft(id, productPath), original.draft);
     assert.deepEqual(await repository.getSnapshot(id), before);
   } finally {
-    await database.$executeRawUnsafe("DROP TRIGGER reject_apply_measurements");
+    await database.$executeRawUnsafe("ALTER TABLE dbo.ToolInvocation DROP CONSTRAINT reject_apply_measurements");
   }
   const tool = await repository.createToolInvocation(id, assistantId, input);
   assert.equal(tool.arguments.draft.width, 32);
@@ -1849,7 +1850,7 @@ test("plain text claims commit before constructing the model and public snapshot
     assert.equal(started.history[0].text, "Help me measure.");
   });
   const commit = queries.findIndex((query) => /^COMMIT\b/.test(query));
-  const evidence = queries.findIndex((query) => /WITH evidence/.test(query));
+  const evidence = queries.findIndex((query) => /WITH\s+latest\s+AS\s*\(/i.test(query));
   assert.ok(commit >= 0 && evidence > commit, queries.join("\n"));
 });
 
@@ -2499,8 +2500,7 @@ test("navigation event persistence is atomic with the completed outcome", async 
     productIds: [],
     outcome: { status: "navigated", path: "/cart", title: "Cart" },
   };
-  await database.$executeRawUnsafe(`CREATE TRIGGER reject_navigation_event BEFORE INSERT ON ConversationMessage
-    WHEN NEW.role = 'context' BEGIN SELECT RAISE(ABORT, 'test event write failed'); END`);
+  await database.$executeRawUnsafe(`ALTER TABLE dbo.ConversationMessage WITH NOCHECK ADD CONSTRAINT reject_navigation_event CHECK ([role] <> 'context')`);
   try {
     await assert.rejects(
       repository.completeToolInvocation(id, tool.id, claim, result),
@@ -2512,7 +2512,7 @@ test("navigation event persistence is atomic with the completed outcome", async 
     assert.equal(stored.status, "running");
     assert.equal(stored.resultJson, null);
   } finally {
-    await database.$executeRawUnsafe("DROP TRIGGER reject_navigation_event");
+    await database.$executeRawUnsafe("ALTER TABLE dbo.ConversationMessage DROP CONSTRAINT reject_navigation_event");
   }
   await repository.completeToolInvocation(id, tool.id, claim, result);
   const after = await loadRepository().getSnapshot(id);
@@ -3714,75 +3714,7 @@ test("ending a chat and server recovery prevent late catalog writes without losi
   assert.equal(recovered.messages[1].status, "failed");
 });
 
-test("migration retains legacy messages, metadata and credentials and advances ordering past existing sequences", async () => {
-  const databaseUrl = `file:${path.join(directory, "migration.sqlite").replaceAll("\\", "/")}`;
-  let legacy;
-  try {
-    await executeTestMigrations(databaseUrl, [
-      "20240530213853_create_session_table",
-      "20260915120000_add_conversations",
-    ]);
-    legacy = new PrismaClient({ datasourceUrl: databaseUrl });
-    const id = randomUUID();
-    const messageId = randomUUID();
-    const originalText = 'A "quoted" blind\nwith café and 🪟';
-    await legacy.$executeRawUnsafe(
-      'INSERT INTO "Conversation" ("id", "shop", "origin", "credentialHash", "credentialExpiresAt", "updatedAt") VALUES (?, ?, ?, ?, ?, ?)',
-      id,
-      shop,
-      origin,
-      "a".repeat(64),
-      new Date(Date.now() + 100000),
-      new Date(),
-    );
-    await legacy.$executeRawUnsafe(
-      'INSERT INTO "ConversationMessage" ("id", "conversationId", "requestId", "sequence", "role", "status", "text", "model", "serviceTier", "completedAt") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      messageId,
-      id,
-      randomUUID(),
-      7,
-      "assistant",
-      "complete",
-      originalText,
-      "fixture-model",
-      "priority",
-      new Date(),
-    );
-    await legacy.$disconnect();
-    const migrations = (await readdir("prisma/migrations", { withFileTypes: true }))
-      .filter((entry) => entry.isDirectory() && entry.name >= "20260915150000_conversation_catalog_journey")
-      .map((entry) => entry.name).sort();
-    await executeTestMigrations(databaseUrl, migrations);
-    legacy = new PrismaClient({ datasourceUrl: databaseUrl });
-    const row = await legacy.conversation.findUniqueOrThrow({
-      where: { id },
-      include: { messages: true },
-    });
-    assert.equal(row.credentialHash, "a".repeat(64));
-    assert.equal(row.nextSequence, 8);
-    assert.equal(row.status, "active");
-    assert.equal(row.memoJson, "{}");
-    assert.equal(await legacy.conversationContext.count(), 0);
-    assert.deepEqual(JSON.parse(row.messages[0].partsJson), [
-      { type: "text", text: originalText },
-    ]);
-    assert.equal(row.messages[0].id, messageId);
-    assert.equal(row.messages[0].sequence, 7);
-    assert.equal(row.messages[0].model, "fixture-model");
-    assert.equal(row.messages[0].serviceTier, "priority");
-    assert.ok(row.messages[0].completedAt);
-    const columns = await legacy.$queryRawUnsafe(
-      'PRAGMA table_info("ConversationMessage")',
-    );
-    assert.ok(!columns.some((column) => column.name === "text"));
-    const violations = await legacy.$queryRawUnsafe("PRAGMA foreign_key_check");
-    assert.deepEqual(violations, []);
-  } finally {
-    await legacy?.$disconnect();
-  }
-});
-
-test("cart removal migration keeps completed history and pending actions readable without rewriting receipts", async () => {
+test("archived cart-removal conversion imports readable history and leaves receipts unchanged", async () => {
   const completed = await cartInvocation("remove_from_cart", { lineKeys: ["123:abc"] });
   const claim = executor();
   await repository.claimToolInvocation(completed.id, completed.tool.id, claim);
@@ -3818,8 +3750,25 @@ test("cart removal migration keeps completed history and pending actions readabl
   await assert.rejects(repository.getModelHistory(completed.id));
   await assert.rejects(repository.getSnapshot(pending.id));
 
-  const databaseUrl = `file:${path.join(directory, "test.sqlite").replaceAll("\\", "/")}`;
-  const migrate = () => executeTestMigrations(databaseUrl, ["20261002170000_cart_removal_batches"]);
+  // Apply the archived SQLite conversion before copying its argument
+  // representations into SQL Server, the same order as a real import.
+  const migrate = async () => {
+    const source = new DatabaseSync(":memory:");
+    try {
+      source.exec("CREATE TABLE ToolInvocation (id TEXT PRIMARY KEY, name TEXT NOT NULL, argumentsJson TEXT NOT NULL)");
+      const insert = source.prepare("INSERT INTO ToolInvocation VALUES (?, ?, ?)");
+      const rows = await readRows();
+      for (const { id, name, argumentsJson } of rows) insert.run(id, name, argumentsJson);
+      await applyLegacyMigrations(source, ["20261002170000_cart_removal_batches"]);
+      const original = new Map(rows.map(({ id, argumentsJson }) => [id, argumentsJson]));
+      for (const { id, argumentsJson } of source.prepare("SELECT id, argumentsJson FROM ToolInvocation").all()) {
+        if (argumentsJson !== original.get(id))
+          await database.toolInvocation.update({ where: { id }, data: { argumentsJson } });
+      }
+    } finally {
+      source.close();
+    }
+  };
   await migrate();
   const expectedRows = originalRows.map((row) => {
     const lineKey = row.id === completed.tool.id ? "123:abc" : row.id === pending.tool.id ? "456:def" : undefined;
@@ -3846,7 +3795,6 @@ test("cart removal migration keeps completed history and pending actions readabl
   const resumed = await restored.beginTurn(completed.id, { requestId: randomUUID(), text: "Show my cart now." });
   assert.ok(resumed.assistantId);
   assert.ok(resumed.history.some((entry) => entry.text === action.text));
-  assert.deepEqual(await database.$queryRawUnsafe('PRAGMA foreign_key_check'), []);
 });
 
 const libraryResult = () => ({
@@ -4589,6 +4537,12 @@ async function longCaptionHistory({ memo = false } = {}) {
   return { id, voiceId };
 }
 
+function voiceReadBound({ query, params }) {
+  const limit = /\b(?:TOP\s*\(?\s*|FETCH\s+(?:NEXT|FIRST)\s+)(@P\d+|\d+)/i.exec(query)?.[1];
+  if (!limit) return 0;
+  return limit.startsWith("@") ? Number(params[Number(limit.slice(2)) - 1]) : Number(limit);
+}
+
 test("post-compaction turns read bounded caption tails and load another model's raw history only on demand", async () => {
   const { id, voiceId } = await longCaptionHistory();
   queries.length = 0;
@@ -4596,9 +4550,11 @@ test("post-compaction turns read bounded caption tails and load another model's 
   const turn = await repository.beginTurn(id, { requestId: randomUUID(), text: "Continue with the kitchen" });
   const captions = queryDetails.filter(({ query }) => /^SELECT/.test(query) && /FROM .*VoiceTranscript/.test(query));
   assert.ok(captions.length > 0);
-  assert.ok(captions.every(({ query, params }) =>
-    (params.at(-2) > 0 && params.at(-2) <= 256) ||
-    (/sequence[`"] >/.test(query) && params.includes(4900))), "mutation reads have a positive row limit; model reads start at their saved checkpoint");
+  assert.ok(captions.every(({ query, params }) => {
+    const bound = voiceReadBound({ query, params });
+    return (bound > 0 && bound <= 256) ||
+      (/sequence\]\s*>/.test(query) && params.includes(4900));
+  }), "mutation reads have a positive row limit; model reads start at their saved checkpoint");
   assert.ok(turn.history.filter((item) => item.sequence !== undefined).every((item) => item.sequence > 4900));
   queries.length = 0;
   assert.deepEqual(await turn.memory.historyForModel(repository.PRIMARY_TEXT_MODEL), turn.history);
@@ -4611,10 +4567,11 @@ test("post-compaction turns read bounded caption tails and load another model's 
   const fallback = await turn.memory.historyForModel("gpt-5.6-luna");
   assert.ok(fallback.some((item) => item.text.includes("Synthetic original 0:")), "empty memory cannot silently discard unsummarized history");
   assert.ok(!fallback.some((item) => item.text.includes("later correction")), "the callback pins the turn's inclusive source frontier");
-  assert.ok(queries.some((query) => /VoiceTranscript/.test(query) && /sequence[`"] >/.test(query) && /sequence[`"] <=/.test(query)), queries.join("\n"));
+  assert.ok(queries.some((query) => /VoiceTranscript/.test(query) && /sequence\]\s*>/.test(query) && /sequence\]\s*<=/.test(query)), queries.join("\n"));
   queries.length = 0;
+  queryDetails.length = 0;
   await repository.finishTurn(id, turn.assistantId, { status: "complete", text: "The current question follows." });
-  assert.ok(queries.filter((query) => /^SELECT/.test(query) && /FROM .*VoiceTranscript/.test(query)).every((query) => /LIMIT/.test(query)), "finishing retains exact durable sources without rereading all captions");
+  assert.ok(queryDetails.every((query) => voiceReadBound(query) > 0), "finishing retains exact durable sources without rereading all captions");
 });
 
 test("legacy notes cannot omit unreviewed history for another model; voice startup remains bounded", async () => {
@@ -4625,7 +4582,7 @@ test("legacy notes cannot omit unreviewed history for another model; voice start
   assert.ok(fallback.some((item) => item.source === "memory" && item.text.includes("bedroom")));
   assert.ok(fallback.some((item) => item.text.includes("Synthetic original 0:")), "the first review needs original history, not an unverified legacy note");
   assert.ok(!JSON.stringify(fallback).includes("primary-only-encrypted-state"));
-  assert.ok(queries.filter((query) => /FROM .*VoiceTranscript/.test(query)).every((query) => /sequence[`"] >/.test(query)), queries.join("\n"));
+  assert.ok(queries.filter((query) => /FROM .*VoiceTranscript/.test(query)).every((query) => /sequence\]\s*>/.test(query)), queries.join("\n"));
   await repository.finishTurn(id, turn.assistantId, { status: "complete", text: "Continue." });
   queries.length = 0;
   queryDetails.length = 0;
@@ -4635,7 +4592,7 @@ test("legacy notes cannot omit unreviewed history for another model; voice start
   assert.ok(!startup.history.some((item) => item.text.startsWith("Synthetic original 0:")));
   const startupCaptions = queryDetails.filter(({ query }) => /^SELECT/.test(query) && /FROM .*VoiceTranscript/.test(query));
   assert.equal(startupCaptions.length, 2, "latest customer context plus one bounded startup page");
-  assert.ok(startupCaptions.every(({ params }) => params.at(-2) > 0 && params.at(-2) <= 256));
+  assert.ok(startupCaptions.every((query) => voiceReadBound(query) > 0 && voiceReadBound(query) <= 256));
 });
 
 test("rolling history projects a complete delayed voice utterance across the SQL turn boundary", async () => {

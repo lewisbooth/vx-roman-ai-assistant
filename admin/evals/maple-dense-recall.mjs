@@ -1,12 +1,9 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
-import { migrateTestDatabase } from "../tests/helpers/database.mjs";
+import { createTestDatabase } from "../tests/helpers/database.mjs";
 
 const source = 135;
 const laterDecision = 207;
@@ -82,15 +79,17 @@ export function createMapleDenseFixture({ mapleDense }, boundedHistory, rows = m
     operations, violations,
     memory,
     async prepare() {
-      const directory = await mkdtemp(path.join(tmpdir(), "roman-maple-recall-"));
-      const datasourceUrl = `file:${path.join(directory, "history.sqlite").replaceAll("\\", "/")}`;
-      const database = new PrismaClient({ datasourceUrl });
+      const fixture = await createTestDatabase();
+      let database;
       const close = async () => {
-        await database.$disconnect();
-        await rm(directory, { recursive: true, force: true });
+        try {
+          await database?.$disconnect();
+        } finally {
+          await fixture.dispose();
+        }
       };
       try {
-        await migrateTestDatabase(datasourceUrl);
+        database = new PrismaClient({ datasourceUrl: fixture.url });
         const conversationId = randomUUID();
         await database.conversation.create({ data: {
           id: conversationId, shop: "maple-eval.myshopify.com", origin: "https://maple.example",

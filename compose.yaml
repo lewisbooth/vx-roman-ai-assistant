@@ -1,13 +1,42 @@
+name: vx-roman-ai-assistant
+
 services:
+  sql:
+    platform: linux/amd64
+    image: mcr.microsoft.com/mssql/server:2025-latest@sha256:2b5b581621126574f3d1f75e78d3eebe8d05aedb59ad0cfdf9aa42cb0634d726
+    env_file:
+      - path: .env.sql
+        required: false
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+    ports:
+      - "127.0.0.1:${ROMAN_SQL_PORT:-11433}:1433"
+    volumes:
+      - roman-ai-sql-data:/var/opt/mssql
+    healthcheck:
+      test: [CMD-SHELL, 'SQLCMDPASSWORD="$$MSSQL_SA_PASSWORD" /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -Q "SELECT 1" -b -o /dev/null']
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 15s
+    restart: unless-stopped
+
   admin:
     build: .
     image: roman-ai-admin
     env_file:
       - .env
+      - path: .env.sql
+        required: false
     environment:
       NODE_ENV: production
       PORT: "3000"
-      DATABASE_URL: file:/data/roman.sqlite
+      ROMAN_LOCAL_SQL: "1"
+      TOKIO_WORKER_THREADS: "4"
+    depends_on:
+      sql:
+        condition: service_healthy
     ports:
       - "127.0.0.1:${ROMAN_ADMIN_PORT:-3000}:3000"
     volumes:
@@ -17,3 +46,5 @@ services:
 volumes:
   roman-ai-data:
     name: roman-ai-data
+  roman-ai-sql-data:
+    name: roman-ai-sql-data

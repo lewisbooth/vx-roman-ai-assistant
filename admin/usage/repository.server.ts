@@ -57,30 +57,39 @@ export async function recordModelUsage(
     throw new Error("Invalid model usage.");
   }
   const now = new Date();
-  // SQLite checks the reply owner, inserts the receipt, or advances it to a
-  // terminal state in one statement. Terminal and repeat pending callbacks are no-ops.
+  // Lock the receipt key until the owner-checked insert or terminal advance
+  // finishes. Terminal and repeat pending callbacks are no-ops.
   const changed = await prisma.$executeRaw`
-    INSERT INTO "ModelUsage" (
-      "id", "conversationId", "assistantId", "model", "serviceTier", "status",
-      "inputTokens", "cachedInputTokens", "cacheWriteInputTokens", "outputTokens",
-      "reasoningTokens", "totalTokens", "createdAt", "completedAt"
-    )
-    SELECT ${usage.id}, "conversationId", "id", ${usage.model}, ${usage.serviceTier}, ${usage.status},
-      ${usage.inputTokens}, ${usage.cachedInputTokens}, ${usage.cacheWriteInputTokens},
-      ${usage.outputTokens}, ${usage.reasoningTokens}, ${usage.totalTokens},
-      ${now}, ${usage.status === "pending" ? null : now}
-    FROM "ConversationMessage"
-    WHERE "id" = ${assistantId} AND "conversationId" = ${conversationId}
-      AND "role" IN ('assistant', 'context')
-    ON CONFLICT ("id") DO UPDATE SET
-      "model" = excluded."model", "serviceTier" = excluded."serviceTier", "status" = excluded."status",
-      "inputTokens" = excluded."inputTokens", "cachedInputTokens" = excluded."cachedInputTokens",
-      "cacheWriteInputTokens" = excluded."cacheWriteInputTokens", "outputTokens" = excluded."outputTokens",
-      "reasoningTokens" = excluded."reasoningTokens", "totalTokens" = excluded."totalTokens",
-      "completedAt" = excluded."completedAt"
-    WHERE "ModelUsage"."conversationId" = excluded."conversationId"
-      AND "ModelUsage"."assistantId" = excluded."assistantId"
-      AND "ModelUsage"."status" = 'pending' AND excluded."status" <> 'pending'
+    MERGE INTO [ModelUsage] WITH (HOLDLOCK) AS existing
+    USING (
+      SELECT ${usage.id} AS [id], message.[conversationId], message.[id] AS [assistantId],
+        ${usage.model} AS [model], ${usage.serviceTier} AS [serviceTier], ${usage.status} AS [status],
+        ${usage.inputTokens} AS [inputTokens], ${usage.cachedInputTokens} AS [cachedInputTokens],
+        ${usage.cacheWriteInputTokens} AS [cacheWriteInputTokens], ${usage.outputTokens} AS [outputTokens],
+        ${usage.reasoningTokens} AS [reasoningTokens], ${usage.totalTokens} AS [totalTokens],
+        ${now} AS [createdAt], CASE WHEN ${usage.status} <> N'pending' THEN ${now} END AS [completedAt]
+      FROM [ConversationMessage] AS message
+      WHERE message.[id] = ${assistantId} AND message.[conversationId] = ${conversationId}
+        AND message.[role] IN (N'assistant', N'context')
+    ) AS receipt
+    ON existing.[id] = receipt.[id]
+    WHEN MATCHED AND existing.[conversationId] = receipt.[conversationId]
+      AND existing.[assistantId] = receipt.[assistantId]
+      AND existing.[status] = N'pending' AND receipt.[status] <> N'pending'
+      THEN UPDATE SET [model] = receipt.[model], [serviceTier] = receipt.[serviceTier], [status] = receipt.[status],
+        [inputTokens] = receipt.[inputTokens], [cachedInputTokens] = receipt.[cachedInputTokens],
+        [cacheWriteInputTokens] = receipt.[cacheWriteInputTokens], [outputTokens] = receipt.[outputTokens],
+        [reasoningTokens] = receipt.[reasoningTokens], [totalTokens] = receipt.[totalTokens],
+        [completedAt] = receipt.[completedAt]
+    WHEN NOT MATCHED THEN INSERT (
+      [id], [conversationId], [assistantId], [model], [serviceTier], [status],
+      [inputTokens], [cachedInputTokens], [cacheWriteInputTokens], [outputTokens],
+      [reasoningTokens], [totalTokens], [createdAt], [completedAt]
+    ) VALUES (
+      receipt.[id], receipt.[conversationId], receipt.[assistantId], receipt.[model], receipt.[serviceTier], receipt.[status],
+      receipt.[inputTokens], receipt.[cachedInputTokens], receipt.[cacheWriteInputTokens], receipt.[outputTokens],
+      receipt.[reasoningTokens], receipt.[totalTokens], receipt.[createdAt], receipt.[completedAt]
+    );
   `;
   if (changed === 1) return;
 

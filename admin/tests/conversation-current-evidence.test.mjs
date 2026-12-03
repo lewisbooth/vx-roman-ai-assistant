@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import { after, before, test } from "node:test";
-import { Prisma, PrismaClient } from "@prisma/client";
+import { PrismaClient } from "@prisma/client";
 import { transform } from "esbuild";
-import { migrateTestDatabase } from "./helpers/database.mjs";
+import { createTestDatabase } from "./helpers/database.mjs";
+import { assertFixtureIndex } from "./helpers/sql-server-fixtures.mjs";
 
 const require = createRequire(import.meta.url);
 const { code } = await transform(
@@ -17,19 +16,18 @@ const { code } = await transform(
 const module = { exports: {} };
 new Function("require", "module", "exports", code)(require, module, module.exports);
 const { readCurrentEvidence, readPageObservationRows } = module.exports;
-let directory;
+let fixture;
 let database;
 
 before(async () => {
-  directory = await mkdtemp(path.join(tmpdir(), "roman-current-evidence-"));
-  const databaseUrl = `file:${path.join(directory, "test.sqlite").replaceAll("\\", "/")}`;
-  await migrateTestDatabase(databaseUrl);
+  fixture = await createTestDatabase();
+  const databaseUrl = fixture.url;
   database = new PrismaClient({ datasourceUrl: databaseUrl });
 });
 
 after(async () => {
   await database?.$disconnect();
-  if (directory) await rm(directory, { recursive: true, force: true });
+  await fixture?.dispose();
 });
 
 async function createConversation(id = randomUUID()) {
@@ -120,7 +118,7 @@ test("indexed facts retain the original row, date types, statuses and owner scop
   assert.ok(Object.values(noMatch).every((value) => value === null));
 });
 
-test("SQLite seeks into every sparse index for the actual evidence query", async () => {
+test("long histories return original evidence rows with one conversation-scoped query", async () => {
   const id = await createConversation();
   const oldMedia = message(id, 1, "context", "complete", { type: "media", customerIntent: true });
   const oldQuestion = message(id, 2, "assistant", "complete", { type: "question" });
@@ -132,11 +130,10 @@ test("SQLite seeks into every sparse index for the actual evidence query", async
     )],
   });
 
-  let details;
+  let queries = 0;
   const evidence = await readCurrentEvidence({
     $queryRaw: async (query) => {
-      details = (await database.$queryRaw(Prisma.sql`EXPLAIN QUERY PLAN ${query}`))
-        .map((row) => row.detail).join("\n");
+      queries++;
       return database.$queryRaw(query);
     },
     voiceTranscript: database.voiceTranscript,
@@ -146,9 +143,8 @@ test("SQLite seeks into every sparse index for the actual evidence query", async
   assert.equal(evidence.page.id, oldNavigation.id);
   assert.equal(evidence.speech.id, oldSpeech.id);
   assert.equal(evidence.mediaIntent.id, oldMedia.id);
-  for (const index of ["navigation", "page", "question", "speech", "media_intent"]) {
-    assert.match(details, new RegExp(`SEARCH .*ConversationMessage_current_${index}_idx.*conversationId=\\?`), details);
-  }
+  assert.equal(queries, 1);
+  await assertFixtureIndex(database, "ConversationMessage", ["conversationId", "sequence"]);
 });
 
 test("guide page lookup uses its indexed exclusive cursor and only completed context rows", async () => {
@@ -158,25 +154,21 @@ test("guide page lookup uses its indexed exclusive cursor and only completed con
   const newest = message(id, 3, "context", "complete", { type: "page_view" });
   const pending = message(id, 4, "context", "pending", { type: "page_view" });
   const otherRole = message(id, 5, "assistant", "complete", { type: "navigation" });
+  const foreignPage = message(await createConversation(), 6, "context", "complete", { type: "page_view" });
   await database.conversationMessage.createMany({
-    data: [oldPage, navigation, newest, pending, otherRole],
+    data: [oldPage, navigation, newest, pending, otherRole, foreignPage],
   });
 
-  let plan;
-  const transaction = {
-    $queryRaw: async (query) => {
-      plan = (await database.$queryRaw(Prisma.sql`EXPLAIN QUERY PLAN ${query}`))
-        .map((row) => row.detail).join("\n");
-      return database.$queryRaw(query);
-    },
-  };
   assert.deepEqual(
     (await readPageObservationRows(database, id, undefined, 2)).map(({ id }) => id),
     [newest.id, navigation.id],
   );
-  const older = await readPageObservationRows(transaction, id, newest.sequence, 1);
+  const older = await readPageObservationRows(database, id, newest.sequence, 1);
   assert.deepEqual(older, [
     await database.conversationMessage.findUnique({ where: { id: navigation.id } }),
   ]);
-  assert.match(plan, /SEARCH .*ConversationMessage_current_page_idx.*conversationId=\? AND sequence<\?/);
+  assert.deepEqual(
+    (await readPageObservationRows(database, id, navigation.sequence, 3)).map(({ id }) => id),
+    [oldPage.id],
+  );
 });

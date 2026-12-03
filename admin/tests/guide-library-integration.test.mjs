@@ -1396,6 +1396,7 @@ function runnerSetup() {
   };
   const module = { exports: {} };
   runInNewContext(runnerBundle.outputFiles[0].text, {
+    process: { env: {} },
     module,
     exports: module.exports,
     require,

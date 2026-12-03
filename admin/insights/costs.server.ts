@@ -13,40 +13,34 @@ interface CostTotal {
 }
 
 interface TokenTotal extends CostTotal {
-  band: bigint | null;
+  band: number | null;
   count: bigint;
-  inputTokens: number | null;
-  cachedInputTokens: number | null;
-  cacheWriteInputTokens: number | null;
-  outputTokens: number | null;
+  inputTokens: bigint | null;
+  cachedInputTokens: bigint | null;
+  cacheWriteInputTokens: bigint | null;
+  outputTokens: bigint | null;
 }
 
 interface VoiceTotal extends CostTotal {
-  band: bigint | null;
+  band: number | null;
   count: bigint;
   activeSeconds: number | null;
   pausedSeconds: number | null;
 }
 
 function period(price: ModelPrice) {
-  return Prisma.sql`u."model" = ${price.model}
-    AND u."createdAt" >= ${new Date(price.effectiveFrom)}
-    ${price.effectiveTo ? Prisma.sql`AND u."createdAt" < ${new Date(price.effectiveTo)}` : Prisma.empty}`;
+  return Prisma.sql`u.[model] = ${price.model}
+    AND u.[createdAt] >= ${new Date(price.effectiveFrom)}
+    ${price.effectiveTo ? Prisma.sql`AND u.[createdAt] < ${new Date(price.effectiveTo)}` : Prisma.empty}`;
 }
 
-function validCount(column: Prisma.Sql) {
-  return Prisma.sql`typeof(${column}) IN ('integer', 'real')
-    AND ${column} BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER}
-    AND ${column} = CAST(${column} AS INTEGER)`;
-}
-
-function validSeconds(column: Prisma.Sql) {
-  return Prisma.sql`typeof(${column}) IN ('integer', 'real')
-    AND ${column} BETWEEN 0 AND ${Number.MAX_VALUE}`;
+function validDurationCount(column: Prisma.Sql) {
+  return Prisma.sql`${column} BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER}
+    AND ${column} = FLOOR(${column})`;
 }
 
 /** One row per configured price/context band, plus one unpriced group.
- * Individual usage and provider payloads never leave SQLite for an overview. */
+ * Individual usage and provider payloads never leave the database for an overview. */
 export async function getShopCostSummary(
   shop: string,
   prices: readonly ModelPrice[] = MODEL_PRICES,
@@ -54,7 +48,7 @@ export async function getShopCostSummary(
   return (await costSummaries(shop, prices)).get("") ?? emptyCostSummary();
 }
 
-/** Only the requested merchant page's accounting groups leave SQLite. */
+/** Only the requested merchant page's accounting groups leave the database. */
 export async function getConversationCostSummaries(
   shop: string,
   conversationIds: readonly string[],
@@ -86,14 +80,15 @@ async function costSummaries(
 ): Promise<Map<string, CostSummary>> {
   const groupKey =
     grouping?.kind === "conversations"
-      ? Prisma.sql`c."id"`
+      ? Prisma.sql`c.[id]`
       : grouping?.kind === "days"
-        ? Prisma.sql`date(u."createdAt" / 1000.0, 'unixepoch')`
+        ? Prisma.sql`CONVERT(char(10), u.[createdAt], 23)`
         : Prisma.sql`NULL`;
-  const scope = Prisma.sql`c."shop" = ${shop}
-    ${grouping?.kind === "conversations" ? Prisma.sql`AND c."id" IN (${Prisma.join(grouping.conversationIds)})` : Prisma.empty}
-    ${grouping?.kind === "days" ? Prisma.sql`AND u."createdAt" >= ${grouping.from} AND u."createdAt" < ${grouping.toExclusive}` : Prisma.empty}`;
-  const costGroup = grouping ? Prisma.sql`groupKey,` : Prisma.empty;
+  const scope = Prisma.sql`c.[shop] = ${shop}
+    ${grouping?.kind === "conversations" ? Prisma.sql`AND c.[id] IN (${Prisma.join(grouping.conversationIds)})` : Prisma.empty}
+    ${grouping?.kind === "days" ? Prisma.sql`AND u.[createdAt] >= ${grouping.from} AND u.[createdAt] < ${grouping.toExclusive}` : Prisma.empty}`;
+  const groupColumns = grouping ? Prisma.sql`groupKey,` : Prisma.empty;
+  const groupProjection = grouping ? Prisma.sql`groupKey` : Prisma.sql`NULL AS groupKey`;
   const tokenBands: { when: Prisma.Sql; charges: TokenPrices }[] = [];
   const voiceBands: {
     when: Prisma.Sql;
@@ -105,7 +100,7 @@ async function costSummaries(
       voiceBands.push({
         when: Prisma.sql`${period(price)}
           ${price.pausedPerMinute === undefined
-            ? Prisma.sql`AND COALESCE(u."usagePausedSeconds", 0) = 0`
+            ? Prisma.sql`AND COALESCE(u.[usagePausedSeconds], 0) = 0`
             : Prisma.empty}`,
         charges: price,
       });
@@ -113,12 +108,12 @@ async function costSummaries(
     }
     const tier =
       price.serviceTier === "priority"
-        ? Prisma.sql`u."serviceTier" IN ('priority', 'fast')`
-        : Prisma.sql`u."serviceTier" = ${price.serviceTier}`;
+        ? Prisma.sql`u.[serviceTier] IN ('priority', 'fast')`
+        : Prisma.sql`u.[serviceTier] = ${price.serviceTier}`;
     const when = Prisma.sql`${period(price)} AND ${tier}`;
     if (price.longContext)
       tokenBands.push({
-        when: Prisma.sql`${when} AND u."inputTokens" > ${price.longContext.aboveInputTokens}`,
+        when: Prisma.sql`${when} AND u.[inputTokens] > ${price.longContext.aboveInputTokens}`,
         charges: price.longContext.prices,
       });
     tokenBands.push({ when, charges: price.prices });
@@ -126,43 +121,44 @@ async function costSummaries(
   const tokenBand = tokenBands.length
     ? Prisma.sql`CASE ${Prisma.join(
         tokenBands.map(
-          (band, index) => Prisma.sql`WHEN ${band.when} THEN ${index}`,
+          (band, index) => Prisma.sql`WHEN ${band.when} THEN CAST(${index} AS int)`,
         ),
         " ",
       )} ELSE NULL END`
-    : Prisma.sql`NULL`;
+    : Prisma.sql`CAST(NULL AS int)`;
   const voiceBand = voiceBands.length
     ? Prisma.sql`CASE ${Prisma.join(
         voiceBands.map(
-          (band, index) => Prisma.sql`WHEN ${band.when} THEN ${index}`,
+          (band, index) => Prisma.sql`WHEN ${band.when} THEN CAST(${index} AS int)`,
         ),
         " ",
       )} ELSE NULL END`
-    : Prisma.sql`NULL`;
-  const validTokens = Prisma.sql`${validCount(Prisma.sql`u."inputTokens"`)}
-    AND ${validCount(Prisma.sql`u."cachedInputTokens"`)}
-    AND ${validCount(Prisma.sql`u."cacheWriteInputTokens"`)}
-    AND ${validCount(Prisma.sql`u."outputTokens"`)}
-    AND u."cachedInputTokens" + u."cacheWriteInputTokens" <= u."inputTokens"`;
-  const validVoiceUsage = Prisma.sql`${validSeconds(Prisma.sql`u."usageSeconds"`)}
-    AND ((u."usageActiveSeconds" IS NULL AND u."usagePausedSeconds" IS NULL)
-      OR (${validCount(Prisma.sql`u."usageActiveSeconds"`)}
-        AND ${validCount(Prisma.sql`u."usagePausedSeconds"`)}
-        AND u."usageActiveSeconds" + u."usagePausedSeconds" = u."usageSeconds"))`;
+    : Prisma.sql`CAST(NULL AS int)`;
+  const validTokens = Prisma.sql`u.[inputTokens] >= 0 AND u.[cachedInputTokens] >= 0
+    AND u.[cacheWriteInputTokens] >= 0 AND u.[outputTokens] >= 0
+    AND CAST(u.[cachedInputTokens] AS bigint) + u.[cacheWriteInputTokens] <= u.[inputTokens]`;
+  const validVoiceUsage = Prisma.sql`u.[usageSeconds] >= 0
+    AND ((u.[usageActiveSeconds] IS NULL AND u.[usagePausedSeconds] IS NULL)
+      OR (${validDurationCount(Prisma.sql`u.[usageActiveSeconds]`)}
+        AND ${validDurationCount(Prisma.sql`u.[usagePausedSeconds]`)}
+        AND u.[usageActiveSeconds] + u.[usagePausedSeconds] = u.[usageSeconds]))`;
   // Separate read statements do not hold the connection in an interactive
   // transaction while rows are transferred and priced in JavaScript.
   const [model, images, voice] = await Promise.all([
     prisma.$queryRaw<TokenTotal[]>(Prisma.sql`
-      SELECT ${groupKey} AS groupKey,
-        CASE WHEN ${validTokens} THEN ${tokenBand} ELSE NULL END AS band,
-        COUNT(*) AS count,
-        TOTAL(u."inputTokens") AS inputTokens,
-        TOTAL(u."cachedInputTokens") AS cachedInputTokens,
-        TOTAL(u."cacheWriteInputTokens") AS cacheWriteInputTokens,
-        TOTAL(u."outputTokens") AS outputTokens
-      FROM "Conversation" c JOIN "ModelUsage" u ON u."conversationId" = c."id"
-      WHERE ${scope}
-      GROUP BY ${costGroup} band`),
+      SELECT ${groupProjection}, band, COUNT_BIG(*) AS [count],
+        SUM(CASE WHEN band IS NOT NULL THEN CAST(inputTokens AS bigint) END) AS inputTokens,
+        SUM(CASE WHEN band IS NOT NULL THEN CAST(cachedInputTokens AS bigint) END) AS cachedInputTokens,
+        SUM(CASE WHEN band IS NOT NULL THEN CAST(cacheWriteInputTokens AS bigint) END) AS cacheWriteInputTokens,
+        SUM(CASE WHEN band IS NOT NULL THEN CAST(outputTokens AS bigint) END) AS outputTokens
+      FROM (
+        SELECT ${groupKey} AS groupKey, u.[inputTokens], u.[cachedInputTokens],
+          u.[cacheWriteInputTokens], u.[outputTokens],
+          CASE WHEN ${validTokens} THEN ${tokenBand} ELSE NULL END AS band
+        FROM [Conversation] c JOIN [ModelUsage] u ON u.[conversationId] = c.[id]
+        WHERE ${scope}
+      ) AS usageByBand
+      GROUP BY ${groupColumns} band`),
     prisma.$queryRaw<
       (CostTotal & {
         evidence: string | null;
@@ -170,25 +166,30 @@ async function costSummaries(
         usd: number | null;
       })[]
     >(Prisma.sql`
-      SELECT ${groupKey} AS groupKey,
-        CASE WHEN u."usageValid" = 1
-        AND typeof(u."costUsd") IN ('integer', 'real')
-        AND u."costUsd" BETWEEN 0 AND ${Number.MAX_VALUE}
-        AND u."costEvidence" IN ('reported', 'estimated')
-        THEN u."costEvidence" ELSE NULL END AS evidence,
-        COUNT(*) AS count, TOTAL(u."costUsd") AS usd
-      FROM "Conversation" c JOIN "ImageGenerationAttempt" u ON u."conversationId" = c."id"
-      WHERE ${scope}
-      GROUP BY ${costGroup} evidence`),
+      SELECT ${groupProjection}, evidence, COUNT_BIG(*) AS [count],
+        SUM(CASE WHEN evidence IS NOT NULL THEN costUsd END) AS usd
+      FROM (
+        SELECT ${groupKey} AS groupKey, u.[costUsd],
+          CASE WHEN u.[usageValid] = 1 AND u.[costUsd] >= 0
+            AND CONCAT(u.[costEvidence], '|') IN ('reported|', 'estimated|')
+            THEN u.[costEvidence] ELSE NULL END AS evidence
+        FROM [Conversation] c JOIN [ImageGenerationAttempt] u ON u.[conversationId] = c.[id]
+        WHERE ${scope}
+      ) AS usageByEvidence
+      GROUP BY ${groupColumns} evidence`),
     prisma.$queryRaw<VoiceTotal[]>(Prisma.sql`
-      SELECT ${groupKey} AS groupKey,
-        CASE WHEN ${validVoiceUsage} THEN ${voiceBand} ELSE NULL END AS band,
-        COUNT(*) AS count,
-        TOTAL(COALESCE(u."usageActiveSeconds", u."usageSeconds")) AS activeSeconds,
-        TOTAL(u."usagePausedSeconds") AS pausedSeconds
-      FROM "Conversation" c JOIN "VoiceSession" u ON u."conversationId" = c."id"
-      WHERE ${scope}
-      GROUP BY ${costGroup} band`),
+      SELECT ${groupProjection}, band, COUNT_BIG(*) AS [count],
+        SUM(CASE WHEN band IS NOT NULL THEN activeSeconds END) AS activeSeconds,
+        SUM(CASE WHEN band IS NOT NULL THEN pausedSeconds END) AS pausedSeconds
+      FROM (
+        SELECT ${groupKey} AS groupKey,
+          CASE WHEN ${validVoiceUsage} THEN ${voiceBand} ELSE NULL END AS band,
+          COALESCE(u.[usageActiveSeconds], u.[usageSeconds]) AS activeSeconds,
+          u.[usagePausedSeconds] AS pausedSeconds
+        FROM [Conversation] c JOIN [VoiceSession] u ON u.[conversationId] = c.[id]
+        WHERE ${scope}
+      ) AS usageByBand
+      GROUP BY ${groupColumns} band`),
   ]);
   const summaries = new Map<string, CostSummary>();
   function summaryFor(row: CostTotal) {

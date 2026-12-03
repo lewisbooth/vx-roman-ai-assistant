@@ -1176,6 +1176,14 @@ test("dashboard ranges default to 30 UTC days and reject duplicate boundaries", 
       () => api.readSpendRange(new params(query)),
       /one date for each/,
     );
+  for (const query of [
+    "from=0000-01-01&to=0000-01-02",
+    "from=9999-12-30&to=9999-12-31",
+  ])
+    assert.throws(
+      () => api.readSpendRange(new params(query)),
+      /valid UTC date range/,
+    );
 });
 
 test("session dashboard uses distinct-session shares and an accessible voice/text donut", (t) => {

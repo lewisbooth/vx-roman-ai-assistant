@@ -13,7 +13,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { PrismaClient } from "@prisma/client";
-import { migrateTestDatabase } from "../tests/helpers/database.mjs";
+import { createTestDatabase } from "../tests/helpers/database.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const serve = join(createRequire(import.meta.url).resolve("@react-router/serve/package.json"), "../dist/cli.js");
@@ -23,6 +23,7 @@ const shops = ["hd-dev-single.myshopify.com", "hd-dev-multi.myshopify.com"];
 const prompt = "This is an isolated database benchmark turn.";
 const replyText = "The isolated database benchmark reply is ready.";
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
+const runtimeProbe = fileURLToPath(new URL("./runtime-probe.mjs", import.meta.url));
 
 function integer(value, label, min, max) {
   if (!/^\d+$/.test(value) || +value < min || +value > max)
@@ -40,18 +41,22 @@ const { values: args } = parseArgs({
     "provider-ms": { type: "string", default: "4000" },
     "deadline-ms": { type: "string", default: "110000" },
     repeats: { type: "string", default: "1" },
+    "sql-connections": { type: "string" },
+    "app-worker-threads": { type: "string" },
     "assert-clean": { type: "boolean", default: false },
   },
 });
 const options = {
   build: resolve(root, args.build),
   mode: args.mode,
-  concurrency: args.concurrency.split(",").map((v) => integer(v, "concurrency", 1, 200)),
+  concurrency: args.concurrency.split(",").map((v) => integer(v, "concurrency", 1, 500)),
   histories: args["history-turns"].split(",").map((v) => integer(v, "history-turns", 0, 250)),
   paceMs: integer(args["pace-ms"], "pace-ms", 0, 30_000),
   providerMs: integer(args["provider-ms"], "provider-ms", 0, 30_000),
   deadlineMs: integer(args["deadline-ms"], "deadline-ms", 150, 180_000),
   repeats: integer(args.repeats, "repeats", 1, 10),
+  sqlConnections: args["sql-connections"] === undefined ? undefined : integer(args["sql-connections"], "sql-connections", 1, 500),
+  appWorkerThreads: args["app-worker-threads"] === undefined ? undefined : integer(args["app-worker-threads"], "app-worker-threads", 1, 32),
 };
 if (!["turn", "bootstrap", "bootstrap-gallery"].includes(options.mode))
   throw new Error("mode must be turn, bootstrap, or bootstrap-gallery.");
@@ -116,7 +121,7 @@ async function localProvider() {
   return { server, url: `http://${loopback}:${port}/v1`, calls: () => requests };
 }
 
-async function startRoman(databaseUrl, providerUrl, directory) {
+async function startRoman(databaseUrl, providerUrl, directory, concurrency) {
   const reservation = createServer();
   const port = await listen(reservation);
   await closeServer(reservation);
@@ -124,21 +129,26 @@ async function startRoman(databaseUrl, providerUrl, directory) {
   // data paths, proxies, app configuration or user preloads into the server.
   const system = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
     /^(PATH|SYSTEMROOT|WINDIR|TEMP|TMP|TMPDIR)$/i.test(name)));
-  const child = spawn(process.execPath, [serve, options.build], {
+  const child = spawn(process.execPath, ["--import", runtimeProbe, serve, options.build], {
     cwd: root,
     env: {
       ...system,
       NODE_ENV: "production", HOST: loopback, PORT: String(port),
-      DATABASE_URL: databaseUrl, OPENAI_BASE_URL: providerUrl, OPENAI_API_KEY: "synthetic-not-a-real-key",
+      DATABASE_URL: options.sqlConnections === undefined
+        ? databaseUrl : `${databaseUrl.replace(/;+$/, "")};connectionLimit=${options.sqlConnections}`,
+      OPENAI_BASE_URL: providerUrl, OPENAI_API_KEY: "synthetic-not-a-real-key",
       SHOPIFY_APP_URL: "https://localhost", SHOPIFY_API_KEY: "synthetic-not-a-real-key", SHOPIFY_API_SECRET: secret,
       SCOPES: "write_app_proxy", ROMAN_VISUALIZATIONS_ENABLED: "false", ROMAN_MEDIA_ROOT: join(directory, "media"),
+      ROMAN_MAX_CONCURRENT_TURNS: String(Math.max(100, concurrency)),
+      ...(options.appWorkerThreads === undefined ? {} : { TOKIO_WORKER_THREADS: String(options.appWorkerThreads) }),
     },
-    stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe", "ipc"], windowsHide: true,
   });
   let tail = "";
   let ready = false;
   let processError;
   const prismaLogMentions = {};
+  const prismaDiagnostics = {};
   const ingest = (stream) => {
     let partial = "";
     stream.setEncoding("utf8").on("data", (chunk) => {
@@ -147,6 +157,12 @@ async function startRoman(databaseUrl, providerUrl, directory) {
       const lines = (partial + chunk).split("\n");
       partial = lines.pop();
       for (const line of lines) {
+        const diagnostic = /^ROMAN_BENCH_DB (P\d{4}) (\w+) (\w+) (\w+)\r?$/.exec(line);
+        if (diagnostic) {
+          const key = diagnostic.slice(1).join(":");
+          prismaDiagnostics[key] = (prismaDiagnostics[key] ?? 0) + 1;
+          continue;
+        }
         for (const code of new Set(line.match(/\bP\d{4}\b/g)))
           prismaLogMentions[code] = (prismaLogMentions[code] ?? 0) + 1;
       }
@@ -170,9 +186,15 @@ async function startRoman(databaseUrl, providerUrl, directory) {
     await delay(25);
   if (!ready) {
     await stop();
-    throw new Error(`The isolated Roman server did not start.\n${tail}`, { cause: processError });
+    throw new Error("The isolated Roman server did not start.", { cause: processError });
   }
-  return { url: `http://${loopback}:${port}`, stop, prismaLogMentions };
+  const cpuSeconds = async () => {
+    const reply = once(child, "message", { signal: AbortSignal.timeout(5_000) });
+    child.send("benchmark:cpu");
+    const [{ user, system }] = await reply;
+    return (user + system) / 1_000_000;
+  };
+  return { url: `http://${loopback}:${port}`, stop, prismaLogMentions, prismaDiagnostics, cpuSeconds };
 }
 
 async function seed(database, count, historyTurns) {
@@ -338,17 +360,28 @@ async function checkDurability(database, lanes, results) {
   };
 }
 
+async function sqlCpuSeconds(database) {
+  const [row] = await database.$queryRaw`
+    SELECT process_kernel_time_ms + process_user_time_ms AS milliseconds
+    FROM sys.dm_os_sys_info
+  `;
+  return Number(row.milliseconds) / 1_000;
+}
+
 async function runScenario(concurrency, historyTurns, repeat) {
   const directory = await mkdtemp(join(tmpdir(), "roman-db-burst-"));
-  const databaseUrl = `file:${join(directory, "burst.sqlite").replaceAll("\\", "/")}`;
-  const database = new PrismaClient({ datasourceUrl: databaseUrl });
+  let fixture;
+  let database;
   let provider;
   let roman;
   try {
-    await migrateTestDatabase(databaseUrl);
+    fixture = await createTestDatabase();
+    database = new PrismaClient({ datasourceUrl: fixture.url });
     const lanes = await seed(database, concurrency, historyTurns);
     provider = await localProvider();
-    roman = await startRoman(databaseUrl, provider.url, directory);
+    roman = await startRoman(fixture.url, provider.url, directory, concurrency);
+    const before = await Promise.all([roman.cpuSeconds(), sqlCpuSeconds(database)]);
+    const burstStart = performance.now();
     const results = await Promise.all(lanes.map(async (lane, index) => {
       const wait = concurrency > 1 ? Math.round(options.paceMs * index / (concurrency - 1)) : 0;
       if (wait) await delay(wait);
@@ -365,6 +398,13 @@ async function runScenario(concurrency, historyTurns, repeat) {
       result.admissionMs ??= result.elapsedMs;
       return result;
     }));
+    const elapsedMs = Math.round(performance.now() - burstStart);
+    const after = await Promise.all([roman.cpuSeconds(), sqlCpuSeconds(database)]);
+    const cpu = {
+      elapsedMs,
+      romanSeconds: Math.round((after[0] - before[0]) * 1000) / 1000,
+      sqlServerSeconds: Math.round((after[1] - before[1]) * 1000) / 1000,
+    };
     const complete = results.filter(({ outcome }) => outcome === "complete");
     const integrity = await checkDurability(database, lanes, results);
     return {
@@ -376,15 +416,23 @@ async function runScenario(concurrency, historyTurns, repeat) {
       completionMs: percentiles(complete.map(({ elapsedMs }) => elapsedMs)),
       admissionMs: percentiles(results.map(({ admissionMs }) => admissionMs)),
       firstDraftMs: percentiles(results.map(({ firstDraftMs }) => firstDraftMs)),
-      providerRequests: provider.calls(), integrity, prismaLogMentions: roman.prismaLogMentions,
+      providerRequests: provider.calls(), integrity, cpu, prismaLogMentions: roman.prismaLogMentions,
+      prismaDiagnostics: roman.prismaDiagnostics,
       clean: complete.length === concurrency && Object.values(integrity).every((count) => count === 0) &&
         (options.mode !== "turn" || (provider.calls() === concurrency && results.every((result) => result.sseStatus === 200 && result.refreshes > 0))),
     };
   } finally {
-    await roman?.stop();
-    if (provider) await closeServer(provider.server);
-    await database.$disconnect();
-    await rm(directory, { recursive: true, force: true, maxRetries: 3 });
+    try {
+      await roman?.stop();
+      if (provider) await closeServer(provider.server);
+    } finally {
+      try {
+        await database?.$disconnect();
+        await fixture?.dispose();
+      } finally {
+        await rm(directory, { recursive: true, force: true, maxRetries: 3 });
+      }
+    }
   }
 }
 

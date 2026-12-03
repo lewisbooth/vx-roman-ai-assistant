@@ -159,6 +159,7 @@ function setup() {
     exports: module.exports,
     require,
     mock,
+    process: { env: {} },
     AbortController,
     AbortSignal,
     ReadableStream, TextEncoder, setTimeout, clearTimeout, setInterval, clearInterval,
