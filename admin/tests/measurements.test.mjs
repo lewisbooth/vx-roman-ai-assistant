@@ -81,10 +81,11 @@ async function conversation(shop = "hd-dev-single.myshopify.com") {
 async function assistant(id, role = "assistant") {
   const assistantId = randomUUID();
   const requestId = randomUUID();
-  await database.conversation.update({
-    where: { id },
-    data: { pendingRequestId: requestId },
-  });
+  await database.$executeRaw`
+    UPDATE [dbo].[Conversation]
+    SET [pendingRequestId] = ${requestId}, [pendingTurnExpiresAt] = DATEADD(second, 30, SYSUTCDATETIME())
+    WHERE [id] = ${id}
+  `;
   await database.conversationMessage.create({
     data: {
       id: assistantId,
@@ -417,6 +418,7 @@ test("identical draft saves preserve the existing version and actual changes adv
 test("model read tools record explicit missing data and support delegated context replies", async () => {
   const id = await conversation();
   const assistantId = await assistant(id, "context");
+  await database.conversationMessage.update({ where: { id: assistantId }, data: { createdAt: new Date(0) } });
   const result = await api.executeMeasurementTool(
     id,
     assistantId,
@@ -443,9 +445,10 @@ test("model read tools record explicit missing data and support delegated contex
   );
 });
 
-test("completed, foreign, cancelled and pre-restart replies cannot write new measurements", async () => {
+test("completed, foreign, cancelled and expired replies cannot write new measurements", async () => {
   const id = await conversation();
   const other = await conversation();
+  await assistant(other);
   const assistantId = await assistant(id);
   await assert.rejects(
     api.executeMeasurementTool(
@@ -473,13 +476,13 @@ test("completed, foreign, cancelled and pre-restart replies cannot write new mea
   );
   await database.conversationMessage.update({
     where: { id: assistantId },
-    data: { status: "pending", createdAt: new Date(0) },
+    data: { status: "complete" },
   });
   await assert.rejects(
     api.executeMeasurementTool(
       id,
       assistantId,
-      "orphaned",
+      "complete",
       "set_measurements",
       input,
     ),
@@ -487,13 +490,14 @@ test("completed, foreign, cancelled and pre-restart replies cannot write new mea
   );
   await database.conversationMessage.update({
     where: { id: assistantId },
-    data: { status: "complete", createdAt: new Date() },
+    data: { status: "pending" },
   });
+  await database.conversation.update({ where: { id }, data: { pendingTurnExpiresAt: new Date(0) } });
   await assert.rejects(
     api.executeMeasurementTool(
       id,
       assistantId,
-      "complete",
+      "expired",
       "set_measurements",
       input,
     ),
@@ -544,6 +548,7 @@ test("a failed outcome insert rolls back the draft and revision together", async
         "set_measurements",
         input,
       ),
+      /reject_measurement_outcome/,
     );
   } finally {
     await database.$executeRawUnsafe("ALTER TABLE dbo.ToolInvocation DROP CONSTRAINT reject_measurement_outcome");

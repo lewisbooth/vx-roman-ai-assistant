@@ -1,5 +1,10 @@
 import type { ReplyDraftContent, ReplyStreamEvent } from "../../shared/reply-stream";
 import { ConversationError } from "./errors.server";
+import {
+  claimReplyStream, pollReplyStream, releaseReplyStream, saveReplyProgress,
+  type ReplyProgress,
+} from "./reply-stream-repository.server";
+import type { ProductGuideKind } from "../../shared/product-guides";
 
 function frame(event: ReplyStreamEvent) {
   return new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`);
@@ -20,15 +25,60 @@ interface Subscriber {
   finish: () => void;
 }
 
-/** Owned by one text turn. The bounded, validated model draft is never persisted. */
+/** Local delivery is immediate. The writer shares one coalesced pending state with other replicas. */
 export class ReplyEventChannel {
   private readonly subscribers = new Set<Subscriber>();
   private draft: ReplyDraftContent | null = null;
   private attempt = 1;
   private closed = false;
   private timer?: ReturnType<typeof setTimeout>;
+  private streamRevision = 0;
+  private readingGuides?: ProductGuideKind[];
+  private draftRevision = 0;
+  private writing = false;
+  private dirty = false;
+  private publicationFailed = false;
+  private retry?: ReturnType<typeof setTimeout>;
 
-  constructor(private readonly assistantId: string) {}
+  constructor(readonly assistantId: string, private readonly writer = true) {}
+
+  get readerCount() { return this.subscribers.size; }
+
+  guideActivity(revision: number, kinds?: ProductGuideKind[]) {
+    this.streamRevision = revision;
+    this.readingGuides = kinds;
+    this.publish();
+    this.refresh();
+  }
+
+  private publish() {
+    if (!this.writer || this.closed) return;
+    this.dirty = true;
+    if (this.writing || this.retry) return;
+    this.dirty = false;
+    this.writing = true;
+    void saveReplyProgress(this.assistantId, {
+      streamRevision: this.streamRevision, readingGuides: this.readingGuides,
+      draftRevision: this.draftRevision, attempt: this.attempt, draft: this.draft,
+    }).then(() => { this.publicationFailed = false; }).catch(() => {
+      if (this.closed) return;
+      if (!this.publicationFailed)
+        console.warn("[Roman] Could not share pending reply progress.", { assistantId: this.assistantId });
+      this.publicationFailed = true;
+      this.retry = setTimeout(() => { this.retry = undefined; this.publish(); }, 1000);
+    }).finally(() => {
+      this.writing = false;
+      if (this.dirty) this.publish();
+    });
+  }
+
+  receive(progress: ReplyProgress) {
+    if (this.closed || progress.draftRevision === this.draftRevision) return;
+    this.draftRevision = progress.draftRevision;
+    this.draft = progress.draft;
+    this.attempt = progress.attempt;
+    this.flushDraft();
+  }
 
   updateDraft(draft: ReplyDraftContent | null) {
     if (this.closed || (!draft && !this.draft)) return;
@@ -37,7 +87,7 @@ export class ReplyEventChannel {
     const immediate = !draft || !this.draft || (!this.draft.text && !!draft.text);
     if (!draft) this.attempt++;
     this.draft = draft;
-    if (!this.subscribers.size) return;
+    this.draftRevision++;
     if (immediate) {
       this.flushDraft();
     } else if (!this.timer) {
@@ -48,6 +98,7 @@ export class ReplyEventChannel {
   private flushDraft() {
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
+    this.publish();
     for (const subscriber of this.subscribers) subscriber.notify("draft");
   }
 
@@ -60,12 +111,13 @@ export class ReplyEventChannel {
     this.closed = true;
     this.draft = null;
     if (this.timer) clearTimeout(this.timer);
+    if (this.retry) clearTimeout(this.retry);
     this.timer = undefined;
     for (const subscriber of this.subscribers) subscriber.finish();
   }
 
-  subscribe(signal: AbortSignal): ReadableStream<Uint8Array> {
-    if (this.closed) return finishedReplyEvents();
+  subscribe(signal: AbortSignal, onClose: () => void): ReadableStream<Uint8Array> {
+    if (this.closed) { onClose(); return finishedReplyEvents(); }
     if (this.subscribers.size >= 4)
       throw new ConversationError(429, "This chat already has several open connections.");
 
@@ -116,6 +168,7 @@ export class ReplyEventChannel {
           clearTimeout(lifetime);
           signal.removeEventListener("abort", close);
           this.subscribers.delete(subscriber);
+          onClose();
         };
         this.subscribers.add(subscriber);
         signal.addEventListener("abort", close, { once: true });
@@ -126,4 +179,56 @@ export class ReplyEventChannel {
       cancel: () => detach(),
     });
   }
+}
+
+interface Follower {
+  channel: ReplyEventChannel;
+  timer?: ReturnType<typeof setTimeout>;
+}
+const followers = new Map<string, Follower>();
+
+/** Readers of the same remote turn share one bounded SQL polling loop per replica. */
+function follow(assistantId: string, revision: number) {
+  const current = followers.get(assistantId);
+  if (current) return current;
+  const follower: Follower = { channel: new ReplyEventChannel(assistantId, false) };
+  followers.set(assistantId, follower);
+  let streamRevision = 0;
+  async function poll() {
+    try {
+      const row = await pollReplyStream(assistantId);
+      if (followers.get(assistantId) !== follower) return;
+      if (!row) { follower.channel.finish(); return; }
+      const nextStreamRevision = row.progress?.streamRevision ?? 0;
+      if (row.revision !== revision || streamRevision !== nextStreamRevision) follower.channel.refresh();
+      revision = row.revision;
+      streamRevision = nextStreamRevision;
+      if (row.progress) follower.channel.receive(row.progress);
+      follower.timer = setTimeout(() => void poll(), 200);
+    } catch {
+      console.warn("[Roman] Could not read pending reply progress.", { assistantId });
+      follower.channel.finish();
+    }
+  }
+  void poll();
+  return follower;
+}
+
+export async function subscribeReplyEvents(id: string, signal: AbortSignal, local: () => ReplyEventChannel | undefined) {
+  const lease = await claimReplyStream(id);
+  if (!lease) return finishedReplyEvents();
+  const owner = local();
+  const follower = owner?.assistantId === lease.assistantId ? undefined : follow(lease.assistantId, lease.revision);
+  const channel = follower?.channel ?? owner!;
+  const detach = () => {
+    if (follower && !channel.readerCount && followers.get(lease.assistantId) === follower) {
+      followers.delete(lease.assistantId);
+      clearTimeout(follower.timer);
+    }
+    void releaseReplyStream(lease.id).catch(() => {
+      console.warn("[Roman] Could not release reply stream subscription.", { assistantId: lease.assistantId });
+    });
+  };
+  try { return channel.subscribe(signal, detach); }
+  catch (error) { detach(); throw error; }
 }

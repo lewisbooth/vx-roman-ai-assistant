@@ -13,7 +13,7 @@ const bundle = await build({
   stdin: {
     contents: `export * from './admin/voice/service.server';
     export { latestQuestion } from './shared/questions';
-    export { ConversationError } from './admin/conversations/errors.server';`,
+    export { ConversationError, QuotaError } from './admin/conversations/errors.server';`,
     resolveDir: process.cwd(),
   },
   bundle: true,
@@ -27,7 +27,7 @@ const bundle = await build({
         build.onResolve(
           {
             filter:
-              /availability\.server$|repository\.server$|provider\.server$|runner\.server$|^node:timers\/promises$/,
+              /availability\.server$|commands\.server$|repository\.server$|provider\.server$|runner\.server$|^node:timers\/promises$/,
           },
           (args) => ({ path: args.path, namespace: "stub" }),
         );
@@ -43,17 +43,25 @@ const bundle = await build({
           else if (args.path.endsWith("provider.server"))
             contents = `export const createVoiceProvider = (...args) => mock.createProvider(...args);
               export const VoiceProviderError = mock.VoiceProviderError;`;
+          else if (args.path.endsWith("commands.server"))
+            contents = `export const dispatchVoiceControl = (...args) => mock.dispatchControl(...args);
+              export const runVoiceControls = (...args) => mock.runControls(...args);`;
           else if (args.path.endsWith("runner.server"))
             contents = `export const cancelVoiceDelegation = (...args) => mock.cancelDelegation(...args);
         export const runVoiceDelegation = (...args) => mock.delegate(...args);`;
           else if (args.path.includes("conversations"))
-            contents = `export const getVoiceStartupContext = (...args) => mock.context(...args);
+            contents = `export const failPending = async () => {};
+            export const getVoiceStartupContext = (...args) => mock.context(...args);
             export const findVoiceQuestionAnswer = (...args) => mock.findAnswer(...args);
             export const appendVoiceQuestionAnswer = (...args) => mock.saveAnswer(...args);`;
+          else if (args.path.includes("quota"))
+            contents = `export const enforceTurnQuota = (...args) => mock.speechQuota?.(...args);`;
           else if (args.path.includes("usage"))
             contents = `export const recordVoiceUsage = (...args) => mock.usage(...args);`;
           else
-            contents = `export const reserveVoiceSession = (...args) => mock.reserve(...args);
+            contents = `export const VOICE_CAPACITY = 50;
+        export const voiceOwnerId = mock.ownerId;
+        export const reserveVoiceSession = (...args) => mock.reserve(...args);
         export const activateVoiceSession = (...args) => mock.activate(...args);
         export const markVoiceStarted = (...args) => mock.markStarted(...args);
         export const appendVoiceTranscript = (...args) => mock.caption(...args);
@@ -79,8 +87,8 @@ function deferred() {
   });
   return { promise, resolve, reject };
 }
-function setup() {
-  const rows = new Map();
+function setup(fleet = { rows: new Map(), controls: [] }) {
+  const { rows, controls } = fleet;
   const captionSequences = new Map();
   const providers = [];
   const logs = [];
@@ -104,6 +112,28 @@ function setup() {
   };
   let api;
   const mock = {
+    ownerId: randomUUID(),
+    dispatchControl: async (conversationId, voiceId, clientId, command) => {
+      const row = rows.get(voiceId);
+      if (!row || row.conversationId !== conversationId || row.clientId !== clientId)
+        throw new api.ConversationError(404, "This voice session could not be found.");
+      if (!["active", "starting"].includes(row.status) || row.leaseExpiresAt <= new Date(mock.now ?? Date.now()))
+        throw new api.ConversationError(409, "Voice disconnected. Start voice again to reconnect.");
+      const receipt = deferred();
+      controls.push({ ownerId: row.ownerId, args: [conversationId, voiceId, clientId, command], receipt });
+      try {
+        return await receipt.promise;
+      } catch (error) {
+        throw new api.ConversationError(error.status ?? 503, error.message);
+      }
+    },
+    runControls: async (ownerId, handle) => {
+      for (const control of [...controls]) {
+        if (control.ownerId !== ownerId) continue;
+        controls.splice(controls.indexOf(control), 1);
+        handle(...control.args).then(control.receipt.resolve, control.receipt.reject);
+      }
+    },
     VoiceProviderError: class extends Error {
       constructor(code) {
         super(code);
@@ -135,10 +165,14 @@ function setup() {
       await mock.beforeReserve?.();
       const previous = rows.get(input.voiceId);
       if (previous) return { session: previous, created: false };
+      const live = [...rows.values()].filter(row => ["starting", "active"].includes(row.status) && row.leaseExpiresAt > new Date());
+      if (live.some(row => row.conversationId === conversationId)) throw new api.ConversationError(409, "Voice is already active in this chat.");
+      if (live.length >= 50) throw new api.ConversationError(429, "Roman is helping other customers. Try voice again shortly.");
       const session = {
         id: input.voiceId,
         conversationId,
         clientId: input.clientId,
+        ownerId: mock.ownerId,
         status: "starting",
         providerId: null,
         leaseExpiresAt: new Date(Date.now() + 45000),
@@ -294,6 +328,7 @@ function setup() {
       voiceId,
       clientId,
       outcome = { status: "closed" },
+      preserveLive = false,
     ) => {
       calls.cancel.push([conversationId, voiceId, clientId]);
       order.push("cancel-persisted");
@@ -304,6 +339,7 @@ function setup() {
       };
       if (row.conversationId !== conversationId || row.clientId !== clientId)
         throw new api.ConversationError(404, "Not owned");
+      if (preserveLive && ["starting", "active"].includes(row.status)) return row;
       if (!["closed", "failed"].includes(row.status))
         Object.assign(row, outcome);
       rows.set(voiceId, row);
@@ -320,7 +356,7 @@ function setup() {
       return row;
     },
     state: async (conversationId) =>
-      [...rows.values()].find((row) => row.conversationId === conversationId) ??
+      [...rows.values()].findLast((row) => row.conversationId === conversationId) ??
       null,
     heartbeat: async (conversationId, voiceId, clientId) => {
       calls.heartbeat.push([conversationId, voiceId, clientId]);
@@ -410,6 +446,174 @@ function transcript(overrides = {}) {
     ...overrides,
   };
 }
+
+test("another service routes duplicate starts and shopper controls to the single provider owner", async () => {
+  const fleet = { rows: new Map(), controls: [] };
+  const owner = setup(fleet);
+  const peer = setup(fleet);
+  const { conversationId, input } = owner;
+  const voiceId = input.requestId;
+  async function deliver(operation) {
+    const result = operation();
+    await flush();
+    assert.equal(fleet.controls.length, 1, "Peer queued one command for the owner");
+    const poll = [...owner.timers].find(timer => timer.ms === 250);
+    assert.ok(poll, "Owner scheduled its control poll");
+    owner.timers.delete(poll);
+    await poll.callback();
+    return result;
+  }
+  const first = await owner.start();
+  const duplicate = await deliver(() => peer.api.startVoice(conversationId, input));
+  assert.deepEqual(plain(duplicate), plain(first));
+  assert.equal(peer.providers.length, 0);
+  assert.equal(owner.providers.length, 1);
+  await assert.rejects(deliver(() => peer.api.startVoice(conversationId, { ...input, sdp: "different offer" })), { status: 409 });
+  assert.equal(fleet.rows.get(voiceId).status, "active");
+
+  owner.emit({ type: "started", eventId: "remote-ready" });
+  const deadline = await deliver(() => peer.api.readyVoice(conversationId, voiceId, input.clientId));
+  assert.ok(Number.isFinite(Date.parse(deadline)));
+  await flush();
+  assert.equal(owner.providers[0].openingCount, 1);
+  assert.equal(await deliver(() => peer.api.heartbeatVoice(conversationId, voiceId, input.clientId)), deadline);
+  assert.equal(owner.calls.heartbeat.length, 1);
+  assert.equal(peer.calls.heartbeat.length, 0);
+  owner.mock.now = Date.now() + 1_000;
+  const renewed = await deliver(() => peer.api.noteVoiceMediaActivity(conversationId, voiceId, input.clientId));
+  assert.ok(Date.parse(renewed) > Date.parse(deadline));
+  const selection = { clientId: input.clientId, requestId: randomUUID(), text: "Help me measure." };
+  await deliver(() => peer.api.answerVoiceQuestion(conversationId, voiceId, selection));
+  await flush();
+  assert.deepEqual(owner.providers[0].inputs, [selection.text]);
+  assert.equal(owner.calls.delegate.length, 1);
+  const page = { requestId: randomUUID(), title: "Roller blinds", path: "/collections/roller-blinds" };
+  await deliver(() => peer.api.noteVoicePageView(conversationId, page));
+  await flush();
+  assert.match(JSON.stringify(owner.providers[0].thoughts), /roller-blinds/);
+
+  await deliver(() => peer.api.stopVoice(conversationId, voiceId, input.clientId));
+  assert.equal(owner.providers[0].closeCount, 1);
+  assert.equal(fleet.rows.get(voiceId).status, "closed");
+  await assert.rejects(peer.api.heartbeatVoice(conversationId, voiceId, input.clientId), { status: 409 });
+
+  input.requestId = randomUUID();
+  await owner.start();
+  await deliver(() => peer.api.stopConversationVoice(conversationId));
+  assert.equal(owner.providers[1].closeCount, 1);
+  assert.equal(fleet.rows.get(input.requestId).status, "closed");
+  assert.equal(peer.providers.length, 0);
+});
+
+test("a peer rejects an expired remote owner without creating a second provider", async () => {
+  const fleet = { rows: new Map(), controls: [] };
+  const owner = setup(fleet);
+  const peer = setup(fleet);
+  await owner.start();
+  const { conversationId, input } = owner;
+  fleet.rows.get(input.requestId).leaseExpiresAt = new Date(0);
+  await assert.rejects(peer.api.heartbeatVoice(conversationId, input.requestId, input.clientId), { status: 409 });
+  await assert.rejects(peer.api.startVoice(conversationId, input), { status: 409 });
+  assert.equal(peer.providers.length, 0);
+  assert.equal(fleet.controls.length, 0);
+  await owner.stop();
+});
+
+test("a node with 50 pending reservations returns a remote retry's original SDP and rejects fresh starts", async (t) => {
+  const fleet = { rows: new Map(), controls: [] };
+  const owner = setup(fleet);
+  const peer = setup(fleet);
+  const first = await owner.start();
+  const gate = deferred();
+  peer.mock.beforeReserve = () => gate.promise;
+  const starts = Promise.allSettled(Array.from({ length: 50 }, () =>
+    peer.api.startVoice(randomUUID(), { ...peer.input, requestId: randomUUID() }),
+  ));
+  t.after(async () => {
+    gate.reject(new Error("End pending fixture reservations"));
+    await starts;
+    await owner.stop();
+  });
+  await flush();
+  assert.equal(peer.calls.reserve.length, 50);
+  assert.equal(fleet.rows.size, 1);
+
+  await assert.rejects(peer.api.startVoice(randomUUID(), peer.input), { status: 429 });
+  const retry = peer.api.startVoice(owner.conversationId, owner.input);
+  await flush();
+  assert.equal(fleet.controls.length, 1);
+  const poll = [...owner.timers].find(timer => timer.ms === 250);
+  assert.ok(poll);
+  owner.timers.delete(poll);
+  await poll.callback();
+  assert.deepEqual(plain(await retry), plain(first));
+  assert.equal(peer.calls.reserve.length, 50);
+  assert.equal(peer.providers.length, 0);
+  assert.equal(owner.providers.length, 1);
+});
+
+test("50 calls across two services exhaust shared admission until an owner releases its call", async () => {
+  const fleet = { rows: new Map(), controls: [] };
+  const nodes = [setup(fleet), setup(fleet)];
+  const calls = Array.from({ length: 51 }, (_, index) => ({
+    node: nodes[index % nodes.length],
+    conversationId: randomUUID(),
+    input: { requestId: randomUUID(), clientId: randomUUID(), sdp: "v=0\r\nshared capacity" },
+  }));
+  const start = ({ node, conversationId, input }) => node.api.startVoice(conversationId, input);
+  const stop = ({ node, conversationId, input }) => node.api.stopVoice(conversationId, input.requestId, input.clientId);
+  await Promise.all(calls.slice(0, 50).map(start));
+  await assert.rejects(start(calls[50]), { status: 429 });
+  assert.deepEqual(nodes.map(node => node.providers.length), [25, 25]);
+  await stop(calls[1]);
+  await start(calls[50]);
+  assert.equal(nodes[0].providers.length, 26);
+  await Promise.all(calls.filter((_, i) => i !== 1).map(stop));
+  assert.ok(nodes.every(node => node.timers.size === 0));
+});
+
+test("a spend denial before reservation does not create a provider connection", async () => {
+  const state = setup();
+  const error = new state.api.QuotaError("hard_spend");
+  state.mock.beforeReserve = () => { throw error; };
+  await assert.rejects(state.start(), { status: 429, message: error.message });
+  assert.equal(state.providers.length, 0);
+  assert.equal(state.rows.size, 0);
+});
+
+test("a spending limit during voice closes the provider, settles usage and disables reconnection", async () => {
+  for (const operation of ["opening", "heartbeat", "answer", "speech"]) {
+    const state = setup();
+    const error = new state.api.QuotaError("session_spend");
+    const deny = () => { throw error; };
+    state.mock.onProviderClose = ({ options }) => options.onEvent({
+      type: "closed", reason: "close_requested", confirmed: true,
+      usage: { model: "gpt-live-1.1", seconds: 3 },
+    });
+    if (operation === "opening") state.mock.beforeStarted = deny;
+    const input = await answerableVoice(state);
+    if (operation === "heartbeat") {
+      state.mock.beforeHeartbeat = deny;
+      await assert.rejects(state.api.heartbeatVoice(state.conversationId, state.input.requestId, input.clientId), { status: 429, message: error.message });
+    } else if (operation === "answer") {
+      state.mock.beforeAnswerSave = deny;
+      await assert.rejects(state.api.answerVoiceQuestion(state.conversationId, state.input.requestId, input), { status: 429, message: error.message });
+    } else if (operation === "speech") {
+      state.mock.speechQuota = deny;
+      state.emit(transcript());
+    }
+    await flush();
+    const row = state.rows.get(state.input.requestId);
+    assert.equal(row.error, error.message);
+    assert.equal(row.closeReason, "policy");
+    assert.equal(state.calls.usage.length, 1);
+    assert.equal(state.calls.delegate.length, 0);
+    assert.equal(state.calls.answer.length, 0);
+    if (operation === "speech") assert.equal(state.calls.caption.length, 1);
+    assert.equal(state.providers[0].closeCount, 1);
+    if (operation === "opening") assert.equal(state.providers[0].openingCount, 0);
+  }
+});
 
 test("a complete Luna outage closes active voice and rejects new voice input", async () => {
   const state = setup();
@@ -614,17 +818,17 @@ test("a customer caption received before the queued readiness write suppresses w
 test("browser readiness waits for native startup and cannot target a foreign or closed connection", async () => {
   const state = setup();
   state.input.voice = "cedar";
-  assert.throws(state.ready, { status: 409 });
+  await assert.rejects(state.ready(), { status: 404 });
   await state.start();
   assert.equal(state.providers[0].options.voice, "cedar");
-  for (const [conversationId, voiceId, clientId] of [
-    [randomUUID(), state.input.requestId, state.input.clientId],
-    [state.conversationId, randomUUID(), state.input.clientId],
-    [state.conversationId, state.input.requestId, randomUUID()],
+  for (const [conversationId, voiceId, clientId, status] of [
+    [randomUUID(), state.input.requestId, state.input.clientId, 404],
+    [state.conversationId, randomUUID(), state.input.clientId, 404],
+    [state.conversationId, state.input.requestId, randomUUID(), 409],
   ]) {
-    assert.throws(
-      () => state.api.readyVoice(conversationId, voiceId, clientId),
-      { status: 409 },
+    await assert.rejects(
+      async () => state.api.readyVoice(conversationId, voiceId, clientId),
+      { status },
     );
   }
   state.ready();
@@ -634,7 +838,7 @@ test("browser readiness waits for native startup and cannot target a foreign or 
   await flush();
   assert.equal(state.providers[0].openingCount, 1);
   await state.stop();
-  assert.throws(state.ready, { status: 409 });
+  await assert.rejects(state.ready(), { status: 409 });
   assert.equal(state.providers[0].openingCount, 1);
 });
 
@@ -2595,7 +2799,7 @@ test("heartbeats require the active browser owner and expiry shuts down the conn
       randomUUID(),
       state.input.clientId,
     ),
-    { status: 409 },
+    { status: 404 },
   );
   await assert.rejects(
     state.api.stopVoice(
@@ -2611,8 +2815,9 @@ test("heartbeats require the active browser owner and expiry shuts down the conn
     state.input.clientId,
   );
   assert.equal(state.calls.heartbeat.length, 1);
-  assert.equal(state.timers.size, 1);
-  [...state.timers][0].callback();
+  const leaseTimers = [...state.timers].filter(timer => timer.ms > 250);
+  assert.equal(leaseTimers.length, 1);
+  leaseTimers[0].callback();
   await flush();
   assert.equal(state.rows.get(state.input.requestId).status, "failed");
   assert.equal(state.providers[0].closed, true);
@@ -3578,14 +3783,14 @@ test("answers reject missing readiness and wrong connection/client ownership bef
     questionId: randomUUID(),
     answer: "Kitchen",
   };
-  for (const [voiceId, body] of [
-    [state.input.requestId, input],
-    [randomUUID(), input],
-    [state.input.requestId, { ...input, clientId: randomUUID() }],
+  for (const [voiceId, body, status] of [
+    [state.input.requestId, input, 409],
+    [randomUUID(), input, 404],
+    [state.input.requestId, { ...input, clientId: randomUUID() }, 409],
   ])
     await assert.rejects(
       state.api.answerVoiceQuestion(state.conversationId, voiceId, body),
-      { status: 409 },
+      { status },
     );
   assert.equal(state.calls.answer.length, 0);
   assert.equal(state.providers[0].inputs.length, 0);

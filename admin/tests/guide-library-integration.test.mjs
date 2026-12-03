@@ -79,7 +79,7 @@ const runnerBundle = await build({
         );
         build.onLoad({ filter: /.*/, namespace: "stub" }, ({ path }) => ({
           contents: path.endsWith("model.server")
-            ? `export const TEXT_MODEL="gpt-5.6-terra"; export const generateReply=(...args)=>mock.generate(...args); export class ModelResponseError extends Error {}; export const providerFailureDiagnostics=()=>({})`
+            ? `export const TEXT_MODEL="gpt-5.6-terra"; export const generateReply=(options)=>mock.generate(options); export class ModelResponseError extends Error {}; export const providerFailureDiagnostics=()=>({})`
             : path.endsWith("availability.server")
               ? `export const assertServiceAvailable=async()=>{};
                  export const isServiceSuspended=()=>false;
@@ -97,7 +97,15 @@ const runnerBundle = await build({
          export const getGuideProductPage=(...args)=>mock.guidePage(...args);
          export const finishTurn=(...args)=>mock.finish(...args);
          export const failPending=()=>{};
-         export const getReadRevision=()=>0;
+         export const TURN_LEASE_SECONDS=30;
+         export const renewTurnLease=async()=>true;
+         const readRevision=()=>0;
+           export const getConversationReadHead=async(...args)=>({revision:await readRevision(...args),pendingRequestId:null});
+           export const replayTextTurn=async()=>null; export const claimReplyStream=async()=>undefined;
+           export const pollReplyStream=async()=>undefined;
+           export const releaseReplyStream=async()=>{};
+           export const saveReplyProgress=async()=>{};
+           export const readReplyProgress=async()=>undefined;
          export const getFinishedTurn=()=>undefined;
          export const endConversation=(...args)=>mock.end(...args);`,
         }));
@@ -338,21 +346,21 @@ function setup({ onExecute, summaryReader } = {}) {
     async run(responses, options = {}) {
       plans = [...responses];
       assistantId = randomUUID();
-      const result = await api.generateReply(
-        options.history ?? [
+      const result = await api.generateReply({
+        history: options.history ?? [
           { role: "user", text: "Help me measure this angled bay." },
         ],
-        () => {},
-        options.signal ?? new AbortController().signal,
+        onText: () => {},
+        signal: options.signal ?? new AbortController().signal,
         execute,
-        options.mode ?? "text",
-        (value) => usage.push(value),
-        origin,
-        options.resume,
-        (value) => activity.push(plain(value ?? null)),
-        options.guideReuse,
-        reuse(),
-      );
+        mode: options.mode ?? "text",
+        onUsage: (value) => usage.push(value),
+        storefrontOrigin: origin,
+        resumeQuestion: options.resume,
+        onGuideReading: (value) => activity.push(plain(value ?? null)),
+        guideReuse: options.guideReuse,
+        libraryReuse: reuse(),
+      });
       assert.equal(plans.length, 0, "Planned responses were unused");
       return result;
     },
@@ -1397,6 +1405,8 @@ function runnerSetup() {
   };
   const module = { exports: {} };
   runInNewContext(runnerBundle.outputFiles[0].text, {
+    setTimeout,
+    clearTimeout,
     process: { env: {} },
     module,
     exports: module.exports,
@@ -1447,8 +1457,7 @@ test("runner discards discovery authority when the producing reply fails or its 
         state.finishes.push(args);
         return false;
       };
-    const result = await state.run(async (...args) => {
-      const reuse = args[10];
+    const result = await state.run(async ({ libraryReuse: reuse }) => {
       const inventory = reuse.discover("call_current_library", library());
       assert.ok(await reuse.bind(inventory.source, productPath));
       if (outcome === "failed") throw new Error("Synthetic provider failure");
@@ -1474,8 +1483,7 @@ test("runner End during the product visit read cannot restore cleared authority"
     new Promise((resolve) => {
       release = () => resolve(guidePage());
     });
-  const pending = state.run(async (...args) => {
-    const reuse = args[10];
+  const pending = state.run(async ({ libraryReuse: reuse }) => {
     const inventory = reuse.discover("call_current_library", library());
     await reuse.bind(inventory.source, productPath);
     assert.fail("An aborted bind cannot proceed to generation completion");
@@ -1490,8 +1498,7 @@ test("runner End during the product visit read cannot restore cleared authority"
 
 test("runner cannot transplant one source binding across a leave-return page episode during its turn", async () => {
   const state = runnerSetup();
-  await state.run(async (...args) => {
-    const reuse = args[10];
+  await state.run(async ({ libraryReuse: reuse }) => {
     const inventory = reuse.discover("call_current_library", library());
     const bound = await reuse.bind(inventory.source, productPath);
     assert.ok(bound);
@@ -1510,8 +1517,7 @@ test("runner cannot transplant one source binding across a leave-return page epi
 
 test("runner retains successful source authority only after a successful reply completion", async () => {
   const state = runnerSetup();
-  const result = await state.run(async (...args) => {
-    const reuse = args[10];
+  const result = await state.run(async ({ libraryReuse: reuse }) => {
     const inventory = reuse.discover("call_current_library", library());
     await reuse.bind(inventory.source, productPath);
     return successfulReply;
@@ -1541,8 +1547,8 @@ test("later failed or cancelled voice work cannot discard an earlier completed l
       page,
     );
     let release;
-    const pending = state.run(async (...args) => {
-      assert.deepEqual(plain(args[10].bound), plain(bound));
+    const pending = state.run(async ({ libraryReuse }) => {
+      assert.deepEqual(plain(libraryReuse.bound), plain(bound));
       if (outcome === "failed") throw Error("Unrelated later provider failure");
       await new Promise((resolve) => {
         release = resolve;

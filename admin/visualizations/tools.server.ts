@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
+import type { Prisma } from "@prisma/client";
 import prisma from "../db.server";
 import { ConversationError } from "../conversations/errors.server";
+import { assertPendingAssistant } from "../conversations/transaction.server";
 import {
   isMediaId,
   parsePhotoPresentation,
@@ -57,6 +59,12 @@ export async function createVisualizationTurn(
     shop: conversation.shop,
     origin: conversation.origin,
   };
+  const assertOwner = (tx: Prisma.TransactionClient) => assertPendingAssistant(tx, conversationId, assistantId);
+  const withOwner = <T>(work: (tx: Prisma.TransactionClient) => Promise<T>) =>
+    prisma.$transaction(async (tx) => {
+      await assertOwner(tx);
+      return work(tx);
+    });
   const verified = new Set<string>();
   if (conversation.selectedWindowPhotoId)
     verified.add(conversation.selectedWindowPhotoId);
@@ -111,23 +119,32 @@ export async function createVisualizationTurn(
           409,
           "This photo request belongs to an ended chat.",
         );
-      const previous = await prisma.toolInvocation.findUnique({
-        where: {
-          conversationId_providerCallId: {
+      const { receipt, replay } = await withOwner(async (tx) => {
+        const previous = await tx.toolInvocation.findUnique({
+          where: { conversationId_providerCallId: { conversationId, providerCallId: callId } },
+        });
+        if (previous) return { receipt: previous, replay: true };
+        const receipt = await tx.toolInvocation.create({
+          data: {
+            id: randomUUID(),
             conversationId,
+            assistantId,
             providerCallId: callId,
+            name,
+            argumentsJson: JSON.stringify(raw),
           },
-        },
+        });
+        return { receipt, replay: false };
       });
-      if (previous) {
+      if (replay) {
         if (
-          previous.assistantId !== assistantId ||
-          previous.name !== name ||
-          previous.argumentsJson !== JSON.stringify(raw)
+          receipt.assistantId !== assistantId ||
+          receipt.name !== name ||
+          receipt.argumentsJson !== JSON.stringify(raw)
         )
           throw new ConversationError(409, "This photo request has changed.");
-        if (previous.status === "complete" && previous.resultJson) {
-          const result = JSON.parse(previous.resultJson);
+        if (receipt.status === "complete" && receipt.resultJson) {
+          const result = JSON.parse(receipt.resultJson);
           if (name === "list_windows" && Array.isArray(result.windows)) {
             // Replays must not resurrect deleted photos or stale analysis.
             const photos = await prisma.windowPhoto.findMany({ where: {
@@ -142,20 +159,10 @@ export async function createVisualizationTurn(
         }
         return {
           error:
-            previous.error ??
+            receipt.error ??
             "The earlier photo request's result is unconfirmed. It was not repeated.",
         };
       }
-      const receipt = await prisma.toolInvocation.create({
-        data: {
-          id: randomUUID(),
-          conversationId,
-          assistantId,
-          providerCallId: callId,
-          name,
-          argumentsJson: JSON.stringify(raw),
-        },
-      });
       try {
         let result: unknown;
         if (name === "list_windows") {
@@ -214,13 +221,13 @@ export async function createVisualizationTurn(
             );
           if (name === "select_window") {
             exact(raw, ["windowId", "title"]);
-            result = await selectWindow(owner.id, conversationId, id, windowTitle(raw.title));
+            result = await selectWindow(owner.id, conversationId, id, windowTitle(raw.title), assertOwner);
           } else if (name === "rename_window") {
             exact(raw, ["windowId", "title", "revision"]);
             const title = windowTitle(raw.title);
             if (!Number.isSafeInteger(raw.revision) || Number(raw.revision) < 1)
               throw new ConversationError(400, "Use the image revision from its current metadata.");
-            result = await renameWindow(owner.id, id, title, raw.revision as number);
+            result = await renameWindow(owner.id, id, title, raw.revision as number, assertOwner);
           } else {
             exact(raw, ["windowId", "productPath"]);
             if (
@@ -233,17 +240,17 @@ export async function createVisualizationTurn(
               windowId: id,
               productPath: raw.productPath,
               cleanup: true,
-            });
+            }, assertOwner);
           }
         }
-        await prisma.toolInvocation.update({
+        await withOwner((tx) => tx.toolInvocation.update({
           where: { id: receipt.id },
           data: {
             status: "complete",
             resultJson: JSON.stringify(result),
             completedAt: new Date(),
           },
-        });
+        }));
         return result;
       } catch (error) {
         const message =
@@ -252,10 +259,10 @@ export async function createVisualizationTurn(
             : signal.aborted
               ? "The photo request was interrupted; its result may already have been saved."
               : "The photo request could not be completed.";
-        await prisma.toolInvocation.update({
+        await withOwner((tx) => tx.toolInvocation.update({
           where: { id: receipt.id },
           data: { status: "failed", error: message, completedAt: new Date() },
-        });
+        }));
         signal.throwIfAborted();
         return { error: message };
       }

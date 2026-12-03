@@ -1,28 +1,24 @@
-import {
-  MAX_NEW_CHATS_PER_WINDOW,
-  NEW_CHAT_WINDOW_MS,
-} from "../conversations/limits.server";
 import prisma from "../db.server";
 
-const DAY_MS = 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
 
 /** Count persisted chat starts for this shop in the 24 hours ending at the snapshot. */
 export async function getChatVolume(shop: string, now = new Date()) {
-  const end = now.getTime();
-  const start = end - DAY_MS;
-  const counts = Array<number>(DAY_MS / NEW_CHAT_WINDOW_MS).fill(0);
-  const chats = await prisma.conversation.findMany({
-    where: { shop, createdAt: { gte: new Date(start), lt: now } },
-    select: { createdAt: true },
-  });
-  for (const { createdAt } of chats) {
-    const index = Math.floor((createdAt.getTime() - start) / NEW_CHAT_WINDOW_MS);
-    counts[index]++;
+  const start = new Date(now.getTime() - 24 * HOUR_MS);
+  const counts = Array<number>(24).fill(0);
+  const hours = await prisma.$queryRaw<{ bucket: bigint; total: bigint }[]>`
+    WITH chatStarts AS (
+      SELECT DATEDIFF_BIG(millisecond, ${start}, [createdAt]) / ${HOUR_MS} AS bucket
+      FROM [Conversation]
+      WHERE [shop] = ${shop} AND [createdAt] >= ${start} AND [createdAt] < ${now}
+    )
+    SELECT bucket, COUNT_BIG(*) AS total FROM chatStarts GROUP BY bucket`;
+  for (const { bucket, total } of hours) {
+    counts[Number(bucket)] = Number(total);
   }
   return {
-    limit: MAX_NEW_CHATS_PER_WINDOW,
-    windowMs: NEW_CHAT_WINDOW_MS,
-    start,
+    windowMs: HOUR_MS,
+    start: start.getTime(),
     counts,
   };
 }

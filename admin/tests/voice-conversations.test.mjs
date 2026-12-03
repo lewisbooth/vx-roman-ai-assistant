@@ -1240,11 +1240,15 @@ test("ending chat closes voice and delegated work atomically while retaining cap
   assert.deepEqual(await conversation.getSnapshot(id), ended);
 });
 
-test("restart recovery fails hidden delegation ownership and voice without duplicating captions", async () => {
+test("another server recovers expired delegation and voice leases without duplicating captions", async () => {
   const session = await startVoice();
   await caption(session, "Find a blind", 0);
   const delegated = await conversation.beginTurn(id, textInput(""), session.id);
-  clock++;
+  clock = session.leaseExpiresAt.getTime();
+  await database.conversation.update({
+    where: { id },
+    data: { pendingTurnExpiresAt: new Date(0) },
+  });
   const restarted = load();
   await restarted.conversation.failPending(id);
   const state = await restarted.conversation.getSnapshot(id);
@@ -2532,7 +2536,6 @@ for (const invalidState of [
   "starting",
   "closed",
   "expired",
-  "restarted",
   "ended",
   "busy",
   "superseded",
@@ -2544,12 +2547,8 @@ for (const invalidState of [
         where: { id: session.id },
         data: { status: invalidState },
       });
-    if (invalidState === "expired") clock += voice.VOICE_LEASE_MS;
-    let repository = conversation;
-    if (invalidState === "restarted") {
-      clock++;
-      repository = load().conversation;
-    }
+    if (invalidState === "expired") clock = session.leaseExpiresAt.getTime();
+    const repository = conversation;
     if (invalidState === "ended") await conversation.endConversation(id);
     if (invalidState === "busy" || invalidState === "superseded") {
       const turn = await conversation.beginTurn(id, textInput(""), session.id);
@@ -2575,6 +2574,14 @@ for (const invalidState of [
     );
   });
 }
+
+test("a peer that started after voice can persist an authenticated answer once", async () => {
+  const { session, input } = await questionDuringVoice();
+  clock++;
+  const peer = load().conversation;
+  assert.equal((await peer.appendVoiceQuestionAnswer(id, session.id, input)).created, true);
+  assert.equal((await conversation.appendVoiceQuestionAnswer(id, session.id, input)).created, false);
+});
 
 test("an active long voice session can answer its pending question while its lease is valid", async () => {
   const { session, input } = await questionDuringVoice();

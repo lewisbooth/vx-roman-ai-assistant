@@ -1,7 +1,6 @@
 ﻿import { authenticate } from "../shopify.server";
 import { authorizeCredential } from "./repository.server";
 import { ConversationError } from "./errors.server";
-import { MAX_NEW_CHATS_PER_WINDOW, NEW_CHAT_WINDOW_MS } from "./limits.server";
 import {
   CONVERSATION_STOREFRONTS,
   isConversationStorefront,
@@ -9,7 +8,6 @@ import {
 } from "../../shared/storefronts";
 
 const developmentShops = new Set(Object.keys(CONVERSATION_STOREFRONTS));
-const creationWindows = new Map<string, { startedAt: number; count: number }>();
 
 export const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -59,26 +57,6 @@ export async function authenticateBootstrap(request: Request) {
   )
     throw new ConversationError(401, "Storefront origin does not match.");
   return { shop: session.shop, origin };
-}
-
-export function throttleConversationCreation(shop: string) {
-  if (!developmentShops.has(shop))
-    throw new ConversationError(
-      401,
-      "This storefront is not authorized for Roman chat.",
-    );
-  const now = Date.now();
-  let window = creationWindows.get(shop);
-  if (!window || now - window.startedAt >= NEW_CHAT_WINDOW_MS) {
-    window = { startedAt: now, count: 0 };
-    creationWindows.set(shop, window);
-  }
-  if (window.count >= MAX_NEW_CHATS_PER_WINDOW)
-    throw new ConversationError(
-      429,
-      "Too many new conversations. Please try again later.",
-    );
-  window.count++;
 }
 
 export async function authorizeStorefrontCredential(

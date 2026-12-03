@@ -32,7 +32,7 @@ const bundle = await build({
         );
         build.onLoad({ filter: /.*/, namespace: "stub" }, ({ path }) => ({
           contents: path.endsWith("model.server")
-            ? "export const TEXT_MODEL='synthetic'; export const generateReply=(...args)=>mock.generate(...args); export class ModelResponseError extends Error {}; export const providerFailureDiagnostics=()=>({})"
+            ? "export const TEXT_MODEL='synthetic'; export const generateReply=(options)=>mock.generate(options); export class ModelResponseError extends Error {}; export const providerFailureDiagnostics=()=>({})"
             : path.endsWith("availability.server")
               ? "export const assertServiceAvailable=async()=>{}; export const isServiceSuspended=()=>false; export const UNAVAILABLE_MESSAGE='Roman is currently unavailable';"
               : path.endsWith("library.server")
@@ -57,9 +57,20 @@ const bundle = await build({
                    export const finishTurn=(...args)=>mock.finish(...args);
                    export const getSnapshot=(...args)=>mock.snapshot(...args);
                    export const getGuideProductPage=async()=>undefined;
-                   export const getReadRevision=(id)=>mock.rows.get(id).revision;
+                   export const saveReplyProgress=async()=>{};
+             export const readReplyProgress=async()=>undefined;
+             export const pollReplyStream=async()=>undefined;
+             export const releaseReplyStream=async()=>{};
+             export const replayTextTurn=async()=>null; export const claimReplyStream=async(id)=>{
+               const row=await mock.snapshot(id);
+               const message=row.messages.find((item)=>item.role==="assistant" && item.status==="pending");
+               return message && {id:"fixture-lease",assistantId:message.id};
+             };
+             export const getConversationReadHead=async(id)=>({revision:mock.rows.get(id).revision,pendingRequestId:null});
                    export const getFinishedTurn=()=>undefined;
                    export const failPending=async()=>{};
+                   export const TURN_LEASE_SECONDS=30;
+                   export const renewTurnLease=async()=>true;
                    export const endConversation=(...args)=>mock.end(...args);`,
         }));
       },
@@ -141,14 +152,14 @@ function setup() {
       row.revision++;
       return mock.snapshot(id);
     },
-    generate: (...args) => {
+    generate: ({ onText, signal, onGuideReading, libraryReuse, onDraft }) => {
       const result = deferred();
       generations.push({
-        text: args[1],
-        signal: args[2],
-        reading: args[8],
-        library: args[10],
-        draft: args[18],
+        text: onText,
+        signal,
+        reading: onGuideReading,
+        library: libraryReuse,
+        draft: onDraft,
         result,
       });
       return result.promise;
@@ -197,14 +208,14 @@ test("text SSE replays current drafts, retracts discarded attempts and announces
   const { generation } = await ctx.start();
   const signal = new AbortController().signal;
   const header = { productIds: [], question: "Which room?", answers: ["Lounge", "Kitchen"], text: "" };
-  const first = ctx.api.openReplyEvents("chat", signal).getReader();
+  const first = (await ctx.api.openReplyEvents("chat", signal)).getReader();
   assert.equal((await eventFrom(first)).type, "refresh");
   generation.draft(header);
   assert.deepEqual((await eventFrom(first)).draft, header);
   generation.draft({ ...header, text: "Some words" });
   assert.equal((await eventFrom(first)).draft.text, "Some words");
   // Reconnection catches up without replaying a token log or altering the durable row.
-  const other = ctx.api.openReplyEvents("chat", signal).getReader();
+  const other = (await ctx.api.openReplyEvents("chat", signal)).getReader();
   assert.equal((await eventFrom(other)).type, "refresh");
   const replay = await eventFrom(other);
   assert.equal(replay.attempt, 1);
@@ -228,7 +239,7 @@ test("text SSE replays current drafts, retracts discarded attempts and announces
   assert.equal((await eventFrom(first)).type, "refresh");
   assert.equal((await ctx.api.readConversation("chat")).busy, false);
   assert.equal(await eventFrom(first), undefined);
-  const late = ctx.api.openReplyEvents("chat", signal).getReader();
+  const late = (await ctx.api.openReplyEvents("chat", signal)).getReader();
   assert.equal((await eventFrom(late)).type, "refresh");
   assert.equal(await eventFrom(late), undefined);
 });
@@ -237,10 +248,10 @@ test("slow and disconnected readers stay bounded and never cancel the reply", as
   const ctx = setup();
   const { generation } = await ctx.start();
   const controllers = Array.from({ length: 4 }, () => new AbortController());
-  const clients = controllers.map((controller) => ctx.api.openReplyEvents("chat", controller.signal).getReader());
-  assert.throws(() => ctx.api.openReplyEvents("chat", new AbortController().signal), (error) => error.status === 429);
+  const clients = await Promise.all(controllers.map(async (controller) => (await ctx.api.openReplyEvents("chat", controller.signal)).getReader()));
+  await assert.rejects(() => ctx.api.openReplyEvents("chat", new AbortController().signal), (error) => error.status === 429);
   controllers[0].abort();
-  const replacement = ctx.api.openReplyEvents("chat", new AbortController().signal).getReader();
+  const replacement = (await ctx.api.openReplyEvents("chat", new AbortController().signal)).getReader();
   await replacement.cancel();
   const header = { productIds: [], question: "Which room?", answers: [], text: "" };
   for (let i = 1; i <= 100; i++) generation.draft({ ...header, text: "x".repeat(i) });
@@ -265,7 +276,7 @@ for (const voice of [false, true]) {
     if (voice) generation.text("PRIVATE_UNSPOKEN_BRIEFING");
     if (voice) {
       assert.equal(generation.draft, undefined);
-      const reader = ctx.api.openReplyEvents("chat", new AbortController().signal).getReader();
+      const reader = (await ctx.api.openReplyEvents("chat", new AbortController().signal)).getReader();
       assert.equal((await eventFrom(reader)).type, "refresh");
       assert.equal(await eventFrom(reader), undefined);
     }

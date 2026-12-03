@@ -1,4 +1,5 @@
 import { parseCheckoutCall, parseCheckoutResult, type CheckoutResult } from "../../shared/checkout";
+import type { BrowserToolOutcome } from "./browser-tools.server";
 import { photoDto, photoAnalysisFacts } from "../visualizations/photo-metadata.server";
 import {
   parseGuideLibraryCall,
@@ -46,7 +47,7 @@ import type {
   JourneyInput,
   ToolClaim,
 } from "../../shared/conversation";
-import { CONVERSATION_HISTORY_PAGE_SIZE, MAX_MESSAGE_LENGTH, MAX_PRODUCT_CARDS } from "../../shared/conversation";
+import { CONVERSATION_HISTORY_PAGE_SIZE, MAX_MESSAGE_LENGTH, MAX_PRODUCT_CARDS, requiresDurableReceipt } from "../../shared/conversation";
 import {
   MAX_CATALOG_CANDIDATES,
   isCatalogQueryError,
@@ -76,10 +77,11 @@ import {
   parseProductChoiceReference,
   parseProductChoice,
   productChoiceText,
-  type DisplayedProductReference,
+  isProductListPart,
+  validProductIds,
   type ProductChoice,
 } from "../../shared/product-choice";
-import { parseProductPath, productPagePath } from "../../shared/product-path";
+import { productPagePath } from "../../shared/product-path";
 import { isCatalogTool, parseCatalogCall } from "../../shared/catalog-tools";
 import {
   parseViewCall,
@@ -140,6 +142,7 @@ import {
   recoverVoiceSessions,
 } from "../voice/repository.server";
 import prisma from "../db.server";
+import { admitRomanSession, assertTurnQuota, legacyRomanProfileToken, resolveRomanProfile } from "../quota/repository.server";
 import { withConversationWrite } from "./transaction.server";
 import {
   latestProductPage,
@@ -157,16 +160,14 @@ import {
   parseMemoryUpdate, type MemoryUpdate, type ModelMemory, type ContextCheckpoint,
 } from "./memory.server";
 import {
-  parseProductSelection,
+  validateProductPresentation,
   type ProductPresentation,
   type QuestionPresentation,
   type CachedGuideSource,
   type WindowPresentation,
 } from "./presentation.server";
 
-const processStartedAt = new Date();
 const credentialLifetimeMs = 7 * 24 * 60 * 60 * 1000;
-const productIdPattern = /^gid:\/\/shopify\/Product\/\d+$/;
 // Bound pool admission independently of database transaction execution.
 const conversationPoolWaitMs = 10_000;
 const uuidPattern =
@@ -179,42 +180,6 @@ type StoredConversation = Conversation & {
   voiceTranscripts: VoiceTranscript[];
 };
 type PhotoPickerOwner = Pick<StoredTool, "id" | "assistantId" | "providerCallId" | "name" | "status">;
-
-function validProductIds(value: unknown, limit = MAX_PRODUCT_CARDS): value is string[] {
-  return (
-    Array.isArray(value) &&
-    value.length <= limit &&
-    new Set(value).size === value.length &&
-    value.every(
-      (id) =>
-        typeof id === "string" && id.length <= 100 && productIdPattern.test(id),
-    )
-  );
-}
-
-function validProductRefs(
-  value: unknown,
-  productIds: string[],
-): value is DisplayedProductReference[] {
-  return (
-    Array.isArray(value) &&
-    value.length === productIds.length &&
-    value.every((ref, index) => {
-      if (!ref || typeof ref !== "object" || Array.isArray(ref) ||
-          ref.id !== productIds[index] || typeof ref.title !== "string" ||
-          !ref.title.length || ref.title.length > 200) return false;
-      const hasPath = Object.hasOwn(ref, "productPath");
-      if (Object.keys(ref).length !== (hasPath ? 3 : 2)) return false;
-      if (!hasPath) return true;
-      try {
-        parseProductPath(ref.productPath);
-        return true;
-      } catch {
-        return false;
-      }
-    })
-  );
-}
 
 function parts(message: StoredMessage, origin: string): ConversationPart[] {
   const value: unknown = JSON.parse(message.partsJson);
@@ -291,34 +256,7 @@ function parts(message: StoredMessage, origin: string): ConversationPart[] {
       parseCartAddedSample(part.sample);
       continue;
     }
-    if (
-      part.type === "products" &&
-      part.version === 1 &&
-      typeof part.invocationId === "string" &&
-      uuidPattern.test(part.invocationId) &&
-      validProductIds(part.productIds) &&
-      Object.keys(part).every((key) =>
-        [
-          "type",
-          "version",
-          "invocationId",
-          "productIds",
-          "productRefs",
-          "voiceReply",
-        ].includes(key),
-      ) &&
-      (part.productRefs === undefined ||
-        validProductRefs(part.productRefs, part.productIds)) &&
-      (part.voiceReply === undefined ||
-        (part.voiceReply &&
-          typeof part.voiceReply === "object" &&
-          Object.keys(part.voiceReply).length === 2 &&
-          typeof part.voiceReply.voiceId === "string" &&
-          uuidPattern.test(part.voiceReply.voiceId) &&
-          Number.isSafeInteger(part.voiceReply.afterSequence) &&
-          part.voiceReply.afterSequence >= 0))
-    )
-      continue;
+    if (isProductListPart(part)) continue;
     if (
       part.type === "page_view" &&
       part.version === 1 &&
@@ -338,14 +276,6 @@ function parts(message: StoredMessage, origin: string): ConversationPart[] {
 
 type StoredActionResult =
   CartToolResult | ApplyMeasurementsResult | ProductConfigurationResult;
-
-function isStorefrontMutation(name: string) {
-  return (
-    isCartMutation(name) ||
-    name === "apply_measurements" ||
-    name === "configure_product"
-  );
-}
 
 function storedBrowserCall(
   name: string,
@@ -578,7 +508,7 @@ function currentMeasurementRange(
   return { questionId: question.invocationId, range };
 }
 
-async function readPhotoPickerOwners(
+export async function readPhotoPickerOwners(
   id: string,
   transaction: Prisma.TransactionClient,
   messages: readonly StoredMessage[],
@@ -969,20 +899,26 @@ export async function createConversation(
   shop: string,
   origin: string,
   galleryOwnerId?: string,
+  sessionToken?: string,
 ): Promise<ConversationBootstrap> {
   const apiBaseUrl = conversationApiBaseUrl();
   const token = randomBytes(32).toString("base64url");
   const now = new Date();
-  const conversation = await prisma.conversation.create({
-    data: {
-      id: randomUUID(),
-      shop,
-      origin,
-      ...(galleryOwnerId ? { galleryOwnerId } : {}),
-      credentialHash: tokenHash(token),
-      credentialExpiresAt: new Date(now.getTime() + credentialLifetimeMs),
-    },
-  });
+  const credentialHash = tokenHash(token);
+  const conversation = await prisma.$transaction(async (tx) => {
+    const { profileId } = await admitRomanSession(tx, shop, origin, sessionToken ?? legacyRomanProfileToken(credentialHash));
+    return tx.conversation.create({
+      data: {
+        id: randomUUID(),
+        shop,
+        origin,
+        romanProfileId: profileId,
+        ...(galleryOwnerId ? { galleryOwnerId } : {}),
+        credentialHash,
+        credentialExpiresAt: new Date(now.getTime() + credentialLifetimeMs),
+      },
+    });
+  }, { isolationLevel: "ReadCommitted", maxWait: conversationPoolWaitMs });
   return {
     conversationId: conversation.id,
     token,
@@ -1004,16 +940,30 @@ export async function createConversation(
   };
 }
 
+/** An authenticated pre-quota chat can acquire a browser profile without opening a session. */
+export async function bindRestoredShopperProfile(
+  conversation: { id: string; shop: string; origin: string },
+  sessionToken: string,
+) {
+  await prisma.$transaction(async (tx) => {
+    const profileId = await resolveRomanProfile(tx, conversation.shop, conversation.origin, sessionToken);
+    await tx.conversation.updateMany({
+      where: { id: conversation.id, shop: conversation.shop, origin: conversation.origin, romanProfileId: null },
+      data: { romanProfileId: profileId },
+    });
+  }, { isolationLevel: "ReadCommitted", maxWait: conversationPoolWaitMs });
+}
+
 type CredentialAuthorizationRow = Pick<
   Conversation,
-  "id" | "shop" | "origin" | "status" | "galleryOwnerId" | "credentialHash" | "credentialExpiresAt"
+  "id" | "shop" | "origin" | "status" | "galleryOwnerId" | "romanProfileId" | "credentialHash" | "credentialExpiresAt"
 > & { hasAccessToken: boolean | null; scope: string | null };
 
 export async function authorizeCredential(id: string, token: string) {
   if (!uuidPattern.test(id) || !/^[A-Za-z0-9_-]{43}$/.test(token))
     unauthorized();
   const [conversation, duplicateInstallation] = await prisma.$queryRaw<CredentialAuthorizationRow[]>`
-    SELECT c.[id], c.[shop], c.[origin], c.[status], c.[galleryOwnerId],
+    SELECT c.[id], c.[shop], c.[origin], c.[status], c.[galleryOwnerId], c.[romanProfileId],
       c.[credentialHash], c.[credentialExpiresAt], installation.[hasAccessToken], installation.[scope]
     FROM [dbo].[Conversation] AS c
     OUTER APPLY (
@@ -1067,6 +1017,7 @@ export async function authorizeCredential(id: string, token: string) {
     origin: conversation.origin,
     status: conversation.status,
     galleryOwnerId: conversation.galleryOwnerId,
+    romanProfileId: conversation.romanProfileId,
     expiresAt,
   };
 }
@@ -1462,13 +1413,14 @@ export async function getHistoryPage(id: string, before: number) {
 }
 
 /** Probe only revision/recovery metadata before loading any transcript history. */
-export async function getReadRevision(id: string, recoverPending: boolean) {
+export async function getConversationReadHead(id: string, recoverPending: boolean) {
   const current = await prisma.conversation.findUnique({
     where: { id },
     select: {
       revision: true,
+      pendingRequestId: true,
       ...(recoverPending ? { messages: {
-        where: abandonedReplyWhere,
+        where: { role: { in: ["assistant", "context"] }, status: "pending" },
         take: 1,
         select: { id: true },
       } } : {}),
@@ -1484,17 +1436,14 @@ export async function getReadRevision(id: string, recoverPending: boolean) {
       404,
       "This chat could not be found. Start a new chat.",
     );
-  const staleReply = !!current.messages?.length;
+  const recoveredReply = !!current.messages?.length && await failPending(id);
   const staleVoice = current.voiceSessions.length > 0;
-  if (!staleReply && !staleVoice) return current.revision;
-  if (staleReply) await failPending(id);
+  if (!recoveredReply && !staleVoice)
+    return { revision: current.revision, pendingRequestId: current.pendingRequestId };
   if (staleVoice) await recoverVoiceSessions(id);
-  return (
-    await prisma.conversation.findUniqueOrThrow({
-      where: { id },
-      select: { revision: true },
-    })
-  ).revision;
+  return prisma.conversation.findUniqueOrThrow({
+    where: { id }, select: { revision: true, pendingRequestId: true },
+  });
 }
 
 /** Read original evidence; callers own the reviewed-history boundary. */
@@ -1854,8 +1803,7 @@ export async function appendVoiceQuestionAnswer(
     const now = new Date();
     if (
       session.status !== "active" ||
-      session.leaseExpiresAt <= now ||
-      session.createdAt < processStartedAt
+      session.leaseExpiresAt <= now
     )
       throw new ConversationError(
         409,
@@ -1883,6 +1831,7 @@ export async function appendVoiceQuestionAnswer(
         409,
         "This question is no longer waiting for that answer.",
       );
+    const admittedAt = await assertTurnQuota(transaction, id);
     const selected = await transaction.conversation.updateMany({
       where: {
         id,
@@ -1923,8 +1872,8 @@ export async function appendVoiceQuestionAnswer(
                   }),
           },
         ]),
-        createdAt: now,
-        completedAt: now,
+        createdAt: admittedAt,
+        completedAt: admittedAt,
       },
     });
     return {
@@ -2085,6 +2034,7 @@ async function advanceTurnClaim(
   const [claimed] = await transaction.$queryRaw<Conversation[]>`
     UPDATE c SET
       [pendingRequestId] = ${requestId},
+      [pendingTurnExpiresAt] = DATEADD(second, ${TURN_LEASE_SECONDS}, SYSUTCDATETIME()),
       [turnCount] = c.[turnCount] + 1,
       [nextSequence] = c.[nextSequence] + ${slots},
       [revision] = c.[revision] + 1,
@@ -2095,6 +2045,30 @@ async function advanceTurnClaim(
       AND c.[pendingRequestId] IS NULL AND ${guard}
   `;
   return claimed;
+}
+
+function assertSameTextRequest(partsJson: string, text: string, choice?: ProductChoice) {
+  const productChoice = choice && {
+    carouselId: choice.carouselId, productId: choice.productId, title: choice.title, productPath: choice.productPath,
+  };
+  const part = { type: "text", text, ...(productChoice ? { productChoice } : {}) };
+  if (partsJson !== JSON.stringify([part]))
+    throw new ConversationError(400, "This request ID was already used for a different message.");
+}
+
+/** A saturated or locally busy runner may serve an existing receipt without admitting any work. */
+export async function replayTextTurn(id: string, input: SendMessageInput): Promise<ConversationSnapshot | null> {
+  return prisma.$transaction(async (transaction) => {
+    const existing = await transaction.conversationMessage.findUnique({
+      where: { conversationId_requestId_role: { conversationId: id, requestId: input.requestId, role: "user" } },
+      select: { partsJson: true },
+    });
+    if (!existing) return null;
+    assertSameTextRequest(existing.partsJson, input.text, input.productChoice);
+    const conversation = await transaction.conversation.findUniqueOrThrow({ where: { id } });
+    requireActive(conversation);
+    return readSnapshot(transaction, conversation);
+  }, { isolationLevel: "Snapshot" });
 }
 
 export function beginTurn(
@@ -2199,11 +2173,7 @@ export async function beginTurn(
         where: { conversationId_requestId_role: { conversationId: id, requestId: input.requestId, role } },
       });
       if (existing) {
-        if (!voiceId && existing.partsJson !== JSON.stringify([userPart]))
-          throw new ConversationError(
-            400,
-            "This request ID was already used for a different message.",
-          );
+        if (!voiceId) assertSameTextRequest(existing.partsJson, input.text, userPart.productChoice);
         if (voiceId && JSON.stringify(parts(existing, conversation.origin).find((part) => part.type === "voice_turn")) !== JSON.stringify(voiceTurn))
           throw new ConversationError(400, "This request ID was already used for a different voice turn.");
         return {
@@ -2270,7 +2240,8 @@ export async function beginTurn(
     const firstSequence = updated.nextSequence - slots;
     const userId = voiceId ? null : randomUUID();
     const assistantId = randomUUID();
-    const now = new Date();
+    // A replay returns above. A refusal rolls back this new turn claim.
+    const now = await assertTurnQuota(transaction, id);
     await transaction.conversationMessage.createMany({
       data: [
         ...(userId
@@ -2544,6 +2515,7 @@ export async function finishTurn(
   id: string,
   assistantId: string,
   result: {
+    requestId?: string;
     text: string;
     status: "complete" | "failed" | "cancelled";
     error?: string;
@@ -2561,20 +2533,22 @@ export async function finishTurn(
     resumeQuestionId?: string;
   },
 ): Promise<boolean> {
-  return withConversationWrite(id, async (transaction) => {
+  return withConversationWrite(id, async (transaction, liveTurn) => {
     const conversation = await transaction.conversation.findUnique({ where: { id } });
     if (!conversation)
       throw new ConversationError(404, "This chat could not be found. Start a new chat.");
-    if (conversation.status !== "active") return false;
+    if (conversation.status !== "active" || !liveTurn) return false;
     const message = await transaction.conversationMessage.findFirst({
       where: {
         id: assistantId,
         conversationId: id,
+        ...(result.requestId === undefined ? {} : { requestId: result.requestId }),
         role: { in: ["assistant", "context"] },
         status: "pending",
       },
     });
     if (!message) return false;
+    if (message.requestId !== conversation.pendingRequestId) return false;
     // Only a resumed voice question or a numeric guide needs historical evidence.
     const resumeConversation = result.resumeQuestionId !== undefined
       ? await loadConversation(transaction, id)
@@ -2603,7 +2577,7 @@ export async function finishTurn(
       (await transaction.toolInvocation.findMany({
         where: { conversationId: id, assistantId, claimTokenHash: { not: null }, status: { in: ["running", "failed"] } },
         select: { name: true },
-      })).some((tool) => tool.name === "navigate" || isStorefrontMutation(tool.name));
+      })).some((tool) => tool.name === "navigate" || requiresDurableReceipt(tool.name));
     const status =
       result.status === "cancelled"
         ? interruptedAction
@@ -2630,61 +2604,17 @@ export async function finishTurn(
         }))
     )
       throw new ConversationError(400, "Invalid voice presentation owner.");
-    let selectedProducts: ProductPresentation | undefined;
     let selectedQuestion: QuestionSelection | undefined;
     let selectedPhotos: PhotoPresentation | null = null;
     let uploadPhotoIds: string[] | undefined;
-    if (result.status === "complete" && result.presentation) {
-      let productIds: string[];
-      try {
-        productIds = parseProductSelection({
-          productIds: result.presentation.productIds,
-        });
-      } catch {
-        throw new ConversationError(400, "Invalid product selection.");
-      }
-      if (
-        typeof result.presentation.callId !== "string" ||
-        !result.presentation.callId ||
-        result.presentation.callId.length > 200
-      )
-        throw new ConversationError(
-          400,
-          "Invalid product presentation call ID.",
-        );
-      if (
-        !result.questionPresentation ||
-        result.presentation.callId !== result.questionPresentation.callId
-      )
-        throw new ConversationError(
-          400,
-          "Product cards and the final question must belong to the same terminal response.",
-        );
-      const receipts = await transaction.toolInvocation.findMany({
-        where: {
+    const selectedProducts = result.status === "complete" && result.presentation
+      ? await validateProductPresentation(transaction, {
           conversationId: id,
           assistantId,
-          status: "complete",
-          name: { in: ["search_products", "get_product", "lookup_catalog"] },
-          OR: [{ error: null }, { error: "" }],
-        },
-        select: { productIdsJson: true },
-      });
-      const available = new Set(receipts.flatMap((tool) => {
-        const ids: unknown = JSON.parse(tool.productIdsJson ?? "[]");
-        if (!validProductIds(ids, MAX_CATALOG_CANDIDATES))
-          throw new Error("Invalid stored catalog references.");
-        return ids;
-      }));
-      if (productIds.some((productId) => !available.has(productId)))
-        throw new ConversationError(
-          400,
-          "Product cards must come from this reply's successful catalog lookups.",
-        );
-      if (!validProductRefs(result.presentation.productRefs, productIds))
-        throw new ConversationError(400, "Invalid product card references.");
-      selectedProducts = { ...result.presentation, productIds };
-    }
+          presentation: result.presentation,
+          questionCallId: result.questionPresentation?.callId,
+        })
+      : undefined;
     if (result.status === "complete" && result.questionPresentation) {
       const selected = result.questionPresentation;
       let selection;
@@ -2928,6 +2858,7 @@ export async function finishTurn(
       where: { id: assistantId, conversationId: id, status: "pending" },
       data: {
         status,
+        streamStateJson: null,
         partsJson: JSON.stringify(content),
         model: result.model,
         serviceTier: result.serviceTier,
@@ -2990,6 +2921,7 @@ export async function finishTurn(
         where: { id, pendingRequestId: message.requestId },
         data: {
           pendingRequestId: null,
+          pendingTurnExpiresAt: null,
           revision: { increment: 1 },
           ...(nextMemo ? { memoJson: JSON.stringify(nextMemo) } : {}),
           ...(memoCheckpoint !== undefined ? { memoThroughSequence: memoCheckpoint } : {}),
@@ -3005,36 +2937,42 @@ export async function finishTurn(
   });
 }
 
-const abandonedReplyWhere = {
-  role: { in: ["assistant", "context"] },
-  status: "pending",
-  createdAt: { lt: processStartedAt },
-};
+export const TURN_LEASE_SECONDS = 30;
 
-export async function failPending(id: string): Promise<void> {
-  if (
-    !(await prisma.conversationMessage.findFirst({
-      where: { conversationId: id, ...abandonedReplyWhere },
-      select: { id: true },
-    }))
-  )
-    return;
-  await withConversationWrite(id, async (transaction) => {
-    const abandoned = await transaction.conversationMessage.findMany({
-      where: {
-        conversationId: id,
-        ...abandonedReplyWhere,
-      },
-      select: { id: true, requestId: true },
-    });
-    if (!abandoned.length) return;
+/** An admitted request has one owner for its lifetime and is never restarted. */
+export async function renewTurnLease(id: string, requestId: string): Promise<boolean> {
+  const updated = await prisma.$executeRaw`
+    UPDATE [dbo].[Conversation]
+    SET [pendingTurnExpiresAt] = DATEADD(second, ${TURN_LEASE_SECONDS}, SYSUTCDATETIME())
+    WHERE [id] = ${id} AND [status] = N'active' AND [pendingRequestId] = ${requestId}
+      AND [pendingTurnExpiresAt] > SYSUTCDATETIME()
+  `;
+  return updated === 1;
+}
+
+function abandonedReplies(transaction: Pick<Prisma.TransactionClient, "$queryRaw">, id: string) {
+  return transaction.$queryRaw<{ id: string; requestId: string }[]>`SELECT m.[id], m.[requestId]
+    FROM [dbo].[ConversationMessage] AS m
+    JOIN [dbo].[Conversation] AS c ON c.[id] = m.[conversationId]
+    WHERE c.[id] = ${id} AND m.[role] IN (N'assistant', N'context') AND m.[status] = N'pending'
+      AND (c.[pendingRequestId] IS NULL OR c.[pendingRequestId] <> m.[requestId]
+        OR c.[pendingTurnExpiresAt] IS NULL OR c.[pendingTurnExpiresAt] <= SYSUTCDATETIME())
+  `;
+}
+
+export async function failPending(id: string): Promise<boolean> {
+  if (!(await abandonedReplies(prisma, id)).length) return false;
+  return withConversationWrite(id, async (transaction) => {
+    const abandoned = await abandonedReplies(transaction, id);
+    if (!abandoned.length) return false;
     await transaction.conversationMessage.updateMany({
       where: {
         conversationId: id,
-        ...abandonedReplyWhere,
+        id: { in: abandoned.map((message) => message.id) }, status: "pending",
       },
       data: {
         status: "failed",
+        streamStateJson: null,
         error:
           "The server restarted before this reply finished. Please send your message again.",
         completedAt: new Date(),
@@ -3045,7 +2983,7 @@ export async function failPending(id: string): Promise<void> {
         id,
         pendingRequestId: { in: abandoned.map((message) => message.requestId) },
       },
-      data: { pendingRequestId: null },
+      data: { pendingRequestId: null, pendingTurnExpiresAt: null },
     });
     // Recovered historical rows still change the displayed snapshot when a
     // newer request owns pendingRequestId (or a prior shutdown cleared it).
@@ -3061,6 +2999,7 @@ export async function failPending(id: string): Promise<void> {
       },
       "The server restarted before this storefront action completed.",
     );
+    return true;
   });
 }
 
@@ -3147,6 +3086,7 @@ export async function endConversation(
       data: {
         status: "ended",
         pendingRequestId: null,
+        pendingTurnExpiresAt: null,
         revision: { increment: 1 },
       },
     });
@@ -3154,6 +3094,7 @@ export async function endConversation(
       where: { conversationId: id, status: "pending" },
       data: {
         status: "failed",
+        streamStateJson: null,
         error: "The conversation ended before this reply completed.",
         completedAt: new Date(),
       },
@@ -3171,6 +3112,7 @@ export async function endConversation(
 function pendingAssistant(
   conversation: Conversation & Pick<StoredConversation, "messages">,
   assistantId: string,
+  liveTurn: boolean,
 ): StoredMessage {
   requireActive(conversation);
   const assistant = conversation.messages.find(
@@ -3180,7 +3122,7 @@ function pendingAssistant(
       message.status === "pending" &&
       message.requestId === conversation.pendingRequestId,
   );
-  if (!assistant || assistant.createdAt < processStartedAt)
+  if (!assistant || !liveTurn)
     throw new ConversationError(
       409,
       "This reply is no longer waiting for a catalog result.",
@@ -3243,14 +3185,14 @@ export async function createToolInvocation(
   } catch {
     throw new ConversationError(400, "Invalid storefront tool arguments.");
   }
-  return withConversationWrite(id, async (transaction) => {
+  return withConversationWrite(id, async (transaction, liveTurn) => {
     const conversation = await transaction.conversation.findUnique({
       where: { id },
       include: { messages: { where: { id: assistantId } } },
     });
     if (!conversation)
       throw new ConversationError(404, "This chat could not be found. Start a new chat.");
-    pendingAssistant(conversation, assistantId);
+    pendingAssistant(conversation, assistantId, liveTurn);
     const existing = await transaction.toolInvocation.findUnique({
       where: { conversationId_providerCallId: { conversationId: id, providerCallId: input.providerCallId } },
     });
@@ -3323,13 +3265,13 @@ export async function claimToolInvocation(
   claim: ToolClaim,
 ): Promise<{ claimed: boolean }> {
   validateClaim(claim);
-  return withConversationWrite(id, async (transaction) => {
+  return withConversationWrite(id, async (transaction, liveTurn) => {
     const conversation = await loadConversation(transaction, id);
     requireActive(conversation);
     const tool = invocation(conversation, invocationId);
     if (tool.status !== "pending" && tool.status !== "running")
       return { claimed: false };
-    pendingAssistant(conversation, tool.assistantId);
+    pendingAssistant(conversation, tool.assistantId, liveTurn);
     if (tool.status === "running") {
       if (!ownsClaim(tool, claim)) return { claimed: false };
     }
@@ -3377,6 +3319,26 @@ export async function claimToolInvocation(
   });
 }
 
+/** Read the exact result committed by the browser handler on any replica. */
+export async function takeBrowserToolDelivery(
+  id: string,
+  invocationId: string,
+): Promise<BrowserToolOutcome | undefined> {
+  const row = await prisma.toolInvocation.findFirst({
+    where: { id: invocationId, conversationId: id },
+    select: { status: true, deliveryJson: true },
+  });
+  if (row?.status === "pending" || row?.status === "running") return undefined;
+  if (row?.deliveryJson) {
+    const consumed = await prisma.toolInvocation.updateMany({
+      where: { id: invocationId, conversationId: id, deliveryJson: { not: null } },
+      data: { deliveryJson: null },
+    });
+    if (consumed.count) return JSON.parse(row.deliveryJson);
+  }
+  throw new Error("This storefront action is no longer waiting for delivery.");
+}
+
 export async function completeToolInvocation(
   id: string,
   invocationId: string,
@@ -3396,6 +3358,7 @@ export async function completeToolInvocation(
       | GuideLibraryResult
       | StoreSupportResult;
   },
+  delivery: BrowserToolOutcome,
 ): Promise<void> {
   validateClaim(claim);
   if (
@@ -3409,7 +3372,7 @@ export async function completeToolInvocation(
     throw new ConversationError(400, "Invalid storefront completion.");
   const productIdsJson = JSON.stringify(result.productIds);
   const error = result.error ?? null;
-  await withConversationWrite(id, async (transaction) => {
+  await withConversationWrite(id, async (transaction, liveTurn) => {
     const conversation = await loadConversation(transaction, id);
     requireActive(conversation);
     const tool = invocation(conversation, invocationId);
@@ -3453,7 +3416,7 @@ export async function completeToolInvocation(
       isProductConfigurationTool(tool.name);
     const outcome = persistsOutcome
       ? result.outcome === undefined
-        ? isStorefrontMutation(tool.name) && error
+        ? requiresDurableReceipt(tool.name) && error
           ? interruptedActionResult(tool, true)
           : undefined
         : tool.name === "open_checkout"
@@ -3534,7 +3497,7 @@ export async function completeToolInvocation(
         400,
         "Navigation cannot return product references.",
       );
-    pendingAssistant(conversation, tool.assistantId);
+    pendingAssistant(conversation, tool.assistantId, liveTurn);
     const completedAt = new Date();
     const addedProduct =
       !error &&
@@ -3593,6 +3556,7 @@ export async function completeToolInvocation(
         productIdsJson,
         error,
         resultJson,
+        deliveryJson: JSON.stringify(delivery),
         completedAt,
       },
     });
@@ -3629,12 +3593,14 @@ export async function failToolInvocation(
   if (!reason.trim() || reason.length > 500)
     throw new ConversationError(400, "Invalid storefront failure reason.");
   return withConversationWrite(id, async (transaction) => {
-    const failed = await failToolInvocations(
+    const [settled] = await failToolInvocations(
       transaction,
       { id: invocationId, conversationId: id },
       reason,
     );
-    if (failed)
+    // A remote completion can commit just as the owner's deadline fires.
+    if (settled?.deliveryJson) return JSON.parse(settled.deliveryJson) as BrowserToolOutcome;
+    if (settled)
       await transaction.conversation.update({
         where: { id },
         data: { revision: { increment: 1 } },
@@ -3658,10 +3624,20 @@ async function failToolInvocations(
   where: Prisma.ToolInvocationWhereInput,
   reason: string,
 ) {
-  const pending = await transaction.toolInvocation.findMany({
-    where: { ...where, status: { in: ["pending", "running"] } },
+  const unsettled = await transaction.toolInvocation.findMany({
+    where: { ...where, OR: [
+      { status: { in: ["pending", "running"] } },
+      { deliveryJson: { not: null } },
+    ] },
   });
-  for (const tool of pending) {
+  for (const tool of unsettled) {
+    if (tool.deliveryJson) {
+      // The owner stopped before consuming a result another replica saved.
+      await transaction.toolInvocation.update({
+        where: { id: tool.id }, data: { deliveryJson: null },
+      });
+      continue;
+    }
     const outcome = interruptedActionResult(tool, tool.status === "running");
     await transaction.toolInvocation.update({
       where: { id: tool.id },
@@ -3673,5 +3649,5 @@ async function failToolInvocations(
       },
     });
   }
-  return pending.length;
+  return unsettled;
 }

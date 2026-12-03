@@ -1,7 +1,13 @@
 import type { HeadersFunction, LoaderFunctionArgs } from "react-router";
-import { data, useLoaderData, useRevalidator } from "react-router";
+import {
+  data,
+  Link,
+  useLoaderData,
+  useRevalidator,
+  useSearchParams,
+} from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
-import { authenticate } from "../shopify.server";
+import { authenticateMerchantAdmin } from "../auth.server";
 import { getConversationInspection } from "../insights/repository.server";
 import {
   ConversationTimeline,
@@ -13,11 +19,33 @@ import {
 } from "../insights/ConversationViews";
 import { recordedDate } from "../insights/format";
 import { EstimatedCosts } from "../pricing/PricingViews";
+import {
+  inspectionSections,
+  maxInspectionPage,
+  type InspectionPages,
+  type InspectionSection,
+} from "../insights/contracts";
 
 export const loader = async ({ request, params }: LoaderFunctionArgs) => {
-  const { session } = await authenticate.admin(request);
+  const { session } = await authenticateMerchantAdmin(request);
+  const query = new URL(request.url).searchParams;
+  const pages: InspectionPages = {};
+  for (const section of inspectionSections) {
+    const values = query.getAll(section);
+    if (!values.length) continue;
+    if (
+      values.length !== 1 ||
+      !/^[1-9]\d*$/.test(values[0]) ||
+      Number(values[0]) > maxInspectionPage
+    )
+      throw new Response("Invalid inspection page.", {
+        status: 400,
+        headers: { "Cache-Control": "no-store" },
+      });
+    pages[section] = Number(values[0]);
+  }
   const inspection = params.id
-    ? await getConversationInspection(session.shop, params.id)
+    ? await getConversationInspection(session.shop, params.id, pages)
     : null;
   if (!inspection) {
     throw new Response("Conversation not found.", {
@@ -27,6 +55,42 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
   }
   return data({ inspection }, { headers: { "Cache-Control": "no-store" } });
 };
+
+function PageLinks({
+  section,
+  label,
+  page,
+  next,
+}: {
+  section: InspectionSection;
+  label: string;
+  page: number;
+  next: number | null;
+}) {
+  const [search] = useSearchParams();
+  if (page === 1 && !next) return null;
+  function destination(target: number) {
+    const params = new URLSearchParams(search);
+    if (target === 1) params.delete(section);
+    else params.set(section, String(target));
+    return { search: params.toString(), hash: "#" + section };
+  }
+  return (
+    <nav aria-label={label + " pages"} className="flex items-center gap-3">
+      {page > 1 && (
+        <Link className="underline" to={destination(page - 1)}>
+          Previous
+        </Link>
+      )}
+      <span>Page {page}</span>
+      {next && (
+        <Link className="underline" to={destination(next)}>
+          Next
+        </Link>
+      )}
+    </nav>
+  );
+}
 
 export default function ConversationDetail() {
   const { inspection } = useLoaderData<typeof loader>();
@@ -41,7 +105,7 @@ export default function ConversationDetail() {
       <s-button
         slot="secondary-actions"
         onClick={() => void revalidator.revalidate()}
-        loading={revalidator.state !== "idle"}
+        loading={revalidator.state === "idle" ? undefined : true}
       >
         Refresh
       </s-button>
@@ -64,7 +128,7 @@ export default function ConversationDetail() {
       <s-section heading="Estimated costs">
         <EstimatedCosts cost={inspection.cost} />
       </s-section>
-      <s-section heading="Transcript">
+      <s-section id="transcript" heading="Transcript">
         <s-stack gap="base">
           <s-paragraph color="subdued">
             Text, voice captions, page visits and product references in their
@@ -81,18 +145,43 @@ export default function ConversationDetail() {
             }}
           />
         </s-stack>
+        <PageLinks
+          section="transcript"
+          label="Transcript"
+          {...inspection.pages.transcript}
+        />
       </s-section>
-      <s-section heading="Tool activity">
+      <s-section id="tools" heading="Tool activity">
         <ToolActivity tools={inspection.tools} />
+        <PageLinks
+          section="tools"
+          label="Tool activity"
+          {...inspection.pages.tools}
+        />
       </s-section>
-      <s-section heading="Model calls">
+      <s-section id="model" heading="Model calls">
         <ModelActivity usage={inspection.modelUsage} />
+        <PageLinks
+          section="model"
+          label="Model calls"
+          {...inspection.pages.model}
+        />
       </s-section>
-      <s-section heading="Voice sessions">
+      <s-section id="voice" heading="Voice sessions">
         <VoiceActivity sessions={inspection.voiceSessions} />
+        <PageLinks
+          section="voice"
+          label="Voice sessions"
+          {...inspection.pages.voice}
+        />
       </s-section>
-      <s-section heading="Image generation attempts">
+      <s-section id="images" heading="Image generation attempts">
         <ImageActivity attempts={inspection.imageAttempts} />
+        <PageLinks
+          section="images"
+          label="Image generation attempts"
+          {...inspection.pages.images}
+        />
       </s-section>
     </s-page>
   );

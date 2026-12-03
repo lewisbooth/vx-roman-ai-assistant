@@ -1,6 +1,6 @@
 import type { Prisma } from "@prisma/client";
 
-type LockResource = "RomanApiAvailability" | "RomanGalleryCapacity";
+type LockResource = "RomanApiAvailability" | "RomanGalleryCapacity" | "RomanRoomAnalysis" | "RomanVoiceCapacity" | `RomanProfile:${string}` | `RomanGalleryBootstrap:${string}`;
 
 /** Protect a service-wide check and write, even when there is no row to lock yet. */
 export async function lockSqlResource(
@@ -14,6 +14,8 @@ export async function lockSqlResource(
       @LockTimeout = 2500;
     SELECT @lockResult AS [result];
   `;
-  if (!lock || lock.result < 0)
-    throw new Error(`Could not acquire SQL lock ${resource} (${lock?.result ?? "missing result"}).`);
+  if (!lock || lock.result < 0) {
+    const label = resource.split(":", 1)[0];
+    throw new Error(`Could not acquire SQL lock ${label} (${lock?.result ?? "missing result"}).`);
+  }
 }

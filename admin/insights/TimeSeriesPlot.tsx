@@ -2,7 +2,6 @@ import { useId, useRef, useState } from "react";
 
 const seriesColor = "#6b733a";
 const axisColor = "#716b60";
-const referenceColor = "#9b3737";
 
 interface PlotPoint {
   label: string;
@@ -20,7 +19,6 @@ interface TimeSeriesPlotProps {
   idle: string;
   formatValue: (value: number | null) => string;
   formatTick: (value: number) => string;
-  reference?: { value: number; label: string };
   wholeNumberTicks?: boolean;
 }
 
@@ -33,7 +31,6 @@ export function TimeSeriesPlot({
   idle,
   formatValue,
   formatTick,
-  reference,
   wholeNumberTicks = false,
 }: TimeSeriesPlotProps) {
   const descriptionId = useId();
@@ -48,7 +45,6 @@ export function TimeSeriesPlot({
   const bottom = height - 34;
   const maximum = Math.max(
     0,
-    reference?.value ?? 0,
     ...samples.map(({ value }) => value ?? 0),
   );
   const paddedMaximum = maximum > 0 ? maximum * 1.15 : 1;
@@ -159,27 +155,6 @@ export function TimeSeriesPlot({
               />
             </g>
           ))}
-          {reference && (
-            <g aria-hidden="true">
-              <line
-                x1={left}
-                x2={right}
-                y1={y(reference.value)}
-                y2={y(reference.value)}
-                stroke={referenceColor}
-                strokeDasharray="5 4"
-              />
-              <text
-                x={right}
-                y={y(reference.value) - 6}
-                fill={referenceColor}
-                textAnchor="end"
-                fontSize={14}
-              >
-                {reference.label}
-              </text>
-            </g>
-          )}
           {showDetails && selected && (
             <line
               x1={x(active)}

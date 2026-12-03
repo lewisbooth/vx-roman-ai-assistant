@@ -269,33 +269,57 @@ function displayedProduct(
   }
 }
 
-export async function generateReply(
-  history: ModelMessage[],
-  onText: (text: string) => void,
-  signal: AbortSignal,
+type GenerateReplyOptions = {
+  history: ModelMessage[];
+  onText: (text: string) => void;
+  signal: AbortSignal;
   execute?: (
     callId: string,
     name: string,
     input: unknown,
-  ) => Promise<ModelToolOutcome>,
-  mode: "text" | "voice" = "text",
-  onUsage?: (usage: ModelUsageUpdate) => Promise<void>,
-  storefrontOrigin?: string,
-  resumeQuestion?: QuestionPart,
-  onGuideReading?: (kinds: ProductGuideKind[] | undefined) => void,
-  guideReuse?: GuideReuse,
-  libraryReuse?: LibraryReuse,
-  onToolActivity?: (name: string, active: boolean) => void,
-  reasoningEffort: "low" | "medium" = "medium",
-  memory?: ModelMemory,
-  recallHistory?: ModelMemory["recall"],
-  visualizations?: VisualizationTurn,
-  onDiagnostic?: (event: ModelTurnDiagnostic) => void,
-  deadlineAtMonotonicMs?: number,
-  onDraft?: (draft: ReplyDraftContent | null) => void,
-  requestedQuoteWasDisclosed?: (configuration: ProductConfiguration) => Promise<boolean>,
-  chosenProductPath?: string,
-): Promise<ModelReply> {
+  ) => Promise<ModelToolOutcome>;
+  mode?: "text" | "voice";
+  onUsage?: (usage: ModelUsageUpdate) => Promise<void>;
+  storefrontOrigin?: string;
+  resumeQuestion?: QuestionPart;
+  onGuideReading?: (kinds: ProductGuideKind[] | undefined) => void;
+  guideReuse?: GuideReuse;
+  libraryReuse?: LibraryReuse;
+  onToolActivity?: (name: string, active: boolean) => void;
+  reasoningEffort?: "low" | "medium";
+  memory?: ModelMemory;
+  recallHistory?: ModelMemory["recall"];
+  visualizations?: VisualizationTurn;
+  onDiagnostic?: (event: ModelTurnDiagnostic) => void;
+  deadlineAtMonotonicMs?: number;
+  onDraft?: (draft: ReplyDraftContent | null) => void;
+  requestedQuoteWasDisclosed?: (configuration: ProductConfiguration) => Promise<boolean>;
+  chosenProductPath?: string;
+};
+
+export async function generateReply({
+  history,
+  onText,
+  signal,
+  execute,
+  mode = "text",
+  onUsage,
+  storefrontOrigin,
+  resumeQuestion,
+  onGuideReading,
+  guideReuse,
+  libraryReuse,
+  onToolActivity,
+  reasoningEffort = "medium",
+  memory,
+  recallHistory,
+  visualizations,
+  onDiagnostic,
+  deadlineAtMonotonicMs,
+  onDraft,
+  requestedQuoteWasDisclosed,
+  chosenProductPath,
+}: GenerateReplyOptions): Promise<ModelReply> {
   const trackTool = async <T>(name: string, action: () => Promise<T>) => {
     onToolActivity?.(name, true);
     try {

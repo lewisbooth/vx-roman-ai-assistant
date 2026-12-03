@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { on, once } from "node:events";
 import { randomBytes, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import process from "node:process";
@@ -10,6 +12,7 @@ import { createTestDatabase } from "./helpers/database.mjs";
 const bundle = await build({
   stdin: {
     contents: `export * from "./admin/conversations/repository.server.ts";
+      export { ReplyEventChannel, subscribeReplyEvents } from "./admin/conversations/reply-events.server.ts";
       export { reserveVoiceSession } from "./admin/voice/repository.server.ts";
       export { lockConversationWrite } from "./admin/conversations/transaction.server.ts";`,
     resolveDir: process.cwd(),
@@ -51,6 +54,78 @@ after(async () => {
 
 const input = () => ({ requestId: randomUUID(), text: "A synthetic chat message." });
 const executor = () => ({ clientId: randomUUID(), claimToken: randomBytes(32).toString("base64url") });
+
+test("a different Node process streams drafted, retracted and terminal replies within the shared reader limit", async (t) => {
+  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const message = input();
+  const { assistantId } = await repository.beginTurn(id, message);
+  const owner = new repository.ReplyEventChannel(assistantId);
+  t.after(() => owner.finish());
+  const source = await build({
+    stdin: {
+      contents: `export { subscribeReplyEvents } from "./admin/conversations/reply-events.server.ts";
+        export { readReplyProgress } from "./admin/conversations/reply-stream-repository.server.ts";`,
+      resolveDir: process.cwd(),
+    }, bundle: true, write: false,
+    format: "cjs", platform: "node", external: ["@prisma/client"],
+  });
+  const worker = spawn(process.execPath, ["--input-type=commonjs", "-"], {
+    env: { ...process.env, DATABASE_URL: fixture.url }, stdio: ["pipe", "ignore", "inherit", "ipc"],
+    windowsHide: true,
+  });
+  t.after(() => worker.kill());
+  const exited = once(worker, "exit");
+  const frames = on(worker, "message", { signal: AbortSignal.timeout(15_000) });
+  t.after(() => frames.return());
+  worker.stdin.end(source.outputFiles[0].text + `
+    (async () => {
+      const stream = await module.exports.subscribeReplyEvents(${JSON.stringify(id)}, new AbortController().signal, () => undefined);
+      for await (const bytes of stream) {
+        const payload = new TextDecoder().decode(bytes);
+        if (!payload.startsWith("data: ")) continue;
+        const event = JSON.parse(payload.slice(6));
+        process.send(event);
+        if (event.type === "refresh") {
+          const row = await module.exports.readReplyProgress(${JSON.stringify(id)}, ${JSON.stringify(message.requestId)});
+          if (row?.progress) process.send({type:"guides", revision:row.progress.streamRevision, kinds:row.progress.readingGuides});
+        }
+      }
+      process.send({type:"closed"}, () => process.disconnect());
+    })().catch(error => { console.error(error); process.exit(1); });
+  `);
+  const next = async (type) => {
+    try {
+      for (;;) {
+        const { value } = await frames.next();
+        if (value[0].type === type) return value[0];
+        assert.notEqual(value[0].type, "closed", `Remote stream closed before ${type}`);
+      }
+    } catch (error) {
+      throw new Error(`Remote stream did not deliver ${type}`, { cause: error });
+    }
+  };
+  await next("refresh");
+  const drafts = { productIds: [], question: "Which room?", answers: ["Kitchen", "Bedroom"], text: "Some words" };
+  owner.updateDraft(drafts);
+  assert.deepEqual(await next("draft"), { type: "draft", assistantId, attempt: 1, draft: drafts });
+  owner.updateDraft(null);
+  assert.deepEqual(await next("draft"), { type: "draft", assistantId, attempt: 2, draft: null });
+  owner.guideActivity(1, ["measuring"]);
+  assert.deepEqual(await next("guides"), { type: "guides", revision: 1, kinds: ["measuring"] });
+  owner.guideActivity(2);
+  assert.deepEqual(await next("guides"), { type: "guides", revision: 2 });
+
+  const readers = await Promise.all(Array.from({ length: 3 }, () =>
+    repository.subscribeReplyEvents(id, new AbortController().signal, () => owner)));
+  t.after(() => Promise.all(readers.map((reader) => reader.cancel())));
+  await assert.rejects(repository.subscribeReplyEvents(id, new AbortController().signal, () => owner), { status: 429 });
+
+  await repository.finishTurn(id, assistantId, { text: "Finished", status: "complete" });
+  await next("refresh");
+  await next("closed");
+  assert.equal((await exited)[0], 0);
+  assert.equal((await database.conversationMessage.findUniqueOrThrow({ where: { id: assistantId } })).streamStateJson, null);
+});
 
 test("concurrent replay claims persist one reply and one browser executor", async () => {
   const { conversationId: id } = await repository.createConversation(shop, origin);
@@ -169,4 +244,26 @@ test("a pending receipt blocks a new claim even when the head no longer owns it"
   assert.equal(chat.pendingRequestId, null);
   assert.equal(chat.turnCount, 1);
   assert.equal(await database.conversationMessage.count({ where: { conversationId: id } }), 2);
+});
+
+test("a spent session can replay its turn and read history while a refused claim rolls back", async () => {
+  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const message = input();
+  const { assistantId } = await repository.beginTurn(id, message);
+  await repository.finishTurn(id, assistantId, { text: "Synthetic response.", status: "complete" });
+  await database.modelUsage.create({ data: {
+    id: randomUUID(), conversationId: id, assistantId,
+    model: "gpt-6-luna", serviceTier: "default", status: "complete",
+    inputTokens: 20_000_000, cachedInputTokens: 0, cacheWriteInputTokens: 0,
+    outputTokens: 20_000_000, reasoningTokens: 0, totalTokens: 40_000_000,
+  } });
+  const before = await repository.getSnapshot(id);
+  assert.equal((await repository.beginTurn(id, message)).assistantId, null);
+  await assert.rejects(repository.beginTurn(id, input()), {
+    status: 429, message: "Please come back later to continue using Roman.",
+  });
+  const after = await repository.getSnapshot(id);
+  assert.equal(after.revision, before.revision);
+  assert.deepEqual(after.messages, before.messages);
+  assert.equal(after.busy, false);
 });

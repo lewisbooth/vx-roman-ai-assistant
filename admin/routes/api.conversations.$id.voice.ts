@@ -1,4 +1,5 @@
 import type { LoaderFunctionArgs } from "react-router";
+import { measureAdmission } from "../conversations/admission-metrics.server";
 import { authenticateConversation } from "../conversations/auth.server";
 import {
   handleJsonRequest,
@@ -13,7 +14,7 @@ function handle({ request, params }: LoaderFunctionArgs) {
     const input = voiceStartInput(
       await readJsonObject(request, VOICE_START_BODY_BYTES),
     );
-    return startVoice(conversation.id, input);
+    return measureAdmission("voice_start", conversation.shop, () => startVoice(conversation.id, input));
   });
 }
 

@@ -2502,31 +2502,28 @@ async function liveEvaluation(args) {
     try {
       restoreGuideTransport = fixture.syntheticGuideText
         ? installSyntheticGuideTransport(fixture.syntheticGuideText) : undefined;
-      const reply = await generateReply(
-        fixture.history,
-        () => {},
-        deadline,
-        (id, name, args) => executeConfigurationFixtureTool(fixture, parseApplyMeasurementsCall, id, name, args),
-        sample.mode,
-        async (usage) => {
+      const reply = await generateReply({
+        history: fixture.history,
+        onText: () => {},
+        signal: deadline,
+        execute: (id, name, args) => executeConfigurationFixtureTool(fixture, parseApplyMeasurementsCall, id, name, args),
+        mode: sample.mode,
+        onUsage: async (usage) => {
           if (usage.status === "pending") reserveRequest();
           metrics.usage(usage);
         },
-        origin,
-        undefined,
-        fixture.onGuideReading,
-        fixture.guideReuse,
-        fixture.libraryReuse,
-        (name, active) => metrics.activity(name, active),
-        "medium",
-        fixture.memory ?? { memo: fixture.memo ?? {}, throughSequence: 0, checkpoints: [] },
-        fixture.recall,
-        fixture.visualizations,
-        (event) => metrics.diagnostic(event),
-        undefined,
-        undefined,
-        fixture.requestedQuoteWasDisclosed,
-      );
+        storefrontOrigin: origin,
+        onGuideReading: fixture.onGuideReading,
+        guideReuse: fixture.guideReuse,
+        libraryReuse: fixture.libraryReuse,
+        onToolActivity: (name, active) => metrics.activity(name, active),
+        reasoningEffort: "medium",
+        memory: fixture.memory ?? { memo: fixture.memo ?? {}, throughSequence: 0, checkpoints: [] },
+        recallHistory: fixture.recall,
+        visualizations: fixture.visualizations,
+        onDiagnostic: (event) => metrics.diagnostic(event),
+        requestedQuoteWasDisclosed: fixture.requestedQuoteWasDisclosed,
+      });
       metrics.ready(false, sample.mode === "voice");
       const failures = gradeConfigurationReply(sample, fixture, reply);
       Object.assign(record, { passed: failures.length === 0, failures, reply });

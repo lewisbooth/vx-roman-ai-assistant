@@ -11,8 +11,8 @@ function mediaBlob(key: string) {
   return getMediaContainer().getBlockBlobClient(key);
 }
 
-export async function writeAsset(bytes: Buffer, key = `${randomUUID()}.jpg`) {
-  await uploadMediaBlob(mediaBlob(key), bytes);
+export async function writeAsset(bytes: Buffer, key = `${randomUUID()}.jpg`, deadline?: Date) {
+  await uploadMediaBlob(mediaBlob(key), bytes, deadline);
   return key;
 }
 

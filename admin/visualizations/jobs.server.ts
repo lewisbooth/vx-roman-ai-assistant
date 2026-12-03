@@ -1,7 +1,9 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import type { Prisma } from "@prisma/client";
 import { setTimeout as pause } from "node:timers/promises";
 import prisma from "../db.server";
-import { ConversationError } from "../conversations/errors.server";
+import { ConversationError, QuotaError } from "../conversations/errors.server";
+import { assertCurrentSpend, assertTurnQuota } from "../quota/repository.server";
 import { getCurrentContext } from "../conversations/repository.server";
 import { parseProductPath } from "../../shared/product-path";
 import { isKnownProductDetailUrl } from "../../shared/product-reference-rules";
@@ -12,8 +14,9 @@ import {
 } from "../../shared/visualizations";
 import { galleryTokenHash, type GalleryIdentity } from "./auth.server";
 import { blobStorageConfigured } from "./blob-client.server.mjs";
+import { ACTIVE_JOB_STATUSES, retainedPreviewWhere } from "./retained-preview.server.mjs";
+import { mediaSqlNow } from "./clock.server";
 import {
-  ACTIVE_JOB_STATUSES,
   MAX_ACTIVE_VISUALIZATION_JOBS,
   JOB_DEADLINE_MS,
   PRIMARY_RESPONSE_HEADERS_MS,
@@ -31,6 +34,7 @@ import {
   activeGalleryConversation,
   cleanupDeletedMedia,
   expirePreparations,
+  expireSavingUploads,
   galleryCapacity,
   hasExpiredPreparation,
   jobDto,
@@ -53,65 +57,50 @@ import {
   parseImageRateSnapshot,
 } from "../pricing/image-estimate.server";
 
-// Single-process Docker deployment: durable reservations precede in-process work.
-// Restart recovery never replays a possibly dispatched paid request.
+// The one-use preparation claim starts exactly one worker. Its immutable job
+// deadline bounds that worker's ownership, including on another replica.
 const tasks = new Map<string, Promise<void>>();
-let recovering: Promise<void> | undefined;
 const GALLERY_MAINTENANCE_INTERVAL_MS = 30_000;
+// Allow a provider response or a bounded Blob write to settle at its deadline.
+const JOB_SETTLEMENT_GRACE_MS = 30_000;
 let maintenanceTimer: ReturnType<typeof setTimeout> | undefined;
 
-async function maintainGallery() {
-  await expirePreparations();
-  await cleanupDeletedMedia();
-}
-
-export function recoverImageJobs() {
-  recovering ??= (async () => {
-    await prisma.visualizationJob.updateMany({
-      where: { status: { in: ["generating", "saving"] } },
+export async function recoverImageJobs() {
+  const now = await mediaSqlNow();
+  await expirePreparations(undefined, now);
+  const overdue = {
+    status: { in: ["generating", "saving"] },
+    deadlineAt: { lte: new Date(now.getTime() - JOB_SETTLEMENT_GRACE_MS) },
+  };
+  const candidates = await prisma.visualizationJob.findMany({
+    where: overdue, select: { id: true }, orderBy: { deadlineAt: "asc" }, take: MAX_ACTIVE_VISUALIZATION_JOBS,
+  });
+  if (candidates.length) await withGalleryWrite(async (tx) => {
+    const ids = candidates.map(({ id }) => id);
+    await tx.imageGenerationAttempt.updateMany({
+      where: { jobId: { in: ids }, job: overdue, status: "dispatched", completedAt: null },
+      data: { status: "unknown", errorCode: "process_interrupted", completedAt: now },
+    });
+    await tx.visualizationJob.updateMany({
+      where: { id: { in: ids }, ...overdue },
       data: {
         status: "unknown",
         error:
           "Generation was interrupted. Check its status before creating another preview.",
         reservedBytes: 0,
-        completedAt: new Date(),
+        completedAt: now,
       },
     });
-    await prisma.visualizationJob.updateMany({
-      where: { status: "preparing_assets" },
-      data: {
-        status: "failed",
-        error: "Product preparation was interrupted. Please try a new preview.",
-        reservedBytes: 0,
-        completedAt: new Date(),
-      },
-    });
-    await prisma.imageGenerationAttempt.updateMany({
-      where: { status: "dispatched", completedAt: null },
-      data: {
-        status: "unknown",
-        errorCode: "process_interrupted",
-        completedAt: new Date(),
-      },
-    });
-    await prisma.windowPhoto.updateMany({
-      where: { uploadStatus: "saving" },
-      data: { uploadStatus: "failed", deletedAt: new Date() },
-    });
-    await maintainGallery();
-  })().catch((error) => {
-    recovering = undefined;
-    throw error;
   });
-  return recovering;
+  await expireSavingUploads();
+  await cleanupDeletedMedia();
 }
 
 export function startGalleryMaintenance() {
   if (maintenanceTimer || !blobStorageConfigured()) return;
   const schedule = () => {
     maintenanceTimer = setTimeout(() => {
-      const pass = recovering ? recovering.then(maintainGallery) : recoverImageJobs();
-      void pass.catch(() => console.warn("[Roman] Gallery maintenance will be retried.")).finally(schedule);
+      void recoverImageJobs().catch(() => console.warn("[Roman] Gallery maintenance will be retried.")).finally(schedule);
     }, GALLERY_MAINTENANCE_INTERVAL_MS).unref();
   };
   schedule();
@@ -126,8 +115,8 @@ export async function startVisualization(
     cleanup: boolean;
     targetDescription?: string;
   },
+  assertOwner?: (tx: Prisma.TransactionClient) => Promise<void>,
 ) {
-  await recoverImageJobs();
   if (!visualizationsEnabled(owner.shop))
     throw new ConversationError(
       503,
@@ -173,6 +162,7 @@ export async function startVisualization(
     return jobDto(existing);
   }
   return withGalleryWrite(async (tx) => {
+    await assertOwner?.(tx);
     const conversation = await activeGalleryConversation(tx, conversationId, owner.id, owner.shop);
     if (!conversation)
       throw new ConversationError(
@@ -192,8 +182,10 @@ export async function startVisualization(
         );
       return jobDto(duplicate);
     }
+    const admittedAt = await assertTurnQuota(tx, conversationId);
     // Release expired reservations before applying the exact admission quota.
-    await expirePreparations(tx);
+    const now = await mediaSqlNow(tx);
+    await expirePreparations(tx, now);
     const previous = retry ? await tx.visualizationJob.findFirst({
       where: { id: input.retryJobId, ownerId: owner.id, conversationId, status: "failed", deletedAt: null },
     }) : null;
@@ -227,7 +219,7 @@ export async function startVisualization(
         },
       }),
       tx.visualizationJob.count({
-        where: { ownerId: owner.id, deletedAt: null },
+        where: { ownerId: owner.id, ...retainedPreviewWhere },
       }),
     ]);
     if (activeOwner || activeGlobal >= MAX_ACTIVE_VISUALIZATION_JOBS)
@@ -247,6 +239,7 @@ export async function startVisualization(
         ownerId: owner.id,
         conversationId,
         windowId: photo.id,
+        createdAt: admittedAt,
         requestId: input.requestId,
         requestHash: hash,
         windowRevision: photo.revision,
@@ -260,7 +253,7 @@ export async function startVisualization(
         promptVersion: VISUALIZATION_PROMPT_VERSION,
         width: photo.width,
         height: photo.height,
-        deadlineAt: new Date(Date.now() + JOB_DEADLINE_MS),
+        deadlineAt: new Date(now.getTime() + JOB_DEADLINE_MS),
       },
     });
     if (!retry) await tx.conversation.update({
@@ -303,7 +296,7 @@ export async function claimPreparation(
       "A valid image preparation client is required.",
     );
   const token = randomBytes(32).toString("base64url");
-  const now = new Date();
+  const now = await mediaSqlNow();
   const claimed = await prisma.visualizationJob.updateMany({
     where: {
       id: jobId,
@@ -322,7 +315,7 @@ export async function claimPreparation(
       claimTokenHash: galleryTokenHash(token),
       claimExpiresAt: new Date(
         Math.min(
-          Date.now() + 45_000,
+          now.getTime() + 45_000,
           (await ownedJob(ownerId, jobId)).deadlineAt.getTime(),
         ),
       ),
@@ -342,6 +335,7 @@ export async function completePreparation(
 ) {
   const job = await ownedJob(owner.id, jobId);
   if (job.status !== "awaiting_product" || hasExpiredPreparation(job)) return jobDto(job);
+  const now = await mediaSqlNow();
   if (!visualizationsEnabled(owner.shop))
     throw new ConversationError(
       503,
@@ -352,7 +346,7 @@ export async function completePreparation(
     !/^[A-Za-z0-9_-]{43}$/.test(token) ||
     job.claimTokenHash !== galleryTokenHash(token) ||
     !job.claimExpiresAt ||
-    job.claimExpiresAt.getTime() <= Date.now()
+    job.claimExpiresAt.getTime() <= now.getTime()
   )
     throw new ConversationError(
       409,
@@ -364,7 +358,6 @@ export async function completePreparation(
         400,
         "Send a valid product preparation result.",
       );
-    const now = new Date();
     await prisma.visualizationJob.updateMany({
       where: {
         id: jobId,
@@ -420,8 +413,8 @@ export async function completePreparation(
       deletedAt: null,
       status: "awaiting_product",
       claimTokenHash: job.claimTokenHash,
-      claimExpiresAt: { gt: new Date() },
-      deadlineAt: { gt: new Date() },
+      claimExpiresAt: { gt: now },
+      deadlineAt: { gt: now },
     },
     data: {
       status: "preparing_assets",
@@ -447,6 +440,11 @@ function launchJob(id: string, origin: string) {
         where: { jobId: id },
         orderBy: { ordinal: "desc" },
       });
+      const status = latest && ["dispatched", "unknown"].includes(latest.status) ? "unknown" : "failed";
+      if (error instanceof QuotaError) {
+        await finishJob(id, status, error.message);
+        return;
+      }
       const productImageError = error instanceof ProductImageError;
       // Native errors can include URLs, private asset paths or database inputs.
       const nativeCode = error instanceof Error && "code" in error ? String(error.code) : "";
@@ -460,9 +458,7 @@ function launchJob(id: string, origin: string) {
       });
       await finishJob(
         id,
-        latest && ["dispatched", "unknown"].includes(latest.status)
-          ? "unknown"
-          : "failed",
+        status,
         productImageError
           ? "The product images could not be prepared. Please try again."
           : "The visualization could not finish. Please check its status.",
@@ -493,6 +489,12 @@ async function finishJob(
   const published = await withGalleryWrite(async (tx) => {
     const job = await tx.visualizationJob.findUnique({ where: { id } });
     if (!job) return false;
+    if (!ACTIVE_JOB_STATUSES.includes(job.status))
+      return job.status === "completed" && job.resultKey === resultKey;
+    if (status === "unknown") await tx.imageGenerationAttempt.updateMany({
+      where: { jobId: id, status: "dispatched", completedAt: null },
+      data: { status: "unknown", errorCode: "process_interrupted", completedAt: new Date() },
+    });
     if (job.deletedAt) {
       await tx.visualizationJob.update({
         where: { id },
@@ -504,8 +506,6 @@ async function finishJob(
       });
       return false;
     }
-    if (!ACTIVE_JOB_STATUSES.includes(job.status))
-      return job.status === "completed" && job.resultKey === resultKey;
     await tx.visualizationJob.update({
       where: { id },
       data: {
@@ -587,8 +587,8 @@ async function executeJob(id: string, origin: string) {
     allowedOrigins: [origin, "https://cdn.shopify.com"],
     signal,
   });
-  await prisma.visualizationJob.update({
-    where: { id },
+  const prepared = await prisma.visualizationJob.updateMany({
+    where: { id, status: "preparing_assets", deletedAt: null },
     data: {
       referencesJson: JSON.stringify(
         references.map((ref) => ({
@@ -601,6 +601,10 @@ async function executeJob(id: string, origin: string) {
       ),
     },
   });
+  if (!prepared.count) {
+    await finishJob(id, "failed", "This visualization was cancelled.");
+    return;
+  }
   const productTitle =
     JSON.parse(job.productJson).generationTitle ?? job.productTitle;
   for (const [index, model] of ([
@@ -634,13 +638,14 @@ async function executeJob(id: string, origin: string) {
       return;
     }
     const attempt = await withGalleryWrite(async (tx) => {
+      const dispatchTime = await mediaSqlNow(tx);
       const allowed = await tx.visualizationJob.updateMany({
         where: {
           id,
           deletedAt: null,
-          status: { in: ["preparing_assets", "generating"] },
+          status: index === 0 ? "preparing_assets" : "generating",
           deadlineAt: {
-            gt: new Date(Date.now() + (index === 0 ? 0 : MINIMUM_FALLBACK_TIME_MS)),
+            gt: new Date(dispatchTime.getTime() + (index === 0 ? 0 : MINIMUM_FALLBACK_TIME_MS)),
           },
         },
         data: {
@@ -649,6 +654,8 @@ async function executeJob(id: string, origin: string) {
         },
       });
       if (!allowed.count) return null;
+      // Recheck before each separately billed attempt, including provider failover.
+      await assertCurrentSpend(tx, job.conversationId, undefined, job.createdAt);
       return tx.imageGenerationAttempt.create({
         data: {
           id: randomUUID(),
@@ -730,6 +737,7 @@ async function executeJob(id: string, origin: string) {
           id,
           deletedAt: null,
           status: "generating",
+          deadlineAt: { gt: await mediaSqlNow() },
         },
         data: {
           status: "saving",
@@ -744,7 +752,7 @@ async function executeJob(id: string, origin: string) {
         await finishJob(id, "failed", "This visualization was cancelled.");
         return;
       }
-      await writeAsset(result.image.bytes, key);
+      await writeAsset(result.image.bytes, key, job.deadlineAt);
       await finishJob(id, "completed", null, key, result.image.bytes.length);
       return;
     }

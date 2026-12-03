@@ -62,8 +62,21 @@ const buildModelBundle = (fallbackOverride) => build({
           namespace: "incidents",
         }));
         build.onLoad({ filter: /.*/, namespace: "incidents" }, () => ({
-          contents: `export const getApiAvailability=async()=>mock.availability;
-            export const setApiAvailability=async(state)=>{mock.availability=state;mock.incidents.push(state)};`,
+          contents: `export const getApiAvailability=async()=>mock.store.state;
+            export const setApiAvailability=(state, expected)=>mock.transition(state, expected);
+            export const claimApiProbe=async()=>{
+              const store = mock.store;
+              if (store.state === "healthy" || store.claim) return null;
+              return store.claim = {kind:store.state};
+            };
+            export const finishApiProbe=async(claim, recovery)=>{
+              const store = mock.store;
+              if (claim !== store.claim) return { state:store.state, delayMs:1000 };
+              store.claim = null;
+              if (recovery) mock.transition(recovery, claim.kind);
+              else store.failures++;
+              return { state:store.state, delayMs:Math.min(30000, 1000 * 2 ** store.failures) };
+            };`,
         }));
         build.onResolve({ filter: /^openai$/ }, (args) => ({
           path: args.path,
@@ -133,7 +146,7 @@ const messageLimit = () => {
   event.response.incomplete_details = { reason: "max_messages" };
   return event;
 };
-function setup(scripts, initialAvailability = "healthy", { fallback } = {}) {
+function setup(scripts, initialAvailability = "healthy", { fallback, store, clock = Date } = {}) {
   const records = [];
   const requests = [];
   const incidents = [];
@@ -144,7 +157,16 @@ function setup(scripts, initialAvailability = "healthy", { fallback } = {}) {
   const mock = {
     APIError: StubAPIError,
     APIConnectionError: StubAPIConnectionError,
-    availability: initialAvailability,
+    store: store ?? { state: initialAvailability, failures: 0, claim: null },
+    transition(state, expected) {
+      if (this.store.state === expected && this.store.state !== state) {
+        this.store.state = state;
+        this.store.failures = 0;
+        this.store.claim = null;
+        incidents.push(state);
+      }
+      return this.store.state;
+    },
     incidents,
     clients,
     create: async (...args) => {
@@ -163,6 +185,7 @@ function setup(scripts, initialAvailability = "healthy", { fallback } = {}) {
     require,
     mock,
     Buffer,
+    Date: clock,
     AbortSignal: { timeout: (ms) => {
       const deadline = new AbortController();
       probeDeadlines.push({ ms, controller: deadline });
@@ -201,27 +224,20 @@ function setup(scripts, initialAvailability = "healthy", { fallback } = {}) {
     controller,
     diagnostics: module.exports.providerFailureDiagnostics,
     run: (onUsage = record, options = {}) =>
-      module.exports.generateReply(
-        [{ role: "user", text: "Private synthetic test request." }],
-        options.onText ?? (() => {}),
-        controller.signal,
-        options.execute ?? (async () => ({ products: [], messages: [] })),
-        options.mode ?? "text",
+      module.exports.generateReply({
+        history: [{ role: "user", text: "Private synthetic test request." }],
+        onText: options.onText ?? (() => {}),
+        signal: controller.signal,
+        execute: options.execute ?? (async () => ({ products: [], messages: [] })),
+        mode: options.mode ?? "text",
         onUsage,
-        options.origin,
-        options.resumeQuestion,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        options.visualizations,
-        options.onDiagnostic,
-        options.deadlineAtMonotonicMs,
-        options.onDraft,
-      ),
+        storefrontOrigin: options.origin,
+        resumeQuestion: options.resumeQuestion,
+        visualizations: options.visualizations,
+        onDiagnostic: options.onDiagnostic,
+        deadlineAtMonotonicMs: options.deadlineAtMonotonicMs,
+        onDraft: options.onDraft,
+      }),
   };
 }
 const events = (...values) =>
@@ -1045,6 +1061,39 @@ test("a persisted outage remains suspended after restart until a probe succeeds"
   assert.equal(await app.tick(), 1_000);
   assert.equal(await app.status(), "available");
   assert.deepEqual(app.incidents, ["healthy"]);
+});
+
+test("two hosts observe remote suspension and recovery while only the lease owner probes", async () => {
+  const store = { state: "healthy", failures: 0, claim: null };
+  let time = Date.now();
+  class Clock extends Date { static now() { return time; } }
+  const first = setup([], "healthy", { store, clock: Clock });
+  let resume;
+  const hold = new Promise((resolve) => { resume = resolve; });
+  const second = setup([async () => {
+    await hold;
+    return events(healthTerminal())();
+  }], "healthy", { store, clock: Clock });
+  let suspensions = 0;
+  first.onSuspended(() => { suspensions++; });
+  assert.equal(await first.status(), "available");
+  store.state = "outage";
+  assert.equal(await second.status(), "suspended");
+  assert.equal(await first.status(), "available");
+  time += 3_000;
+  assert.equal(await first.status(), "suspended");
+  assert.equal(suspensions, 1);
+  await second.tick();
+  await first.tick();
+  assert.equal(second.requests.length, 1);
+  assert.equal(first.requests.length, 0);
+  resume();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(await second.status(), "available");
+  time += 3_000;
+  assert.equal(await first.status(), "available");
+  assert.equal(first.requests.length, 0);
+  assert.equal(suspensions, 1);
 });
 
 test("every tool round records a durable attempt and its own provider-reported usage", async () => {

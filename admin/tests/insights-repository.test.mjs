@@ -516,6 +516,94 @@ test("pagination is bounded and stable for conversations with identical creation
     );
 });
 
+test("inspection pages the transcript and receipts independently and retains whole-conversation totals", async () => {
+  const own = await conversation();
+  const reply = await message(own.id, {
+    sequence: 24,
+    partsJson: JSON.stringify([{ type: "text", text: "Before the boundary" }]),
+  });
+  const imageAt = new Date("2026-10-06T12:00:00Z");
+  const job = await imageJob(own.id, shop, imageAt);
+  const ids = Array.from({ length: 26 }, () => randomUUID()).sort();
+  // All receipts in a section share a timestamp. Insert in reverse order
+  // so the final row on the second page depends on the stable ID tiebreak.
+  const receipts = ids.toReversed().map((id) => ({
+    id, conversationId: own.id, createdAt: pricedAt,
+  }));
+  await database.modelUsage.createMany({
+    data: receipts.map((row) => ({
+      ...row, assistantId: reply.id, model: "gpt-5.6-luna", serviceTier: "priority",
+      status: "completed", inputTokens: 100, cachedInputTokens: 40,
+      cacheWriteInputTokens: 0, outputTokens: 20, totalTokens: 120,
+    })),
+  });
+  await database.toolInvocation.createMany({
+    data: receipts.map((row) => ({
+      ...row, assistantId: reply.id, name: "search_products",
+      providerCallId: row.id, argumentsJson: "{}", status: "complete",
+    })),
+  });
+  await database.voiceSession.createMany({
+    data: receipts.map((row) => ({
+      ...row, status: "closed", clientId: row.id, leaseExpiresAt: pricedAt,
+      model: "gpt-live-1", usageSeconds: 60, closedAt: pricedAt,
+    })),
+  });
+  const rateSnapshotJson = JSON.stringify(repository.imageRateFor("gpt-image-2.5-sunburst", imageAt));
+  await database.imageGenerationAttempt.createMany({
+    data: receipts.map((row, index) => ({
+      ...row, createdAt: imageAt, jobId: job.id, ordinal: index + 1,
+      model: "gpt-image-2.5-sunburst", status: "unknown_outcome", rateSnapshotJson,
+    })),
+  });
+  await database.voiceTranscript.create({
+    data: {
+      id: randomUUID(), voiceId: ids[0], conversationId: own.id,
+      providerEventId: randomUUID(), sequence: 25, role: "user",
+      text: "After the boundary", startMs: 0, endMs: 300,
+    },
+  });
+  const foreign = await conversation({ shop: otherShop });
+  const foreignJob = await imageJob(foreign.id, otherShop, imageAt);
+  await message(own.id, {
+    sequence: 26,
+    partsJson: JSON.stringify([{
+      type: "media", version: 1, kind: "windows",
+      windowIds: [job.windowId, foreignJob.windowId],
+    }]),
+  });
+  const first = await repository.getConversationInspection(shop, own.id);
+  const transcriptOnly = await repository.getConversationInspection(shop, own.id, { transcript: 2 });
+  const pages = { transcript: 2, model: 2, voice: 2, tools: 2, images: 2 };
+  const second = await repository.getConversationInspection(shop, own.id, pages);
+  assert.deepEqual(first.messages.map((row) => row.parts[0].text), ["Before the boundary"]);
+  assert.deepEqual(second.messages.map((row) => row.parts[0].type), ["voice", "media"]);
+  assert.equal(second.messages[0].parts[0].text, "After the boundary");
+  assert.deepEqual(transcriptOnly.messages, second.messages);
+  assert.deepEqual(transcriptOnly.modelUsage, first.modelUsage);
+  for (const section of Object.keys(pages)) {
+    assert.deepEqual(first.pages[section], { page: 1, next: 2 });
+    assert.deepEqual(second.pages[section], { page: 2, next: null });
+  }
+  for (const section of ["tools", "modelUsage", "voiceSessions", "imageAttempts"]) {
+    assert.deepEqual(first[section].map((row) => row.id), ids.slice(0, 25));
+    assert.deepEqual(second[section].map((row) => row.id), ids.slice(25));
+  }
+  assert.equal(first.usage.modelCalls, 26);
+  assert.equal(first.usage.voiceSeconds, 26 * 60);
+  assert.equal(first.cost.pricedModelCalls, 26);
+  assert.equal(first.cost.pricedVoiceSessions, 26);
+  assert.equal(first.cost.unpricedImageAttempts, 26);
+  assert.ok(first.cost.totalUsd > 0);
+  assert.deepEqual(second.cost, first.cost);
+  assert.deepEqual(second.usage, first.usage);
+  assert.deepEqual(first.windows, []);
+  assert.deepEqual(first.visualizations, []);
+  assert.deepEqual(second.windows.map((row) => row.id), [job.windowId]);
+  assert.equal(await repository.getConversationInspection(otherShop, own.id, pages), null);
+  await assert.rejects(repository.getConversationInspection(shop, own.id, { voice: -1 }), RangeError);
+});
+
 test("unknown usage remains null while measured zero remains zero", async () => {
   const own = await conversation();
   const reply = await message(own.id);

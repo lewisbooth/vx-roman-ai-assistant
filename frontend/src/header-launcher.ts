@@ -1,4 +1,5 @@
 import { brandLogoUrl } from "./brand-logo";
+import { createElement, isVisible } from "./bootstrap-dom";
 
 /** The theme owns its header; this trigger never owns the assistant or runtime. */
 export function attachHeaderLauncher(
@@ -7,15 +8,15 @@ export function attachHeaderLauncher(
   wordmarkUrl: string,
   label: string,
 ) {
-  const host = document.createElement("span");
+  const host = createElement("span");
   host.dataset.romanHeaderLauncher = "";
   const shadow = host.attachShadow({ mode: "open" });
-  const button = document.createElement("button");
+  const button = createElement("button");
   button.type = "button";
   button.ariaLabel = label;
   button.ariaExpanded = "false";
   button.className = "r-header";
-  const image = document.createElement("img");
+  const image = createElement("img");
   image.alt = "";
   image.src = wordmarkUrl;
   button.append(image);
@@ -25,12 +26,7 @@ export function attachHeaderLauncher(
     let search = document.querySelector<HTMLElement>(
       "main-header [data-testid=menu-search-input]",
     );
-    if (
-      search &&
-      (!search.getClientRects().length ||
-        getComputedStyle(search).visibility === "hidden")
-    )
-      search = null;
+    if (search && !isVisible(search)) search = null;
     if (search) {
       const field = search.parentElement!;
       if (field.nextElementSibling !== host) field.after(host);

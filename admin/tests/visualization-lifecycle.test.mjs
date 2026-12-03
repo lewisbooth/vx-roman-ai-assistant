@@ -18,6 +18,7 @@ const bundle = await build({
       export * from './admin/visualizations/jobs.server';
       export * from './admin/visualizations/auth.server';
       export * from './admin/visualizations/storage.server';
+      export { assertPendingAssistant } from './admin/conversations/transaction.server';
       export { authorizeCredential, createConversation, getCurrentContext, getSnapshot } from './admin/conversations/repository.server';
       export { ProductImageError } from './admin/visualizations/product-images.server';
       export { MODEL_PRICES } from './admin/pricing/rates.server';`,
@@ -366,6 +367,34 @@ test("preview admission allows 50 active jobs across Galleries and one per Galle
   assert.equal(calls.length, 0);
 });
 
+test("a session reaching its spend limit blocks new Gallery work and the provider fallback, while keeping receipts readable", async () => {
+  const f = await fixture();
+  global.__romanImageTest.provider = async (input) => {
+    calls.push(input);
+    const physical = receipt(input, "failed", true);
+    // Retain actual provider usage even when the primary failed before returning an image.
+    physical.usage = { ...receipt(input).usage, imageOutputTokens: 1_000_000 };
+    await input.onReceipt(physical);
+    return { receipt: physical, image: null, imageErrorCode: null };
+  };
+  const job = await prepare(f);
+  const failed = await settled(job.id);
+  const notice = "Please come back later to continue using Roman.";
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.error, notice);
+  assert.equal(failed.reservedBytes, 0);
+  assert.equal(calls.length, 1);
+  assert.equal(await database.imageGenerationAttempt.count(), 1);
+  assert.equal((await api.startVisualization(f.owner, f.conversation.id, f.input)).id, job.id);
+  assert.equal((await api.saveWindow(f.owner, f.conversation.id, f.upload)).id, f.photo.id);
+  const capped = (error) => error.status === 429 && error.message === notice;
+  await assert.rejects(api.startVisualization(f.owner, f.conversation.id, { ...f.input, requestId: randomUUID() }), capped);
+  await assert.rejects(api.startVisualization(f.owner, f.conversation.id, { retryJobId: job.id, requestId: randomUUID() }), capped);
+  await assert.rejects(api.saveWindow(f.owner, f.conversation.id, { ...f.upload, requestId: randomUUID() }), capped);
+  assert.equal(await database.visualizationJob.count(), 1);
+  assert.equal(await database.windowPhoto.count(), 1);
+});
+
 test("storage quota sums account for more than 2 GiB across Galleries", async () => {
   const caller = await fixture();
   const occupied = await fixture();
@@ -621,8 +650,6 @@ test("Gallery reads report preparation expiry without sweeping writes and allow 
     where: { id: job.id }, data: { deadlineAt: new Date(Date.now() - 1) },
   });
 
-  // Routes await this restart fence even after initial recovery has run.
-  await Promise.all([api.recoverImageJobs(), api.recoverImageJobs()]);
   const gallery = await api.gallerySnapshot(f.owner.id);
   const expired = gallery.visualizations.find(({ id }) => id === job.id);
   assert.equal(expired.status, "failed");
@@ -1003,6 +1030,28 @@ test("deleting the preview while the provider is running cannot publish late pix
   assert.deepEqual((await api.gallerySnapshot(f.owner.id)).liveWindowIds, [f.photo.id]);
 });
 
+test("a gallery with over 500 historical attempts always includes retained comparisons in its bounded inventory", async () => {
+  const f = await fixture();
+  const active = await api.startVisualization(f.owner, f.conversation.id, f.input);
+  const base = await database.visualizationJob.findUniqueOrThrow({ where: { id: active.id } });
+  const complete = randomUUID();
+  const old = new Date(base.createdAt.getTime() - 60_000);
+  await database.visualizationJob.create({ data: {
+    ...base, id: complete, requestId: complete, createdAt: old, status: "completed", resultKey: "completed.jpg", reservedBytes: 0,
+  } });
+  await database.visualizationJob.createMany({ data: Array.from({ length: 501 }, (_, index) => {
+    const id = randomUUID();
+    return { ...base, id, requestId: id, createdAt: new Date(base.createdAt.getTime() + index + 1),
+      status: index % 2 ? "failed" : "unknown", reservedBytes: 0 };
+  }) });
+  const snapshot = await api.gallerySnapshot(f.owner.id);
+  assert.equal(snapshot.visualizationInventoryComplete, false);
+  assert.equal(snapshot.liveVisualizationIds.length, 500);
+  assert.ok(snapshot.liveVisualizationIds.includes(active.id));
+  assert.ok(snapshot.liveVisualizationIds.includes(complete));
+  assert.equal(snapshot.visualizations.length, 24);
+});
+
 test("selected-product previews include older results and exclude other owners, products and unavailable images", async () => {
   const f = await fixture();
   const base = await api.startVisualization(f.owner, f.conversation.id, f.input);
@@ -1073,14 +1122,78 @@ test("storage failure after a known successful receipt remains failed with the p
   }
 });
 
-test("restart recovery preserves ambiguous receipts, reclaims durable Blob intent and never regenerates", async () => {
+test("two preview workers consume one preparation and preserve a healthy dispatch during maintenance", async () => {
   const f = await fixture();
+  const peer = load();
+  const job = await api.startVisualization(f.owner, f.conversation.id, f.input);
+  const { claim } = await api.claimPreparation(f.owner.id, job.id, randomUUID());
+  const dispatched = gate(), release = gate();
+  global.__romanImageTest.provider = async (...args) => {
+    dispatched.resolve();
+    await release.promise;
+    return success(...args);
+  };
+  try {
+    const prepare = (worker) => worker.completePreparation(f.owner, job.id, claim.token, { productPath, references });
+    await Promise.all([prepare(api), prepare(peer)]);
+    await dispatched.promise;
+    await Promise.all([api.recoverImageJobs(), peer.recoverImageJobs()]);
+    assert.equal((await database.visualizationJob.findUniqueOrThrow({ where: { id: job.id } })).status, "generating");
+    const attempts = await database.imageGenerationAttempt.findMany({ where: { jobId: job.id } });
+    assert.deepEqual(attempts.map(({ status }) => status), ["dispatched"]);
+  } finally {
+    release.resolve();
+  }
+  assert.equal((await settled(job.id)).status, "completed");
+  assert.equal(calls.length, 1);
+});
+
+test("a late provider success preserves its usage after another replica expires the job", async () => {
+  const f = await fixture();
+  const peer = load();
+  const dispatched = gate(), release = gate(), returned = gate();
+  global.__romanImageTest.provider = async (...args) => {
+    dispatched.resolve();
+    await release.promise;
+    try {
+      return await success(...args);
+    } finally {
+      returned.resolve();
+    }
+  };
+  const job = await prepare(f);
+  try {
+    await dispatched.promise;
+    await database.visualizationJob.update({
+      where: { id: job.id },
+      data: { deadlineAt: new Date(Date.now() - 120_000) },
+    });
+    await peer.recoverImageJobs();
+    const interrupted = await database.imageGenerationAttempt.findFirstOrThrow({ where: { jobId: job.id } });
+    assert.equal(interrupted.status, "unknown");
+    release.resolve();
+    await returned.promise;
+    const settledJob = await settled(job.id);
+    assert.equal(settledJob.status, "unknown");
+    assert.equal(settledJob.resultKey, null);
+    const charged = await database.imageGenerationAttempt.findUniqueOrThrow({ where: { id: interrupted.id } });
+    assert.equal(charged.status, "succeeded");
+    assert.ok(charged.costUsd > 0);
+    assert.equal(calls.length, 1);
+  } finally {
+    release.resolve();
+  }
+});
+
+test("overdue work is reclaimed once across replicas, retaining receipts without regenerating", async () => {
+  const f = await fixture();
+  const expired = new Date(Date.now() - 120_000);
   const job = await api.startVisualization(f.owner, f.conversation.id, f.input);
   const key = `${job.id}.jpg`;
   await api.writeAsset(rawPhoto, key);
   await database.visualizationJob.update({
     where: { id: job.id },
-    data: { status: "saving", resultKey: key, resultBytes: rawPhoto.length },
+    data: { status: "saving", resultKey: key, resultBytes: rawPhoto.length, deadlineAt: expired },
   });
   await database.imageGenerationAttempt.create({
     data: {
@@ -1103,6 +1216,7 @@ test("restart recovery preserves ambiguous receipts, reclaims durable Blob inten
       requestId: randomUUID(),
       requestHash: "test-hash",
       title: "Interrupted upload",
+      uploadLeaseExpiresAt: expired,
       assetKey: `${pendingId}.jpg`,
       sha256: "test-sha",
       width: 32,
@@ -1121,10 +1235,9 @@ test("restart recovery preserves ambiguous receipts, reclaims durable Blob inten
   );
   await database.visualizationJob.update({
     where: { id: preparing.id },
-    data: { status: "preparing_assets" },
+    data: { status: "preparing_assets", deadlineAt: expired },
   });
-  api = load();
-  await api.recoverImageJobs();
+  await Promise.all([api.recoverImageJobs(), load().recoverImageJobs()]);
   const recovered = await database.visualizationJob.findUniqueOrThrow({
     where: { id: job.id },
   });
@@ -1149,6 +1262,71 @@ test("restart recovery preserves ambiguous receipts, reclaims durable Blob inten
   assert.equal(interruptedPreparation.reservedBytes, 0);
   assert.equal(calls.length, 0);
   await assert.rejects(api.readAsset(key), { statusCode: 404 });
+});
+
+test("a second worker preserves a healthy upload and fences a late Blob writer after expiry", async (t) => {
+  const f = await fixture();
+  const peer = load();
+  const upload = { ...f.upload, requestId: randomUUID() };
+  const entered = gate();
+  const release = gate();
+  const prototype = require("@azure/storage-blob").BlockBlobClient.prototype;
+  const write = prototype.upload;
+  t.mock.method(prototype, "upload", async function (...args) {
+    entered.resolve();
+    await release.promise;
+    return write.apply(this, args);
+  });
+  const saving = api.saveWindow(f.owner, f.conversation.id, upload);
+  try {
+    await Promise.race([entered.promise, saving.then(() => assert.fail("Expected a pending upload"))]);
+    const where = { ownerId_requestId: { ownerId: f.owner.id, requestId: upload.requestId } };
+    const pending = await database.windowPhoto.findUniqueOrThrow({ where });
+    await peer.recoverImageJobs();
+    assert.equal((await peer.uploadStatus(f.owner.id, upload.requestId)).status, "saving");
+    await assert.rejects(peer.saveWindow(f.owner, f.conversation.id, upload), errorStatus(409));
+    await database.windowPhoto.update({ where, data: { uploadLeaseExpiresAt: new Date(0) } });
+    await peer.expireSavingUploads();
+    await peer.cleanupDeletedMedia();
+    assert.equal((await database.windowPhoto.findUniqueOrThrow({ where })).bytes, 0);
+    release.resolve();
+    await assert.rejects(saving, errorStatus(404));
+    assert.equal((await peer.uploadStatus(f.owner.id, upload.requestId)).status, "failed");
+    assert.equal((await database.windowPhoto.findUniqueOrThrow({ where })).bytes, 0);
+    assert.equal(await mediaFixture.container.getBlobClient(pending.assetKey).exists(), false);
+  } finally {
+    release.resolve();
+    await saving.catch(() => {});
+  }
+});
+
+test("an advisor without the pending reply cannot change selection, rename a photo or reserve a preview", async () => {
+  const f = await fixture();
+  const requestId = randomUUID();
+  const assistant = await database.conversationMessage.create({
+    data: { id: randomUUID(), conversationId: f.conversation.id, requestId,
+      sequence: 10, role: "assistant", status: "pending", partsJson: "[]" },
+  });
+  await database.conversation.update({ where: { id: f.conversation.id }, data: {
+    pendingRequestId: requestId, pendingTurnExpiresAt: new Date(Date.now() + 60_000),
+    selectedWindowPhotoId: null,
+  } });
+  const staleId = randomUUID();
+  const stale = (tx) => api.assertPendingAssistant(tx, f.conversation.id, staleId);
+  await assert.rejects(api.selectWindow(f.owner.id, f.conversation.id, f.photo.id, f.photo.title, stale), /no longer pending/);
+  await assert.rejects(api.renameWindow(f.owner.id, f.photo.id, "Stale rename", f.photo.revision, stale), /no longer pending/);
+  await assert.rejects(api.startVisualization(f.owner, f.conversation.id, f.input, stale), /no longer pending/);
+  const current = await database.conversation.findUniqueOrThrow({ where: { id: f.conversation.id } });
+  assert.equal(current.selectedWindowPhotoId, null);
+  assert.equal(await database.visualizationJob.count({ where: { conversationId: f.conversation.id } }), 0);
+  const pending = (tx) => api.assertPendingAssistant(tx, f.conversation.id, assistant.id);
+  assert.equal((await api.renameWindow(f.owner.id, f.photo.id, "Current rename", f.photo.revision, pending)).revision, f.photo.revision + 1);
+});
+
+test("an expired private write deadline prevents dispatch to Blob Storage", async () => {
+  const key = `${randomUUID()}.jpg`;
+  await assert.rejects(api.writeAsset(rawPhoto, key, new Date(0)), /write deadline expired/);
+  assert.equal(await mediaFixture.container.getBlobClient(key).exists(), false);
 });
 
 test("failed physical cleanup keeps bytes charged until a bounded retry removes the blob", async () => {
@@ -1429,21 +1607,39 @@ test("first gallery links publish exactly one revision, including racing and rep
   await assert.rejects(api.linkGalleryConversation(ownerA, id, created.token), errorStatus(409));
 });
 
-test("gallery bootstrap permits 100 new owners per shop per ten minutes", async (t) => {
+test("gallery bootstrap shares the last of 100 slots across two clients and allows resuming at capacity", async (t) => {
   const limitedShop = "hd-dev-multi.myshopify.com";
   const limitedOrigin = `https://${limitedShop}`;
-  let now = Date.now();
-  t.mock.method(Date, "now", () => now);
-
-  for (let index = 0; index < 100; index++)
-    await api.createGalleryOwner(limitedShop, limitedOrigin);
-
-  await assert.rejects(api.createGalleryOwner(limitedShop, limitedOrigin), errorStatus(429));
+  const secondDb = new PrismaClient({ datasourceUrl: dbFixture.url });
+  t.after(() => secondDb.$disconnect());
+  let second;
+  try {
+    global.prismaGlobal = secondDb;
+    second = load();
+  } finally {
+    global.prismaGlobal = database;
+  }
+  const seeds = Array.from({ length: 99 }, () => ({
+    id: randomUUID(), shop: limitedShop, origin: limitedOrigin, tokenHash: randomBytes(32).toString("hex"),
+  }));
+  await database.galleryOwner.createMany({ data: seeds });
+  const results = await Promise.allSettled([api, second].map(node => node.createGalleryOwner(limitedShop, limitedOrigin)));
+  const accepted = results.filter(result => result.status === "fulfilled");
+  const refused = results.filter(result => result.status === "rejected");
+  assert.equal(accepted.length, 1);
+  assert.equal(refused.length, 1);
+  assert.equal(refused[0].reason.status, 429);
+  assert.equal(refused[0].reason.message, "Too many new galleries. Please try again later.");
+  assert.equal(await database.galleryOwner.count({ where: { shop: limitedShop } }), 100);
+  await secondDb.session.create({ data: {
+    id: "test-gallery-resume", shop: limitedShop, state: "test", accessToken: "test", scope: "write_app_proxy",
+  } });
+  const credential = accepted[0].value;
+  assert.equal((await second.authorizeGallery(credential.ownerId, credential.token, limitedOrigin, limitedShop)).id, credential.ownerId);
   await api.createGalleryOwner(shop, origin);
-  now += 10 * 60 * 1000 - 1;
-  await assert.rejects(api.createGalleryOwner(limitedShop, limitedOrigin), errorStatus(429));
-  now += 1;
+  await secondDb.$executeRaw`UPDATE [dbo].[GalleryOwner] SET [createdAt] = DATEADD(minute, -10, SYSUTCDATETIME()) WHERE [id] = ${seeds[0].id}`;
   await api.createGalleryOwner(limitedShop, limitedOrigin);
+  await assert.rejects(second.createGalleryOwner(limitedShop, limitedOrigin), errorStatus(429));
   assert.equal(await database.galleryOwner.count({ where: { shop: limitedShop } }), 101);
 });
 
@@ -1565,4 +1761,61 @@ test("saved photos with visualization-only v1 consent remain eligible without an
   const job = await api.startVisualization(f.owner, f.conversation.id, f.input);
   assert.equal(job.status, "awaiting_product");
   assert.equal((await database.windowPhoto.findUniqueOrThrow({ where: { id: f.photo.id } })).analysisStatus, null);
+});
+
+
+test("historical failures leave room for 500 retained previews while still counting toward hourly admission", async () => {
+  const f = await fixture();
+  const failed = await failPreparation(f);
+  const base = await database.visualizationJob.findUniqueOrThrow({ where: { id: failed.id } });
+  const old = new Date(Date.now() - 86_400_000);
+  const rows = Array.from({ length: 500 }, (_, index) => {
+    const id = randomUUID();
+    return { ...base, id, requestId: id, createdAt: old,
+      status: index === 0 ? "unknown" : "completed", resultKey: index === 0 ? null : `${id}.jpg` };
+  });
+  await database.visualizationJob.createMany({ data: rows });
+  const start = () => api.startVisualization(f.owner, f.conversation.id, { ...f.input, requestId: randomUUID() });
+  const last = await start();
+  assert.equal(last.status, "awaiting_product");
+  await database.visualizationJob.update({ where: { id: last.id }, data: {
+    status: "completed", resultKey: `${last.id}.jpg`, reservedBytes: 0,
+  } });
+  await assert.rejects(start(), errorStatus(429));
+  await database.visualizationJob.update({ where: { id: last.id }, data: { status: "failed", resultKey: null } });
+  await database.visualizationJob.createMany({ data: Array.from({ length: 8 }, () => {
+    const id = randomUUID();
+    return { ...base, id, requestId: id };
+  }) });
+  await assert.rejects(start(), errorStatus(429));
+  assert.equal(calls.length, 0);
+});
+
+test("only a retained preview can serve a deleted original shared with failed and unknown jobs", async () => {
+  const f = await fixture();
+  const completed = await prepare(f);
+  assert.equal((await settled(completed.id)).status, "completed");
+  const failed = await failPreparation(f, { ...f.input, requestId: randomUUID() });
+  global.__romanImageTest.provider = async (input) => {
+    calls.push(input);
+    const physical = receipt(input, "unknown", false);
+    await input.onReceipt(physical);
+    return { receipt: physical, image: null, imageErrorCode: null };
+  };
+  f.input.requestId = randomUUID();
+  const uncertain = await prepare(f);
+  assert.equal((await settled(uncertain.id)).status, "unknown");
+  const original = await api.readGalleryAsset(f.owner.id, "before", failed.id);
+  await api.deleteWindow(f.owner.id, f.photo.id);
+  assert.deepEqual(await api.readGalleryAsset(f.owner.id, "before", completed.id), original);
+  for (const id of [failed.id, uncertain.id])
+    await assert.rejects(api.readGalleryAsset(f.owner.id, "before", id), errorStatus(404));
+  await api.deleteVisualization(f.owner.id, completed.id);
+  const removed = await database.windowPhoto.findUniqueOrThrow({ where: { id: f.photo.id } });
+  assert.equal(removed.bytes, 0);
+  assert.equal(await mediaFixture.container.getBlobClient(removed.assetKey).exists(), false);
+  assert.equal((await api.ownedJob(f.owner.id, failed.id)).status, "failed");
+  assert.equal((await api.ownedJob(f.owner.id, uncertain.id)).status, "unknown");
+  assert.equal(await database.imageGenerationAttempt.count({ where: { jobId: uncertain.id, status: "unknown" } }), 1);
+  assert.equal(calls.length, 2);
 });

@@ -40,8 +40,13 @@ function credential(value: unknown): value is GalleryCredential {
   try { const url = new URL(value.apiBaseUrl); return url.protocol === "https:" && url.pathname === "/api/gallery" && !url.search && !url.hash && !url.username && !url.password; } catch { return false; }
 }
 function snapshot(value: unknown): value is GallerySnapshot {
+  if (!record(value) || value.visualizationInventoryComplete !== undefined && typeof value.visualizationInventoryComplete !== "boolean") return false;
   const ids = (value: unknown, max: number) => Array.isArray(value) && value.length <= max && value.every(isMediaId) && new Set(value).size === value.length;
   return record(value) && typeof value.enabled === "boolean" && ids(value.liveWindowIds, 100) && ids(value.liveVisualizationIds, 500) && Array.isArray(value.windows) && value.windows.length <= 24 && value.windows.every(photo) && Array.isArray(value.visualizations) && value.visualizations.length <= 24 && value.visualizations.every(job) && [value.nextWindowsCursor, value.nextVisualizationsCursor].every((cursor) => cursor === null || typeof cursor === "string" && cursor.length <= 300);
+}
+function completeJobInventory(value: GallerySnapshot) {
+  // Older backends also capped their list but didn't publish a completeness flag.
+  return value.visualizationInventoryComplete ?? value.liveVisualizationIds.length < 500;
 }
 export function createGalleryClient(session: ConversationClient) {
   let state: State = { enabled: false, liveWindowIds: [], liveVisualizationIds: [], windows: [], visualizations: [], nextWindowsCursor: null, nextVisualizationsCursor: null, loading: false, error: null, persistent: true };
@@ -223,24 +228,36 @@ export function createGalleryClient(session: ConversationClient) {
       if (jobsCursor) query.set("jobsCursor", jobsCursor);
       const windowsAtStart = new Set([...state.liveWindowIds, ...state.windows.map(({id}) => id)]);
       const jobsAtStart = new Set([...state.liveVisualizationIds, ...state.visualizations.map(({id}) => id)]);
+      const checkJobs: string[] = [];
       const completeWindowInventory = await readMedia(`list${query.size ? `?${query}` : ""}`, undefined, (value, excluded) => {
         if (!snapshot(value)) throw new Error("Roman received an invalid gallery response.");
         const windowIds = new Set(value.liveWindowIds.filter((id) => !excluded.window.has(id)));
         const jobIds = new Set(value.liveVisualizationIds.filter((id) => !excluded.visualization.has(id)));
+        const visibleJobIds = new Set(jobIds);
+        if (!completeJobInventory(value)) {
+          for (const {id} of value.visualizations) if (!excluded.visualization.has(id)) visibleJobIds.add(id);
+          for (const {id} of state.visualizations) {
+            if (jobsAtStart.has(id) && !visibleJobIds.has(id) && !excluded.visualization.has(id)) {
+              visibleJobIds.add(id);
+              checkJobs.push(id);
+            }
+          }
+        }
         const inventoryIsComplete = value.liveWindowIds.length < MAX_GALLERY_PHOTOS &&
           value.windows.every(({id}) => windowIds.has(id) || excluded.window.has(id));
         // A list response can precede a newly acknowledged upload or preview.
         for (const {id} of state.windows) if (!windowsAtStart.has(id)) windowIds.add(id);
-        for (const {id} of state.visualizations) if (!jobsAtStart.has(id)) jobIds.add(id);
+        for (const {id} of state.visualizations) if (!jobsAtStart.has(id)) visibleJobIds.add(id);
         invalidate("window", [...windowsAtStart].filter((id) => !windowIds.has(id)));
-        invalidate("visualization", [...jobsAtStart].filter((id) => !jobIds.has(id)));
+        invalidate("visualization", [...jobsAtStart].filter((id) => !visibleJobIds.has(id)));
         if (!windowsCursor && !jobsCursor) lastFullRefresh = Date.now();
         update({ ...value, liveWindowIds: [...windowIds], liveVisualizationIds: [...jobIds],
           windows: merge(state.windows, value.windows).filter((item) => windowIds.has(item.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
-          visualizations: merge(state.visualizations, value.visualizations).filter((item) => jobIds.has(item.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+          visualizations: merge(state.visualizations, value.visualizations).filter((item) => visibleJobIds.has(item.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
           ...(windowsCursor ? { nextVisualizationsCursor: state.nextVisualizationsCursor } : {}), ...(jobsCursor ? { nextWindowsCursor: state.nextWindowsCursor } : {}), error: null });
         return inventoryIsComplete ? windowIds : null;
       });
+      if (checkJobs.length) await readReferences([], checkJobs);
       schedule();
       return completeWindowInventory;
     };
@@ -265,6 +282,7 @@ export function createGalleryClient(session: ConversationClient) {
       // An acknowledgement can be lost after the server commits the deletion.
       const status = await api("list").catch(() => null);
       if (!snapshot(status) || (isWindow ? status.liveWindowIds : status.liveVisualizationIds).includes(id)) throw error;
+      if (!isWindow && !completeJobInventory(status) && !(await readReferences([], [id])).has(id)) throw error;
     }
     invalidate(kind, [id]);
     if (isWindow) {
@@ -315,6 +333,7 @@ export function createGalleryClient(session: ConversationClient) {
   }
   function onVisibility() { if (!document.hidden && access && (state.visualizations.some(pending) || state.windows.some((item) => photoAnalysisProgress(item.analysis) !== null))) void refresh().catch(() => undefined); }
   async function readReferences(windowIds: string[], jobIds: string[]) {
+    const absentJobs = new Set<string>();
     for (let start = 0; start < Math.max(windowIds.length, jobIds.length); start += 24) {
       const requestedWindows = windowIds.slice(start, start + 24), requestedJobs = jobIds.slice(start, start + 24);
       const knownWindows = new Map(state.windows.filter((item) => requestedWindows.includes(item.id)).map((item) => [item.id, item]));
@@ -328,6 +347,7 @@ export function createGalleryClient(session: ConversationClient) {
         const visualizations = value.visualizations.filter((item) => jobIds.has(item.id) && !excluded.visualization.has(item.id));
         const missingWindows = new Set([...windowIds].filter((id) => !windows.some((item) => item.id === id)));
         const missingJobs = new Set([...jobIds].filter((id) => !visualizations.some((item) => item.id === id)));
+        for (const id of missingJobs) absentJobs.add(id);
         invalidate("window", [...missingWindows]);
         invalidate("visualization", [...missingJobs]);
         update({ windows: merge(state.windows.filter((item) => !windowIds.has(item.id)), windows).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
@@ -335,6 +355,7 @@ export function createGalleryClient(session: ConversationClient) {
           liveWindowIds: state.liveWindowIds.filter((id) => !missingWindows.has(id)), liveVisualizationIds: state.liveVisualizationIds.filter((id) => !missingJobs.has(id)) });
       });
     }
+    return absentJobs;
   }
   document.addEventListener("visibilitychange", onVisibility);
   return {
@@ -360,7 +381,7 @@ export function createGalleryClient(session: ConversationClient) {
           // Preserve pending jobs and completions published while this read was
           // in flight. This read never prepares products or schedules polling.
           const completedWhileReading = state.visualizations.filter((item) => item.productPath === productPath && item.status === "completed" && known.get(item.id) !== item);
-          update({ visualizations: merge(merge(state.visualizations.filter((item) => !staleIds.has(item.id)), incoming), completedWhileReading).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 500),
+          update({ visualizations: merge(merge(state.visualizations.filter((item) => !staleIds.has(item.id)), incoming), completedWhileReading).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
             liveVisualizationIds: state.liveVisualizationIds.filter((id) => !staleIds.has(id)), error: null });
         }, controller.signal);
       };

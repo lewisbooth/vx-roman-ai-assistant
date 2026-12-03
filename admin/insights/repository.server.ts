@@ -1,8 +1,7 @@
 import { Prisma } from "@prisma/client";
 import prisma from "../db.server";
-import { conversationTimeline } from "../conversations/repository.server";
+import { conversationTimeline, readPhotoPickerOwners } from "../conversations/repository.server";
 import {
-  addCost,
   emptyCostSummary,
   estimateModelUsage,
   estimateVoiceUsage,
@@ -16,7 +15,10 @@ import {
   getConversationCostSummaries,
   getShopCostSummary,
 } from "./costs.server";
+import { inspectionPageSize, inspectionSections, maxInspectionPage } from "./contracts";
 import type {
+  InspectionPages,
+  InspectionSection,
   ConversationInspection,
   ConversationListItem,
   ConversationOverview,
@@ -179,74 +181,141 @@ export async function getConversationOverview(
 export async function getConversationInspection(
   shop: string,
   id: string,
+  requested: InspectionPages = {},
 ): Promise<ConversationInspection | null> {
   if (
     !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)
   )
     return null;
-  return prisma.$transaction(async (transaction) => {
-    const row = await transaction.conversation.findFirst({
-      where: { id, shop },
-      select: {
-        ...conversationSummary,
-        origin: true,
-        galleryOwnerId: true,
-        messages: { orderBy: { sequence: "asc" } },
-        voiceTranscripts: { orderBy: { sequence: "asc" } },
-        toolInvocations: {
-          orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-          select: {
-            id: true,
-            assistantId: true,
-            providerCallId: true,
-            name: true,
-            status: true,
-            createdAt: true,
-            completedAt: true,
-            error: true,
-          },
+  for (const section of inspectionSections) {
+    const page = requested[section] ?? 1;
+    if (!Number.isSafeInteger(page) || page < 1 || page > maxInspectionPage)
+      throw new RangeError("Invalid inspection page.");
+  }
+
+  const row = await prisma.conversation.findFirst({
+    where: { id, shop },
+    select: { ...conversationSummary, origin: true, galleryOwnerId: true },
+  });
+  if (!row) return null;
+
+  // Direct findMany queries apply the limits in SQL. Each query rechecks the shop.
+  const scope = { conversationId: id, conversation: { shop } };
+  const take = inspectionPageSize + 1;
+  const start = ((requested.transcript ?? 1) - 1) * inspectionPageSize;
+  const end = start + inspectionPageSize;
+  const transcriptWhere = { ...scope, sequence: { gte: start } };
+  const receiptPage = (section: InspectionSection) => ({
+    where: scope,
+    orderBy: [{ createdAt: "asc" as const }, { id: "asc" as const }],
+    skip: ((requested[section] ?? 1) - 1) * inspectionPageSize,
+    take,
+  });
+  const [text, captions, tools, calls, voices, attempts, usage, costs] =
+    await Promise.all([
+      prisma.conversationMessage.findMany({
+        where: transcriptWhere,
+        orderBy: { sequence: "asc" },
+        take,
+      }),
+      prisma.voiceTranscript.findMany({
+        where: transcriptWhere,
+        orderBy: { sequence: "asc" },
+        take,
+      }),
+      prisma.toolInvocation.findMany({
+        ...receiptPage("tools"),
+        select: {
+          id: true,
+          name: true,
+          status: true,
+          createdAt: true,
+          completedAt: true,
+          error: true,
         },
-        modelUsage: {
-          orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-          select: {
-            ...modelCostFields,
-            assistantId: true,
-            status: true,
-            reasoningTokens: true,
-            totalTokens: true,
-            completedAt: true,
-          },
+      }),
+      prisma.modelUsage.findMany({
+        ...receiptPage("model"),
+        select: {
+          ...modelCostFields,
+          assistantId: true,
+          status: true,
+          reasoningTokens: true,
+          totalTokens: true,
+          completedAt: true,
         },
-        voiceSessions: {
-          orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-          select: {
-            ...voiceCostFields,
-            status: true,
-            closedAt: true,
-            error: true,
-          },
+      }),
+      prisma.voiceSession.findMany({
+        ...receiptPage("voice"),
+        select: {
+          ...voiceCostFields,
+          status: true,
+          closedAt: true,
+          error: true,
         },
-        imageAttempts: {
-          orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-          select: {
-            id: true,
-            jobId: true,
-            ordinal: true,
-            model: true,
-            status: true,
-            createdAt: true,
-            completedAt: true,
-            errorCode: true,
-            textInputTokens: true,
-            textCachedInputTokens: true,
-            imageInputTokens: true,
-            imageCachedInputTokens: true,
-            imageOutputTokens: true,
-            usageValid: true,
-            rateSnapshotJson: true,
-          },
+      }),
+      prisma.imageGenerationAttempt.findMany({
+        ...receiptPage("images"),
+        select: {
+          id: true,
+          jobId: true,
+          ordinal: true,
+          model: true,
+          status: true,
+          createdAt: true,
+          completedAt: true,
+          errorCode: true,
+          textInputTokens: true,
+          textCachedInputTokens: true,
+          imageInputTokens: true,
+          imageCachedInputTokens: true,
+          imageOutputTokens: true,
+          usageValid: true,
+          rateSnapshotJson: true,
         },
-        windowPhotos: {
+      }),
+      usageSummary(prisma, shop, id),
+      getConversationCostSummaries(shop, [id]),
+    ]);
+  const cost = costs.get(id) ?? emptyCostSummary();
+  const pageText = text.filter(({ sequence }) => sequence < end);
+  const messages = conversationTimeline({
+    origin: row.origin,
+    messages: pageText,
+    voiceTranscripts: captions.filter(({ sequence }) => sequence < end),
+    toolInvocations: await readPhotoPickerOwners(
+      id,
+      prisma,
+      pageText,
+      row.origin,
+    ),
+  }).filter(
+    (message) => message.parts.length > 0 || message.status === "failed",
+  );
+
+  const windowIds = new Set<string>();
+  const jobIds = new Set<string>();
+  for (const message of messages) {
+    for (const part of message.parts) {
+      if (part.type !== "media") continue;
+      if (part.kind === "window" || part.kind === "renamed")
+        windowIds.add(part.windowId);
+      if (part.kind === "windows")
+        for (const windowId of part.windowIds) windowIds.add(windowId);
+      if ("jobId" in part) jobIds.add(part.jobId);
+    }
+  }
+  const [windows, jobs] = await Promise.all([
+    windowIds.size
+      ? prisma.windowPhoto.findMany({
+          where: {
+            id: { in: [...windowIds] },
+            owner: { shop },
+            OR: [
+              { conversationId: id },
+              ...(row.galleryOwnerId ? [{ ownerId: row.galleryOwnerId }] : []),
+            ],
+          },
           select: {
             id: true,
             conversationId: true,
@@ -256,8 +325,11 @@ export async function getConversationInspection(
             uploadStatus: true,
             deletedAt: true,
           },
-        },
-        visualizationJobs: {
+        })
+      : [],
+    jobIds.size
+      ? prisma.visualizationJob.findMany({
+          where: { ...scope, id: { in: [...jobIds] } },
           select: {
             id: true,
             windowTitle: true,
@@ -269,125 +341,99 @@ export async function getConversationInspection(
             resultKey: true,
             deletedAt: true,
           },
-        },
-      },
-    });
-    if (!row) return null;
-    const messages = conversationTimeline(row).filter(
-      (message) => message.parts.length > 0 || message.status === "failed",
-    );
-    // A named photo can be reused after End Chat. Resolve only exact saved
-    // references belonging to this conversation's Gallery owner.
-    const referencedWindowIds = messages.flatMap((message) =>
-      message.parts.flatMap((part) =>
-        part.type === "media"
-          ? part.kind === "window" || part.kind === "renamed"
-            ? [part.windowId]
-            : part.kind === "windows"
-              ? part.windowIds
-              : []
-          : [],
-      ),
-    );
-    const reusedWindows =
-      row.galleryOwnerId && referencedWindowIds.length
-        ? await transaction.windowPhoto.findMany({
-            where: {
-              ownerId: row.galleryOwnerId,
-              id: { in: [...new Set(referencedWindowIds)] },
-            },
-            select: {
-              id: true,
-              conversationId: true,
-              title: true,
-              width: true,
-              height: true,
-              uploadStatus: true,
-              deletedAt: true,
-            },
-          })
-        : [];
-    const cost = emptyCostSummary();
-    const modelUsage = row.modelUsage.map((usage) => {
-      const estimate = estimateModelUsage(usage);
-      addCost(cost, "model", estimate);
-      return {
-        ...usage,
-        cost: estimate,
-        createdAt: usage.createdAt.toISOString(),
-        completedAt: usage.completedAt?.toISOString() ?? null,
-      };
-    });
-    const voiceSessions = row.voiceSessions.map((voice) => {
-      const estimate = estimateVoiceUsage(voice);
-      addCost(cost, "voice", estimate);
-      return {
-        ...voice,
-        cost: estimate,
-        createdAt: voice.createdAt.toISOString(),
-        closedAt: voice.closedAt?.toISOString() ?? null,
-      };
-    });
-    const imageAttempts = row.imageAttempts.map(
-      ({ rateSnapshotJson, usageValid, ...attempt }) => {
-        const estimate = estimateImageUsage(
-          { ...attempt, usageValid },
-          parseImageRateSnapshot(rateSnapshotJson),
-        );
-        addCost(cost, "image", estimate);
-        return {
-          ...attempt,
-          cost: estimate,
-          createdAt: attempt.createdAt.toISOString(),
-          completedAt: attempt.completedAt?.toISOString() ?? null,
-        };
-      },
-    );
+        })
+      : [],
+  ]);
+  const moreTranscript = Math.min(
+    text.find(({ sequence }) => sequence >= end)?.sequence ?? Infinity,
+    captions.find(({ sequence }) => sequence >= end)?.sequence ?? Infinity,
+  );
+  function receiptNavigation(
+    section: InspectionSection,
+    rows: readonly unknown[],
+  ) {
+    const page = requested[section] ?? 1;
+    return { page, next: rows.length > inspectionPageSize ? page + 1 : null };
+  }
+  const modelUsage = calls.slice(0, inspectionPageSize).map((usage) => {
+    const estimate = estimateModelUsage(usage);
     return {
-      conversation: { ...listItem(row, cost), origin: row.origin },
-      messages,
-      tools: row.toolInvocations.map((tool) => ({
-        id: tool.id,
-        name: tool.name,
-        status: tool.status,
-        error: tool.error,
-        createdAt: tool.createdAt.toISOString(),
-        completedAt: tool.completedAt?.toISOString() ?? null,
-      })),
-      modelUsage,
-      voiceSessions,
-      imageAttempts,
-      windows: [
-        ...new Map(
-          [...row.windowPhotos, ...reusedWindows].map((photo) => [
-            photo.id,
-            photo,
-          ]),
-        ).values(),
-      ].map((photo) => ({
-        id: photo.id,
-        title: photo.title,
-        width: photo.width,
-        height: photo.height,
-        available: !photo.deletedAt && photo.uploadStatus === "ready",
-        deletable: photo.conversationId === id && !photo.deletedAt,
-      })),
-      visualizations: row.visualizationJobs.map((job) => ({
-        id: job.id,
-        windowTitle: job.windowTitle,
-        productTitle: job.productTitle,
-        width: job.width,
-        height: job.height,
-        status: job.status,
-        error: job.error,
-        available:
-          job.status === "completed" &&
-          !!job.resultKey &&
-          !job.deletedAt,
-        deleted: !!job.deletedAt,
-      })),
-      usage: await usageSummary(transaction, shop, id),
-      cost,
+      ...usage,
+      cost: estimate,
+      createdAt: usage.createdAt.toISOString(),
+      completedAt: usage.completedAt?.toISOString() ?? null,
     };
   });
+  const voiceSessions = voices.slice(0, inspectionPageSize).map((voice) => {
+    const estimate = estimateVoiceUsage(voice);
+    return {
+      ...voice,
+      cost: estimate,
+      createdAt: voice.createdAt.toISOString(),
+      closedAt: voice.closedAt?.toISOString() ?? null,
+    };
+  });
+  const imageAttempts = attempts
+    .slice(0, inspectionPageSize)
+    .map(({ rateSnapshotJson, usageValid, ...attempt }) => {
+      const estimate = estimateImageUsage(
+        { ...attempt, usageValid },
+        parseImageRateSnapshot(rateSnapshotJson),
+      );
+      return {
+        ...attempt,
+        cost: estimate,
+        createdAt: attempt.createdAt.toISOString(),
+        completedAt: attempt.completedAt?.toISOString() ?? null,
+      };
+    });
+  return {
+    conversation: { ...listItem(row, cost), origin: row.origin },
+    messages,
+    tools: tools.slice(0, inspectionPageSize).map((tool) => ({
+      id: tool.id,
+      name: tool.name,
+      status: tool.status,
+      error: tool.error,
+      createdAt: tool.createdAt.toISOString(),
+      completedAt: tool.completedAt?.toISOString() ?? null,
+    })),
+    modelUsage,
+    voiceSessions,
+    imageAttempts,
+    windows: windows.map((photo) => ({
+      id: photo.id,
+      title: photo.title,
+      width: photo.width,
+      height: photo.height,
+      available: !photo.deletedAt && photo.uploadStatus === "ready",
+      deletable: photo.conversationId === id && !photo.deletedAt,
+    })),
+    visualizations: jobs.map((job) => ({
+      id: job.id,
+      windowTitle: job.windowTitle,
+      productTitle: job.productTitle,
+      width: job.width,
+      height: job.height,
+      status: job.status,
+      error: job.error,
+      available:
+        job.status === "completed" && !!job.resultKey && !job.deletedAt,
+      deleted: !!job.deletedAt,
+    })),
+    pages: {
+      transcript: {
+        page: requested.transcript ?? 1,
+        next: Number.isFinite(moreTranscript)
+          ? Math.floor(moreTranscript / inspectionPageSize) + 1
+          : null,
+      },
+      tools: receiptNavigation("tools", tools),
+      model: receiptNavigation("model", calls),
+      voice: receiptNavigation("voice", voices),
+      images: receiptNavigation("images", attempts),
+    },
+    usage,
+    cost,
+  };
 }

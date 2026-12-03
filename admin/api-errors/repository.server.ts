@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { Prisma } from "@prisma/client";
 import prisma from "../db.server";
 import { lockSqlResource } from "../sql-lock.server";
 
@@ -61,33 +62,102 @@ export function readApiErrorRange(
   return { from, to };
 }
 
-// The caller owns the service state. A database failure must not prevent a
-// switch to fallback or suspension; the caller logs a fixed category for it.
-export async function setApiAvailability(state: ApiAvailability): Promise<void> {
+type OpenIncident = { id: string; kind: string; startedAt: Date };
+
+async function writeTransition(
+  transaction: Prisma.TransactionClient,
+  open: OpenIncident | null,
+  state: ApiAvailability,
+  databaseTime: Date,
+) {
+  const at = new Date(Math.max(databaseTime.getTime(), open?.startedAt.getTime() ?? 0));
+  if (open)
+    await transaction.apiIncident.update({
+      where: { id: open.id },
+      data: { endedAt: at, probeAfter: null, probeToken: null },
+    });
+  if (state !== "healthy")
+    await transaction.apiIncident.create({
+      data: {
+        id: randomUUID(),
+        kind: state,
+        startedAt: at,
+        startedDayUtc: utcDay(at),
+        probeAfter: new Date(at.getTime() + 1_000),
+      },
+    });
+}
+
+async function databaseNow(transaction: Prisma.TransactionClient) {
+  const [row] = await transaction.$queryRaw<{ at: Date }[]>`SELECT SYSUTCDATETIME() AS [at]`;
+  return row.at;
+}
+
+export async function setApiAvailability(
+  state: ApiAvailability,
+  expected?: ApiAvailability,
+): Promise<ApiAvailability> {
   if (state !== "healthy" && state !== "fallback" && state !== "outage")
     throw new RangeError("Invalid API availability state.");
-  await prisma.$transaction(async (transaction) => {
+  return prisma.$transaction(async (transaction) => {
     await lockSqlResource(transaction, "RomanApiAvailability");
     const open = await transaction.apiIncident.findFirst({
       where: { endedAt: null },
       select: { id: true, kind: true, startedAt: true },
     });
-    if (open?.kind === state || (!open && state === "healthy")) return;
-    const at = new Date(Math.max(Date.now(), open?.startedAt.getTime() ?? 0));
-    if (open)
-      await transaction.apiIncident.update({
-        where: { id: open.id },
-        data: { endedAt: at },
-      });
-    if (state !== "healthy")
-      await transaction.apiIncident.create({
-        data: {
-          id: randomUUID(),
-          kind: state,
-          startedAt: at,
-          startedDayUtc: utcDay(at),
-        },
-      });
+    const current = open ? incidentKind(open.kind) : "healthy";
+    if (state === current || (expected !== undefined && current !== expected)) return current;
+    await writeTransition(transaction, open, state, await databaseNow(transaction));
+    return state;
+  });
+}
+
+interface ProbeClaim {
+  id: string;
+  token: string;
+  kind: IncidentKind;
+}
+
+/** One timed claim across hosts, with enough time for two consecutive 10s requests. */
+export async function claimApiProbe(): Promise<ProbeClaim | null> {
+  const token = randomUUID();
+  const [open] = await prisma.$queryRaw<{ id: string; kind: string }[]>`
+    UPDATE [ApiIncident]
+    SET [probeToken] = ${token}, [probeAfter] = DATEADD(second, 30, SYSUTCDATETIME())
+    OUTPUT INSERTED.[id], INSERTED.[kind]
+    WHERE [endedAt] IS NULL AND ([probeAfter] IS NULL OR [probeAfter] <= SYSUTCDATETIME())`;
+  return open ? { id: open.id, token, kind: incidentKind(open.kind) } : null;
+}
+
+export async function finishApiProbe(claim: ProbeClaim, recovery: "healthy" | "fallback" | null) {
+  return prisma.$transaction(async (transaction) => {
+    await lockSqlResource(transaction, "RomanApiAvailability");
+    // A new owner may claim an expired lease independently of the transition lock.
+    // Take the row's update lock before reading its owner or checking the deadline.
+    const [open] = await transaction.$queryRaw<(OpenIncident & {
+      probeToken: string | null; probeAfter: Date | null; probeFailures: number;
+    })[]>`
+      SELECT [id], [kind], [startedAt], [probeToken], [probeAfter], [probeFailures]
+      FROM [ApiIncident] WITH (UPDLOCK) WHERE [endedAt] IS NULL`;
+    const state: ApiAvailability = open ? incidentKind(open.kind) : "healthy";
+    const now = await databaseNow(transaction);
+    if (!open || open.id !== claim.id || open.probeToken !== claim.token ||
+        !open.probeAfter || open.probeAfter <= now)
+      return { state, delayMs: 1_000 };
+    if (recovery && recovery !== state) {
+      await writeTransition(transaction, open, recovery, now);
+      return { state: recovery, delayMs: 1_000 };
+    }
+    const failures = Math.min(5, open.probeFailures + 1);
+    const delayMs = Math.min(30_000, 1_000 * 2 ** failures);
+    await transaction.apiIncident.update({
+      where: { id: open.id },
+      data: {
+        probeFailures: failures, probeToken: null,
+        probeAfter: new Date(now.getTime() + delayMs),
+      },
+    });
+    return { state, delayMs };
   });
 }
 

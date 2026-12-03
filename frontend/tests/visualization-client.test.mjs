@@ -51,6 +51,17 @@ test("Gallery capability survives End Chat and reads independently", async (t) =
   assert.equal(calls.at(-1).init.headers.Authorization, `Bearer ${"x".repeat(43)}`);
   assert.ok(!calls.at(-1).url.includes("token"));
 });
+test("opening and refreshing Gallery without a chat only reads the shopper's gallery", async (t) => {
+  const { client, calls, end } = setup(t, async () => Response.json(gallery));
+  end();
+  await client.initialize();
+  await client.refresh();
+  assert.deepEqual(calls.map(({ url }) => new URL(url, "https://shopify-single-dev.hdecom.com").pathname), [
+    "/apps/roman/gallery",
+    `/api/gallery/${ownerId}/list`,
+  ]);
+  assert.equal(client.getSnapshot().windows[0].id, photoId);
+});
 test("A lost start acknowledgement recovers the exact request without another paid start", async (t) => {
   const id = randomUUID();
   const requestId = randomUUID();
@@ -67,6 +78,69 @@ test("A lost start acknowledgement recovers the exact request without another pa
   assert.equal((await client.recoverStart(requestId)).id, id);
   assert.equal(starts, 1);
   assert.equal(contextRefreshes(), 2, "Both accepted and recovered jobs refresh their durable inline event");
+});
+
+test("an incomplete visualization inventory retains historical receipts until exact lookup confirms deletion", async (t) => {
+  const historical = { id: randomUUID(), windowId: photoId, windowTitle: "Kitchen", productPath: "/products/blind", productTitle: "Blind", status: "unknown", width: 1024, height: 1024, createdAt: photo.createdAt, startedAt: null, completedAt: null, error: null, resultAvailable: false };
+  const failed = { ...historical, id: randomUUID(), status: "failed" };
+  const retained = { ...historical, id: randomUUID(), status: "completed", resultAvailable: true };
+  const initial = { ...gallery, liveVisualizationIds: [retained.id], visualizations: [historical, failed, retained], visualizationInventoryComplete: false };
+  let queried = 0;
+  let deleted = false;
+  const { client } = setup(t, async (url, init) => {
+    if (url.endsWith("/references")) {
+      queried++;
+      const requested = JSON.parse(init.body).jobIds;
+      assert.deepEqual(new Set(requested), new Set([historical.id, failed.id]));
+      return Response.json({ windows: [], visualizations: deleted ? [failed] : [historical, failed] });
+    }
+    if (url.includes("/list")) return Response.json({ ...initial, visualizations: [retained] });
+    throw new Error("Unexpected gallery request");
+  });
+  await client.initialize();
+  await client.loadReferences([{ type: "media", kind: "visualization", jobId: historical.id }, { type: "media", kind: "visualization", jobId: failed.id }]);
+  await client.refresh();
+  assert.ok(queried >= 2);
+  assert.deepEqual(new Set(client.getSnapshot().visualizations.map(({id}) => id)), new Set([retained.id, historical.id, failed.id]));
+  deleted = true;
+  await client.refresh();
+  assert.deepEqual(new Set(client.getSnapshot().visualizations.map(({id}) => id)), new Set([failed.id, retained.id]));
+});
+
+test("an incomplete inventory cannot confirm a lost deletion acknowledgement", async (t) => {
+  const item = { id: randomUUID(), windowId: photoId, windowTitle: "Kitchen", productPath: "/products/blind", productTitle: "Blind", status: "unknown", width: 1024, height: 1024, createdAt: photo.createdAt, startedAt: null, completedAt: null, error: null, resultAvailable: false };
+  let stillPresent = true;
+  const { client } = setup(t, async (url) => {
+    if (url.endsWith("/delete-job")) throw new Error("Lost acknowledgement");
+    if (url.endsWith("/references")) return Response.json({ windows: [], visualizations: stillPresent ? [item] : [] });
+    assert.ok(url.endsWith("/list"));
+    return Response.json({ ...gallery, visualizationInventoryComplete: false });
+  });
+  await assert.rejects(client.deleteVisualization(item), /Lost acknowledgement/);
+  assert.equal(client.getSnapshot().visualizations[0].id, item.id);
+  stillPresent = false;
+  await client.deleteVisualization(item);
+  assert.equal(client.getSnapshot().visualizations.length, 0);
+});
+
+test("failed chat history never pushes an older retained product preview out of the client cache", async (t) => {
+  const complete = { id: randomUUID(), windowId: photoId, windowTitle: "Kitchen", productPath: "/products/blind", productTitle: "Blind", status: "completed", width: 1024, height: 1024, createdAt: "2020-01-01T00:00:00Z", startedAt: null, completedAt: photo.createdAt, error: null, resultAvailable: true };
+  const failed = Array.from({ length: 500 }, () => ({ ...complete, id: randomUUID(), status: "failed", createdAt: photo.createdAt, resultAvailable: false }));
+  const byId = new Map(failed.map((item) => [item.id, item]));
+  const { client } = setup(t, async (url, init) => {
+    if (url.endsWith("/references")) {
+      const { jobIds } = JSON.parse(init.body);
+      assert.ok(jobIds.length <= 24);
+      return Response.json({ windows: [], visualizations: jobIds.map((id) => byId.get(id)) });
+    }
+    if (url.includes("/product-visualizations?"))
+      return Response.json({ productPath: complete.productPath, visualizations: [complete] });
+    return Response.json({ ...gallery, liveVisualizationIds: [complete.id], visualizationInventoryComplete: false });
+  });
+  await client.loadReferences(failed.map(({id}) => ({ type: "media", kind: "visualization", jobId: id })));
+  await client.loadProductVisualizations(complete.productPath);
+  assert.ok(client.getSnapshot().visualizations.some(({id}) => id === complete.id));
+  assert.ok(client.getSnapshot().visualizations.some(({id}) => id === failed[0].id));
 });
 
 test("A disabled Gallery reads pending jobs without starting product preparation", async (t) => {

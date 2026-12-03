@@ -35,12 +35,12 @@ const bundle = await build({
 });
 const ID = "aeb3aafb-0559-4cb1-9c47-45408071424b",
   ASSET = "b1182482-7fd4-41ef-8ba5-e061cf1bcc46";
-function setup() {
+function setup(shop = "hd-dev-single.myshopify.com") {
   const calls = [],
     mock = {
       authenticate: async (request) => {
         calls.push(["auth", request.method]);
-        return { session: { shop: "own.myshopify.com" } };
+        return { session: { shop } };
       },
       read: async (...args) => {
         calls.push(["read", ...args]);
@@ -78,7 +78,7 @@ function setup() {
     Uint8Array,
   });
   const args = (method = "GET", extra = {}) => ({
-    request: new Request("https://roman.example/app/conversations/media", {
+    request: new Request("https://roman.example/app/conversations/media?shop=hd-dev-single.myshopify.com", {
       method,
     }),
     params: { id: ID, assetType: "window", assetId: ASSET, ...extra },
@@ -90,7 +90,7 @@ test("admin media read authenticates independently and returns private bytes wit
   const response = await loader(args());
   assert.deepEqual(calls, [
     ["auth", "GET"],
-    ["read", "own.myshopify.com", ID, "window", ASSET],
+    ["read", "hd-dev-single.myshopify.com", ID, "window", ASSET],
   ]);
   assert.equal(response.headers.get("cache-control"), "private, no-store");
   assert.equal(response.headers.get("content-type"), "image/jpeg");
@@ -124,7 +124,7 @@ test("admin deletion scopes conversation and exact originating asset before doma
     assert.deepEqual(JSON.parse(JSON.stringify(s.calls[1])), [
       "conversation",
       {
-        where: { id: ID, shop: "own.myshopify.com" },
+        where: { id: ID, shop: "hd-dev-single.myshopify.com" },
         select: { galleryOwnerId: true },
       },
     ]);
@@ -135,6 +135,12 @@ test("admin deletion scopes conversation and exact originating asset before doma
     });
     assert.deepEqual(s.calls[3], ["remove", assetType, "owner", ASSET]);
   }
+});
+test("a third authenticated shop cannot read or delete media using a permitted shop in the URL", async () => {
+  const { loader, action, args, calls } = setup("other.myshopify.com");
+  await assert.rejects(loader(args()), (error) => error.status === 403);
+  await assert.rejects(action(args("DELETE")), (error) => error.status === 403);
+  assert.deepEqual(calls, [["auth", "GET"], ["auth", "DELETE"]]);
 });
 test("authentication, foreign conversation, foreign asset and unsupported method stop deletion", async () => {
   const s = setup(),

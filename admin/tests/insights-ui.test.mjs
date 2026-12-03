@@ -46,6 +46,7 @@ const [viewBundle, routeBundle] = await Promise.all([
   build({
     stdin: {
       contents: `
+        export { loader as layoutLoader } from './admin/routes/app.tsx';
         export { loader as overviewLoader } from './admin/routes/app._index.tsx';
         export { loader as inspectionLoader } from './admin/routes/app.conversations.$id.tsx';
       `,
@@ -67,7 +68,7 @@ const [viewBundle, routeBundle] = await Promise.all([
           build.onResolve(
             {
               filter:
-                /^(?:react-router|@shopify\/shopify-app-react-router\/server)$/,
+                /^(?:react-router|@shopify\/shopify-app-react-router\/(?:react|server))$/,
             },
             (args) => ({ path: args.path, namespace: "mock" }),
           );
@@ -84,8 +85,10 @@ const [viewBundle, routeBundle] = await Promise.all([
                   : args.path.endsWith("repository.server")
                     ? "export const getConversationOverview = (...args) => mock.overview(...args); export const getConversationInspection = (...args) => mock.inspection(...args);"
                     : args.path === "react-router"
-                      ? "export const data = (value, init) => ({data:value, init}); export const useLoaderData=()=>{}; export const useRevalidator=()=>{};"
-                      : "export const boundary={headers:()=>({})};",
+                      ? "export const data = (value, init) => ({data:value, init}); export const useLoaderData=()=>{}; export const useRevalidator=()=>{}; export const Outlet=()=>null; export const useRouteError=()=>{}; export const Link=()=>null; export const useSearchParams=()=>[];"
+                      : args.path.endsWith("/react")
+                        ? "export const AppProvider=()=>null;"
+                        : "export const boundary={headers:()=>({})};",
           }));
         },
       },
@@ -140,12 +143,12 @@ function setupView(t) {
   return { ...view, container, api: dom.window.api };
 }
 
-function setupRoutes() {
+function setupRoutes(shop = "hd-dev-single.myshopify.com") {
   const calls = [];
   const mock = {
     authenticate: async (request) => {
       calls.push(["authenticate", request]);
-      return { session: { shop: "hd-dev-single.myshopify.com" } };
+      return { session: { shop } };
     },
     overview: async (...args) => {
       calls.push(["overview", ...args]);
@@ -161,7 +164,7 @@ function setupRoutes() {
     },
     chatVolume: async (...args) => {
       calls.push(["chatVolume", ...args]);
-      return { limit: 20 };
+      return { counts: Array(24).fill(0) };
     },
     inspection: async (...args) => {
       calls.push(["inspection", ...args]);
@@ -1229,31 +1232,43 @@ test("session dashboard uses distinct-session shares and an accessible voice/tex
   assert.doesNotMatch(container.textContent, /NaN|Infinity|0%/);
 });
 
-test("chat volume shows the quota and uses the spend chart's selection and keyboard controls", (t) => {
+test("chat volume shows store hourly starts with selection and keyboard controls", (t) => {
   const { container, render, api } = setupView(t);
   const { defaultView: window } = container.ownerDocument;
-  const counts = Array(144).fill(0);
-  counts[30] = 21;
-  counts[143] = 1;
+  const counts = Array(24).fill(0);
+  counts[5] = 21;
+  counts[23] = 1;
   render("ChatVolumeView", { report: {
-    counts, limit: 20, start: Date.parse(NOW), windowMs: 600_000,
+    counts, start: Date.parse(NOW), windowMs: 3_600_000,
   } });
   const plot = container.querySelector('svg[aria-label="New chats chart"]');
   const points = [...plot.querySelectorAll('[role="button"]')];
   const status = container.querySelector('[role="status"]');
-  assert.equal(points.length, 144);
-  assert.match(plot.textContent, /Limit · 20 per 10 min/);
-  assert.match(container.textContent, /22 new chats · Peak 21 per 10 min/);
+  assert.equal(points.length, 24);
+  assert.match(container.textContent, /22 new chats in this store · Peak 21 per hour/);
   assert.match(status.textContent, /Hover or select an interval/);
 
-  api.dispatch(points[30], new window.MouseEvent("click", { bubbles: true }));
+  api.dispatch(points[5], new window.MouseEvent("click", { bubbles: true }));
   assert.match(status.textContent, /UTC · 21 new chats/);
-  assert.equal(points[30].getAttribute("aria-pressed"), "true");
-  assert.equal(points[30].getAttribute("tabindex"), "0");
+  assert.equal(points[5].getAttribute("aria-pressed"), "true");
+  assert.equal(points[5].getAttribute("tabindex"), "0");
 
-  api.dispatch(points[30], new window.KeyboardEvent("keydown", { key: "End", bubbles: true }));
+  api.dispatch(points[5], new window.KeyboardEvent("keydown", { key: "End", bubbles: true }));
   assert.match(status.textContent, /UTC · 1 new chat$/);
-  assert.equal(container.ownerDocument.activeElement, points[143]);
+  assert.equal(container.ownerDocument.activeElement, points[23]);
+});
+
+test("layout, overview and transcript deny a third authenticated shop before any data read", async () => {
+  const { layoutLoader, overviewLoader, inspectionLoader, calls } = setupRoutes("other.myshopify.com");
+  for (const [loader, path] of [
+    [layoutLoader, "/app"],
+    [overviewLoader, "/app"],
+    [inspectionLoader, `/app/conversations/${ID}`],
+  ]) {
+    const request = new Request(`https://roman.example${path}?shop=hd-dev-single.myshopify.com`);
+    await assert.rejects(loader({ request, params: { id: ID } }), (error) => error.status === 403);
+    assert.deepEqual(calls.splice(0), [["authenticate", request]]);
+  }
 });
 
 test("overview authenticates independently and scopes data to the authenticated shop", async () => {
@@ -1275,7 +1290,7 @@ test("overview authenticates independently and scopes data to the authenticated 
     assert.equal(calls[index][2].to, "2026-10-09");
   }
   assert.deepEqual(calls[4], ["chatVolume", "hd-dev-single.myshopify.com"]);
-  assert.equal(result.data.chatVolume.limit, 20);
+  assert.equal(result.data.chatVolume.counts.length, 24);
   assert.equal(result.data.overview.page, 2);
   assert.equal(result.init.headers["Cache-Control"], "no-store");
   assert.match(
@@ -1339,7 +1354,9 @@ test("detail authenticates independently and sends only the authenticated shop t
   );
   const result = await inspectionLoader({ request, params: { id: ID } });
   assert.equal(calls[0][0], "authenticate");
-  assert.deepEqual(calls[1], ["inspection", "hd-dev-single.myshopify.com", ID]);
+  const [operation, shop, conversationId, pages] = calls[1];
+  assert.deepEqual([operation, shop, conversationId], ["inspection", "hd-dev-single.myshopify.com", ID]);
+  assert.deepEqual(Object.keys(pages), []);
   assert.equal(result.init.headers["Cache-Control"], "no-store");
 });
 

@@ -93,11 +93,23 @@ const bundle = await build({
                         : `export const beginTurn=(id,input,voiceId,resumeQuestionId,speech,write,fromRevision)=>write
                ? write(()=>mock.begin(id,input,voiceId,resumeQuestionId,speech,fromRevision),"admission")
                : mock.begin(id,input,voiceId,resumeQuestionId,speech,fromRevision);
+             export const replayTextTurn=(...args)=>mock.replayText(...args);
              export const failPending=(...args)=>mock.recover(...args);
+             export const TURN_LEASE_SECONDS=30;
+             export const renewTurnLease=async()=>true;
              export const finishTurn=(...args)=>mock.finish(...args);
              export const getSnapshot=(...args)=>mock.snapshot(...args);
              export const getGuideProductPage=(...args)=>mock.guidePage(...args);
-             export const getReadRevision=(...args)=>mock.readRevision(...args);
+             export const saveReplyProgress=async()=>{};
+             export const readReplyProgress=async()=>undefined;
+             export const pollReplyStream=async()=>undefined;
+             export const releaseReplyStream=async()=>{};
+             export const claimReplyStream=async(id)=>{
+               const row=await mock.snapshot(id);
+               const message=row.messages.find((item)=>item.role==="assistant" && item.status==="pending");
+               return message && {id:"fixture-lease",assistantId:message.id};
+             };
+             export const getConversationReadHead=async(...args)=>({revision:await mock.readRevision(...args),pendingRequestId:null});
              export const getFinishedTurn=(...args)=>mock.finishedTurn?.(...args);
              export const endConversation=(...args)=>mock.end(...args);`,
         }));
@@ -323,6 +335,13 @@ function setup() {
           .filter((message) => message.status === "complete")
           .map(({ role, text }) => ({ role, text })),
       };
+    },
+    replayText: async (id, input) => {
+      const user = ensure(id).messages.find((message) =>
+        message.role === "user" && message.requestId === input.requestId);
+      if (!user) return null;
+      if (user.text !== input.text) throw new api.ConversationError(400, "The request ID has different text.");
+      return snapshot(id);
     },
     recover: async (id) => {
       calls.recoveries.push(id);
@@ -620,7 +639,7 @@ test("compact acceptance and stream ownership precede preparation, then use the 
   assert.equal(accepted.revision, 1);
   assert.equal(env.calls.requests.length, 0);
   const identity = { assistantId: accepted.assistantId, requestId: firstInput.requestId };
-  const reader = env.api.openReplyEvents("one", new AbortController().signal).getReader();
+  const reader = (await env.api.openReplyEvents("one", new AbortController().signal)).getReader();
   assert.match(new TextDecoder().decode((await reader.read()).value), /"type":"refresh"/);
   const finished = { kind: "turnFinished", id: "one" };
   env.mock.finishedTurn = async (id, version) => {
@@ -973,6 +992,39 @@ test("post-tool database conflicts preserve a completed action and publish one r
   assert.equal(metrics.database.replyPublication.retries, 1);
 });
 
+test("concurrent reads settle a current worker's lost publication without repeating a storefront action", async () => {
+  const env = setup();
+  env.mock.executeTool = async () => ({ status: "already_in_cart", message: "The sample is already in the cart." });
+  env.streams.push(
+    events(completed("", { output: [catalogCall("sample", "add_sample_to_cart", { productPath: "/products/shade" })] })),
+    events(completed("The sample is already in your cart.")),
+  );
+  env.mock.beforeFinish = () => { throw new Error("Connection unavailable"); };
+  const input = { ...firstInput, text: "Please add a sample for this blind." };
+  await env.api.startTurn("one", input);
+  await flush();
+  assert.deepEqual(env.calls.finishes.map(({ result }) => result.status), ["complete", "failed"]);
+  assert.equal(env.snapshot("one").busy, true);
+
+  env.mock.beforeFinish = undefined;
+  const [first, second] = await Promise.all([
+    env.api.readConversation("one"),
+    env.api.readConversation("one"),
+  ]);
+  assert.deepEqual(plain(first), plain(second));
+  assert.equal(first.busy, false);
+  assert.equal(first.messages[1].status, "failed");
+  assert.equal(env.calls.finishes.length, 3);
+  assert.deepEqual(plain(env.calls.finishes[2]), plain(env.calls.finishes[1]));
+  assert.equal(env.calls.finishes[2].result.requestId, input.requestId);
+
+  const replay = await env.api.startTurn("one", input);
+  assert.equal(replay.messages.length, 2);
+  assert.equal(replay.messages[1].status, "failed");
+  assert.equal(env.calls.browserTools.length, 1);
+  assert.equal(env.calls.requests.length, 2);
+});
+
 test("an exhausted pending usage conflict logs its operation and leaves one safe failed reply", async () => {
   const env = setup();
   const usage = env.mock.usage;
@@ -1001,6 +1053,57 @@ test("an exhausted pending usage conflict logs its operation and leaves one safe
   assert.doesNotMatch(JSON.stringify(env.logs), /private database diagnostic/);
   const metrics = JSON.parse(env.calls.metrics[0][1]);
   assert.equal(metrics.database.failedReplyPublication.retries, 1);
+});
+
+test("a saturated worker serves an accepted text retry while refusing a new request", async () => {
+  const env = setup();
+  env.streams.push(events(completed("The first reply.")));
+  await env.api.startTurn("original", firstInput);
+  await flush();
+  const initial = env.snapshot("original");
+  assert.equal(initial.busy, false);
+  const release = deferred();
+  env.mock.beforeBegin = async () => {
+    await release.promise;
+    throw new Error("Release fixture owner.");
+  };
+  const starts = Promise.allSettled(Array.from({ length: 100 }, (_, index) =>
+    env.api.startTurn(`occupied-${index}`, secondInput)));
+  try {
+    await flush();
+    const replay = await env.api.startTurn("original", firstInput);
+    assert.deepEqual(plain(replay.messages), plain(initial.messages));
+    await assert.rejects(env.api.startTurn("original", { ...firstInput, text: "Different input" }), { status: 400 });
+    await assert.rejects(env.api.startTurn("original", secondInput), { status: 429 });
+    assert.equal(env.calls.requests.length, 1);
+  } finally {
+    release.resolve();
+    await starts;
+  }
+});
+
+test("replaying an older request during a newer turn preserves the current owner", async () => {
+  const env = setup();
+  env.streams.push(events(completed("Original answer.")));
+  await env.api.startTurn("one", firstInput);
+  await flush();
+  const generation = pendingReply();
+  env.streams.push(generation.stream);
+  await env.api.startTurn("one", secondInput);
+  await flush();
+  try {
+    const replay = await env.api.startTurn("one", firstInput);
+    assert.equal(replay.busy, true);
+    assert.equal(replay.messages[1].status, "complete");
+    assert.equal(replay.messages[3].status, "pending");
+    await assert.rejects(env.api.startTurn("one", { ...firstInput, text: "Different input" }), { status: 400 });
+    await assert.rejects(env.api.startTurn("one", { requestId: crypto.randomUUID(), text: "Fresh input" }), { status: 409 });
+    assert.equal(env.calls.requests.length, 2);
+  } finally {
+    generation.complete("Newer answer.");
+    await flush();
+  }
+  assert.equal(env.snapshot("one").messages[3].status, "complete");
 });
 
 test("a failed initialization releases its owner and permits a later explicit attempt", async () => {
@@ -1115,7 +1218,7 @@ test("the actual model client sets fast/medium/store=false, passes the signal an
     { role: "user", text: "Private room preference." },
     { role: "assistant", text: "What matters most?" },
   ];
-  const reply = await env.api.generateReply(history, () => {}, signal);
+  const reply = await env.api.generateReply({ history, onText: () => {}, signal });
   assert.equal(reply.text, "A completed reply.");
   const { input, options } = env.calls.requests[0];
   assert.equal(input.model, "gpt-5.6-terra");
@@ -1144,13 +1247,12 @@ test("the actual model client sets fast/medium/store=false, passes the signal an
 test("voice backend requests retain tool policy without text greetings or presentation instructions", async () => {
   const env = setup();
   env.streams.push(events(completed("The requested product was found.")));
-  await env.api.generateReply(
-    [{ role: "user", text: "Find blackout blinds." }],
-    () => {},
-    new AbortController().signal,
-    undefined,
-    "voice",
-  );
+  await env.api.generateReply({
+    history: [{ role: "user", text: "Find blackout blinds." }],
+    onText: () => {},
+    signal: new AbortController().signal,
+    mode: "voice",
+  });
   const instructions = env.calls.requests[0].input.instructions;
   assert.equal(instructions, env.api.ROMAN_VOICE_BRIEFING_PROMPT);
   assert.notEqual(instructions, env.api.ROMAN_TEXT_PROMPT);
@@ -1162,21 +1264,13 @@ test("explicit low reasoning remains available for text and voice evaluations", 
   for (const mode of ["text", "voice"]) {
     const env = setup();
     env.streams.push(events(completed()));
-    await env.api.generateReply(
-      [{ role: "user", text: "Synthetic evaluation request." }],
-      () => {},
-      new AbortController().signal,
-      undefined,
+    await env.api.generateReply({
+      history: [{ role: "user", text: "Synthetic evaluation request." }],
+      onText: () => {},
+      signal: new AbortController().signal,
       mode,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      "low",
-    );
+      reasoningEffort: "low",
+    });
     const input = env.calls.requests[0].input;
     assert.equal(input.reasoning.effort, "low");
     assert.equal(input.service_tier, "fast");
@@ -1221,11 +1315,11 @@ test("streaming and completed output show text/refusal content but never reasoni
     })(),
   );
   const partials = [];
-  const reply = await env.api.generateReply(
-    [],
-    (text) => partials.push(text),
-    new AbortController().signal,
-  );
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: (text) => partials.push(text),
+    signal: new AbortController().signal,
+  });
   assert.deepEqual(partials, ["Final text. I cannot help with that request."]);
   assert.equal(reply.text, "Final text. I cannot help with that request.");
   assert.equal(JSON.stringify({ partials, reply }).includes("private"), false);
@@ -1252,11 +1346,11 @@ test("refusal-only replies are retained as displayable assistant responses", asy
       });
     })(),
   );
-  const reply = await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-  );
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+  });
   assert.equal(reply.text, "I cannot assist with that.");
 });
 
@@ -1288,7 +1382,7 @@ test("provider failure, incomplete output, empty output and premature stream end
       if (mode === "end")
         env.streams.push((async function* () {})());
       await assert.rejects(
-        env.api.generateReply([], () => {}, new AbortController().signal),
+        env.api.generateReply({ history: [], onText: () => {}, signal: new AbortController().signal }),
         (error) => !error.message.includes("private"),
       );
       assert.equal(env.calls.requests.length, mode === "end" ? 2 : 1);
@@ -1519,16 +1613,16 @@ for (const mode of ["text", "voice"]) {
       })),
       events(completed("Your cart is open.")),
     );
-    const reply = await env.api.generateReply(
-      [{ role: "user", text: "View cart" }],
-      (value) => visible.push(value),
-      new AbortController().signal,
-      async (_id, name) => {
+    const reply = await env.api.generateReply({
+      history: [{ role: "user", text: "View cart" }],
+      onText: (value) => visible.push(value),
+      signal: new AbortController().signal,
+      execute: async (_id, name) => {
         executions.push(name);
         return { status: "shown", view: "cart" };
       },
       mode,
-    );
+    });
     assert.deepEqual(executions, ["show_view"]);
     assert.equal(env.calls.requests.length, 3);
     assert.deepEqual(plain(env.calls.requests[1].input), plain(env.calls.requests[0].input));
@@ -1552,17 +1646,17 @@ for (const mode of ["text", "voice"]) {
       events(incompleteAnswer()),
       events(completed("Your cart is open.")),
     );
-    const reply = await env.api.generateReply(
-      [{ role: "user", text: "View cart" }],
-      (value) => visible.push(value),
-      new AbortController().signal,
-      async (_id, name) => {
+    const reply = await env.api.generateReply({
+      history: [{ role: "user", text: "View cart" }],
+      onText: (value) => visible.push(value),
+      signal: new AbortController().signal,
+      execute: async (_id, name) => {
         executions.push(name);
         return { status: "shown", view: "cart" };
       },
       mode,
-      async (value) => usage.push(plain(value)),
-    );
+      onUsage: async (value) => usage.push(plain(value)),
+    });
     assert.deepEqual(executions, ["show_view"]);
     assert.equal(env.calls.requests.length, 3);
     assert.deepEqual(allowedToolNames(env.calls.requests[2].input), [
@@ -1653,15 +1747,15 @@ test("terminal recovery shares one repair budget and rejects any further action 
         events(final),
       );
       await assert.rejects(
-        env.api.generateReply(
-          [],
-          () => assert.fail("No incomplete answer may be displayed"),
-          new AbortController().signal,
-          async (_id, name) => {
+        env.api.generateReply({
+          history: [],
+          onText: () => assert.fail("No incomplete answer may be displayed"),
+          signal: new AbortController().signal,
+          execute: async (_id, name) => {
             executions.push(name);
             return { status: "shown", view: "cart" };
           },
-        ),
+        }),
       );
       assert.deepEqual(executions, ["show_view"]);
       assert.equal(env.calls.requests.length, 3);
@@ -1695,15 +1789,15 @@ test("max_messages cannot skip an initial tool decision or restart checkout with
         env.streams.push(events(incompleteAnswer()));
         if (!checkout) env.streams.push(events(incompleteAnswer()));
         await assert.rejects(
-          env.api.generateReply(
-            [],
-            () => assert.fail("Incomplete output cannot be displayed"),
-            new AbortController().signal,
-            async (_id, name) => {
+          env.api.generateReply({
+            history: [],
+            onText: () => assert.fail("Incomplete output cannot be displayed"),
+            signal: new AbortController().signal,
+            execute: async (_id, name) => {
               executions.push(name);
               return { status: "opened" };
             },
-          ),
+          }),
           (error) => {
             assert.deepEqual(plain(error.diagnostics), {
               providerStatus: "incomplete",
@@ -1735,17 +1829,17 @@ test("cancellation after incomplete usage is recorded cannot start terminal reco
     events(incompleteAnswer()),
   );
   await assert.rejects(
-    env.api.generateReply(
-      [],
-      () => assert.fail("Cancelled output cannot be displayed"),
-      controller.signal,
-      async () => ({ status: "shown", view: "cart" }),
-      "text",
-      async (value) => {
+    env.api.generateReply({
+      history: [],
+      onText: () => assert.fail("Cancelled output cannot be displayed"),
+      signal: controller.signal,
+      execute: async () => ({ status: "shown", view: "cart" }),
+      mode: "text",
+      onUsage: async (value) => {
         usage.push(plain(value));
         if (value.status === "incomplete") controller.abort();
       },
-    ),
+    }),
     { name: "AbortError" },
   );
   assert.equal(env.calls.requests.length, 2);
@@ -1802,13 +1896,16 @@ test("text and voice receive the cart's named, rounded discount evidence intact"
         events(completed("", { output: [catalogCall("cart-offers", "get_cart", {})] })),
         events(completed("The shutter has 50 off test applied, saving GBP 345.97.")),
       );
-      await env.api.generateReply(
-        [], () => {}, new AbortController().signal,
-        async (_id, name) => {
+      await env.api.generateReply({
+        history: [],
+        onText: () => {},
+        signal: new AbortController().signal,
+        execute: async (_id, name) => {
           assert.equal(name, "get_cart");
           return cart;
-        }, mode,
-      );
+        },
+        mode,
+      });
       const output = env.calls.requests[1].input.input.find(
         (item) => item.type === "function_call_output" && item.call_id === "cart-offers",
       );
@@ -1865,11 +1962,11 @@ test("text and voice publish only the final structured outcome after tools", asy
         );
         const partials = [];
         const executions = [];
-        const reply = await env.api.generateReply(
-          [],
-          (text) => partials.push(text),
-          new AbortController().signal,
-          async (_id, name) => {
+        const reply = await env.api.generateReply({
+          history: [],
+          onText: (text) => partials.push(text),
+          signal: new AbortController().signal,
+          execute: async (_id, name) => {
             executions.push(name);
             return name === "get_cart"
               ? {
@@ -1881,7 +1978,7 @@ test("text and voice publish only the final structured outcome after tools", asy
               : { status, message: final };
           },
           mode,
-        );
+        });
         assert.deepEqual(executions, ["get_cart", "clear_cart"]);
         assert.equal(env.calls.requests.length, 3);
         const voiceFinal = `${final} ${nextActionQuestion}`;
@@ -1906,11 +2003,11 @@ test("an output-budget retry preserves a confirmed cart mutation without replayi
         events(incompleteAnswer("max_output_tokens")),
         events(completed(confirmed.message)),
       );
-      const reply = await env.api.generateReply(
-        [{ role: "user", text: "Empty my cart." }],
-        (text) => visible.push(text),
-        new AbortController().signal,
-        async (callId, name) => {
+      const reply = await env.api.generateReply({
+        history: [{ role: "user", text: "Empty my cart." }],
+        onText: (text) => visible.push(text),
+        signal: new AbortController().signal,
+        execute: async (callId, name) => {
           executions.push([callId, name]);
           return name === "get_cart"
             ? {
@@ -1920,7 +2017,7 @@ test("an output-budget retry preserves a confirmed cart mutation without replayi
             : confirmed;
         },
         mode,
-      );
+      });
       assert.deepEqual(executions, [["cart-read", "get_cart"], ["cart-clear", "clear_cart"]]);
       assert.deepEqual(visible, [reply.text]);
       assert.match(reply.text, /^The cart is now empty\./);
@@ -1958,13 +2055,13 @@ test("voice cannot substitute preliminary narration for an empty terminal briefi
     events(completed("", { output: [] })),
   );
   await assert.rejects(
-    env.api.generateReply(
-      [],
-      () => {},
-      new AbortController().signal,
-      async () => ({ products: [], messages: [] }),
-      "voice",
-    ),
+    env.api.generateReply({
+      history: [],
+      onText: () => {},
+      signal: new AbortController().signal,
+      execute: async () => ({ products: [], messages: [] }),
+      mode: "voice",
+    }),
     /empty reply/,
   );
 });
@@ -1986,11 +2083,11 @@ test("model cart changes have no confirmation argument and cannot automatically 
     events(completed("The result was not confirmed. Please check your cart.")),
   );
   const executions = [];
-  await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async (id, name, args) => {
+  await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async (id, name, args) => {
       executions.push({ id, name, args });
       return name === "get_cart"
         ? { currency: "GBP", itemCount: 0, totalPriceMinorUnits: 0, items: [] }
@@ -1999,7 +2096,7 @@ test("model cart changes have no confirmation argument and cannot automatically 
             message: "Check the cart before requesting another change.",
           };
     },
-  );
+  });
   assert.deepEqual(
     executions.map((call) => call.name),
     ["get_cart", "clear_cart"],
@@ -2033,18 +2130,20 @@ test("text and voice send the whole requested count in one native add without a 
         events(completed("The three requested blinds were added.")),
       );
       const executed = [];
-      const reply = await env.api.generateReply(
-        [{ role: "user", text: "Add three of this configured blind, preserving the four already in my cart." }],
-        () => {}, new AbortController().signal,
-        async (id, name, args) => {
+      const reply = await env.api.generateReply({
+        history: [{ role: "user", text: "Add three of this configured blind, preserving the four already in my cart." }],
+        onText: () => {},
+        signal: new AbortController().signal,
+        execute: async (id, name, args) => {
           executed.push({ id, name, args });
           if (name === "get_product_configuration") return configuration(1);
           return {
             status: "added", message: "Three blinds added.", quantityAdded: 3,
             addedProduct: { productPath: "/products/shade", title: "Shade", lineKey: "123:configured" },
           };
-        }, mode,
-      );
+        },
+        mode,
+      });
       assert.deepEqual(executed.map(({ name }) => name), ["get_product_configuration", "add_to_cart"]);
       assert.deepEqual(plain(executed[1].args), { productPath: "/products/shade", quantity: 3 });
       for (const name of ["add_to_cart", "add_sample_to_cart", "remove_from_cart", "set_cart_quantity", "clear_cart"])
@@ -2072,10 +2171,11 @@ test("text and voice finish two requested layer samples with bounded serial iden
           events(completed("The requested blind and curtain samples are in your cart.")),
         );
         const executed = [];
-        const reply = await env.api.generateReply(
-          [{role: "user", text: "Order one sample of our chosen blind and one sample of our chosen curtain. Do not add the full products."}],
-          () => {}, new AbortController().signal,
-          async (id, name, args) => {
+        const reply = await env.api.generateReply({
+          history: [{role: "user", text: "Order one sample of our chosen blind and one sample of our chosen curtain. Do not add the full products."}],
+          onText: () => {},
+          signal: new AbortController().signal,
+          execute: async (id, name, args) => {
             executed.push({id, name, args});
             const index = Number(id.split("-")[1]);
             if (name === "get_product") return {
@@ -2084,8 +2184,9 @@ test("text and voice finish two requested layer samples with bounded serial iden
             if (name === "navigate") return {status: "navigated", path: args.path, actions: {sampleAvailable: true}};
             const status = index === 0 ? firstStatus : "added";
             return {status, message: "Sample confirmed.", ...(status === "added" ? {addedSample: {productPath: args.productPath, title: index ? "Curtain" : "Shade"}} : {})};
-          }, mode,
-        );
+          },
+          mode,
+        });
         assert.deepEqual(executed.map(({name}) => name), steps.map(({name}) => name));
         assert.deepEqual(executed.filter(({name}) => name === "add_sample_to_cart").map(({args}) => args.productPath), paths);
         for (const index of [4, 5]) {
@@ -2112,15 +2213,17 @@ test("a failed or uncertain sample prevents another target or another cart mutat
           events(completed("The first sample was not confirmed; I have stopped without adding the other sample.")),
         );
         const executed = [];
-        await env.api.generateReply(
-          [{role: "user", text: "Order the blind and curtain samples."}],
-          () => {}, new AbortController().signal,
-          async (id, name) => {
+        await env.api.generateReply({
+          history: [{role: "user", text: "Order the blind and curtain samples."}],
+          onText: () => {},
+          signal: new AbortController().signal,
+          execute: async (id, name) => {
             executed.push(name);
             if (result === "throws") throw new Error("Disconnected after native dispatch");
             return {status: result, message: "Sample not confirmed."};
-          }, mode,
-        );
+          },
+          mode,
+        });
         assert.deepEqual(executed, ["add_sample_to_cart"]);
         const allowed = allowedToolNames(env.calls.requests[1].input);
         for (const name of ["add_sample_to_cart", "add_to_cart", "remove_from_cart", "set_cart_quantity", "clear_cart", "configure_product", "apply_measurements"])
@@ -2145,16 +2248,17 @@ test("sample continuation cannot borrow configuration research or exceed six bro
       ];
       env.streams.push(...steps.map((call) => events(completed("", {output: [call]}))));
       const executed = [];
-      await assert.rejects(env.api.generateReply(
-        [{role: "user", text: "Order a blind sample and curtain sample."}],
-        () => {}, new AbortController().signal,
-        async (id, name) => {
+      await assert.rejects(env.api.generateReply({
+        history: [{role: "user", text: "Order a blind sample and curtain sample."}],
+        onText: () => {},
+        signal: new AbortController().signal,
+        execute: async (id, name) => {
           executed.push(name);
           if (name === "get_product_configuration") return configuration(1);
           if (name === "add_sample_to_cart") return {status: "added", message: "Sample added.", addedSample: {productPath: "/products/shade", title: "Shade"}};
           return {products: [{id: "gid://shopify/Product/2", title: "Curtain", description: "", url: guideOrigin + "/products/curtain"}], messages: []};
         },
-      ), /tool limit/i);
+      }), /tool limit/i);
       assert.equal(executed.length, deniedName === "navigate" ? 6 : 4);
       assert.equal(allowedToolNames(env.calls.requests.at(-1).input).includes(deniedName), false);
     }
@@ -2181,16 +2285,18 @@ test("text and voice stop the second sample when its identity or navigation prep
           events(completed("The blind sample was added; I could not prepare the curtain sample, so I stopped without another cart change.")),
         );
         const executed = [];
-        const reply = await env.api.generateReply(
-          [{role: "user", text: "Order both selected layer samples."}],
-          () => {}, new AbortController().signal,
-          async (id, tool) => {
+        const reply = await env.api.generateReply({
+          history: [{role: "user", text: "Order both selected layer samples."}],
+          onText: () => {},
+          signal: new AbortController().signal,
+          execute: async (id, tool) => {
             executed.push(tool);
             if (id === "first-sample") return {status: "added", message: "Blind sample added.", addedSample: {productPath: "/products/shade", title: "Shade"}};
             if (outcome instanceof Error) throw outcome;
             return outcome;
-          }, mode,
-        );
+          },
+          mode,
+        });
         assert.deepEqual(executed, ["add_sample_to_cart", name]);
         const allowed = allowedToolNames(env.calls.requests[2].input);
         for (const mutation of ["add_sample_to_cart", "add_to_cart", "remove_from_cart", "set_cart_quantity", "clear_cart", "configure_product", "apply_measurements"])
@@ -2224,16 +2330,16 @@ test("an unconfirmed addition blocks further cart mutations in text and voice", 
       events(completed("Please check the cart before another request.")),
     );
     const executions = [];
-    await env.api.generateReply(
-      [],
-      () => {},
-      new AbortController().signal,
-      async (id, name, args) => {
+    await env.api.generateReply({
+      history: [],
+      onText: () => {},
+      signal: new AbortController().signal,
+      execute: async (id, name, args) => {
         executions.push({ id, name, args });
         throw new Error("The browser disconnected after submitting.");
       },
       mode,
-    );
+    });
     assert.deepEqual(plain(executions), [
       {
         id: "first-add",
@@ -2298,11 +2404,11 @@ test("measurement application without fresh priced readback cannot unlock a cart
           events(completed("Done.")),
         );
         const executions = [];
-        await env.api.generateReply(
-          [],
-          () => {},
-          new AbortController().signal,
-          async (id, name) => {
+        await env.api.generateReply({
+          history: [],
+          onText: () => {},
+          signal: new AbortController().signal,
+          execute: async (id, name) => {
             executions.push(name);
             if (apply === "throws") throw new Error("Application failed.");
             return name === "apply_measurements"
@@ -2315,7 +2421,7 @@ test("measurement application without fresh priced readback cannot unlock a cart
               : { status: "added", message: "Added." };
           },
           mode,
-        );
+        });
         assert.deepEqual(executions, ["apply_measurements"]);
         const tools = allowedTools(env.calls.requests[1].input).map(
           (tool) => tool.name,
@@ -2373,11 +2479,11 @@ test("an applied measurement can read configuration and offer next actions", asy
       ),
     );
     const executions = [];
-    const reply = await env.api.generateReply(
-      [],
-      () => {},
-      new AbortController().signal,
-      async (id, name) => {
+    const reply = await env.api.generateReply({
+      history: [],
+      onText: () => {},
+      signal: new AbortController().signal,
+      execute: async (id, name) => {
         executions.push(name);
         return name === "apply_measurements"
           ? {
@@ -2396,7 +2502,7 @@ test("an applied measurement can read configuration and offer next actions", asy
             };
       },
       mode,
-    );
+    });
     assert.deepEqual(executions, [
       "apply_measurements",
       "get_product_configuration",
@@ -2456,10 +2562,15 @@ test("a stale post-measurement fitting ID can be corrected once before any brows
     const steps = [configRead(1), apply, configWrite(1), configRead(3), configWrite(staleAgain ? 2 : 3), configRead(4)];
     env.streams.push(...steps.map(call => events(completed("", { output: [call] }))), events(completed("Fitting checked.")));
     const writes = [];
-    await env.api.generateReply([], () => {}, new AbortController().signal, async (id, name) => {
+    await env.api.generateReply({
+      history: [],
+      onText: () => {},
+      signal: new AbortController().signal,
+      execute: async (id, name) => {
       if (name === "get_product_configuration") return priced(Number(id.split("-")[1]));
       writes.push(name);
       return { status: "applied", productPath, message: "Applied.", configuration: priced(name === "apply_measurements" ? 2 : 4) };
+    },
     });
     const recovery = env.calls.requests[3].input;
     assert.match(recovery.input.at(-1).output, /No option change was submitted/);
@@ -2484,7 +2595,11 @@ test("an option price requiring customer review blocks a same-turn add even afte
   env.streams.push(...steps.map(call => events(completed("", { output: [call] }))));
   const executed = [];
   const priced = n => ({ ...configuration(n), configuredPrice: n === 1 ? "£180.34" : "£256.29" });
-  await env.api.generateReply([], () => {}, new AbortController().signal, async (id, name) => {
+  await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async (id, name) => {
     executed.push(name);
     if (name === "get_product_configuration") return priced(id === "read-1" ? 1 : 2);
     if (name === "configure_product") return {
@@ -2492,6 +2607,7 @@ test("an option price requiring customer review blocks a same-turn add even afte
       priceReviewRequired: true, message: "The increase exceeded the displayed surcharge.",
     };
     throw new Error("Unexpected cart dispatch");
+  },
   });
   assert.deepEqual(executed, ["get_product_configuration", "configure_product", "get_product_configuration"]);
   for (const index of [2, 3]) {
@@ -2532,11 +2648,11 @@ test("text and voice can apply Exact then newly exposed Bracket to Bracket, ente
       ...steps.map((call) => events(completed("", { output: [call] }))),
     );
     const executed = [];
-    const reply = await env.api.generateReply(
-      [],
-      () => {},
-      new AbortController().signal,
-      async (id, name, args) => {
+    const reply = await env.api.generateReply({
+      history: [],
+      onText: () => {},
+      signal: new AbortController().signal,
+      execute: async (id, name, args) => {
         executed.push({ id, name, args });
         if (name === "get_product_configuration")
           return configuration(Number(id.split("-")[1]));
@@ -2555,7 +2671,7 @@ test("text and voice can apply Exact then newly exposed Bracket to Bracket, ente
         };
       },
       mode,
-    );
+    });
     assert.equal(executed.length, 8);
     assert.deepEqual(
       plain(executed.find(({ name }) => name === "set_measurements").args),
@@ -2622,11 +2738,11 @@ test("configuration errors or a changed product block further form changes even 
         events(completed("Please check the current options.")),
       );
       const writes = [];
-      await env.api.generateReply(
-        [],
-        () => {},
-        new AbortController().signal,
-        async (id, name, args) => {
+      await env.api.generateReply({
+        history: [],
+        onText: () => {},
+        signal: new AbortController().signal,
+        execute: async (id, name, args) => {
           if (name === "get_product_configuration")
             return configuration(
               Number(id.split("-")[1]),
@@ -2648,7 +2764,7 @@ test("configuration errors or a changed product block further form changes even 
             message: "Result.",
           };
         },
-      );
+      });
       assert.deepEqual(
         writes,
         ["unavailable-option", "stale-id"].includes(condition)
@@ -2671,15 +2787,15 @@ test("an invalid configuration request cannot fall through to a cart write", asy
       events(completed("Please review the options.")),
     );
     const executed = [];
-    await env.api.generateReply(
-      [],
-      () => {},
-      new AbortController().signal,
-      async (id, name) => {
+    await env.api.generateReply({
+      history: [],
+      onText: () => {},
+      signal: new AbortController().signal,
+      execute: async (id, name) => {
         executed.push(name);
         return configuration(1, "/products/shade", !unavailable);
       },
-    );
+    });
     assert.deepEqual(executed, ["get_product_configuration"]);
     assert.ok(
       !allowedToolNames(env.calls.requests[2].input).includes("add_to_cart"),
@@ -2695,11 +2811,11 @@ test("a complete apply receipt removes the redundant native read while leaving g
     events(completed("The settled quote is £216.91. Top-fix hardware is unverified.")),
   );
   const calls = [];
-  const reply = await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async (_id, name) => {
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async (_id, name) => {
       calls.push(name);
       return {
         status: "applied",
@@ -2720,7 +2836,7 @@ test("a complete apply receipt removes the redundant native read while leaving g
         },
       };
     },
-  );
+  });
   const followup = env.calls.requests[1].input;
   assert.ok(!allowedToolNames(followup).includes("get_product_configuration"));
   assert.ok(allowedToolNames(followup).includes("get_product_guides"));
@@ -2748,11 +2864,11 @@ test("measurement-dependent choices supersede the earlier apply quote and allow 
   );
   const prices = ["£72.75", "£112.54", "£77.54", "£90.49", "£90.49", "£90.49"];
   const calls = [];
-  const reply = await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async (id, name) => {
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async (id, name) => {
       const index = calls.length;
       calls.push([id, name]);
       const snapshot = configuration(index + 1, productPath);
@@ -2764,10 +2880,9 @@ test("measurement-dependent choices supersede the earlier apply quote and allow 
       if (name === "get_product_configuration") return snapshot;
       return { status: "applied", productPath, configuration: snapshot, message: "Applied." };
     },
-    "text",
-    undefined,
-    guideOrigin,
-  );
+    mode: "text",
+    storefrontOrigin: guideOrigin,
+  });
   const afterApply = env.calls.requests[2].input;
   assert.ok(!allowedToolNames(afterApply).includes("get_product_configuration"));
   assert.ok(allowedToolNames(afterApply).includes("configure_product"));
@@ -2808,11 +2923,11 @@ test("configuration cap allows three choices and one measurement application, th
     ...steps.map((call) => events(completed("", { output: [call] }))),
   );
   const writes = [];
-  const reply = await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async (id, name, args) => {
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async (id, name, args) => {
       if (name === "get_product_configuration")
         return configuration(Number(id.split("-")[1]));
       writes.push(name);
@@ -2822,7 +2937,7 @@ test("configuration cap allows three choices and one measurement application, th
         message: "Applied.",
       };
     },
-  );
+  });
   assert.deepEqual(writes, [
     "configure_product",
     "configure_product",
@@ -2855,13 +2970,14 @@ test("text and voice complete an accepted add after form work and fresh priced r
     ];
     env.streams.push(...steps.map((call) => events(completed("", { output: [call] }))));
     const executions = [];
-    const reply = await env.api.generateReply(
-      [
+    const reply = await env.api.generateReply({
+      history: [
         { role: "assistant", text: "The configured blind is £45 each, with no extra fees; three cost £135." },
         { role: "user", text: "Add three at that price, Exact fit, 1200 mm wide and 800 mm drop." },
       ],
-      () => {}, new AbortController().signal,
-      async (id, name, args) => {
+      onText: () => {},
+      signal: new AbortController().signal,
+      execute: async (id, name, args) => {
         executions.push({ id, name, args });
         if (name === "get_product_configuration") return {
           ...configuration(Number(id.split("-")[1])),
@@ -2871,8 +2987,9 @@ test("text and voice complete an accepted add after form work and fresh priced r
         if (name === "set_measurements") return { status: "saved", draft: { ...draft, updatedAt: "2026-10-03T10:00:00.000Z" } };
         if (name === "add_to_cart") return { status: "added", quantityAdded: 3, message: "Three added." };
         return { status: "applied", productPath: draft.productPath, message: "Applied." };
-      }, mode,
-    );
+      },
+      mode,
+    });
     assert.deepEqual(executions.map(({ name }) => name), steps.slice(0, -1).map(({ name }) => name));
     assert.deepEqual(plain(executions.at(-1).args), { productPath: draft.productPath, quantity: 3 });
     assert.match(reply.text, /Three blinds added/);
@@ -2895,13 +3012,15 @@ test("configuration reads alone cannot grant an extra cart mutation beyond the o
     events(completed("", { output: [catalogCall("add", "add_to_cart", { productPath: "/products/shade", quantity: 3 })] })),
   );
   const executions = [];
-  await assert.rejects(env.api.generateReply(
-    [], () => {}, new AbortController().signal,
-    async (id, name) => {
+  await assert.rejects(env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async (id, name) => {
       executions.push(name);
       return { ...configuration(Number(id.split("-")[1])), configuredPrice: "£45.00" };
     },
-  ), /tool limit/i);
+  }), /tool limit/i);
   assert.deepEqual(executions, Array(4).fill("get_product_configuration"));
   assert.equal(allowedToolNames(env.calls.requests[4].input).includes("add_to_cart"), false);
 });
@@ -2931,11 +3050,11 @@ test("an explicit add request can verify and add in text or voice without a prio
       events(completed("Added.")),
     );
     const executions = [];
-    await env.api.generateReply(
-      [{ role: "user", text: "Add product to cart" }],
-      () => {},
-      new AbortController().signal,
-      async (id, name) => {
+    await env.api.generateReply({
+      history: [{ role: "user", text: "Add product to cart" }],
+      onText: () => {},
+      signal: new AbortController().signal,
+      execute: async (id, name) => {
         executions.push(name);
         return name === "get_product_configuration"
           ? {
@@ -2955,7 +3074,7 @@ test("an explicit add request can verify and add in text or voice without a prio
           : { status: "added", message: "Added." };
       },
       mode,
-    );
+    });
     assert.deepEqual(executions, ["get_product_configuration", "add_to_cart"]);
     assert.ok(
       allowedTools(env.calls.requests[1].input).some(
@@ -3060,12 +3179,12 @@ test("catalog loops preserve encrypted reasoning within the turn without exposin
       messages: [],
     };
   };
-  const reply = await env.api.generateReply(
-    [{ role: "user", text: "Show no-drill shades" }],
-    (text) => partials.push(text),
-    new AbortController().signal,
+  const reply = await env.api.generateReply({
+    history: [{ role: "user", text: "Show no-drill shades" }],
+    onText: (text) => partials.push(text),
+    signal: new AbortController().signal,
     execute,
-  );
+  });
   assert.deepEqual(plain(executions), [
     ["call-1", "search_products", { queries: ["no drill"] }],
   ]);
@@ -3120,12 +3239,12 @@ test("catalog loops preserve encrypted reasoning within the turn without exposin
     undefined,
     "Reading products does not select cards",
   );
-  await env.api.generateReply(
-    [{ role: "user", text: "A separate turn" }],
-    () => {},
-    new AbortController().signal,
+  await env.api.generateReply({
+    history: [{ role: "user", text: "A separate turn" }],
+    onText: () => {},
+    signal: new AbortController().signal,
     execute,
-  );
+  });
   assert.doesNotMatch(
     JSON.stringify(env.calls.requests[2].input.input),
     /ENCRYPTED|Catalog shade|call-1/,
@@ -3147,15 +3266,15 @@ test("catalog call budget leaves only presentation after four lookups and reject
       ),
     );
     let executions = 0;
-    const generation = env.api.generateReply(
-      [],
-      () => {},
-      new AbortController().signal,
-      async () => {
+    const generation = env.api.generateReply({
+      history: [],
+      onText: () => {},
+      signal: new AbortController().signal,
+      execute: async () => {
         executions++;
         return { products: [], messages: [] };
       },
-    );
+    });
     if (extraCall) await assert.rejects(generation, /storefront tool limit/);
     else
       assert.equal((await generation).text, "These are the current options.");
@@ -3195,7 +3314,12 @@ test("catalog retry delays reach the next model round for batch and exact lookup
       events(completed("", { output: [catalogCall("catalogue", name, args)] })),
       events(completed("Try again shortly.")),
     );
-    await env.api.generateReply([], () => {}, new AbortController().signal, async () => outcome);
+    await env.api.generateReply({
+      history: [],
+      onText: () => {},
+      signal: new AbortController().signal,
+      execute: async () => outcome,
+    });
     const toolResult = env.calls.requests[1].input.input.find(
       (item) => item.type === "function_call_output" && item.call_id === "catalogue",
     );
@@ -3216,15 +3340,15 @@ test("invalid or failed catalog calls return a safe error to the model without f
       events(completed("I could not check that catalog.")),
     );
     let executions = 0;
-    const reply = await env.api.generateReply(
-      [],
-      () => {},
-      new AbortController().signal,
-      async () => {
+    const reply = await env.api.generateReply({
+      history: [],
+      onText: () => {},
+      signal: new AbortController().signal,
+      execute: async () => {
         executions++;
         throw new Error("PRIVATE_BROWSER_ERROR");
       },
-    );
+    });
     const output = env.calls.requests[1].input.input.find(
       (item) => item.type === "function_call_output",
     );
@@ -3425,7 +3549,11 @@ test("terminal choice wording remains advisor-owned rather than an execution-loo
   env.streams.push(events(completed("", {
     output: [questionCall({ question: "What next?", answers: ["Finish for now"] })],
   })));
-  const reply = await env.api.generateReply([], () => {}, new AbortController().signal);
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+  });
   assert.deepEqual(plain(reply.questionPresentation.answers), ["Finish for now"]);
   assert.equal(env.calls.requests.length, 1);
   assert.equal(env.calls.browserTools.length, 0);
@@ -3437,13 +3565,13 @@ test("a customer stop acknowledgment retains passive capabilities without closin
     const env = setup();
     const acknowledgment = "Of course. I'm here whenever you're ready.";
     env.streams.push(events(completed(acknowledgment)));
-    const reply = await env.api.generateReply(
-      [{ role: "user", text: "Finish for now" }],
-      () => {},
-      new AbortController().signal,
-      () => assert.fail("Stopping is not a storefront action"),
+    const reply = await env.api.generateReply({
+      history: [{ role: "user", text: "Finish for now" }],
+      onText: () => {},
+      signal: new AbortController().signal,
+      execute: () => assert.fail("Stopping is not a storefront action"),
       mode,
-    );
+    });
     assertNextActions(reply);
     assert.equal(env.calls.requests.length, 1);
     assert.deepEqual(env.calls.ends, []);
@@ -3463,24 +3591,20 @@ test("cached library authority supports the next numeric step without reattachin
   library.reuse.inventory = [{ ...library.inventory, source }];
   library.reuse.bound = await library.reuse.bind(source);
   env.streams.push(events(completed("", { output: [measurementCall()] })));
-  const reply = await env.api.generateReply(
-    [
+  const reply = await env.api.generateReply({
+    history: [
       {
         role: "assistant",
         text: "The established guide method is wall to wall at the top, without deductions.",
       },
     ],
-    () => {},
-    new AbortController().signal,
-    () => assert.fail("Routine grounded reading needs no browser lookup"),
-    "text",
-    undefined,
-    guideOrigin,
-    undefined,
-    undefined,
-    undefined,
-    library.reuse,
-  );
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: () => assert.fail("Routine grounded reading needs no browser lookup"),
+    mode: "text",
+    storefrontOrigin: guideOrigin,
+    libraryReuse: library.reuse,
+  });
   assert.equal(env.calls.requests.length, 1);
   assert.deepEqual(guideFiles(env.calls.requests[0].input), []);
   assert.deepEqual(library.reads, []);
@@ -3542,24 +3666,20 @@ test("failed PDP rereading drops old PDFs then discovers and attaches only the s
     events(completed("", { output: [measurementCall()] })),
   );
   const dispatched = [];
-  const reply = await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async (id, name, args) => {
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async (id, name, args) => {
       dispatched.push({ id, name, args });
       return name === "discover_guides"
         ? library.result
         : guideResult(["measuring"]);
     },
-    "text",
-    undefined,
-    guideOrigin,
-    undefined,
-    undefined,
-    undefined,
-    library.reuse,
-  );
+    mode: "text",
+    storefrontOrigin: guideOrigin,
+    libraryReuse: library.reuse,
+  });
   assert.deepEqual(
     dispatched.map(({ name }) => name),
     ["get_product_guides", "discover_guides"],
@@ -3599,18 +3719,17 @@ test("validated text and voice measurement inputs finish immediately with guide 
       events(completed("", { output: [measurementCall()] })),
     );
     const dispatched = [];
-    const reply = await env.api.generateReply(
-      [],
-      () => {},
-      new AbortController().signal,
-      async (...args) => {
+    const reply = await env.api.generateReply({
+      history: [],
+      onText: () => {},
+      signal: new AbortController().signal,
+      execute: async (...args) => {
         dispatched.push(args);
         return guideResult();
       },
       mode,
-      undefined,
-      guideOrigin,
-    );
+      storefrontOrigin: guideOrigin,
+    });
     const { question, ...measurement } = measurementSelection;
     assert.deepEqual(plain(reply.questionPresentation), {
       callId: "measurement-1",
@@ -3940,19 +4059,18 @@ test("prior-read authority supports voice numeric resume without PDFs, rediscove
     files: [syntheticGuideFile("measuring")],
   };
   env.streams.push(events(completed("", { output: [measurementCall()] })));
-  const reply = await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async () => {
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async () => {
       throw Error("Cached resume must not call storefront");
     },
-    "voice",
-    undefined,
-    guideOrigin,
-    resume,
-    (kinds) => activities.push(kinds),
-    {
+    mode: "voice",
+    storefrontOrigin: guideOrigin,
+    resumeQuestion: resume,
+    onGuideReading: (kinds) => activities.push(kinds),
+    guideReuse: {
       cached,
       read: () => {
         throw Error("No new PDF read expected");
@@ -3961,7 +4079,7 @@ test("prior-read authority supports voice numeric resume without PDFs, rediscove
         throw Error("No navigation expected");
       },
     },
-  );
+  });
   assert.equal(env.calls.requests.length, 1);
   assert.equal(env.calls.guideReads.length, 0);
   assert.ok(activities.every((kinds) => kinds === undefined));
@@ -3992,24 +4110,22 @@ test("an established measuring method defaults new fields to mm without rereadin
     env.streams.push(
       events(completed("", { output: [measurementCall(selection)] })),
     );
-    const reply = await env.api.generateReply(
-      [
+    const reply = await env.api.generateReply({
+      history: [
         {
           role: "user",
           text: "I'm ready to measure the width as you described.",
         },
       ],
-      () => {},
-      new AbortController().signal,
-      async () => {
+      onText: () => {},
+      signal: new AbortController().signal,
+      execute: async () => {
         throw Error("No new storefront read needed");
       },
-      mode === "text" ? "text" : "voice",
-      undefined,
-      guideOrigin,
-      resume,
-      undefined,
-      {
+      mode: mode === "text" ? "text" : "voice",
+      storefrontOrigin: guideOrigin,
+      resumeQuestion: resume,
+      guideReuse: {
         cached: guideSession(["measuring"]),
         read: () => {
           throw Error("No new PDF read needed");
@@ -4018,7 +4134,7 @@ test("an established measuring method defaults new fields to mm without rereadin
           throw Error("No product change expected");
         },
       },
-    );
+    });
     assert.equal(env.calls.requests.length, 1);
     assert.equal(env.calls.guideReads.length, 0);
     assert.equal(guideFiles(env.calls.requests[0].input).length, 0);
@@ -4151,26 +4267,24 @@ test("explicit cached reads attach only requested originals, retain their union 
     ),
     events(completed("", { output: [measurementCall()] })),
   );
-  const reply = await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async () => {
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async () => {
       throw Error("A matching cached read must not dispatch to the storefront");
     },
-    "text",
-    undefined,
-    guideOrigin,
-    undefined,
-    (kinds) => activities.push(kinds),
-    {
+    mode: "text",
+    storefrontOrigin: guideOrigin,
+    onGuideReading: (kinds) => activities.push(kinds),
+    guideReuse: {
       cached,
       read: () => {
         throw Error("Cache hits must not invent a new durable source");
       },
       clear: () => {},
     },
-  );
+  });
   assert.deepEqual(guideFiles(env.calls.requests[0].input), []);
   assert.deepEqual(guideFiles(env.calls.requests[1].input), [
     cachedGuideFile("measuring"),
@@ -4215,21 +4329,18 @@ test("missing cached kinds and explicit refresh use fresh discovery while attach
           ),
           events(completed("The requested detail is in this guide.")),
         );
-        await env.api.generateReply(
-          [],
-          () => {},
-          new AbortController().signal,
-          async (...args) => {
+        await env.api.generateReply({
+          history: [],
+          onText: () => {},
+          signal: new AbortController().signal,
+          execute: async (...args) => {
             dispatched.push(args);
             return guideResult();
           },
-          "text",
-          undefined,
-          guideOrigin,
-          undefined,
-          undefined,
-          { cached, read: (value) => reads.push(value), clear: () => {} },
-        );
+          mode: "text",
+          storefrontOrigin: guideOrigin,
+          guideReuse: { cached, read: (value) => reads.push(value), clear: () => {} },
+        });
         assert.deepEqual(plain(dispatched), [
           ["fresh-read", "get_product_guides", { productPath: guidePath }],
         ]);
@@ -4262,18 +4373,15 @@ test("a fresh companion read never retains a replaced cached source binding", as
     ),
     events(completed("Here is the fitting detail.")),
   );
-  await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async () => found,
-    "text",
-    undefined,
-    guideOrigin,
-    undefined,
-    undefined,
-    { cached, read: (value) => reads.push(value), clear: () => {} },
-  );
+  await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async () => found,
+    mode: "text",
+    storefrontOrigin: guideOrigin,
+    guideReuse: { cached, read: (value) => reads.push(value), clear: () => {} },
+  });
   assert.deepEqual(plain(reads[0].sources.map(({ kind }) => kind)), [
     "fitting",
   ]);
@@ -4307,29 +4415,26 @@ test("navigation invalidates both cached authority and lazy PDF reuse before ret
     ),
     events(completed("", { output: [measurementCall()] })),
   );
-  const reply = await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async (...args) => {
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async (...args) => {
       dispatched.push(args);
       return args[1] === "navigate"
         ? { status: "navigated", path: args[2].path, title: "Page" }
         : guideResult();
     },
-    "text",
-    undefined,
-    guideOrigin,
-    undefined,
-    undefined,
-    {
+    mode: "text",
+    storefrontOrigin: guideOrigin,
+    guideReuse: {
       cached,
       read: () => {},
       clear: () => {
         cleared++;
       },
     },
-  );
+  });
   assert.equal(cleared, 2);
   assert.deepEqual(
     dispatched.map((call) => call[1]),
@@ -4507,16 +4612,16 @@ test("terminal numeric replies preserve selected cards, visible text and complet
       }),
     ),
   );
-  const reply = await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async (callId, name) =>
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async (callId, name) =>
       name === "get_product_guides" ? guideResult() : catalogResult(123),
-    "text",
-    async (value) => usage.push(plain(value)),
-    guideOrigin,
-  );
+    mode: "text",
+    onUsage: async (value) => usage.push(plain(value)),
+    storefrontOrigin: guideOrigin,
+  });
   assert.equal(env.calls.requests.length, 3);
   assert.equal(reply.text, note);
   assert.deepEqual(plain(reply.presentation), {
@@ -4571,15 +4676,14 @@ test("terminal voice numeric replies retain the current overview and speak the e
       }),
     ),
   );
-  const reply = await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async () => guideResult(),
-    "voice",
-    undefined,
-    guideOrigin,
-  );
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async () => guideResult(),
+    mode: "voice",
+    storefrontOrigin: guideOrigin,
+  });
   assert.equal(reply.text, `${overview} ${method}`);
   assert.equal(reply.questionPresentation.measurement.instructions, widthStep.instructions);
   assert.equal(reply.questionPresentation.question, widthStep.question);
@@ -4619,15 +4723,14 @@ test("oversized voice answer gets one structured repair without truncating criti
       completed("", { output: [measurementCall(selection, "shortened")] }),
     ),
   );
-  const reply = await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async () => guideResult(),
-    "voice",
-    undefined,
-    guideOrigin,
-  );
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async () => guideResult(),
+    mode: "voice",
+    storefrontOrigin: guideOrigin,
+  });
   assert.equal(reply.text, finalText);
   assert.equal(
     reply.questionPresentation.measurement.instructions,
@@ -4666,16 +4769,15 @@ test("terminal numeric message includes a prior draft write outcome without anot
       }),
     ),
   );
-  const reply = await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async (callId, name) =>
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async (callId, name) =>
       name === "get_product_guides" ? guideResult() : { status: "saved" },
-    "voice",
-    undefined,
-    guideOrigin,
-  );
+    mode: "voice",
+    storefrontOrigin: guideOrigin,
+  });
   assert.equal(env.calls.requests.length, 3);
   assert.match(reply.text, /window notes were saved/);
   assert.ok(reply.questionPresentation);
@@ -4690,18 +4792,18 @@ test("a terminal measurement completion still obeys cancellation after usage is 
     events(completed("", { output: [measurementCall()] })),
   );
   await assert.rejects(
-    env.api.generateReply(
-      [],
-      () => {},
-      controller.signal,
-      async () => guideResult(),
-      "text",
-      async (value) => {
+    env.api.generateReply({
+      history: [],
+      onText: () => {},
+      signal: controller.signal,
+      execute: async () => guideResult(),
+      mode: "text",
+      onUsage: async (value) => {
         if (value.status === "completed" && ++completions === 2)
           controller.abort(new Error("Stopped before question publication"));
       },
-      guideOrigin,
-    ),
+      storefrontOrigin: guideOrigin,
+    }),
     /Stopped before question publication/,
   );
   assert.equal(env.calls.requests.length, 2);
@@ -4727,15 +4829,14 @@ test("measurement inputs reject absent or wrong-product guide evidence and canno
       events(completed("", { output: [call] })),
       events(completed("I cannot request that measurement yet.")),
     );
-    const reply = await env.api.generateReply(
-      [],
-      () => {},
-      new AbortController().signal,
-      async () => guideResult(),
-      "text",
-      undefined,
-      guideOrigin,
-    );
+    const reply = await env.api.generateReply({
+      history: [],
+      onText: () => {},
+      signal: new AbortController().signal,
+      execute: async () => guideResult(),
+      mode: "text",
+      storefrontOrigin: guideOrigin,
+    });
     assertNextActions(reply);
     const output = env.calls.requests
       .at(-1)
@@ -4758,15 +4859,14 @@ test("measurement and choice questions share one attempt budget in either order"
       events(completed("", { output: calls })),
     );
     await assert.rejects(
-      env.api.generateReply(
-        [],
-        () => {},
-        new AbortController().signal,
-        async () => guideResult(),
-        "text",
-        undefined,
-        guideOrigin,
-      ),
+      env.api.generateReply({
+        history: [],
+        onText: () => {},
+        signal: new AbortController().signal,
+        execute: async () => guideResult(),
+        mode: "text",
+        storefrontOrigin: guideOrigin,
+      }),
       /concurrent tool calls/,
     );
   }
@@ -4810,11 +4910,11 @@ test("navigation retires measurement evidence until the destination product guid
       ),
       ...(!refreshed ? [events(completed("Continue measuring."))] : []),
     );
-    const reply = await env.api.generateReply(
-      [],
-      () => {},
-      new AbortController().signal,
-      async (callId, name) =>
+    const reply = await env.api.generateReply({
+      history: [],
+      onText: () => {},
+      signal: new AbortController().signal,
+      execute: async (callId, name) =>
         name === "navigate"
           ? { status: "navigated", path: destination, title: "Another blind" }
           : {
@@ -4823,10 +4923,9 @@ test("navigation retires measurement evidence until the destination product guid
                 ? { productPath: destination }
                 : {}),
             },
-      "text",
-      undefined,
-      guideOrigin,
-    );
+      mode: "text",
+      storefrontOrigin: guideOrigin,
+    });
     if (refreshed) {
       assert.equal(
         reply.questionPresentation.measurement.productPath,
@@ -4844,13 +4943,12 @@ test("questions work without catalog matches or a browser executor, including qu
   for (const mode of ["text", "voice"]) {
     const env = setup();
     env.streams.push(events(completed("", { output: [questionCall()] })));
-    const reply = await env.api.generateReply(
-      [],
-      () => {},
-      new AbortController().signal,
-      undefined,
+    const reply = await env.api.generateReply({
+      history: [],
+      onText: () => {},
+      signal: new AbortController().signal,
       mode,
-    );
+    });
     assert.equal(
       reply.text,
       mode === "voice" ? questionSelection.question : "",
@@ -4893,11 +4991,11 @@ test("historical widget metadata stays reference context while a new shape quest
   env.streams.push(
     events(completed("", { output: [questionCall(selection)] })),
   );
-  const reply = await env.api.generateReply(
+  const reply = await env.api.generateReply({
     history,
-    () => {},
-    new AbortController().signal,
-  );
+    onText: () => {},
+    signal: new AbortController().signal,
+  });
   assert.equal(reply.text, "");
   assert.deepEqual(plain(reply.questionPresentation), {
     callId: "question-1",
@@ -4937,11 +5035,11 @@ test("invalid questions receive one terminal repair without rendering an invalid
       events(completed("", { output: [questionCall(selection)] })),
       events(completed("Which matters most?")),
     );
-    const reply = await env.api.generateReply(
-      [],
-      () => {},
-      new AbortController().signal,
-    );
+    const reply = await env.api.generateReply({
+      history: [],
+      onText: () => {},
+      signal: new AbortController().signal,
+    });
     assertNextActions(reply);
     assert.match(
       env.calls.requests[1].input.input.find(
@@ -4958,11 +5056,11 @@ test("invalid questions receive one terminal repair without rendering an invalid
 test("a valid terminal question returns once without requesting a second model response", async () => {
   const env = setup();
   env.streams.push(events(completed("", { output: [questionCall()] })));
-  const reply = await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-  );
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+  });
   assert.equal(env.calls.requests.length, 1);
   assert.equal(reply.questionPresentation.question, questionSelection.question);
 });
@@ -4975,12 +5073,12 @@ test("a terminal question mixed with pending work rejects before any tool can ru
     const env = setup();
     env.streams.push(events(completed("", { output: calls })));
     await assert.rejects(
-      env.api.generateReply(
-        [],
-        () => assert.fail("No mixed result can display"),
-        new AbortController().signal,
-        () => assert.fail("No sibling tool can run"),
-      ),
+      env.api.generateReply({
+        history: [],
+        onText: () => assert.fail("No mixed result can display"),
+        signal: new AbortController().signal,
+        execute: () => assert.fail("No sibling tool can run"),
+      }),
       /concurrent tool calls/,
     );
   }
@@ -5001,12 +5099,12 @@ test("one malformed terminal answer can be repaired but a second cannot loop or 
       events(completed("", { output: [second] })),
     );
     await assert.rejects(
-      env.api.generateReply(
-        [],
-        () => assert.fail("Invalid results cannot display"),
-        new AbortController().signal,
-        () => assert.fail("Repairs cannot dispatch work"),
-      ),
+      env.api.generateReply({
+        history: [],
+        onText: () => assert.fail("Invalid results cannot display"),
+        signal: new AbortController().signal,
+        execute: () => assert.fail("Repairs cannot dispatch work"),
+      }),
       /valid answer request|Only an answer request/,
     );
     assert.equal(env.calls.requests.length, 2);
@@ -5023,15 +5121,14 @@ test("guide reads provide original evidence without exposing PDF display tools o
     events(completed("", { output: [guideLookup()] })),
     events(completed("Let's walk through the measuring guide.")),
   );
-  const reply = await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async () => guideResult(),
-    "text",
-    undefined,
-    guideOrigin,
-  );
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async () => guideResult(),
+    mode: "text",
+    storefrontOrigin: guideOrigin,
+  });
   assert.equal(env.calls.requests.length, 2);
   assert.equal(env.calls.guideReads.length, 1);
   assert.equal(guideFiles(env.calls.requests[1].input).length, 2);
@@ -5056,15 +5153,14 @@ test("guide files attach once per URL while refreshed lookup metadata stays curr
     events(completed("", { output: [guideLookup("guides-refreshed")] })),
     events(completed("The official guide covers this configuration.")),
   );
-  const reply = await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async () => guides,
-    "text",
-    undefined,
-    guideOrigin,
-  );
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async () => guides,
+    mode: "text",
+    storefrontOrigin: guideOrigin,
+  });
   const outputs = env.calls.requests[2].input.input.filter(
     (item) => item.type === "function_call_output",
   );
@@ -5087,15 +5183,14 @@ test("original guide prefixes and scoped cache keys survive different history an
       events(completed("", { output: [guideLookup(callId)] })),
       events(completed("Supported instructions.")),
     );
-    await env.api.generateReply(
+    await env.api.generateReply({
       history,
-      () => {},
-      new AbortController().signal,
-      async () => guideResult(),
-      "text",
-      undefined,
-      guideOrigin,
-    );
+      onText: () => {},
+      signal: new AbortController().signal,
+      execute: async () => guideResult(),
+      mode: "text",
+      storefrontOrigin: guideOrigin,
+    });
     history.push(
       { role: "assistant", text: "A changing answer." },
       { role: "user", text: "A later reading." },
@@ -5162,15 +5257,14 @@ test("changed PDF versions, bytes and authenticated origins cannot reuse the old
       events(completed("", { output: [guideLookup("source", ["measuring"])] })),
       events(completed("Supported instructions.")),
     );
-    await env.api.generateReply(
-      [],
-      () => {},
-      new AbortController().signal,
-      async () => source,
-      "text",
-      undefined,
-      origin,
-    );
+    await env.api.generateReply({
+      history: [],
+      onText: () => {},
+      signal: new AbortController().signal,
+      execute: async () => source,
+      mode: "text",
+      storefrontOrigin: origin,
+    });
     results.push(env.calls.requests[1].input);
   }
   for (let index = 1; index < results.length; index++)
@@ -5192,20 +5286,18 @@ test("only requested guide kinds are read and a later companion preserves the fi
     events(completed("", { output: [guideLookup("fit", ["fitting"])] })),
     events(completed("Relevant guidance.")),
   );
-  await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async (...args) => {
+  await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async (...args) => {
       browser.push(plain(args));
       return guideResult();
     },
-    "voice",
-    undefined,
-    guideOrigin,
-    undefined,
-    (kinds) => stages.push(kinds ? [...kinds] : undefined),
-  );
+    mode: "voice",
+    storefrontOrigin: guideOrigin,
+    onGuideReading: (kinds) => stages.push(kinds ? [...kinds] : undefined),
+  });
   assert.deepEqual(
     env.calls.guideReads.map(([value]) =>
       plain(value.guides.map(({ kind }) => kind)),
@@ -5251,17 +5343,15 @@ test("failed selected-guide reading clears activity and continues without stale 
       completed("I couldn't read that guide. We can explore other options."),
     ),
   );
-  const reply = await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async () => guideResult(),
-    "text",
-    undefined,
-    guideOrigin,
-    undefined,
-    (kinds) => stages.push(kinds ? [...kinds] : undefined),
-  );
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async () => guideResult(),
+    mode: "text",
+    storefrontOrigin: guideOrigin,
+    onGuideReading: (kinds) => stages.push(kinds ? [...kinds] : undefined),
+  });
   assert.deepEqual(stages, [undefined, ["measuring"], undefined]);
   assert.equal(env.calls.requests.length, 2);
   for (const { input } of env.calls.requests)
@@ -5301,17 +5391,15 @@ test("a failed reread removes the old same-URL guide from the prefix, selection 
     events(completed("", { output: [guideLookup("reread")] })),
     events(completed("The fitting guide could not be read.")),
   );
-  const reply = await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async () => guideResult(),
-    "text",
-    undefined,
-    guideOrigin,
-    undefined,
-    (kinds) => stages.push(kinds ? [...kinds] : undefined),
-  );
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async () => guideResult(),
+    mode: "text",
+    storefrontOrigin: guideOrigin,
+    onGuideReading: (kinds) => stages.push(kinds ? [...kinds] : undefined),
+  });
   assert.equal(guideFiles(env.calls.requests[1].input).length, 2);
   assert.deepEqual(
     guideFiles(env.calls.requests[2].input).map(({ filename }) => filename),
@@ -5356,20 +5444,19 @@ test("a fourth distinct PDP guide is rejected before downloading and clears the 
   third.guides[0].url = guideOrigin + "/cdn/shop/files/third.pdf?v=123";
   const fourth = guideResult(["measuring"]);
   fourth.guides[0].url = guideOrigin + "/cdn/shop/files/fourth.pdf?v=123";
-  const reply = await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async (id) =>
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async (id) =>
       id === "third-document"
         ? third
         : id === "fourth-document"
           ? fourth
           : guideResult(),
-    "text",
-    undefined,
-    guideOrigin,
-  );
+    mode: "text",
+    storefrontOrigin: guideOrigin,
+  });
   assert.equal(env.calls.guideReads.length, 2);
   assert.equal(env.calls.requests.length, 4);
   assert.equal(guideFiles(env.calls.requests[2].input).length, 1);
@@ -5429,11 +5516,11 @@ test("unavailable PDP documents discard preliminary advice and queued actions be
           status: "unavailable",
           reason: scenario,
         });
-        const reply = await env.api.generateReply(
-          [],
-          (text) => displayed.push(text),
-          new AbortController().signal,
-          async (...args) => {
+        const reply = await env.api.generateReply({
+          history: [],
+          onText: (text) => displayed.push(text),
+          signal: new AbortController().signal,
+          execute: async (...args) => {
             dispatched.push(args);
             if (scenario === "lookup throws")
               throw new Error("Private download detail");
@@ -5444,9 +5531,9 @@ test("unavailable PDP documents discard preliminary advice and queued actions be
                 : guideResult();
           },
           mode,
-          async (update) => usage.push(plain(update)),
-          scenario === "no origin" ? undefined : guideOrigin,
-        );
+          onUsage: async (update) => usage.push(plain(update)),
+          storefrontOrigin: scenario === "no origin" ? undefined : guideOrigin,
+        });
         assert.equal(env.calls.requests.length, 2);
         assert.equal(dispatched.length, 1);
         assert.equal(dispatched[0][1], "get_product_guides");
@@ -5510,15 +5597,14 @@ test("failed guide reading permits a contextual terminal question with its safe 
     status: "unavailable",
     reason: "invalid_pdf",
   });
-  const reply = await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async () => guideResult(),
-    "text",
-    undefined,
-    guideOrigin,
-  );
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async () => guideResult(),
+    mode: "text",
+    storefrontOrigin: guideOrigin,
+  });
   assert.equal(env.calls.requests.length, 2);
   assert.deepEqual(plain(reply.questionPresentation), {
     callId: "recovery-choice",
@@ -5544,16 +5630,15 @@ test("a failed guide read during read-only voice resume cannot replace the saved
     reason: "not_found",
   });
   env.streams.push(events(completed("", { output: [guideLookup()] })));
-  const reply = await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async () => guideResult(),
-    "voice",
-    undefined,
-    guideOrigin,
-    resume,
-  );
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async () => guideResult(),
+    mode: "voice",
+    storefrontOrigin: guideOrigin,
+    resumeQuestion: resume,
+  });
   assert.equal(env.calls.requests.length, 1);
   assert.equal(reply.questionPresentation, undefined);
   assert.match(reply.text, /could not be verified from its guide/);
@@ -5568,15 +5653,14 @@ test("cancellation during a failed PDF read does not return recovery choices", a
   };
   env.streams.push(events(completed("", { output: [guideLookup()] })));
   await assert.rejects(
-    env.api.generateReply(
-      [],
-      () => {},
-      controller.signal,
-      async () => guideResult(),
-      "text",
-      undefined,
-      guideOrigin,
-    ),
+    env.api.generateReply({
+      history: [],
+      onText: () => {},
+      signal: controller.signal,
+      execute: async () => guideResult(),
+      mode: "text",
+      storefrontOrigin: guideOrigin,
+    }),
     { name: "AbortError" },
   );
   assert.equal(env.calls.requests.length, 1);
@@ -5589,27 +5673,25 @@ test("successive guidance replies each read and attach their current product doc
       events(completed("", { output: [guideLookup(`guides-${index}`)] })),
       events(completed(`Guide-grounded answer ${index}.`)),
     );
-  const first = await env.api.generateReply(
-    [{ role: "user", text: "How do I measure this blind?" }],
-    () => {},
-    new AbortController().signal,
-    async () => guideResult(),
-    "text",
-    undefined,
-    guideOrigin,
-  );
-  await env.api.generateReply(
-    [
+  const first = await env.api.generateReply({
+    history: [{ role: "user", text: "How do I measure this blind?" }],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async () => guideResult(),
+    mode: "text",
+    storefrontOrigin: guideOrigin,
+  });
+  await env.api.generateReply({
+    history: [
       { role: "assistant", text: first.text },
       { role: "user", text: "And how should I fit it?" },
     ],
-    () => {},
-    new AbortController().signal,
-    async () => guideResult(),
-    "text",
-    undefined,
-    guideOrigin,
-  );
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async () => guideResult(),
+    mode: "text",
+    storefrontOrigin: guideOrigin,
+  });
   assert.equal(env.calls.guideReads.length, 2);
   for (const index of [1, 3]) {
     const files = guideFiles(env.calls.requests[index].input);
@@ -5636,15 +5718,14 @@ test("cancelling during guide reading prevents a second model request or fallbac
     assert.equal(signal, controller.signal);
     return gate.promise;
   };
-  const pending = env.api.generateReply(
-    [],
-    (text) => displayed.push(text),
-    controller.signal,
-    async () => guideResult(),
-    "text",
-    undefined,
-    guideOrigin,
-  );
+  const pending = env.api.generateReply({
+    history: [],
+    onText: (text) => displayed.push(text),
+    signal: controller.signal,
+    execute: async () => guideResult(),
+    mode: "text",
+    storefrontOrigin: guideOrigin,
+  });
   await flush();
   assert.equal(env.calls.guideReads.length, 1);
   controller.abort();
@@ -5821,11 +5902,11 @@ test("ordinary multi-category discovery returns ten grounded cards and a follow-
           text: "Living room, daytime privacy. Show me everything.",
         },
       ];
-      const reply = await env.api.generateReply(
+      const reply = await env.api.generateReply({
         history,
-        () => {},
-        new AbortController().signal,
-        async (...args) => {
+        onText: () => {},
+        signal: new AbortController().signal,
+        execute: async (...args) => {
           dispatches.push(args);
           const result = catalogResult(...ids);
           result.queries = queries.map((query, i) => ({
@@ -5836,7 +5917,7 @@ test("ordinary multi-category discovery returns ten grounded cards and a follow-
           return result;
         },
         mode,
-      );
+      });
       assert.equal(env.calls.requests.length, 2);
       assert.deepEqual(plain(dispatches), [
         ["batch", "search_products", { queries }],
@@ -5887,15 +5968,15 @@ test("missing detail evidence permits one batched lookup without a separate pres
     recommendation([456, 123]),
   );
   const dispatches = [];
-  const reply = await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async (...args) => {
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async (...args) => {
       dispatches.push(args);
       return catalogResult(123, 456);
     },
-  );
+  });
   assert.deepEqual(
     dispatches.map((args) => args[1]),
     ["search_products", "lookup_catalog"],
@@ -5927,30 +6008,30 @@ test("the initial product choice and a later Something else preserve current int
       const initial = [
         { role: "user", text: "Help me measure my windows for blinds." },
       ];
-      const reply = await env.api.generateReply(
-        initial,
-        () => {},
-        new AbortController().signal,
-        async () => catalogResult(123, 456),
+      const reply = await env.api.generateReply({
+        history: initial,
+        onText: () => {},
+        signal: new AbortController().signal,
+        execute: async () => catalogResult(123, 456),
         mode,
-      );
+      });
       assert.deepEqual(plain(reply.presentation.productIds), [productGid(123)]);
       assert.equal(reply.questionPresentation.question, selection.question);
       assert.deepEqual(
         plain(reply.questionPresentation.answers),
         selection.answers,
       );
-      const followup = await env.api.generateReply(
-        [
+      const followup = await env.api.generateReply({
+        history: [
           ...initial,
           { role: "assistant", text: selection.question },
           { role: "user", text: "Something else" },
         ],
-        () => {},
-        new AbortController().signal,
-        async () => assert.fail("Room discovery needs no research"),
+        onText: () => {},
+        signal: new AbortController().signal,
+        execute: async () => assert.fail("Room discovery needs no research"),
         mode,
-      );
+      });
       assert.equal(followup.presentation, undefined);
       assert.equal(
         followup.questionPresentation.question,
@@ -5974,12 +6055,12 @@ test("catalog titles and card order cannot rewrite the selected follow-up", asyn
     events(completed("", { output: [catalogCall("search")] })),
     recommendation([2, 1], selection),
   );
-  const reply = await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async () => result,
-  );
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async () => result,
+  });
   assert.deepEqual(plain(reply.questionPresentation), {
     callId: "recommendation",
     ...selection,
@@ -6023,13 +6104,13 @@ test("invalid terminal cards or question cannot publish a partial recommendation
           "repaired",
         ),
       );
-      const reply = await env.api.generateReply(
-        [{ role: "assistant", text: `Earlier product ${productGid(999)}` }],
-        (text) => observed.push(text),
-        new AbortController().signal,
-        async () =>
+      const reply = await env.api.generateReply({
+        history: [{ role: "assistant", text: `Earlier product ${productGid(999)}` }],
+        onText: (text) => observed.push(text),
+        signal: new AbortController().signal,
+        execute: async () =>
           catalogResult(123, ...Array.from({ length: 11 }, (_, i) => i + 1)),
-      );
+      });
       assert.equal(reply.presentation, undefined);
       assert.equal(reply.questionPresentation.callId, "repaired");
       assert.doesNotMatch(JSON.stringify(observed), /INVALID PARTIAL/);
@@ -6058,12 +6139,12 @@ test("a measurement without verified guide provenance cannot publish otherwise g
     ),
     recommendation([]),
   );
-  const reply = await env.api.generateReply(
-    [],
-    (text) => observed.push(text),
-    new AbortController().signal,
-    async () => catalogResult(123),
-  );
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: (text) => observed.push(text),
+    signal: new AbortController().signal,
+    execute: async () => catalogResult(123),
+  });
   assert.equal(reply.presentation, undefined);
   assert.equal(reply.questionPresentation.measurement, undefined);
   assert.doesNotMatch(JSON.stringify(observed), /wall to wall/);
@@ -6086,12 +6167,12 @@ test("a later turn must refresh products before recommending historical cards", 
     recommendation([123], questionSelection, "fresh"),
   );
   const execute = async () => catalogResult(123);
-  const first = await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
+  const first = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
     execute,
-  );
+  });
   const history = [
     {
       role: "assistant",
@@ -6099,19 +6180,19 @@ test("a later turn must refresh products before recommending historical cards", 
     },
     { role: "user", text: "Show it again" },
   ];
-  const stale = await env.api.generateReply(
+  const stale = await env.api.generateReply({
     history,
-    () => {},
-    new AbortController().signal,
+    onText: () => {},
+    signal: new AbortController().signal,
     execute,
-  );
+  });
   assert.equal(stale.presentation, undefined);
-  const fresh = await env.api.generateReply(
+  const fresh = await env.api.generateReply({
     history,
-    () => {},
-    new AbortController().signal,
+    onText: () => {},
+    signal: new AbortController().signal,
     execute,
-  );
+  });
   assert.deepEqual(plain(fresh.presentation.productIds), [productGid(123)]);
 });
 
@@ -6130,15 +6211,15 @@ test("the retired standalone show_products tool cannot execute or publish cards"
     recommendation([]),
   );
   let dispatches = 0;
-  const reply = await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async () => {
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async () => {
       dispatches++;
       return catalogResult(123);
     },
-  );
+  });
   assert.equal(dispatches, 0);
   assert.equal(reply.presentation, undefined);
 });
@@ -6166,12 +6247,12 @@ test("provider failure or cancellation before terminal completion cannot return 
         })(),
       );
       await assert.rejects(
-        env.api.generateReply(
-          [],
-          (text) => observed.push(text),
-          controller.signal,
-          async () => catalogResult(123),
-        ),
+        env.api.generateReply({
+          history: [],
+          onText: (text) => observed.push(text),
+          signal: controller.signal,
+          execute: async () => catalogResult(123),
+        }),
       );
       assert.equal(env.calls.requests.length, 2);
       assert.deepEqual(observed, []);
@@ -6188,12 +6269,12 @@ test("navigation success is passed to the model without creating product evidenc
     ),
     events(completed("The cart is open.")),
   );
-  const reply = await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async () => ({ status: "navigated", path: "/cart" }),
-  );
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async () => ({ status: "navigated", path: "/cart" }),
+  });
   const result = env.calls.requests[1].input.input.find(
     (item) => item.type === "function_call_output",
   );
@@ -6280,15 +6361,15 @@ test("invalid or interrupted navigation yields an honest error without automatic
         events(completed("I could not confirm that navigation.")),
       );
       let dispatched = 0;
-      const reply = await env.api.generateReply(
-        [],
-        () => {},
-        new AbortController().signal,
-        async () => {
+      const reply = await env.api.generateReply({
+        history: [],
+        onText: () => {},
+        signal: new AbortController().signal,
+        execute: async () => {
           dispatched++;
           throw new Error("PRIVATE_NAVIGATION_FAILURE");
         },
-      );
+      });
       assert.equal(dispatched, path === "/cart" ? 1 : 0);
       const result = env.calls.requests[1].input.input.find(
         (item) => item.type === "function_call_output",
@@ -6310,16 +6391,16 @@ test("cancellation between function calls prevents another browser dispatch or p
   );
   let executions = 0;
   await assert.rejects(
-    env.api.generateReply(
-      [],
-      () => {},
-      controller.signal,
-      async () => {
+    env.api.generateReply({
+      history: [],
+      onText: () => {},
+      signal: controller.signal,
+      execute: async () => {
         executions++;
         controller.abort(new Error("Conversation ended"));
         return { products: [], messages: [] };
       },
-    ),
+    }),
     /Conversation ended/,
   );
   assert.equal(executions, 1);
@@ -6336,7 +6417,7 @@ test("an aborted turn cannot accept a late provider completion", async () => {
     })(),
   );
   await assert.rejects(
-    env.api.generateReply([], () => {}, controller.signal),
+    env.api.generateReply({ history: [], onText: () => {}, signal: controller.signal }),
     /Conversation ended/,
   );
   assert.equal(env.calls.requests.length, 1);
@@ -6419,16 +6500,15 @@ test("startup resume exposes only guide reads and the matching saved question pr
         }),
       ),
     );
-    const reply = await env.api.generateReply(
-      [],
-      () => {},
-      new AbortController().signal,
-      async () => guideResult(),
-      "voice",
-      undefined,
-      guideOrigin,
-      saved,
-    );
+    const reply = await env.api.generateReply({
+      history: [],
+      onText: () => {},
+      signal: new AbortController().signal,
+      execute: async () => guideResult(),
+      mode: "voice",
+      storefrontOrigin: guideOrigin,
+      resumeQuestion: saved,
+    });
     assert.deepEqual(
       allowedTools(env.calls.requests[0].input).map((tool) => tool.name),
       ["get_product_guides", numeric ? "ask_measurement" : "ask_question"],
@@ -6477,19 +6557,18 @@ test("startup resume rejects unsolicited actions, catalog reads and another prod
       events(completed("", { output: [catalogCall("unsafe", name, input)] })),
     );
     await assert.rejects(
-      env.api.generateReply(
-        [],
-        () => {},
-        new AbortController().signal,
-        async () => {
+      env.api.generateReply({
+        history: [],
+        onText: () => {},
+        signal: new AbortController().signal,
+        execute: async () => {
           dispatched++;
           return guideResult();
         },
-        "voice",
-        undefined,
-        guideOrigin,
-        savedResumeQuestion(),
-      ),
+        mode: "voice",
+        storefrontOrigin: guideOrigin,
+        resumeQuestion: savedResumeQuestion(),
+      }),
     );
     assert.equal(dispatched, 0, name);
     assert.equal(env.calls.guideReads.length, 0, name);
@@ -6519,16 +6598,15 @@ test("startup cannot invent changed measurement metadata or reuse historic guide
       events(completed("Unverified instructions must not be forwarded.")),
     );
     await assert.rejects(
-      env.api.generateReply(
-        [{ role: "assistant", text: "I read this guide earlier." }],
-        () => {},
-        new AbortController().signal,
-        async () => guideResult(),
-        "voice",
-        undefined,
-        guideOrigin,
-        savedResumeQuestion(),
-      ),
+      env.api.generateReply({
+        history: [{ role: "assistant", text: "I read this guide earlier." }],
+        onText: () => {},
+        signal: new AbortController().signal,
+        execute: async () => guideResult(),
+        mode: "voice",
+        storefrontOrigin: guideOrigin,
+        resumeQuestion: savedResumeQuestion(),
+      }),
       /Only read-only question resume tools are allowed/,
     );
   }
@@ -6690,10 +6768,11 @@ test("voice partial briefings never overlay transcript snapshots", async () => {
     new AbortController().signal,
   );
   await flush();
+  const admissionRecoveries = env.calls.recoveries.length;
   const snapshot = await env.api.readConversation("voice");
   assert.equal(snapshot.busy, true);
   assert.doesNotMatch(JSON.stringify(snapshot), /PRIVATE_UNSPOKEN_BRIEFING/);
-  assert.equal(env.calls.recoveries.length, 0);
+  assert.equal(env.calls.recoveries.length, admissionRecoveries);
   generation.complete("Confirmed product facts for Roman to communicate.");
   await pending;
 });
@@ -7175,15 +7254,15 @@ test("show_view is available as a bounded browser tool without native navigation
     events(completed("Your cart is open.")),
   );
   const calls = [];
-  await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async (...args) => {
+  await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async (...args) => {
       calls.push(args.slice(0, 3));
       return { status: "shown", view: "cart" };
     },
-  );
+  });
   assert.deepEqual(plain(calls), [
     ["show-cart", "show_view", { view: "cart" }],
   ]);
@@ -7222,13 +7301,13 @@ test("plain prose receives one structured repair without publishing a competing 
         }),
       ),
     );
-    const reply = await env.api.generateReply(
-      [],
-      (text) => visible.push(text),
-      new AbortController().signal,
-      () => assert.fail("A repair cannot execute storefront work"),
+    const reply = await env.api.generateReply({
+      history: [],
+      onText: (text) => visible.push(text),
+      signal: new AbortController().signal,
+      execute: () => assert.fail("A repair cannot execute storefront work"),
       mode,
-    );
+    });
     assert.equal(reply.text, mode === "voice" ? "Which room?" : "");
     assert.deepEqual(visible, [reply.text]);
     assert.equal(reply.questionPresentation.question, "Which room?");
@@ -7271,17 +7350,17 @@ test("repairing a repeated written question never replays the preceding cart act
       }),
     ),
   );
-  const reply = await env.api.generateReply(
-    [],
-    (text) => visible.push(text),
-    new AbortController().signal,
-    async (id, name) => {
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: (text) => visible.push(text),
+    signal: new AbortController().signal,
+    execute: async (id, name) => {
       executed.push(name);
       return name === "get_cart"
         ? { currency: "GBP", itemCount: 0, totalPriceMinorUnits: 0, items: [] }
         : { status: "updated", message: "The cart is empty." };
     },
-  );
+  });
   assert.deepEqual(executed, ["get_cart", "clear_cart"]);
   assert.deepEqual(visible, ["The cart is empty."]);
   assert.equal(reply.questionPresentation.callId, "repaired");
@@ -7305,15 +7384,14 @@ test("a fitting-only original cannot authorize a numeric measuring input", async
       ),
     ),
   );
-  const reply = await env.api.generateReply(
-    [],
-    () => {},
-    new AbortController().signal,
-    async () => guideResult(["fitting"]),
-    "text",
-    undefined,
-    guideOrigin,
-  );
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async () => guideResult(["fitting"]),
+    mode: "text",
+    storefrontOrigin: guideOrigin,
+  });
   assert.equal(reply.questionPresentation.measurement, undefined);
   assert.equal(env.calls.requests.length, 3);
   assert.match(
@@ -7332,13 +7410,19 @@ test("missing measuring evidence permits bounded source recovery without replayi
     events(completed("", {output: [guideLookup("recovery", ["measuring"])]})),
     events(completed("", {output: [measurementCall()]})),
   );
-  const reply = await env.api.generateReply([], text => visible.push(text), new AbortController().signal,
-    async (id, name) => {
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: text => visible.push(text),
+    signal: new AbortController().signal,
+    execute: async (id, name) => {
       executed.push(name);
       return name === "get_product_guides" ? guideResult(["measuring"]) : {status: "updated", message: "The cart is empty."};
-    }, "text", undefined, guideOrigin, undefined, undefined, undefined, undefined, undefined, "medium", undefined, undefined, undefined,
-    event => phases.push(event),
-  );
+    },
+    mode: "text",
+    storefrontOrigin: guideOrigin,
+    reasoningEffort: "medium",
+    onDiagnostic: event => phases.push(event),
+  });
   assert.deepEqual(executed, ["clear_cart", "get_product_guides"]);
   assert.deepEqual(allowedToolNames(env.calls.requests[2].input), ["get_product_guides", "ask_question", "ask_measurement"]);
   assert.equal(reply.questionPresentation.measurement.label, "Width");
@@ -7356,9 +7440,16 @@ test("source recovery exhausts its read allowance and can finish with an honest 
     events(completed("", {output: [guideLookup("source-two", ["fitting"])]})),
     events(completed("", {output: [questionCall({message: "I couldn't verify an applicable measuring method.", question: "Would you like to explore another blind?", answers: ["Explore more blinds"]})]})),
   );
-  const reply = await env.api.generateReply([], () => {}, new AbortController().signal, async (id, name) => {
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async (id, name) => {
     executed.push(name); return guideResult(["fitting"]);
-  }, "text", undefined, guideOrigin);
+  },
+    mode: "text",
+    storefrontOrigin: guideOrigin,
+  });
   assert.deepEqual(executed, ["get_product_guides"]);
   assert.equal(env.calls.guideReads.length, 2);
   assert.deepEqual(allowedToolNames(env.calls.requests[3].input), ["ask_question", "ask_measurement"]);
@@ -7406,7 +7497,15 @@ test("read-only resumption preserves saved navigation shortcuts alongside the un
     events(completed("", {output: [questionCall({...questionSelection, navigationActions: []})]})),
     events(completed("", {output: [questionCall({...questionSelection, navigationActions}, "restored")]})),
   );
-  const reply = await env.api.generateReply([], () => {}, new AbortController().signal, async () => assert.fail("no browser action"), "voice", undefined, guideOrigin, saved);
+  const reply = await env.api.generateReply({
+    history: [],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async () => assert.fail("no browser action"),
+    mode: "voice",
+    storefrontOrigin: guideOrigin,
+    resumeQuestion: saved,
+  });
   assert.equal(reply.questionPresentation.callId, "restored");
   assert.deepEqual(plain(reply.questionPresentation.navigationActions), navigationActions);
   assert.match(env.calls.requests[0].input.input.find(item => item.role === "developer" && typeof item.content === "string" && item.content.startsWith("Read-only resume")).content, /navigationActions/);
@@ -7415,7 +7514,13 @@ test("read-only resumption preserves saved navigation shortcuts alongside the un
 for(const mode of ['text','voice']) for(const status of ['opened','blocked']) test('checkout returns an outcome-grounded sign-off without an answer-widget repair: '+mode+' '+status,async()=>{
  const env=setup();const text=status==='opened'?'Checkout is opening in a new tab. I will be here if you need anything else.':'Choose Continue to checkout in your cart. I will be here if you need anything else.';
  env.streams.push(events(completed('',{output:[catalogCall('checkout','open_checkout',{})]})),events(completed('',{output:[{type:'message',content:[{type:'output_text',text}]}]})));
- const calls=[],visible=[];const reply=await env.api.generateReply([],value=>visible.push(value),new AbortController().signal,async(...args)=>{calls.push(args.slice(0,3));return{status}},mode);
+ const calls=[],visible=[];const reply=await env.api.generateReply({
+   history: [],
+   onText: value=>visible.push(value),
+   signal: new AbortController().signal,
+   execute: async(...args)=>{calls.push(args.slice(0,3));return{status}},
+   mode,
+ });
  assert.deepEqual(plain(calls),[['checkout','open_checkout',{}]]);assert.equal(reply.text,text);assert.equal(reply.questionPresentation,undefined);assert.deepEqual(visible,[text]);assert.equal(env.calls.requests.length,2);assert.equal(env.calls.requests[1].input.tool_choice,'none');
 });
 
@@ -7436,16 +7541,16 @@ for (const [status, message, question] of [
         }, "cart-help")] })),
       );
       const calls = [];
-      const reply = await env.api.generateReply(
-        [],
-        () => {},
-        new AbortController().signal,
-        async (...args) => {
+      const reply = await env.api.generateReply({
+        history: [],
+        onText: () => {},
+        signal: new AbortController().signal,
+        execute: async (...args) => {
           calls.push(args.slice(0, 3));
           return { status };
         },
         mode,
-      );
+      });
       assert.deepEqual(plain(calls), [["checkout", "open_checkout", {}]]);
       assert.equal(reply.questionPresentation.callId, "cart-help");
       assert.equal(reply.questionPresentation.question, question);
@@ -7464,18 +7569,29 @@ for (const [status, message, question] of [
 test('checkout handoff rejects unsolicited follow-on tools after the browser outcome',async()=>{
  const env=setup();let executions=0;
  env.streams.push(events(completed('',{output:[catalogCall('checkout','open_checkout',{})]})),events(completed('',{output:[catalogCall('repeat','open_checkout',{})]})));
- await assert.rejects(env.api.generateReply([],()=>{},new AbortController().signal,async()=>{executions++;return{status:'opened'}}),/no further tools/);
+ await assert.rejects(env.api.generateReply({
+   history: [],
+   onText: ()=>{},
+   signal: new AbortController().signal,
+   execute: async()=>{executions++;return{status:'opened'}},
+ }),/no further tools/);
  assert.equal(executions,1);assert.equal(env.calls.requests[1].input.tool_choice,'none');
 });
 
 function memoryReply(env, options = {}) {
-  return env.api.generateReply(
-    options.history ?? [], options.onText ?? (() => {}), options.signal ?? new AbortController().signal,
-    options.execute, options.mode ?? "text", undefined, guideOrigin,
-    undefined, undefined, undefined, undefined, undefined, "medium",
-    options.memory ?? { memo: {}, throughSequence: 10, checkpoints: [] }, options.recall, options.visualizations,
-    options.onDiagnostic,
-  );
+  return env.api.generateReply({
+    history: options.history ?? [],
+    onText: options.onText ?? (() => {}),
+    signal: options.signal ?? new AbortController().signal,
+    execute: options.execute,
+    mode: options.mode ?? "text",
+    storefrontOrigin: guideOrigin,
+    reasoningEffort: "medium",
+    memory: options.memory ?? { memo: {}, throughSequence: 10, checkpoints: [] },
+    recallHistory: options.recall,
+    visualizations: options.visualizations,
+    onDiagnostic: options.onDiagnostic,
+  });
 }
 
 test("terminal memory patches stay private and use the same completion in text and voice", async () => {
@@ -7956,19 +8072,22 @@ test("a later guide-free turn can compact durable text while retaining prior-rea
     env.streams.push(events(completed("", { output: [measurementCall({
       ...measurementSelection, memoryUpdate: null,
     })] })));
-    const reply = await env.api.generateReply(
-      [{ role: "assistant", text: "The established guide method is wall to wall at the top, without deductions. ".repeat(400) }],
-      () => {}, new AbortController().signal,
-      () => assert.fail("Prior-read authority does not need another native read"),
-      mode, undefined, guideOrigin, undefined, undefined,
-      {
+    const reply = await env.api.generateReply({
+      history: [{ role: "assistant", text: "The established guide method is wall to wall at the top, without deductions. ".repeat(400) }],
+      onText: () => {},
+      signal: new AbortController().signal,
+      execute: () => assert.fail("Prior-read authority does not need another native read"),
+      mode,
+      storefrontOrigin: guideOrigin,
+      guideReuse: {
         cached,
         read: () => assert.fail("No new PDF read expected"),
         clear: () => assert.fail("No navigation expected"),
       },
-      undefined, undefined, "medium", { memo: {}, throughSequence: 11, checkpoints: [] },
-      undefined, undefined, (event) => diagnostics.push(event),
-    );
+      reasoningEffort: "medium",
+      memory: { memo: {}, throughSequence: 11, checkpoints: [] },
+      onDiagnostic: (event) => diagnostics.push(event),
+    });
     assert.equal(env.calls.requests.length, 1);
     assert.deepEqual(guideFiles(env.calls.requests[0].input), []);
     assert.deepEqual(env.calls.requests[0].input.context_management, [{ type: "compaction", compact_threshold: 24000 }]);
@@ -7995,14 +8114,18 @@ test("selected library originals also defer compaction without changing their ex
     events(completed("", { output: [measurementCall({ ...measurementSelection, memoryUpdate: null })] })),
   );
   const executions = [];
-  const reply = await env.api.generateReply(
-    [{ role: "user", text: "Long durable conversation. ".repeat(1500) }],
-    () => {}, new AbortController().signal,
-    async (id, name) => { executions.push([id, name]); return library.result; },
-    "text", undefined, guideOrigin, undefined, undefined, undefined, library.reuse,
-    undefined, "medium", { memo: {}, throughSequence: 10, checkpoints: [] },
-    undefined, undefined, (event) => diagnostics.push(event),
-  );
+  const reply = await env.api.generateReply({
+    history: [{ role: "user", text: "Long durable conversation. ".repeat(1500) }],
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async (id, name) => { executions.push([id, name]); return library.result; },
+    mode: "text",
+    storefrontOrigin: guideOrigin,
+    libraryReuse: library.reuse,
+    reasoningEffort: "medium",
+    memory: { memo: {}, throughSequence: 10, checkpoints: [] },
+    onDiagnostic: (event) => diagnostics.push(event),
+  });
   assert.deepEqual(executions, [["library-discovery", "discover_guides"]]);
   assert.equal(env.calls.requests.length, 3);
   assert.deepEqual(diagnostics.filter((event) => event.type === "request").map((event) => event.compactionEnabled), [true, true, false]);

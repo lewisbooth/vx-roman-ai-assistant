@@ -2,7 +2,7 @@ import type { HeadersFunction, LoaderFunctionArgs } from "react-router";
 import { data, useLoaderData, useRevalidator } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { APP_NAME } from "../../shared/brand";
-import { authenticate } from "../shopify.server";
+import { authenticateMerchantAdmin } from "../auth.server";
 import { getChatVolume } from "../insights/chat-volume.server";
 import { ChatVolumeView } from "../insights/ChatVolumeView";
 import { getConversationOverview } from "../insights/repository.server";
@@ -15,7 +15,7 @@ import { ConversationList, RecordedUsage } from "../insights/ConversationViews";
 import { EstimatedCosts, PricingHistory } from "../pricing/PricingViews";
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
-  const { session } = await authenticate.admin(request);
+  const { session } = await authenticateMerchantAdmin(request);
   const params = new URL(request.url).searchParams;
   const pages = params.getAll("page");
   const page = pages.length === 0 ? 1 : Number(pages[0]);
@@ -80,13 +80,17 @@ export default function Home() {
       <s-button
         slot="secondary-actions"
         onClick={() => void revalidator.revalidate()}
-        loading={revalidator.state !== "idle"}
+        loading={revalidator.state === "idle" ? undefined : true}
       >
         Refresh
       </s-button>
       <DailySpend report={spend} page={overview.page} />
       <SessionMetricsView metrics={metrics} range={spend} />
       <ChatVolumeView report={chatVolume} />
+      <s-section heading="Quota">
+        <s-paragraph>Review shared session and spend limits for both stores.</s-paragraph>
+        <s-button href="/app/quota">Manage quota</s-button>
+      </s-section>
       <s-section heading="Conversations">
         <s-stack gap="base">
           <s-paragraph>

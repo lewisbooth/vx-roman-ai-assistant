@@ -1,3 +1,4 @@
+import type { Prisma } from "@prisma/client";
 import prisma from "../db.server";
 import type { ModelUsageUpdate, VoiceUsage } from "./contracts";
 
@@ -26,7 +27,10 @@ export async function recordModelUsage(
   conversationId: string,
   assistantId: string,
   usage: ModelUsageUpdate,
+  options: { db?: Prisma.TransactionClient; settleUnavailable?: boolean } = {},
 ): Promise<void> {
+  const db = options.db ?? prisma;
+  const hasReportedCounts = usage.inputTokens !== null || usage.outputTokens !== null || usage.totalTokens !== null;
   const counts = [
     usage.inputTokens,
     usage.cachedInputTokens,
@@ -58,8 +62,9 @@ export async function recordModelUsage(
   }
   const now = new Date();
   // Lock the receipt key until the owner-checked insert or terminal advance
-  // finishes. Terminal and repeat pending callbacks are no-ops.
-  const changed = await prisma.$executeRaw`
+  // finishes. Analysis may receive measured usage after its expired claim was
+  // marked unavailable. All other terminal receipts remain immutable.
+  const changed = await db.$executeRaw`
     MERGE INTO [ModelUsage] WITH (HOLDLOCK) AS existing
     USING (
       SELECT ${usage.id} AS [id], message.[conversationId], message.[id] AS [assistantId],
@@ -75,7 +80,9 @@ export async function recordModelUsage(
     ON existing.[id] = receipt.[id]
     WHEN MATCHED AND existing.[conversationId] = receipt.[conversationId]
       AND existing.[assistantId] = receipt.[assistantId]
-      AND existing.[status] = N'pending' AND receipt.[status] <> N'pending'
+      AND (existing.[status] = N'pending' OR (
+        existing.[status] = N'unavailable' AND ${options.settleUnavailable === true && hasReportedCounts} = 1
+      )) AND receipt.[status] <> N'pending'
       THEN UPDATE SET [model] = receipt.[model], [serviceTier] = receipt.[serviceTier], [status] = receipt.[status],
         [inputTokens] = receipt.[inputTokens], [cachedInputTokens] = receipt.[cachedInputTokens],
         [cacheWriteInputTokens] = receipt.[cacheWriteInputTokens], [outputTokens] = receipt.[outputTokens],
@@ -95,7 +102,7 @@ export async function recordModelUsage(
 
   // Only a no-op needs a read to distinguish an authorized replay from an
   // unknown reply owner or a receipt UUID already bound to another reply.
-  const replay = await prisma.modelUsage.findFirst({
+  const replay = await db.modelUsage.findFirst({
     where: {
       id: usage.id,
       conversationId,

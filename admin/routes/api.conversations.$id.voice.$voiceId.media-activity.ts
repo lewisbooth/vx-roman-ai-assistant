@@ -8,7 +8,7 @@ export function action({ request, params }: ActionFunctionArgs) {
   return handleJsonRequest(request, "POST", async () => {
     const conversation = await authenticateConversation(request, params.id);
     const { clientId } = voiceClientInput(await readJsonObject(request));
-    const idleExpiresAt = noteVoiceMediaActivity(conversation.id, voiceSessionId(params.voiceId), clientId);
+    const idleExpiresAt = await noteVoiceMediaActivity(conversation.id, voiceSessionId(params.voiceId), clientId);
     return { idleExpiresAt, idleRemainingMs: idleExpiresAt ? Math.max(0, Date.parse(idleExpiresAt) - Date.now()) : null };
   });
 }

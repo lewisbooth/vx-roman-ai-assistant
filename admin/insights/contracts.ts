@@ -75,7 +75,22 @@ export interface InspectedVoiceSession {
   cost: CostEstimate;
 }
 
+export const inspectionSections = [
+  "transcript",
+  "tools",
+  "model",
+  "voice",
+  "images",
+] as const;
+export type InspectionSection = (typeof inspectionSections)[number];
+export type InspectionPages = Partial<Record<InspectionSection, number>>;
+export const inspectionPageSize = 25;
+// Prisma's SQL Server offsets and transcript sequence numbers are signed ints.
+export const maxInspectionPage =
+  Math.floor(2_147_483_647 / inspectionPageSize) + 1;
+
 export interface ConversationInspection {
+  pages: Record<InspectionSection, { page: number; next: number | null }>;
   conversation: ConversationListItem & { origin: string };
   messages: ConversationMessage[];
   tools: {

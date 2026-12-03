@@ -15,7 +15,6 @@ import { ConversationError } from "../conversations/errors.server";
 import { MAX_TURN_TOOL_CALLS } from "../conversations/limits.server";
 import { lockConversationWrite, withConversationWrite } from "../conversations/transaction.server";
 
-const processStartedAt = new Date();
 const maxProductDrafts = 20;
 const maxManualWrites = 200;
 const uuidPattern =
@@ -213,7 +212,7 @@ export async function executeMeasurementTool(
     throw new ConversationError(400, "Invalid measurement call ID.");
   const call = parseCall(name, args);
   const argumentsJson = JSON.stringify(call.arguments);
-  return withConversationWrite(conversationId, async (transaction) => {
+  return withConversationWrite(conversationId, async (transaction, liveTurn) => {
     const conversation = await requireActive(transaction, conversationId);
     const existing = await transaction.toolInvocation.findUnique({
       where: {
@@ -245,9 +244,9 @@ export async function executeMeasurementTool(
         status: "pending",
         requestId: conversation.pendingRequestId ?? "",
       },
-      select: { createdAt: true },
+      select: { id: true },
     });
-    if (!assistant || assistant.createdAt < processStartedAt)
+    if (!assistant || !liveTurn)
       throw new ConversationError(
         409,
         "This reply is no longer waiting for measurements.",

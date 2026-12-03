@@ -13,10 +13,11 @@ import type {
   VoiceTurnPart,
   VoiceSessionSnapshot,
 } from "./voice";
-import type {
-  CartAddedProduct,
-  CartAddedSample,
-  CartToolName,
+import {
+  isCartMutation,
+  type CartAddedProduct,
+  type CartAddedSample,
+  type CartToolName,
 } from "./cart-tools";
 import type { ProductConfigurationToolName } from "./product-configuration";
 import type { ProductGuide, ProductGuideKind } from "./product-guides";
@@ -124,6 +125,10 @@ export interface BrowserToolInvocation {
   name: BrowserToolName;
   arguments: Record<string, unknown>;
   status: "pending" | "running";
+}
+
+export function requiresDurableReceipt(name: string): boolean {
+  return isCartMutation(name) || name === "apply_measurements" || name === "configure_product";
 }
 
 export interface ToolClaim {

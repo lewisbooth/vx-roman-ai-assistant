@@ -108,15 +108,48 @@ test("deletion discards observations even when the already dispatched request fi
   const deleted = await database.windowPhoto.findUniqueOrThrow({ where: { id: photo.id } }); assert.equal(deleted.analysisJson, null);
   await assert.rejects(api.readWindowAnalysis(f.owner.id, photo.id), error => error.status === 404);
 });
-test("background analysis bounds concurrency independently of image generation", async () => {
+test("two workers share two paid analysis slots including a deleted photo with a request in flight", async () => {
   const f = await fixture(); const release = gate(); const normal = provider;
   provider = async (...args) => { await release.promise; return normal(...args); };
+  const peer = load();
   const photos = [];
-  for (let i = 0; i < 4; i++) photos.push(await api.saveWindow(f.owner, f.conversation.id, { ...f.upload, requestId: randomUUID(), title: `Room ${i}` }));
-  await until(() => calls.length === 2); await pause(40); assert.equal(calls.length, 2);
+  for (let i = 0; i < 4; i++) {
+    const worker = i % 2 ? peer : api;
+    photos.push(await worker.saveWindow(f.owner, f.conversation.id, { ...f.upload, requestId: randomUUID(), title: `Room ${i}` }));
+  }
+  await until(() => calls.length === 2);
+  const running = await database.windowPhoto.findMany({ where: { analysisStatus: "analyzing" } });
+  assert.equal(running.length, 2);
+  await api.deleteWindow(f.owner.id, running[0].id);
+  const waiting = await database.windowPhoto.findFirstOrThrow({ where: { analysisStatus: "queued" } });
+  assert.equal((await peer.waitForWindowAnalysis(f.owner.id, waiting.id, 100)).status, "queued");
+  assert.equal(calls.length, 2);
   release.resolve(); for (const photo of photos) await settled(photo.id);
   assert.equal(calls.length, 4);
+  assert.equal(new Set(calls.map(([, options]) => options.usageId)).size, 4);
 });
+test("an accepted photo stays readable when queued analysis reaches the session limit before dispatch", async () => {
+  const f = await fixture();
+  const photo = await api.saveWindow(f.owner, f.conversation.id, f.upload);
+  await settled(photo.id);
+  const where = { id: 1 };
+  const settings = await database.romanQuotaSettings.findUniqueOrThrow({ where });
+  try {
+    await database.romanQuotaSettings.update({ where, data: { sessionSpendUsd: 0 } });
+    await database.windowPhoto.update({ where: { id: photo.id }, data: {
+      analysisStatus: "queued", analysisJson: null, analysisAttempts: 0, analysisUsageId: null, analysisCompletedAt: null,
+    } });
+    api.kickRoomAnalysis();
+    const denied = await settled(photo.id);
+    assert.equal(denied.uploadStatus, "ready");
+    assert.equal(denied.analysisStatus, "failed");
+    assert.equal(calls.length, 1);
+    assert.equal(await database.modelUsage.count(), 1);
+  } finally {
+    await database.romanQuotaSettings.update({ where, data: { sessionSpendUsd: settings.sessionSpendUsd } });
+  }
+});
+
 test("old photos remain without analysis and failed analysis does not fail the upload", async () => {
   const f = await fixture(); provider = async () => { throw new Error("Provider details must remain private."); };
   const photo = await api.saveWindow(f.owner, f.conversation.id, f.upload); const failed = await settled(photo.id);
@@ -124,14 +157,40 @@ test("old photos remain without analysis and failed analysis does not fail the u
   await database.windowPhoto.update({ where: { id: photo.id }, data: { analysisStatus: null, analysisVersion: null, analysisQueuedAt: null, consentVersion: "roman-window-photo-v1" } });
   api.kickRoomAnalysis(); await pause(30); assert.equal(calls.length, 1); assert.equal(await api.readWindowAnalysis(f.owner.id, photo.id), null);
 });
-test("restart resumes queued work and retries an interrupted request only once", async () => {
-  const f = await fixture(); const photo = await api.saveWindow(f.owner, f.conversation.id, f.upload); await settled(photo.id);
-  await database.windowPhoto.update({ where: { id: photo.id }, data: { analysisStatus: "analyzing", analysisJson: null } });
-  api = load(); api.kickRoomAnalysis(); const retried = await settled(photo.id);
-  assert.equal(retried.analysisAttempts, 2); assert.equal(calls.length, 2);
-  await database.windowPhoto.update({ where: { id: photo.id }, data: { analysisStatus: "analyzing", analysisJson: null } });
-  api = load(); api.kickRoomAnalysis(); const exhausted = await settled(photo.id);
-  assert.equal(exhausted.analysisStatus, "failed"); assert.equal(calls.length, 2);
+test("a peer preserves live work, reconciles expired dispatch on its next pass and fences late observations", async () => {
+  const f = await fixture(); const release = gate(); const normal = provider;
+  provider = async (...args) => { await release.promise; return normal(...args); };
+  const photo = await api.saveWindow(f.owner, f.conversation.id, f.upload);
+  await until(() => calls.length === 1);
+  const peer = load();
+  assert.equal((await peer.waitForWindowAnalysis(f.owner.id, photo.id, 100)).status, "analyzing");
+  await database.windowPhoto.update({ where: { id: photo.id }, data: { analysisLeaseExpiresAt: new Date(0) } });
+  peer.kickRoomAnalysis();
+  const expired = await settled(photo.id);
+  assert.equal(expired.analysisStatus, "failed");
+  assert.equal(expired.analysisAttempts, 1);
+  assert.equal((await database.modelUsage.findUniqueOrThrow({ where: { id: expired.analysisUsageId } })).status, "unavailable");
+  release.resolve();
+  await until(async () => (await database.modelUsage.findUniqueOrThrow({ where: { id: expired.analysisUsageId } })).totalTokens === 150);
+  assert.equal((await database.windowPhoto.findUniqueOrThrow({ where: { id: photo.id } })).analysisJson, null);
+  assert.equal(calls.length, 1);
+});
+test("an expired pre-dispatch claim can be recovered when no usage receipt was committed", async () => {
+  const f = await fixture();
+  const photo = await api.saveWindow(f.owner, f.conversation.id, f.upload);
+  await settled(photo.id);
+  const orphanUsageId = randomUUID();
+  await database.windowPhoto.update({ where: { id: photo.id }, data: {
+    analysisStatus: "analyzing", analysisUsageId: orphanUsageId, analysisLeaseExpiresAt: new Date(0), analysisJson: null,
+  } });
+  const peer = load();
+  api.kickRoomAnalysis(); peer.kickRoomAnalysis();
+  const recovered = await settled(photo.id);
+  assert.equal(recovered.analysisStatus, "completed");
+  assert.equal(recovered.analysisAttempts, 2);
+  assert.notEqual(recovered.analysisUsageId, orphanUsageId);
+  assert.equal(calls.length, 2);
+  assert.equal(await database.modelUsage.count({ where: { id: orphanUsageId } }), 0);
 });
 test("a missing shared credential blocks new uploads before persistence or provider usage", async () => {
   const f = await fixture(); delete process.env.OPENAI_API_KEY;

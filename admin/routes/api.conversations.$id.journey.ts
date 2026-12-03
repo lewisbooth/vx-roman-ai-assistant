@@ -15,7 +15,7 @@ function handle({ request, params }: LoaderFunctionArgs) {
     await assertServiceAvailable();
     const input = journeyInput(await readJsonObject(request));
     const snapshot = await appendJourney(conversation.id, input);
-    noteVoicePageView(conversation.id, input);
+    if (snapshot.voice?.status === "active") await noteVoicePageView(conversation.id, input);
     return snapshot;
   });
 }

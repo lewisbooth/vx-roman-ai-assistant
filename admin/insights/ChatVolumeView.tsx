@@ -20,16 +20,15 @@ function chatCount(count: number) {
 }
 
 export function ChatVolumeView({ report }: { report: ChatVolumeReport }) {
-  const { counts, limit, start, windowMs } = report;
+  const { counts, start, windowMs } = report;
   const total = counts.reduce((sum, count) => sum + count, 0);
   const peak = Math.max(...counts);
-  const minutes = windowMs / 60_000;
 
   return (
     <s-section heading="New chats · past 24 hours">
       <s-stack gap="base">
         <s-paragraph>
-          {chatCount(total)} · Peak {recordedNumber(peak)} per {minutes} min
+          {chatCount(total)} in this store · Peak {recordedNumber(peak)} per hour
         </s-paragraph>
         <TimeSeriesPlot
           samples={counts.map((value, index) => {
@@ -42,21 +41,13 @@ export function ChatVolumeView({ report }: { report: ChatVolumeReport }) {
           })}
           label="New chats chart"
           title="New chats in the past 24 hours"
-          description={`New chats in consecutive ${minutes}-minute UTC intervals. The dashed line marks the quota of ${limit} chats per interval. Use the left and right arrow keys, Home or End to move between intervals.`}
-          axisLabel={`New chats per ${minutes} min`}
+          description="Chats started in this store in consecutive one-hour UTC intervals ending at the latest refresh. Use the left and right arrow keys, Home or End to move between intervals."
+          axisLabel="New chats per hour"
           idle="Hover or select an interval to see how many chats started."
           formatValue={(value) => chatCount(value ?? 0)}
           formatTick={recordedNumber}
-          reference={{
-            value: limit,
-            label: `Limit · ${limit} per ${minutes} min`,
-          }}
           wholeNumberTicks
         />
-        <s-paragraph color="subdued">
-          The chart uses UTC intervals. The quota window starts with a request,
-          so its boundaries can differ from the chart.
-        </s-paragraph>
       </s-stack>
     </s-section>
   );

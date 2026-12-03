@@ -56,7 +56,13 @@ function setup() {
     enabled: true,
     linked: true,
     present: true,
+    pending: true,
     db: {
+      $transaction: async (work) => work(mock.db),
+      $queryRaw: async (_, ...ids) => {
+        assert.deepEqual(ids, [conversationId, assistantId]);
+        return mock.pending ? [{ id: assistantId }] : [];
+      },
       conversation: {
         findUnique: async () => ({
           shop: "shop.myshopify.com",
@@ -107,16 +113,19 @@ function setup() {
     },
     selectedWindowPhotoId: photoId,
     select: async (...args) => {
+      await args.pop()(mock.db);
       calls.push(["select", args]);
       return photo;
     },
     rename: async (...args) => {
+      await args.pop()(mock.db);
       calls.push(["rename", args]);
       if (args[3] !== photo.revision)
         throw new module.exports.ConversationError(409, "This image name changed in another tab.");
       return { ...photo, title: args[2], revision: 4 };
     },
     start: async (...args) => {
+      await args.pop()(mock.db);
       calls.push(["start", args]);
       return {
         id: randomUUID(),
@@ -328,4 +337,20 @@ test("unconfirmed failures are not replayed and cancellation preserves already a
     { name: "AbortError" },
   );
   assert.equal(app.receipts.has("after-abort"), false);
+});
+
+test("a replaced advisor turn cannot reserve, mutate or rewrite a photo tool receipt", async () => {
+  const app = setup();
+  const turn = await app.create();
+  const rename = app.mock.rename;
+  app.mock.rename = (...args) => {
+    app.mock.pending = false;
+    return rename(...args);
+  };
+  const args = { windowId: app.photoId, title: "Stale title", revision: app.photo.revision };
+  await assert.rejects(turn.execute("stale", "rename_window", args), /no longer pending/);
+  assert.equal(app.calls.some(([name]) => name === "rename"), false);
+  assert.equal(app.receipts.get("stale").completedAt, undefined);
+  await assert.rejects(turn.execute("next", "rename_window", args), /no longer pending/);
+  assert.equal(app.receipts.has("next"), false);
 });

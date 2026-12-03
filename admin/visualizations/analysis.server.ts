@@ -1,12 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as pause } from "node:timers/promises";
-import type { WindowPhoto } from "@prisma/client";
+import type { Prisma, WindowPhoto } from "@prisma/client";
 import prisma from "../db.server";
 import { ConversationError } from "../conversations/errors.server";
 import { ROOM_ANALYSIS_VERSION } from "../prompts/room-analysis.server";
 import { ROOM_ANALYSIS_WAIT_MS } from "../../shared/room-analysis";
 import { isMediaId } from "../../shared/visualizations";
 import { recordModelUsage } from "../usage/repository.server";
+import { assertCurrentSpend } from "../quota/repository.server";
+import { lockSqlResource } from "../sql-lock.server";
+import { mediaSqlNow } from "./clock.server";
 import { MEDIA_CONSENT_VERSION } from "./config.server";
 import { readAsset } from "./storage.server";
 import { analyzeRoomPhoto, analysisUsage, ROOM_ANALYSIS_TIMEOUT_MS } from "./analysis-provider.server";
@@ -14,8 +17,9 @@ import { photoAnalysisFacts, type WindowAnalysisRead } from "./photo-metadata.se
 
 const MAX_CONCURRENT = 2;
 const MAX_ATTEMPTS = 2;
-const tasks = new Map<string, Promise<void>>();
-let recovery: Promise<void> | undefined;
+// Covers the entire 30-second provider request plus SQL/Blob bookkeeping.
+const LEASE_MS = 120_000;
+const tasks = new Set<string>();
 let pumping: Promise<void> | undefined;
 let pumpAgain = false;
 let timer: ReturnType<typeof setInterval> | undefined;
@@ -42,20 +46,59 @@ export async function waitForWindowAnalysis(ownerId: string, windowId: string, t
   }
 }
 
-async function recoverAnalyses() {
-  recovery ??= (async () => {
-    const interrupted = await prisma.windowPhoto.findMany({ where: { analysisStatus: "analyzing" } });
-    for (const photo of interrupted) {
-      if (photo.analysisUsageId) await recordModelUsage(photo.conversationId, photo.id, analysisUsage(photo.analysisUsageId, "failed"));
-      const retry = !photo.deletedAt && photo.analysisAttempts < MAX_ATTEMPTS;
-      await prisma.windowPhoto.updateMany({ where: { id: photo.id, analysisStatus: "analyzing" }, data: {
-        analysisStatus: retry ? "queued" : "failed",
-        analysisCompletedAt: retry ? null : new Date(),
-        analysisJson: null,
-      } });
+async function recoverExpiredAnalyses(tx: Prisma.TransactionClient, now: Date) {
+  const expired = await tx.windowPhoto.findMany({
+    where: { analysisLeaseExpiresAt: { lte: now } },
+    select: { id: true, analysisUsageId: true, analysisAttempts: true, analysisStatus: true, deletedAt: true },
+    take: 16, orderBy: { analysisLeaseExpiresAt: "asc" },
+  });
+  for (const photo of expired) {
+    const receipt = photo.analysisUsageId ? await tx.modelUsage.findUnique({
+      where: { id: photo.analysisUsageId }, select: { status: true },
+    }) : null;
+    // Dispatch requires a committed receipt. Only an unsubmitted claim is replayable.
+    const requeue = !receipt && !photo.deletedAt && photo.analysisAttempts < MAX_ATTEMPTS;
+    const released = await tx.windowPhoto.updateMany({
+      where: { id: photo.id, analysisUsageId: photo.analysisUsageId, analysisStatus: photo.analysisStatus, analysisLeaseExpiresAt: { lte: now } },
+      data: {
+        analysisLeaseExpiresAt: null,
+        ...(photo.analysisStatus === "analyzing" ? {
+          analysisStatus: requeue ? "queued" : "failed", analysisJson: null, analysisCompletedAt: requeue ? null : now,
+        } : {}),
+      },
+    });
+    if (released.count && photo.analysisUsageId && receipt?.status === "pending") {
+      await tx.modelUsage.updateMany({
+        where: { id: photo.analysisUsageId, assistantId: photo.id, status: "pending" },
+        data: { status: "unavailable", completedAt: now },
+      });
     }
-  })().catch((error) => { recovery = undefined; throw error; });
-  await recovery;
+  }
+}
+
+async function claimAnalysis() {
+  return prisma.$transaction(async (tx) => {
+    await lockSqlResource(tx, "RomanRoomAnalysis");
+    const now = await mediaSqlNow(tx);
+    await recoverExpiredAnalyses(tx, now);
+    // A deleted photo can still have an in-flight paid call until its lease ends.
+    const active = await tx.windowPhoto.count({ where: { analysisLeaseExpiresAt: { gt: now } } });
+    if (active >= MAX_CONCURRENT) return null;
+    const photo = await tx.windowPhoto.findFirst({ where: {
+      analysisStatus: "queued", analysisVersion: ROOM_ANALYSIS_VERSION, consentVersion: MEDIA_CONSENT_VERSION,
+      analysisAttempts: { lt: MAX_ATTEMPTS }, uploadStatus: "ready", deletedAt: null,
+      owner: { revokedAt: null },
+    }, orderBy: [{ analysisQueuedAt: "asc" }, { id: "asc" }] });
+    if (!photo) return null;
+    const usageId = randomUUID();
+    const claimed = await tx.windowPhoto.updateMany({ where: {
+      id: photo.id, analysisStatus: "queued", deletedAt: null, owner: { revokedAt: null },
+    }, data: {
+      analysisStatus: "analyzing", analysisAttempts: { increment: 1 }, analysisStartedAt: now,
+      analysisUsageId: usageId, analysisLeaseExpiresAt: new Date(now.getTime() + LEASE_MS),
+    } });
+    return claimed.count ? { photo, usageId } : null;
+  });
 }
 async function runAnalysis(photo: WindowPhoto, usageId: string) {
   const signal = AbortSignal.timeout(ROOM_ANALYSIS_TIMEOUT_MS);
@@ -65,51 +108,52 @@ async function runAnalysis(photo: WindowPhoto, usageId: string) {
     if (live.consentVersion !== MEDIA_CONSENT_VERSION || live.analysisVersion !== ROOM_ANALYSIS_VERSION || !process.env.OPENAI_API_KEY?.trim()) throw new Error("Room analysis is unavailable.");
     const bytes = await readAsset(photo.assetKey);
     if (createHash("sha256").update(bytes).digest("hex") !== photo.sha256) throw new Error("The saved image changed.");
-    await availablePhoto(photo.ownerId, photo.id);
     signal.throwIfAborted();
-    await recordModelUsage(photo.conversationId, photo.id, analysisUsage(usageId, "pending"));
+    await prisma.$transaction(async (tx) => {
+      const now = await mediaSqlNow(tx);
+      const retained = await tx.windowPhoto.updateMany({ where: {
+        id: photo.id, ownerId: photo.ownerId, deletedAt: null, uploadStatus: "ready", owner: { revokedAt: null },
+        analysisStatus: "analyzing", analysisUsageId: usageId, analysisLeaseExpiresAt: { gt: now },
+        sha256: photo.sha256, consentVersion: MEDIA_CONSENT_VERSION, analysisVersion: ROOM_ANALYSIS_VERSION,
+      }, data: { analysisLeaseExpiresAt: new Date(now.getTime() + LEASE_MS) } });
+      if (!retained.count) throw new Error("Room analysis claim expired.");
+      await assertCurrentSpend(tx, photo.conversationId, now, photo.createdAt);
+      await recordModelUsage(photo.conversationId, photo.id, analysisUsage(usageId, "pending"), { db: tx });
+    });
     dispatched = true;
+    signal.throwIfAborted();
     const observations = await analyzeRoomPhoto(bytes, {
       usageId, signal,
-      onUsage: (usage) => recordModelUsage(photo.conversationId, photo.id, usage),
+      onUsage: (usage) => recordModelUsage(photo.conversationId, photo.id, usage, { settleUnavailable: true }),
     });
     // A deleted/revoked photo must never receive newly completed metadata.
     const published = await prisma.windowPhoto.updateMany({ where: {
       id: photo.id, ownerId: photo.ownerId, deletedAt: null, uploadStatus: "ready",
       owner: { revokedAt: null }, analysisStatus: "analyzing", analysisUsageId: usageId,
-      sha256: photo.sha256, analysisVersion: ROOM_ANALYSIS_VERSION,
-    }, data: { analysisStatus: "completed", analysisJson: JSON.stringify(observations), analysisCompletedAt: new Date() } });
-    if (!published.count) await prisma.windowPhoto.updateMany({ where: { id: photo.id, analysisStatus: "analyzing", analysisUsageId: usageId }, data: { analysisStatus: "failed", analysisJson: null, analysisCompletedAt: new Date() } });
+      sha256: photo.sha256, analysisVersion: ROOM_ANALYSIS_VERSION, analysisLeaseExpiresAt: { gt: await mediaSqlNow() },
+    }, data: { analysisStatus: "completed", analysisJson: JSON.stringify(observations), analysisCompletedAt: new Date(), analysisLeaseExpiresAt: null } });
+    if (!published.count) throw new Error("Room analysis could not be published.");
   } catch {
     // No remote response text, image data or personal observations enter logs.
     try { if (dispatched) await recordModelUsage(photo.conversationId, photo.id, analysisUsage(usageId, "failed")); }
     catch { console.error("[Roman] Room-analysis usage could not be saved."); }
-    await prisma.windowPhoto.updateMany({ where: { id: photo.id, analysisStatus: "analyzing", analysisUsageId: usageId }, data: {
-      analysisStatus: "failed", analysisJson: null, analysisCompletedAt: new Date(),
+    await prisma.windowPhoto.updateMany({ where: { id: photo.id, analysisStatus: { in: ["analyzing", "failed"] }, analysisUsageId: usageId, analysisLeaseExpiresAt: { not: null } }, data: {
+      analysisStatus: "failed", analysisJson: null, analysisCompletedAt: new Date(), analysisLeaseExpiresAt: null,
     } });
   }
 }
 async function pump() {
-  await recoverAnalyses();
   while (tasks.size < MAX_CONCURRENT) {
-    const photo = await prisma.windowPhoto.findFirst({ where: {
-      analysisStatus: "queued", analysisVersion: ROOM_ANALYSIS_VERSION,
-      analysisAttempts: { lt: MAX_ATTEMPTS }, uploadStatus: "ready", deletedAt: null,
-      owner: { revokedAt: null },
-    }, orderBy: [{ analysisQueuedAt: "asc" }, { id: "asc" }] });
-    if (!photo) break;
-    const usageId = randomUUID();
-    const claimed = await prisma.windowPhoto.updateMany({ where: { id: photo.id, analysisStatus: "queued", deletedAt: null }, data: {
-      analysisStatus: "analyzing", analysisAttempts: { increment: 1 }, analysisStartedAt: new Date(), analysisUsageId: usageId,
-    } });
-    if (!claimed.count) continue;
-    const task = runAnalysis(photo, usageId).catch(() => {
+    const claimed = await claimAnalysis();
+    if (!claimed) break;
+    const { photo, usageId } = claimed;
+    tasks.add(usageId);
+    void runAnalysis(photo, usageId).catch(() => {
       console.error("[Roman] Room analysis could not be saved.");
-    }).finally(() => { tasks.delete(photo.id); kickRoomAnalysis(); });
-    tasks.set(photo.id, task);
+    }).finally(() => { tasks.delete(usageId); kickRoomAnalysis(); });
   }
 }
-/** The single server process owns a small durable queue, separate from generation. */
+/** Every instance may drain the shared SQL queue, independently of preview generation. */
 export function kickRoomAnalysis(): void {
   if (pumping) { pumpAgain = true; return; }
   pumping = pump().catch(() => {

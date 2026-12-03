@@ -1,5 +1,5 @@
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { authenticate } from "../shopify.server";
+import { authenticateMerchantAdmin } from "../auth.server";
 import {
   readAdminAsset,
   deleteWindow,
@@ -15,7 +15,7 @@ const missing = () =>
   });
 
 export const loader = async ({ request, params }: LoaderFunctionArgs) => {
-  const { session } = await authenticate.admin(request);
+  const { session } = await authenticateMerchantAdmin(request);
   const { id, assetType, assetId } = params;
   if (
     !id ||
@@ -51,7 +51,7 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
 };
 
 export const action = async ({ request, params }: ActionFunctionArgs) => {
-  const { session } = await authenticate.admin(request);
+  const { session } = await authenticateMerchantAdmin(request);
   if (request.method !== "DELETE")
     throw new Response("Method not allowed.", {
       status: 405,

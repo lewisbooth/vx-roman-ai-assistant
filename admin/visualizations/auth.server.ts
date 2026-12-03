@@ -4,24 +4,30 @@ import { allowedOrigin, authorizeStorefrontCredential } from "../conversations/a
 import { ConversationError } from "../conversations/errors.server";
 import { isMediaId } from "../../shared/visualizations";
 import { isConversationStorefrontForShop } from "../../shared/storefronts";
+import { lockSqlResource } from "../sql-lock.server";
+import { mediaSqlNow } from "./clock.server";
 
 export const galleryTokenHash = (token: string) => createHash("sha256").update(token).digest("hex");
 export type GalleryIdentity = { id: string; shop: string; origin: string };
 const MAX_NEW_GALLERIES_PER_WINDOW = 100;
 const NEW_GALLERY_WINDOW_MS = 10 * 60 * 1000;
-const creationWindows = new Map<string, { startedAt: number; count: number }>();
 export async function createGalleryOwner(shop: string, origin: string) {
   if (!isConversationStorefrontForShop(shop, origin)) throw new ConversationError(401, "Gallery authorization failed.");
-  const now = Date.now();
-  let window = creationWindows.get(shop);
-  if (!window || now - window.startedAt >= NEW_GALLERY_WINDOW_MS) {
-    window = { startedAt: now, count: 0 };
-    creationWindows.set(shop, window);
-  }
-  if (window.count >= MAX_NEW_GALLERIES_PER_WINDOW) throw new ConversationError(429, "Too many new galleries. Please try again later.");
-  window.count++;
   const token = randomBytes(32).toString("base64url");
-  const owner = await prisma.galleryOwner.create({ data: { id: randomUUID(), shop, origin, tokenHash: galleryTokenHash(token) } });
+  const owner = await prisma.$transaction(async tx => {
+    await lockSqlResource(tx, `RomanGalleryBootstrap:${shop}`);
+    const now = await mediaSqlNow(tx);
+    const count = await tx.galleryOwner.count({ where: {
+      shop, createdAt: { gt: new Date(now.getTime() - NEW_GALLERY_WINDOW_MS) },
+    } });
+    if (count >= MAX_NEW_GALLERIES_PER_WINDOW) {
+      throw new ConversationError(429, "Too many new galleries. Please try again later.");
+    }
+    return tx.galleryOwner.create({
+      data: { id: randomUUID(), shop, origin, tokenHash: galleryTokenHash(token), createdAt: now, lastSeenAt: now },
+      select: { id: true },
+    });
+  }, { maxWait: 10_000 });
   return { ownerId: owner.id, token, apiBaseUrl: `${new URL(process.env.SHOPIFY_APP_URL!).origin}/api/gallery` };
 }
 export async function authorizeGallery(id: string, token: string, origin: string, shop?: string): Promise<GalleryIdentity> {

@@ -8,10 +8,12 @@ import { addDocumentResponseHeaders } from "./shopify.server";
 import { startAvailabilityProbes } from "./conversations/availability.server";
 import { startRoomAnalysisWorker } from "./visualizations/analysis.server";
 import { startGalleryMaintenance } from "./visualizations/jobs.server";
+import { startVoiceMaintenance } from "./voice/maintenance.server";
 
 startAvailabilityProbes();
 startRoomAnalysisWorker();
 startGalleryMaintenance();
+startVoiceMaintenance();
 
 export const streamTimeout = 5000;
 

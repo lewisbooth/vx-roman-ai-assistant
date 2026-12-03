@@ -64,6 +64,7 @@ import {
   createToolInvocation,
   failToolInvocation,
   getBrowserToolContext,
+  takeBrowserToolDelivery,
   claimToolInvocation,
 } from "./repository.server";
 
@@ -81,7 +82,7 @@ export type BrowserToolOutcome =
   | { error: string; catalogError?: CatalogQueryError; retryAfterSeconds?: number };
 interface BrowserWaiter {
   invocationId?: string;
-  resolve?: (result: BrowserToolOutcome) => void;
+  wake?: () => void;
 }
 const waiting = new Map<string, BrowserWaiter>();
 
@@ -133,8 +134,6 @@ export async function requestBrowserTool(
   // its invocation while the runner accepts a replacement turn.
   const waiter: BrowserWaiter = {};
   waiting.set(conversationId, waiter);
-  let deadline: AbortSignal | undefined;
-  let onAbort: (() => void) | undefined;
   try {
     const invocation = await createToolInvocation(conversationId, assistantId, {
       providerCallId,
@@ -145,19 +144,28 @@ export async function requestBrowserTool(
       signal,
       AbortSignal.timeout(45_000),
     ]);
-    deadline = actionDeadline;
-    return await new Promise<BrowserToolOutcome>((resolve, reject) => {
-      onAbort = () =>
-        reject(
-          new Error(
-            "The storefront action did not finish. A full page load may have interrupted confirmation; check the current page before retrying.",
-          ),
-        );
-      waiter.resolve = resolve;
-      actionDeadline.addEventListener("abort", onAbort, { once: true });
-      if (actionDeadline.aborted) onAbort();
-      else onUpdate?.();
-    });
+    if (!actionDeadline.aborted) onUpdate?.();
+    while (!actionDeadline.aborted) {
+      // Arm the wake before reading. A submission on this process wakes the
+      // owner immediately; another replica commits the same SQL delivery.
+      let wake!: () => void;
+      const notified = new Promise<void>((resolve) => { wake = resolve; });
+      waiter.wake = wake;
+      const timer = setTimeout(wake, 350);
+      actionDeadline.addEventListener("abort", wake, { once: true });
+      try {
+        const delivery = await takeBrowserToolDelivery(conversationId, invocation.id);
+        if (delivery && !signal.aborted) return delivery;
+        await notified;
+      } finally {
+        clearTimeout(timer);
+        actionDeadline.removeEventListener("abort", wake);
+        waiter.wake = undefined;
+      }
+    }
+    throw new Error(
+      "The storefront action did not finish. A full page load may have interrupted confirmation; check the current page before retrying.",
+    );
   } catch (error) {
     if (waiter.invocationId) {
       const outcome = await failToolInvocation(
@@ -169,7 +177,6 @@ export async function requestBrowserTool(
     }
     throw error;
   } finally {
-    if (deadline && onAbort) deadline.removeEventListener("abort", onAbort);
     if (waiting.get(conversationId) === waiter) waiting.delete(conversationId);
     if (waiter.invocationId) onUpdate?.();
   }
@@ -321,7 +328,8 @@ export async function submitBrowserToolResult(
               }
             : {}),
         },
+    outcome,
   );
   const pending = waiting.get(conversationId);
-  if (pending?.invocationId === invocationId) pending.resolve?.(outcome);
+  if (pending?.invocationId === invocationId) pending.wake?.();
 }

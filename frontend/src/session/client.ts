@@ -2,9 +2,9 @@ import { parseCheckoutCall } from "../../../shared/checkout";
 import { GALLERY_STORAGE_KEY, isMediaId, isMediaPart, isWindowPhotoDto } from "../../../shared/visualizations";
 import {
   MAX_MESSAGE_LENGTH,
+  requiresDurableReceipt,
   CONVERSATION_HISTORY_PAGE_SIZE,
   MAX_HISTORY_UPDATES,
-  MAX_PRODUCT_CARDS,
   CONVERSATION_STORAGE_KEY,
   type ConversationBootstrap,
   type ConversationHistoryEntry,
@@ -33,7 +33,6 @@ import {
   parseProductGuidesCall,
 } from "../../../shared/product-guides";
 import {
-  isCartMutation,
   isCartTool,
   parseCartAddedProduct,
   parseCartAddedSample,
@@ -59,6 +58,7 @@ import {
   type VoiceSelectionInput,
 } from "../../../shared/questions";
 import {
+  isProductListPart,
   parseProductChoice,
   parseProductChoiceReference,
   productChoiceText,
@@ -72,6 +72,7 @@ import type {
 import { isConversationStorefront } from "../../../shared/storefronts";
 import type { ConversationClient, ConversationClientState } from "./types";
 import { createConversationHistory } from "./history";
+import { shopperToken } from "./shopper-token";
 import { followReplyEvents } from "./reply-events";
 import { markReply, replyPerformance } from "../reply-performance";
 import { persistWelcomeState } from "../welcome-state";
@@ -424,17 +425,7 @@ function validMessage(message: unknown): message is ConversationMessage {
                 typeof part.endMs === "number" &&
                 Number.isFinite(part.endMs) &&
                 Number(part.endMs) >= Number(part.startMs)) ||
-              (part.type === "products" &&
-                part.version === 1 &&
-                typeof part.invocationId === "string" &&
-                UUID.test(part.invocationId) &&
-                Array.isArray(part.productIds) &&
-                part.productIds.length <= MAX_PRODUCT_CARDS &&
-                part.productIds.every(
-                  (id) =>
-                    typeof id === "string" &&
-                    /^gid:\/\/shopify\/Product\/\d+$/.test(id),
-                )) ||
+              isProductListPart(part) ||
               (part.type === "page_view" &&
                 part.version === 1 &&
                 typeof part.title === "string" &&
@@ -527,14 +518,6 @@ class SessionRequestError extends Error {
   ) {
     super(message);
   }
-}
-
-function requiresDurableReceipt(name: string) {
-  return (
-    isCartMutation(name) ||
-    name === "apply_measurements" ||
-    name === "configure_product"
-  );
 }
 
 function pendingUserMessage(
@@ -932,6 +915,10 @@ export function createConversationClient(
       const stored: unknown = JSON.parse(window.localStorage.getItem(GALLERY_STORAGE_KEY) ?? "null");
       if (record(stored) && isMediaId(stored.ownerId) && typeof stored.token === "string" && /^[A-Za-z0-9_-]{43}$/.test(stored.token)) gallery = { ownerId: stored.ownerId, token: stored.token };
     } catch { /* Gallery persistence is optional; its owner reports storage availability. */ }
+    const token = shopperToken(gallery?.token ?? resume?.token);
+    const sessionToken = typeof token === "string" ? token : await token;
+    if (requestedEpoch !== epoch || disposed)
+      throw new SessionRequestError("The conversation has changed.");
     const url = new URL("/apps/roman/bootstrap", window.location.origin);
     url.searchParams.set("storefront_origin", window.location.origin);
     const sendBootstrap = (includeGallery: boolean) => request(url.href, {
@@ -939,7 +926,7 @@ export function createConversationClient(
       mode: "same-origin",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...(resume ? { conversationId: resume.conversationId, token: resume.token } : {}), ...(includeGallery && gallery ? { gallery } : {}) }),
+      body: JSON.stringify({ sessionToken, ...(resume ? { conversationId: resume.conversationId, token: resume.token } : {}), ...(includeGallery && gallery ? { gallery } : {}) }),
     });
     let result: unknown;
     try { result = await sendBootstrap(true); }
@@ -2025,7 +2012,9 @@ export function createConversationClient(
             return;
           }
           if (!attempted && current()) voiceRecoveryAttempts++;
-          if (error instanceof MicrophonePermissionError) cancelVoiceRecovery();
+          if (error instanceof MicrophonePermissionError ||
+              (error instanceof SessionRequestError && error.status === 429))
+            cancelVoiceRecovery();
           if (current()) update({ voice: { status: "error", muted: false,
             error: "Voice is reconnecting. You can also continue in text." } });
         } finally {
@@ -2055,8 +2044,11 @@ export function createConversationClient(
           voiceEpoch === failureVoiceEpoch
         )
           {
-            update({ voice: { status: "error", muted: false, error: message } });
             const terminal = state.conversation?.voice;
+            const error = terminal?.closeReason === "policy" && terminal.error
+              ? terminal.error
+              : message;
+            update({ voice: { status: "error", muted: false, error } });
             if (recover && canRecoverVoice(terminal?.closeReason)) scheduleVoiceRecovery();
             else if (terminal?.closeReason) cancelVoiceRecovery();
           }
@@ -2095,6 +2087,10 @@ export function createConversationClient(
         })
         .catch((error: unknown) => {
           if (!current()) return;
+          if (error instanceof SessionRequestError && error.status === 429) {
+            failVoice(error.message, "policy");
+            return;
+          }
           if (!retry && error instanceof SessionRequestError &&
               (error.status === 0 || error.status >= 500)) {
             scheduleHeartbeat(id, startedVoiceEpoch, true);

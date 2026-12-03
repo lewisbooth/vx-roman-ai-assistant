@@ -87,6 +87,7 @@ function setup({ idleExpiresAt = IDLE_EXPIRES_AT } = {}) {
     order: [],
   };
   const logs = [];
+  const admissions = [];
   let api;
   const mock = {
     authorize: async (id, token) => {
@@ -136,10 +137,14 @@ function setup({ idleExpiresAt = IDLE_EXPIRES_AT } = {}) {
     TextDecoder,
     Uint8Array,
     Buffer,
-    console: { error: (...args) => logs.push(plain(args)) },
+    process: { env: {}, pid: 1 },
+    console: {
+      error: (...args) => logs.push(plain(args)),
+      info: (_label, entry) => admissions.push(JSON.parse(entry)),
+    },
   });
   api = module.exports;
-  return { api, mock, calls, logs };
+  return { api, mock, calls, logs, admissions };
 }
 
 function request(route, options = {}) {
@@ -188,6 +193,9 @@ test("voice start authorizes the conversation and passes only the validated offe
   });
   assert.deepEqual(env.calls.authorize, [{ id: ID, token: TOKEN }]);
   assert.deepEqual(env.calls.start, [[ID, { ...START, voice: "marin" }]]);
+  assert.deepEqual(env.admissions.map(({ operation, shop, outcome }) => [operation, shop, outcome]), [
+    ["voice_start", "hd-dev-single.myshopify.com", "admitted"],
+  ]);
   assert.equal(response.headers.get("Cache-Control"), "no-store");
   assert.equal(response.headers.get("Access-Control-Allow-Origin"), ORIGIN);
   assert.equal(response.headers.get("X-Content-Type-Options"), "nosniff");

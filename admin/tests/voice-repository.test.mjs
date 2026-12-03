@@ -85,10 +85,13 @@ after(async () => {
 });
 
 async function reserve(voiceId = randomUUID(), owner = clientId) {
-  return repository.reserveVoiceSession(conversationId, {
+  const result = await repository.reserveVoiceSession(conversationId, {
     voiceId,
     clientId: owner,
   });
+  // Advance the fixture relative to the instant admission read from SQL.
+  if (result.created) clock = result.session.createdAt.getTime();
+  return result;
 }
 function caption(overrides = {}) {
   return {
@@ -178,6 +181,35 @@ test("the database prevents a second active session even outside the repository"
     }),
     { code: "P2002" },
   );
+});
+
+test("two servers racing for the fiftieth fleet slot admit exactly one caller", async () => {
+  const peer = load();
+  const chats = Array.from({ length: 50 }, () => randomUUID());
+  await database.conversation.createMany({
+    data: chats.map((id) => ({
+      id,
+      shop: "hd-dev-single.myshopify.com",
+      origin: "https://hd-dev-single.myshopify.com",
+      credentialHash: randomUUID(),
+      credentialExpiresAt: new Date(clock + 86_400_000),
+    })),
+  });
+  await database.voiceSession.createMany({
+    data: chats.slice(1).map((id) => ({
+      id: randomUUID(), conversationId: id, clientId,
+      ownerId: repository.voiceOwnerId, leaseExpiresAt: new Date(clock + 45_000),
+    })),
+  });
+  const competing = [
+    [repository, conversationId],
+    [peer, chats[0]],
+  ];
+  const results = await Promise.allSettled(competing.map(([instance, id]) =>
+    instance.reserveVoiceSession(id, { voiceId: randomUUID(), clientId })));
+  assert.equal(results.filter((result) => result.status === "fulfilled").length, 1);
+  assert.equal(results.find((result) => result.status === "rejected").reason.status, 429);
+  assert.equal(await database.voiceSession.count(), 50);
 });
 
 test("cancel before start persists a terminal request and prevents late provider reservation", async () => {
@@ -359,7 +391,7 @@ test("an expired heartbeat cannot revive voice, and terminal failure remains vis
   assert.equal((await reserve()).created, true);
 });
 
-test("a healthy heartbeat locks only its conversation then renews in one statement", async () => {
+test("a healthy heartbeat checks quota under its chat lock and renews with one update", async () => {
   const { session } = await reserve();
   clock += 20000;
   const statements = [];
@@ -376,23 +408,20 @@ test("a healthy heartbeat locks only its conversation then renews in one stateme
   }
   const queries = statements.map((sql) => sql.trimStart())
     .filter((sql) => /^(SELECT|UPDATE)\b/i.test(sql));
-  assert.equal(queries.length, 2, statements.join("\n"));
   assert.match(queries[0], /^SELECT\b.*\bUPDLOCK\b.*\bWHERE\b.*\bid\b/is);
-  assert.match(queries[1], /^UPDATE\b.*\bOUTPUT\s+INSERTED\.\*/is);
+  const updates = queries.filter((sql) => /^UPDATE\b/i.test(sql));
+  assert.equal(updates.length, 1, statements.join("\n"));
+  assert.match(updates[0], /UPDATE .*\[VoiceSession\].*OUTPUT\s+INSERTED\.\*.*\[ownerId\]/is);
 });
 
-test("a heartbeat cannot renew an unexpired lease from before process startup", async () => {
+test("only the socket owner can renew a healthy lease after a peer starts", async () => {
   const { session } = await reserve();
   clock++;
-  const restarted = load();
-  await assert.rejects(
-    restarted.heartbeatVoiceSession(conversationId, session.id, clientId),
-    { status: 409 },
-  );
-  const stored = await database.voiceSession.findUniqueOrThrow({ where: { id: session.id } });
-  assert.equal(stored.status, "failed");
-  assert.equal(stored.closeReason, "transport_lost");
-  assert.equal(stored.leaseExpiresAt.getTime(), session.leaseExpiresAt.getTime());
+  const peer = load();
+  await assert.rejects(peer.heartbeatVoiceSession(conversationId, session.id, clientId), { status: 409 });
+  assert.equal((await peer.getVoiceState(conversationId)).status, "starting");
+  const renewed = await repository.heartbeatVoiceSession(conversationId, session.id, clientId);
+  assert.equal(renewed.leaseExpiresAt.getTime(), clock + repository.VOICE_LEASE_MS);
 });
 
 test("heartbeats renew active sessions beyond ten minutes without changing their identity", async () => {
@@ -415,11 +444,13 @@ test("heartbeats renew active sessions beyond ten minutes without changing their
   assert.equal(await database.voiceTranscript.count(), 1);
 });
 
-test("server restart abandons its prior connection without erasing transcript or replaying start", async () => {
+test("another server recovers the expired connection without erasing transcript or replaying start", async () => {
   const { session } = await reserve();
   const recorded = await append(session.id);
   clock++;
   const restarted = load();
+  assert.equal((await restarted.getVoiceState(conversationId)).status, "starting");
+  clock += repository.VOICE_LEASE_MS;
   assert.equal(
     (await restarted.getVoiceState(conversationId)).status,
     "failed",
@@ -765,7 +796,7 @@ for (const connected of [false, true]) {
           { status: "failed", error: "Connection lost" },
         );
       else {
-        clock += outcome === "expiry" ? repository.VOICE_LEASE_MS : 1;
+        clock += repository.VOICE_LEASE_MS;
         if (outcome === "restart") repository = load();
         await repository.recoverVoiceSessions(conversationId);
       }

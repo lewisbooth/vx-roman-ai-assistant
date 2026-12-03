@@ -12,6 +12,7 @@ import {
 import { allowedOrigin, UUID_PATTERN } from "./auth.server";
 import {
   ConversationError,
+  QuotaError,
   prismaRequestErrorCode,
   ServiceUnavailableError,
 } from "./errors.server";
@@ -131,7 +132,7 @@ async function handleRequest(
             error instanceof ServiceUnavailableError
               ? "SERVICE_UNAVAILABLE"
               : known
-                ? errorCodes[error.status]
+                ? error instanceof QuotaError ? error.code : errorCodes[error.status]
                 : "server_error",
           message: known
             ? error.message
@@ -193,6 +194,10 @@ export async function readJsonObject(
 }
 
 export function bootstrapInput(value: Record<string, unknown>) {
+  const sessionToken = value.sessionToken;
+  if (sessionToken !== undefined && (typeof sessionToken !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(sessionToken)))
+    throw new ConversationError(400, "Send a valid shopper session credential.");
+  const shopper = sessionToken === undefined ? {} : { sessionToken };
   let gallery: { ownerId: string; token: string } | undefined;
   if (value.gallery !== undefined) {
     const input = value.gallery;
@@ -211,11 +216,8 @@ export function bootstrapInput(value: Record<string, unknown>) {
       throw new ConversationError(400, "Send a valid saved gallery identity.");
     gallery = { ownerId: input.ownerId, token: input.token };
   }
-  const keys = Object.keys(value).filter((key) => key !== "gallery");
-  if (keys.length === 0)
-    return gallery
-      ? { gallery, conversationId: undefined, token: undefined }
-      : undefined;
+  const keys = Object.keys(value).filter((key) => key !== "gallery" && key !== "sessionToken");
+  if (keys.length === 0) return { ...shopper, ...(gallery ? { gallery } : {}), conversationId: undefined, token: undefined };
   if (
     keys.length !== 2 ||
     !keys.includes("conversationId") ||
@@ -230,6 +232,7 @@ export function bootstrapInput(value: Record<string, unknown>) {
       "Send an empty object or the saved conversationId and token.",
     );
   return {
+    ...shopper,
     conversationId: value.conversationId,
     token: value.token,
     ...(gallery ? { gallery } : {}),

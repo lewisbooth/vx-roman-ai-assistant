@@ -3,6 +3,7 @@ import { CONVERSATION_STORAGE_KEY } from "../../shared/conversation";
 import styles from "./bootstrap.css?inline";
 import layoutCss from "./storefront.css?inline";
 import { attachHeaderLauncher } from "./header-launcher";
+import { createElement, isVisible } from "./bootstrap-dom";
 import type { AssistantRuntime } from "./runtime";
 import { readWelcomeState } from "./welcome-state";
 import { brandLogoUrl, ROMAN_LOGO_ALT } from "./brand-logo";
@@ -57,7 +58,7 @@ function loadRuntime(url: string, retry: boolean): Promise<RuntimeModule> {
   }
   let failed = false;
   const promise = new Promise<RuntimeModule>((resolve, reject) => {
-    const script = document.createElement("script");
+    const script = createElement("script");
     script.src = url;
     script.dataset.romanRuntime = "";
     const finish = (error?: Error) => {
@@ -158,7 +159,7 @@ class RomanAssistant extends HTMLElement {
   connectedCallback() {
     if (this.#headerLauncher) return;
     const shadow = this.shadowRoot ?? this.attachShadow({ mode: "open" });
-    const style = document.createElement("style");
+    const style = createElement("style");
     style.textContent = styles;
     shadow.replaceChildren(style);
     this.#headerLauncher = attachHeaderLauncher(
@@ -173,7 +174,7 @@ class RomanAssistant extends HTMLElement {
   }
 
   #createPanel() {
-    const panel = document.createElement("section");
+    const panel = createElement("section");
     panel.hidden = !this.#open;
     panel.dataset.romanPanel = "";
     panel.ariaLabel = this.dataset.label || APP_NAME;
@@ -204,8 +205,7 @@ class RomanAssistant extends HTMLElement {
         const controls = [...panel.querySelectorAll<HTMLElement>(
           "a[href],button,input,textarea,select,[tabindex]",
         )].filter((element) => element.tabIndex >= 0 &&
-          !element.matches(":disabled") && element.getClientRects().length &&
-          getComputedStyle(element).visibility !== "hidden");
+          !element.matches(":disabled") && isVisible(element));
         const edge = event.shiftKey ? controls[0] : controls.at(-1);
         if (!edge || this.shadowRoot!.activeElement === edge) {
           event.preventDefault();
@@ -218,7 +218,7 @@ class RomanAssistant extends HTMLElement {
       this.#setOpen(false);
     });
     this.shadowRoot!.append(panel);
-    const layout = document.createElement("style");
+    const layout = createElement("style");
     layout.dataset.romanLayout = "";
     layout.textContent = layoutCss;
     this.#layout = layout;
@@ -257,6 +257,7 @@ class RomanAssistant extends HTMLElement {
     this.#headerLauncher?.setOpen(open);
     this.#runtime?.setOpen(open);
     if (open) {
+      document.dispatchEvent(new CustomEvent("roman:open", { detail: { restored: !focus } }));
       this.#closeButton?.focus(focusOptions);
       this.#runtime?.focus();
     } else if (focus) this.#headerLauncher?.focus();

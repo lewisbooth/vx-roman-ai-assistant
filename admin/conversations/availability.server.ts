@@ -1,7 +1,10 @@
 import OpenAI from "openai";
 import {
+  claimApiProbe,
+  finishApiProbe,
   getApiAvailability,
   setApiAvailability,
+  type ApiAvailability,
 } from "../api-errors/repository.server";
 import { ServiceUnavailableError } from "./errors.server";
 
@@ -13,8 +16,12 @@ export const UNAVAILABLE_MESSAGE = "Roman is currently unavailable";
 export type AvailabilityStatus = "available" | "degraded" | "suspended";
 
 let status: AvailabilityStatus = "available";
-let initialization: Promise<void> | undefined;
-let persistence: Promise<void> = Promise.resolve();
+const refreshIntervalMs = 3_000;
+let refreshAt = 0;
+let refreshing: Promise<void> | undefined;
+let statusWork: Promise<void> = Promise.resolve();
+let refreshTimer: ReturnType<typeof setInterval> | undefined;
+let storeUnavailable = false;
 let probeTimer: ReturnType<typeof setTimeout> | undefined;
 let probing = false;
 let probeDelayMs = 1_000;
@@ -88,81 +95,84 @@ async function probeModels() {
   if (probing || status === "available") return;
   probing = true;
   try {
-    if (await checkModel(PRIMARY_TEXT_MODEL)) {
-      probeDelayMs = 1_000;
-      await transition("available");
-    } else if (FALLBACK_TEXT_MODEL && status === "suspended" && (await checkModel(FALLBACK_TEXT_MODEL))) {
-      probeDelayMs = 1_000;
-      await transition("degraded");
-    } else {
-      probeDelayMs = Math.min(probeDelayMs * 2, 30_000);
+    const claim = await claimApiProbe();
+    if (!claim) {
+      probeDelayMs = refreshIntervalMs;
+      await initialize(true);
+      return;
     }
+    let recovery: "healthy" | "fallback" | null = null;
+    if (await checkModel(PRIMARY_TEXT_MODEL)) recovery = "healthy";
+    else if (claim.kind === "outage" && FALLBACK_TEXT_MODEL && await checkModel(FALLBACK_TEXT_MODEL))
+      recovery = "fallback";
+    await serializeStatus(async () => {
+      const result = await finishApiProbe(claim, recovery);
+      applyStatus(result.state);
+      probeDelayMs = result.delayMs;
+    });
+  } catch {
+    probeDelayMs = Math.min(30_000, 2 * probeDelayMs);
+    markStoreUnavailable();
   } finally {
     probing = false;
     scheduleProbe();
   }
 }
 
-function transition(next: AvailabilityStatus): Promise<void> {
-  if (status === next) return persistence;
-  status = next;
-  if (next === "available" && probeTimer) {
-    clearTimeout(probeTimer);
-    probeTimer = undefined;
+function applyStatus(state: ApiAvailability) {
+  const next = state === "healthy" ? "available" : state === "fallback" ? "degraded" : "suspended";
+  if (status !== next) {
+    status = next;
+    probeDelayMs = 1_000;
+    if (probeTimer) {
+      clearTimeout(probeTimer);
+      probeTimer = undefined;
+    }
+    if (next === "suspended")
+      for (const listener of suspensionListeners) listener();
+    console.warn("[Roman] API availability changed.", { status: next });
   }
-  if (next === "suspended")
-    for (const listener of suspensionListeners) listener();
-  console.warn("[Roman] API availability changed.", { status: next });
-  persistence = persistence.then(async () => {
-    try {
-      await setApiAvailability(
-        next === "available"
-          ? "healthy"
-          : next === "degraded"
-            ? "fallback"
-            : "outage",
-      );
-    } catch {
-      console.error("[Roman] API availability incident could not be saved.");
-    }
-  });
   scheduleProbe();
-  return persistence;
 }
 
-async function initialize() {
-  initialization ??= (async () => {
+function markStoreUnavailable() {
+  if (!storeUnavailable) console.error("[Roman] API availability incident store unavailable.");
+  storeUnavailable = true;
+  applyStatus("outage");
+}
+
+function serializeStatus(work: () => Promise<void>) {
+  const pending = statusWork.then(work);
+  // Later refreshes and transitions must still run if this caller fails.
+  statusWork = pending.catch(() => {});
+  return pending;
+}
+
+function initialize(force = false): Promise<void> {
+  if (refreshing) return refreshing;
+  if (!force && Date.now() < refreshAt) return statusWork;
+  refreshing = serializeStatus(async () => {
     try {
-      const saved = await getApiAvailability();
-      status =
-        saved === "healthy"
-          ? "available"
-          : saved === "fallback"
-            ? "degraded"
-            : "suspended";
-      if (status === "degraded" && !FALLBACK_TEXT_MODEL) {
-        // A saved fallback incident cannot route to a retired model. Preserve
-        // the outage until the configured primary's recovery probe succeeds.
-        await transition("suspended");
-      } else {
-        if (status === "suspended")
-          for (const listener of suspensionListeners) listener();
-        scheduleProbe();
-      }
+      let saved = await getApiAvailability();
+      if (saved === "fallback" && !FALLBACK_TEXT_MODEL)
+        saved = await setApiAvailability("outage", "fallback");
+      storeUnavailable = false;
+      applyStatus(saved);
     } catch {
-      // A persisted outage must not silently become healthy on restart merely
-      // because the incident store could not be read.
-      status = "suspended";
-      console.error("[Roman] API availability incident could not be read.");
-      scheduleProbe();
+      markStoreUnavailable();
     }
-  })();
-  await initialization;
+    refreshAt = Date.now() + refreshIntervalMs;
+  }).finally(() => { refreshing = undefined; });
+  return refreshing;
 }
 
-/** Start persisted-incident probes as soon as the server bundle loads. */
+/** Refresh even on idle hosts so local voice listeners see remote suspensions. */
 export function startAvailabilityProbes(): void {
   void initialize();
+  if (!refreshTimer) {
+    refreshTimer = setInterval(() => { void initialize(true); }, refreshIntervalMs);
+    refreshTimer.unref?.();
+  }
 }
 
 export async function getAvailabilityStatus(): Promise<AvailabilityStatus> {
@@ -192,14 +202,26 @@ export function isServiceSuspended(): boolean {
 export async function reportPrimaryUnavailable(): Promise<void> {
   await initialize();
   if (status === "available")
-    await transition(FALLBACK_TEXT_MODEL ? "degraded" : "suspended");
+    await reportFailure(FALLBACK_TEXT_MODEL ? "fallback" : "outage", "healthy");
   else scheduleProbe();
 }
 
 export async function reportFallbackUnavailable(): Promise<void> {
   await initialize();
   // A concurrent successful primary probe already restored the service.
-  if (status !== "available") await transition("suspended");
+  if (status === "degraded") await reportFailure("outage", "fallback");
+}
+
+function reportFailure(state: ApiAvailability, expected: ApiAvailability) {
+  return serializeStatus(async () => {
+    try {
+      const actual = await setApiAvailability(state, expected);
+      storeUnavailable = false;
+      applyStatus(actual);
+    } catch {
+      markStoreUnavailable();
+    }
+  });
 }
 
 export function onServiceSuspended(listener: () => void): () => void {

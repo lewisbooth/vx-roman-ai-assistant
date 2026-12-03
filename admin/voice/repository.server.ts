@@ -4,12 +4,17 @@ import type { VoiceTranscriptFragment } from "../../shared/voice-transcript";
 import { isVoiceCloseReason, type VoiceCloseReason, type VoiceEventPart } from "../../shared/voice";
 import type { QuestionPart } from "../../shared/questions";
 import { ROMAN_WELCOME_QUESTION } from "../prompts/shared.server";
+import { assertCurrentSpend, assertTurnQuota } from "../quota/repository.server";
+import { VOICE_MODEL } from "./provider.server";
 import prisma from "../db.server";
 import { ConversationError } from "../conversations/errors.server";
 import { withConversationWrite } from "../conversations/transaction.server";
+import { lockSqlResource } from "../sql-lock.server";
 
 export const VOICE_LEASE_MS = 45_000;
-const processStartedAt = new Date();
+export const VOICE_CAPACITY = 50;
+// Each process has exactly one identity for the lifetime of its sideband sockets.
+export const voiceOwnerId = randomUUID();
 const activeStatuses = ["starting", "active"];
 const uuidPattern =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -75,10 +80,7 @@ export function expiredVoiceSessionWhere(
 ): Prisma.VoiceSessionWhereInput {
   return {
     status: { in: activeStatuses },
-    OR: [
-      { leaseExpiresAt: { lte: now } },
-      { createdAt: { lt: processStartedAt } },
-    ],
+    leaseExpiresAt: { lte: now },
   };
 }
 
@@ -129,7 +131,8 @@ async function voiceTransaction<T>(
     try {
       return { value: await operation(transaction) };
     } catch (error) {
-      if (error instanceof ConversationError) return { error };
+      // Admission and heartbeat denials roll back session activity and lease renewals.
+      if (error instanceof ConversationError && error.status !== 429) return { error };
       throw error;
     }
   });
@@ -173,13 +176,21 @@ export async function reserveVoiceSession(
       })
     )
       throw new ConversationError(409, "Voice is already active in this chat.");
+    const admittedAt = await assertTurnQuota(transaction, conversationId);
+    await lockSqlResource(transaction, "RomanVoiceCapacity");
+    const occupied = await transaction.voiceSession.count({
+      where: { status: { in: activeStatuses }, leaseExpiresAt: { gt: new Date() } },
+    });
+    if (occupied >= VOICE_CAPACITY)
+      throw new ConversationError(429, "Roman is helping other customers. Try voice again shortly.");
     const session = await transaction.voiceSession.create({
       data: {
         id: voiceId,
+        ownerId: voiceOwnerId,
         conversationId,
         clientId,
-        createdAt: now,
-        leaseExpiresAt: new Date(now.getTime() + VOICE_LEASE_MS),
+        createdAt: admittedAt,
+        leaseExpiresAt: new Date(admittedAt.getTime() + VOICE_LEASE_MS),
       },
     });
     await transaction.conversation.update({
@@ -234,7 +245,7 @@ export async function activateVoiceSession(
     if (session.status === "active") return session;
     const updated = await transaction.voiceSession.update({
       where: { id: voiceId },
-      data: { status: "active", providerId },
+      data: { status: "active", providerId, model: VOICE_MODEL },
     });
     await transaction.conversation.update({
       where: { id: conversationId },
@@ -321,6 +332,7 @@ export async function markVoiceStarted(
     requireActiveConversation(conversation.status);
     if (session.status !== "active" || !session.providerId)
       throw new ConversationError(409, "Voice is not connected.");
+    await assertCurrentSpend(transaction, conversationId, undefined, session.createdAt);
     const started = await appendVoiceEvent(transaction, session, "started");
     if (!started || !offerWelcome) return;
     const messages = await transaction.conversationMessage.findMany({
@@ -405,13 +417,16 @@ export async function heartbeatVoiceSession(
       OUTPUT INSERTED.*
       WHERE [id] = ${voiceId} AND [conversationId] = ${conversationId}
         AND [clientId] = ${clientId} AND [status] IN (N'starting', N'active')
-        AND [leaseExpiresAt] > ${now} AND [createdAt] >= ${processStartedAt}
+        AND [leaseExpiresAt] > ${now} AND [ownerId] = ${voiceOwnerId}
         AND EXISTS (
           SELECT 1 FROM [dbo].[Conversation]
           WHERE [id] = ${conversationId} AND [status] = N'active'
         );
     `;
-    if (renewed) return renewed;
+    if (renewed) {
+      await assertCurrentSpend(transaction, conversationId, undefined, renewed.createdAt);
+      return renewed;
+    }
 
     // Only rejected renewals need to diagnose ownership and commit recovery.
     const conversation = await requireConversation(transaction, conversationId);
@@ -424,7 +439,7 @@ export async function heartbeatVoiceSession(
     );
     requireActiveConversation(conversation.status);
     requireActiveSession(session);
-    throw new Error("A live voice lease did not match its renewal guard.");
+    throw new ConversationError(409, "This server does not own the voice connection.");
   });
 }
 
@@ -508,6 +523,7 @@ export async function cancelVoiceSession(
   voiceId: string,
   clientId: string,
   outcome: VoiceCloseOutcome = { status: "closed" },
+  locateOwner = false,
 ): Promise<VoiceSession> {
   requireUuid(voiceId);
   requireUuid(clientId);
@@ -526,6 +542,10 @@ export async function cancelVoiceSession(
           404,
           "This voice session could not be found.",
         );
+      // A control received on another server must drain the owner's sideband
+      // before releasing the slot. A stop that beats startup is a tombstone.
+      if (locateOwner && existing.ownerId && activeStatuses.includes(existing.status) &&
+          existing.leaseExpiresAt > new Date()) return existing;
       return closeSession(transaction, existing, outcome);
     }
     requireActiveConversation(conversation.status);

@@ -16,6 +16,7 @@ import {
 } from "../../shared/voice";
 import {
   ConversationError,
+  QuotaError,
   ServiceUnavailableError,
 } from "../conversations/errors.server";
 import {
@@ -25,8 +26,10 @@ import {
   UNAVAILABLE_MESSAGE,
 } from "../conversations/availability.server";
 import { ROMAN_WELCOME_QUESTION } from "../prompts/shared.server";
+import { enforceTurnQuota } from "../quota/repository.server";
 import { recordVoiceUsage } from "../usage/repository.server";
 import {
+  failPending,
   getVoiceStartupContext,
   findVoiceQuestionAnswer,
   appendVoiceQuestionAnswer,
@@ -56,7 +59,10 @@ import {
   heartbeatVoiceSession,
   markVoiceStarted,
   reserveVoiceSession,
+  voiceOwnerId,
+  VOICE_CAPACITY,
 } from "./repository.server";
+import { dispatchVoiceControl, runVoiceControls, type VoiceControl } from "./commands.server";
 
 // Each Live append accepts at most 500 tokens. The stricter UTF-8 byte bound
 // keeps even non-English labels within that limit without changing their text.
@@ -120,6 +126,7 @@ interface VoiceOwner {
   acceptedIntent?: string;
   latestUserCaption?: string;
   latestUserSequence?: number;
+  nextSpeechQuotaCheckAt?: number;
   latestUserStartMs?: number;
   pendingSpeech?: {
     delegationId: string;
@@ -151,16 +158,72 @@ interface EarlyProgress {
   delivery: Promise<boolean>;
 }
 
-// Ephemeral connections belong to this one server process; captions and leases
-// belong to SQL Server. A restart expires old leases rather than replaying work.
+// The provider socket and accepted speech stay with their original process.
+// Authenticated requests landing elsewhere reach it through SQL.
 const owners = new Map<string, VoiceOwner>();
-const maxConnections = 50;
+let pollingControls = false;
+let controlTimer: ReturnType<typeof setTimeout> | undefined;
 const DELEGATION_TRANSCRIPT_WAIT_MS = 2_000;
 const TOOL_PROGRESS_DELAY_MS = 2_500;
 const PROGRESS_AUDIO_QUIET_MS = 650;
 const PROGRESS_NO_AUDIO_HOLD_MS = 1_200;
 const PROGRESS_MAX_HOLD_MS = 8_000;
 const disconnected = "Voice disconnected. Start voice again to reconnect.";
+
+function pollVoiceControls(waitMs = 250) {
+  if (controlTimer || pollingControls || !owners.size) return;
+  controlTimer = setTimeout(async () => {
+    controlTimer = undefined;
+    pollingControls = true;
+    let nextDelay = 250;
+    try {
+      await runVoiceControls(voiceOwnerId, handleVoiceControl);
+    } catch {
+      nextDelay = 2_000;
+      console.error("[Roman] Failed to read voice controls from SQL.");
+    } finally {
+      pollingControls = false;
+      pollVoiceControls(nextDelay);
+    }
+  }, waitMs);
+  controlTimer.unref();
+}
+
+function releaseOwner(owner: VoiceOwner) {
+  if (owners.get(owner.conversationId) !== owner) return;
+  owners.delete(owner.conversationId);
+  if (!owners.size && controlTimer) {
+    clearTimeout(controlTimer);
+    controlTimer = undefined;
+  }
+}
+
+async function handleVoiceControl(
+  conversationId: string, voiceId: string, clientId: string, command: VoiceControl,
+): Promise<string | null> {
+  const owner = owners.get(conversationId);
+  if (!owner || !owner.reserved || owner.voiceId !== voiceId || owner.clientId !== clientId)
+    throw new ConversationError(409, disconnected);
+  switch (command.kind) {
+    case "start":
+      if (owner.offerHash !== command.offerHash || owner.voice !== command.voice || owner.stopping)
+        throw new ConversationError(409, "That voice request already has different connection details.");
+      return (await owner.start).sdp;
+    case "ready": return readyVoice(conversationId, voiceId, clientId, command.input);
+    case "heartbeat": return heartbeatVoice(conversationId, voiceId, clientId);
+    case "media": return noteVoiceMediaActivity(conversationId, voiceId, clientId);
+    case "answer":
+      await submitVoiceInput(conversationId, voiceId, command.input);
+      break;
+    case "page":
+      noteOwnerPageView(owner, command.input);
+      break;
+    case "stop":
+      await stopVoice(conversationId, voiceId, clientId, command.reason);
+      break;
+  }
+  return null;
+}
 
 onServiceSuspended(() => {
   for (const owner of owners.values()) {
@@ -267,8 +330,8 @@ function beginConversation(owner: VoiceOwner) {
           );
       });
     })
-    .catch(() => {
-      if (!owner.stopping)
+    .catch((error: unknown) => {
+      if (!owner.stopping && !stopForSpendLimit(owner, error))
         fail(
           owner,
           "Voice could not start because its conversation event could not be saved. Start voice again.",
@@ -607,7 +670,7 @@ function scheduleAdvisorReply(owner: VoiceOwner, request: AdvisorRequest) {
         await owner.provider!.appendCommentary(request.delegationId, response);
     })
     .catch((error: unknown) => {
-      if (!signal.aborted)
+      if (!signal.aborted && !stopForSpendLimit(owner, error))
         fail(
           owner,
           error instanceof ConversationError ? error.message : disconnected,
@@ -714,6 +777,12 @@ function receive(owner: VoiceOwner, event: VoiceProviderEvent) {
           event.role === "user" &&
           caption.sequence > (owner.latestUserSequence ?? -1)
         ) {
+          // Live captions arrive in fragments. Refresh the visit for genuine
+          // customer speech without running global spend queries for each delta.
+          if (!owner.stopping && event.text.trim() && Date.now() >= (owner.nextSpeechQuotaCheckAt ?? 0)) {
+            await enforceTurnQuota(owner.conversationId);
+            owner.nextSpeechQuotaCheckAt = Date.now() + 20_000;
+          }
           owner.latestUserCaption = event.eventId;
           owner.latestUserSequence = caption.sequence;
           owner.latestUserStartMs = event.startMs;
@@ -736,7 +805,8 @@ function receive(owner: VoiceOwner, event: VoiceProviderEvent) {
         }
       } else receiveDelegation(owner, event);
     })
-    .catch(() => {
+    .catch((error: unknown) => {
+      if (stopForSpendLimit(owner, error)) return;
       fail(
         owner,
         "Voice captions could not be saved. Start voice again.",
@@ -760,7 +830,7 @@ function closeOwner(owner: VoiceOwner): Promise<void> {
     let failure: unknown;
     try {
       try {
-        await cancelVoiceDelegation(owner.conversationId, owner.voiceId);
+        if (owner.reserved) await cancelVoiceDelegation(owner.conversationId, owner.voiceId);
       } catch (error) {
         failure = error;
         owner.closeReason = "error";
@@ -794,11 +864,23 @@ function closeOwner(owner: VoiceOwner): Promise<void> {
         );
       if (failure) throw failure;
     } finally {
-      if (owners.get(owner.conversationId) === owner)
-        owners.delete(owner.conversationId);
+      releaseOwner(owner);
     }
   })();
   return owner.closing;
+}
+
+function stopForSpendLimit(owner: VoiceOwner, error: unknown) {
+  if (!(error instanceof QuotaError)) return false;
+  if (!owner.stopping) {
+    owner.error = error.message;
+    owner.closeReason = "policy";
+    // Closing drains the provider's final usage and captions even at the cap.
+    void closeOwner(owner).catch(() => {
+      console.error("[Roman] Could not finalize voice after the spending limit.");
+    });
+  }
+  return true;
 }
 
 function voiceBusy() {
@@ -820,6 +902,21 @@ export async function startVoice(
   await assertServiceAvailable();
   const offerHash = createHash("sha256").update(input.sdp).digest("hex");
   const voice = input.voice ?? DEFAULT_LIVE_VOICE;
+  const replayRemoteStart = async (): Promise<VoiceStartResult> => {
+    const sdp = await dispatchVoiceControl(conversationId, input.requestId, input.clientId, {
+      kind: "start", offerHash, voice,
+    });
+    if (!sdp) throw new ConversationError(409, disconnected);
+    return { voiceId: input.requestId, sdp };
+  };
+  if (owners.size >= VOICE_CAPACITY && !owners.has(conversationId)) {
+    // A retry needs no new slot. Local startups may still be waiting on SQL
+    // while this shopper already has a live socket on another server.
+    const session = await getVoiceState(conversationId);
+    if (session?.id === input.requestId && session.clientId === input.clientId &&
+        session.ownerId && session.ownerId !== voiceOwnerId &&
+        ["starting", "active"].includes(session.status)) return replayRemoteStart();
+  }
   const current = owners.get(conversationId);
   if (current) {
     if (
@@ -835,7 +932,7 @@ export async function startVoice(
       "Voice is already active in this chat. Stop it before reconnecting.",
     );
   }
-  if (owners.size >= maxConnections) throw voiceBusy();
+  if (owners.size >= VOICE_CAPACITY) throw voiceBusy();
   const owner: VoiceOwner = {
     conversationId,
     voiceId: input.requestId,
@@ -862,16 +959,25 @@ export async function startVoice(
   owners.set(conversationId, owner);
   owner.start = (async () => {
     const startedAt = Date.now();
+    await failPending(conversationId);
     const reserved = await reserveVoiceSession(conversationId, {
       voiceId: owner.voiceId,
       clientId: owner.clientId,
     });
-    if (!reserved.created)
+    if (!reserved.created) {
+      if (reserved.session.ownerId && reserved.session.ownerId !== voiceOwnerId &&
+          ["active", "starting"].includes(reserved.session.status)) {
+        releaseOwner(owner);
+        owner.controller.signal.throwIfAborted();
+        return replayRemoteStart();
+      }
       throw new ConversationError(
         409,
         "This voice request has ended. Start voice again to reconnect.",
       );
+    }
     owner.reserved = true;
+    pollVoiceControls();
     owner.controller.signal.throwIfAborted();
     lease(owner, reserved.session.leaseExpiresAt);
     const reservedAt = Date.now();
@@ -921,6 +1027,7 @@ export async function startVoice(
       error instanceof VoiceProviderError && error.code === "rate_limited"
         ? voiceBusy()
         : new ConversationError(503, "Voice could not connect. Please try again.");
+    failure.cause = error;
     if (!owner.stopping) owner.error = failure.message;
     throw error instanceof ConversationError ? error : failure;
   });
@@ -941,6 +1048,8 @@ export function readyVoice(
 ): string | null | Promise<string | null> {
   if (isServiceSuspended()) throw new ServiceUnavailableError();
   const owner = owners.get(conversationId);
+  if (!owner || owner.voiceId !== voiceId || !owner.reserved)
+    return dispatchVoiceControl(conversationId, voiceId, clientId, { kind: "ready", input });
   if (
     !owner ||
     owner.voiceId !== voiceId ||
@@ -970,6 +1079,8 @@ export async function heartbeatVoice(
   clientId: string,
 ): Promise<string | null> {
   const owner = owners.get(conversationId);
+  if (!owner || owner.voiceId !== voiceId || !owner.reserved)
+    return dispatchVoiceControl(conversationId, voiceId, clientId, { kind: "heartbeat" });
   if (
     !owner ||
     owner.voiceId !== voiceId ||
@@ -987,7 +1098,8 @@ export async function heartbeatVoice(
       lease(owner, session.leaseExpiresAt);
     return idleDeadline(owner);
   } catch (error) {
-    fail(owner, disconnected, "heartbeat_failed", "transport_lost");
+    if (!stopForSpendLimit(owner, error))
+      fail(owner, disconnected, "heartbeat_failed", "transport_lost");
     throw error;
   }
 }
@@ -995,6 +1107,8 @@ export async function heartbeatVoice(
 /** Explicit camera/photo interaction is activity; image jobs and polling are not. */
 export function noteVoiceMediaActivity(conversationId: string, voiceId: string, clientId: string) {
   const owner = owners.get(conversationId);
+  if (!owner || owner.voiceId !== voiceId || !owner.reserved)
+    return dispatchVoiceControl(conversationId, voiceId, clientId, { kind: "media" });
   if (!owner || owner.voiceId !== voiceId || owner.clientId !== clientId || owner.stopping)
     throw new ConversationError(409, disconnected);
   voiceActivity(owner);
@@ -1018,15 +1132,25 @@ export async function stopVoice(
       owner.error ??= disconnected;
     owner.closeReason ??= reason === "connection_lost" ? "transport_lost" : "user_stop";
     await closeOwner(owner);
-  } else
-    await cancelVoiceSession(
-      conversationId,
-      voiceId,
-      clientId,
-      reason === "connection_lost"
-        ? { status: "failed", error: disconnected, closeReason: "transport_lost" }
-        : undefined,
-    );
+    if (owner.reserved) return;
+  }
+  const session = await cancelVoiceSession(
+    conversationId,
+    voiceId,
+    clientId,
+    reason === "connection_lost"
+      ? { status: "failed", error: disconnected, closeReason: "transport_lost" }
+      : undefined,
+    true,
+  );
+  if (session && ["starting", "active"].includes(session.status)) {
+    try {
+      await dispatchVoiceControl(conversationId, voiceId, clientId, { kind: "stop", reason });
+    } catch (error) {
+      const current = await getVoiceState(conversationId);
+      if (current?.id === voiceId && ["starting", "active"].includes(current.status)) throw error;
+    }
+  }
 }
 
 export async function stopConversationVoice(conversationId: string) {
@@ -1034,7 +1158,7 @@ export async function stopConversationVoice(conversationId: string) {
   if (owner) await closeOwner(owner);
   const session = await getVoiceState(conversationId);
   if (session && ["starting", "active"].includes(session.status))
-    await cancelVoiceSession(conversationId, session.id, session.clientId);
+    await stopVoice(conversationId, session.id, session.clientId);
 }
 
 /** A selected widget answer is real customer text, never a fabricated caption. */
@@ -1079,6 +1203,10 @@ async function submitVoiceInput(
   // Persisting the user row is the one-use delivery boundary: never replay it.
   if (await findVoiceQuestionAnswer(conversationId, voiceId, input)) return;
   const owner = owners.get(conversationId);
+  if (!owner || owner.voiceId !== voiceId || !owner.reserved) {
+    await dispatchVoiceControl(conversationId, voiceId, input.clientId, { kind: "answer", input });
+    return;
+  }
   if (
     !owner ||
     owner.voiceId !== voiceId ||
@@ -1124,7 +1252,10 @@ async function submitVoiceInput(
       conversationId,
       voiceId,
       input,
-    );
+    ).catch((error: unknown) => {
+      stopForSpendLimit(owner, error);
+      throw error;
+    });
     owner.userSpeechObserved = true;
     if (receipt.created) voiceActivity(owner);
     if (startsConversation) {
@@ -1220,11 +1351,26 @@ async function submitVoiceInput(
 }
 
 /** Called only after the authenticated journey input has been validated and saved. */
-export function noteVoicePageView(conversationId: string, input: JourneyInput) {
+export async function noteVoicePageView(conversationId: string, input: JourneyInput) {
   if (isServiceSuspended()) return;
   const owner = owners.get(conversationId);
-  if (!owner?.provider || owner.stopping || owner.lastPage === input.path)
+  if (owner?.reserved) return noteOwnerPageView(owner, input);
+  const session = await getVoiceState(conversationId);
+  if (session?.ownerId && session.status === "active") {
+    try {
+      await dispatchVoiceControl(conversationId, session.id, session.clientId, { kind: "page", input });
+    } catch (error) {
+      // The page was already saved to the authenticated conversation. A
+      // disconnected call has nobody listening for this optional hint.
+      if (!(error instanceof ConversationError && [404, 409].includes(error.status))) throw error;
+    }
+  }
+}
+
+function noteOwnerPageView(owner: VoiceOwner, input: JourneyInput) {
+  if (!owner.provider || owner.stopping || owner.lastPage === input.path)
     return;
+  const { conversationId } = owner;
   owner.lastPage = input.path;
   owner.resumeQuestionId = undefined;
   if (owner.resumeController) {

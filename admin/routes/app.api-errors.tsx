@@ -1,12 +1,12 @@
 import type { HeadersFunction, LoaderFunctionArgs } from "react-router";
 import { data, useLoaderData, useRevalidator } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
-import { authenticate } from "../shopify.server";
+import { authenticateMerchantAdmin } from "../auth.server";
 import { ApiErrorsView } from "../api-errors/ApiErrorViews";
 import { getApiErrorReport, readApiErrorRange } from "../api-errors/repository.server";
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
-  await authenticate.admin(request);
+  await authenticateMerchantAdmin(request);
   let range;
   try {
     range = readApiErrorRange(new URL(request.url).searchParams);
@@ -31,7 +31,7 @@ export default function ApiErrorsPage() {
       <s-button
         slot="secondary-actions"
         onClick={() => void revalidator.revalidate()}
-        loading={revalidator.state !== "idle"}
+        loading={revalidator.state === "idle" ? undefined : true}
       >
         Refresh
       </s-button>

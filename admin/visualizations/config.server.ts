@@ -3,8 +3,6 @@ import { blobStorageConfigured } from "./blob-client.server.mjs";
 export const MEDIA_CONSENT_VERSION = "roman-window-photo-v2";
 // v1 permitted visualization; v2 additionally covers advisory image analysis.
 export const VISUALIZATION_CONSENT_VERSIONS = ["roman-window-photo-v1", MEDIA_CONSENT_VERSION];
-export const PREPARATION_JOB_STATUSES = ["awaiting_product", "preparing_assets"];
-export const ACTIVE_JOB_STATUSES = [...PREPARATION_JOB_STATUSES, "generating", "saving"];
 export const PREPARATION_TIMEOUT_NOTICE = "Product preparation timed out. Please try again.";
 export const MAX_ACTIVE_VISUALIZATION_JOBS = 50;
 export const MAX_GALLERY_BYTES = 500 * 1024 * 1024;

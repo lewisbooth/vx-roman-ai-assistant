@@ -133,6 +133,45 @@ after(async () => {
   else process.env.SHOPIFY_APP_URL = previousAppUrl;
 });
 
+test("simultaneous chat starts share one shopper session and a restored legacy chat can join it", async () => {
+  const sessionToken = randomBytes(32).toString("base64url");
+  const [first, second] = await Promise.all(Array.from({ length: 2 }, () =>
+    repository.createConversation(shop, origin, undefined, sessionToken)));
+  assert.notEqual(first.conversationId, second.conversationId);
+  const authorized = await repository.authorizeCredential(first.conversationId, first.token);
+  const other = await repository.authorizeCredential(second.conversationId, second.token);
+  assert.ok(authorized.romanProfileId);
+  assert.equal(other.romanProfileId, authorized.romanProfileId);
+  const legacy = await database.conversation.create({ data: {
+    id: randomUUID(), shop, origin, credentialHash: randomBytes(32).toString("hex"),
+    credentialExpiresAt: new Date(Date.now() + 86_400_000),
+  } });
+  await repository.bindRestoredShopperProfile(legacy, sessionToken);
+  await repository.bindRestoredShopperProfile(legacy, randomBytes(32).toString("base64url"));
+  const restored = await database.conversation.findUniqueOrThrow({ where: { id: legacy.id } });
+  assert.equal(restored.romanProfileId, authorized.romanProfileId);
+  assert.equal(await database.romanSession.count({ where: { profileId: authorized.romanProfileId } }), 1);
+});
+
+test("a legacy gallery-backed turn and a fresh chat from the upgraded browser use the same allowance", async () => {
+  const { createHash } = await import("node:crypto");
+  const bearer = randomBytes(32).toString("base64url");
+  const tokenHash = createHash("sha256").update(bearer).digest("hex");
+  const gallery = await database.galleryOwner.create({ data: { id: randomUUID(), shop, origin, tokenHash } });
+  const legacy = await database.conversation.create({ data: {
+    id: randomUUID(), shop, origin, galleryOwnerId: gallery.id, credentialHash: randomBytes(32).toString("hex"),
+    credentialExpiresAt: new Date(Date.now() + 86_400_000),
+  } });
+  await repository.beginTurn(legacy.id, { requestId: randomUUID(), text: "A fixture turn." });
+  const admitted = await database.conversation.findUniqueOrThrow({ where: { id: legacy.id } });
+  const migratedToken = createHash("sha256").update("roman-profile-v1:" + tokenHash).digest("base64url");
+  const next = await repository.createConversation(shop, origin, gallery.id, migratedToken);
+  const authorized = await repository.authorizeCredential(next.conversationId, next.token);
+  assert.ok(admitted.romanProfileId);
+  assert.equal(authorized.romanProfileId, admitted.romanProfileId);
+  assert.equal(await database.romanSession.count({ where: { profileId: admitted.romanProfileId } }), 1);
+});
+
 test("healthy version probes do not write or read transcript contents at the caption bound", async () => {
   let id;
   const probeQueries = await captureProbeQueries(async (probeRepository) => {
@@ -173,7 +212,7 @@ test("healthy version probes do not write or read transcript contents at the cap
       })),
     });
     for (let index = 0; index < 20; index++)
-      assert.equal(await probeRepository.getReadRevision(id, true), 0);
+      assert.equal((await probeRepository.getConversationReadHead(id, true)).revision, 0);
   });
   assert.equal(
     probeQueries.length,
@@ -206,9 +245,9 @@ test("version probes recover stale replies and voices once, then remain read-onl
     text: "Hello",
   });
   const old = new Date(0);
-  await database.conversationMessage.updateMany({
-    where: { conversationId: id },
-    data: { createdAt: old },
+  await database.conversation.update({
+    where: { id },
+    data: { pendingTurnExpiresAt: old },
   });
   await database.voiceSession.create({
     data: {
@@ -220,7 +259,7 @@ test("version probes recover stale replies and voices once, then remain read-onl
     },
   });
   assert.equal(
-    await repository.getReadRevision(id, true),
+    (await repository.getConversationReadHead(id, true)).revision,
     started.snapshot.revision + 2,
   );
   const recovered = await repository.getSnapshot(id);
@@ -229,7 +268,7 @@ test("version probes recover stale replies and voices once, then remain read-onl
   assert.equal(recovered.messages[1].status, "failed");
   const probeQueries = await captureProbeQueries(async (probeRepository) => {
     assert.equal(
-      await probeRepository.getReadRevision(id, true),
+      (await probeRepository.getConversationReadHead(id, true)).revision,
       recovered.revision,
     );
   });
@@ -238,7 +277,7 @@ test("version probes recover stale replies and voices once, then remain read-onl
     probeQueries.every((query) => /^SELECT\b/.test(query)),
     probeQueries.join("\n"),
   );
-  await assert.rejects(repository.getReadRevision(randomUUID(), true), {
+  await assert.rejects(repository.getConversationReadHead(randomUUID(), true), {
     status: 404,
   });
 });
@@ -531,7 +570,7 @@ test("recovery advances the version without clearing a different current request
     data: { pendingRequestId: currentRequest },
   });
   assert.equal(
-    await repository.getReadRevision(id, true),
+    (await repository.getConversationReadHead(id, true)).revision,
     old.snapshot.revision + 1,
   );
   assert.equal(
@@ -1123,9 +1162,9 @@ test("timeout, End and restart preserve claimed cart uncertainty and unclaimed c
           await repository.failToolInvocation(id, tool.id, "Timed out.");
         if (cleanup === "end") await repository.endConversation(id);
         if (cleanup === "restart") {
-          await database.conversationMessage.updateMany({
-            where: { conversationId: id },
-            data: { createdAt: new Date(0) },
+          await database.conversation.update({
+            where: { id },
+            data: { pendingTurnExpiresAt: new Date(0) },
           });
           await repository.failPending(id);
         }
@@ -1447,9 +1486,9 @@ test("interrupted measurement applications retain claim uncertainty without cart
         await repository.failToolInvocation(id, tool.id, "Timed out.");
       if (cleanup === "end") await repository.endConversation(id);
       if (cleanup === "restart") {
-        await database.conversationMessage.updateMany({
-          where: { conversationId: id },
-          data: { createdAt: new Date(0) },
+        await database.conversation.update({
+          where: { id },
+          data: { pendingTurnExpiresAt: new Date(0) },
         });
         await repository.failPending(id);
       }
@@ -1789,7 +1828,7 @@ test("authorization reads the bearer and fresh offline installation in one query
     assert.equal(authorization.id, conversationId);
     assert.equal(authorization.shop, shop);
     assert.deepEqual(Object.keys(authorization).sort(),
-      ["expiresAt", "galleryOwnerId", "id", "origin", "shop", "status"]);
+      ["expiresAt", "galleryOwnerId", "id", "origin", "romanProfileId", "shop", "status"]);
   });
   assert.equal(probes.length, 1);
   await database.session.update({
@@ -2105,26 +2144,33 @@ test("simultaneous turns cannot create two pending replies", async () => {
   );
 });
 
-test("restart recovery fails only old pending replies and ignores late completion", async () => {
+test("a second server respects a live turn, recovers its expired lease and fences the old publisher", async () => {
   const { conversationId: id } = await repository.createConversation(
     shop,
     origin,
   );
-  const started = await repository.beginTurn(id, {
-    requestId: randomUUID(),
-    text: "Old question",
+  const input = { requestId: randomUUID(), text: "Old question" };
+  const started = await repository.beginTurn(id, input);
+  const peer = loadRepository();
+  await peer.failPending(id);
+  assert.equal((await peer.getSnapshot(id)).busy, true);
+  assert.equal((await peer.beginTurn(id, input)).assistantId, null);
+  assert.equal((await peer.replayTextTurn(id, input)).busy, true);
+  await assert.rejects(peer.replayTextTurn(id, { ...input, text: "Different payload" }), { status: 400 });
+  assert.equal(await peer.replayTextTurn(id, { requestId: randomUUID(), text: "Fresh" }), null);
+  assert.equal(await database.conversationMessage.count({ where: { conversationId: id } }), 2);
+  await assert.rejects(peer.beginTurn(id, { requestId: randomUUID(), text: "Overlap" }), /still replying/);
+  assert.equal(await repository.renewTurnLease(id, input.requestId), true);
+  await database.conversation.update({
+    where: { id },
+    data: { pendingTurnExpiresAt: new Date(0) },
   });
-  await repository.failPending(id);
-  assert.equal((await repository.getSnapshot(id)).busy, true);
-  await database.conversationMessage.update({
-    where: { id: started.assistantId },
-    data: { createdAt: new Date(0) },
-  });
-  await repository.failPending(id);
-  await repository.finishTurn(id, started.assistantId, {
+  assert.equal(await repository.renewTurnLease(id, input.requestId), false);
+  assert.equal(await repository.finishTurn(id, started.assistantId, {
     text: "A late reply",
     status: "complete",
-  });
+  }), false);
+  await peer.failPending(id);
   const recovered = await repository.getSnapshot(id);
   assert.equal(recovered.busy, false);
   assert.equal(recovered.messages[1].status, "failed");
@@ -3861,9 +3907,9 @@ test("ending a chat and server recovery prevent late catalog writes without losi
   );
   const next = await pendingLookup(nextId);
   await repository.claimToolInvocation(nextId, next.tool.id, claim);
-  await database.conversationMessage.update({
-    where: { id: next.turn.assistantId },
-    data: { createdAt: new Date(0) },
+  await database.conversation.update({
+    where: { id: nextId },
+    data: { pendingTurnExpiresAt: new Date(0) },
   });
   await assert.rejects(
     repository.completeToolInvocation(nextId, next.tool.id, claim, {
@@ -3877,6 +3923,35 @@ test("ending a chat and server recovery prevent late catalog writes without losi
   assert.equal(recovered.busy, false);
   assert.deepEqual(recovered.tools, []);
   assert.equal(recovered.messages[1].status, "failed");
+});
+
+test("orphan settlement requires the pending request and assistant and preserves a committed cart receipt", async () => {
+  const { id, turn, tool } = await cartInvocation("remove_from_cart", { lineKeys: ["123:abc"] });
+  const claim = executor();
+  await repository.claimToolInvocation(id, tool.id, claim);
+  await repository.completeToolInvocation(id, tool.id, claim, {
+    productIds: [],
+    outcome: {
+      status: "updated", message: "The shade was removed.",
+      cart: { currency: "GBP", itemCount: 0, totalPriceMinorUnits: 0, items: [] },
+    },
+  });
+  const readReceipt = () => database.toolInvocation.findUniqueOrThrow({ where: { id: tool.id } });
+  const receipt = await readReceipt();
+  const { pendingRequestId } = await database.conversation.findUniqueOrThrow({ where: { id } });
+  const failure = { requestId: pendingRequestId, status: "failed", text: "", error: "Reply interrupted." };
+  assert.equal(await repository.finishTurn(id, turn.assistantId, { ...failure, requestId: randomUUID() }), false);
+  assert.equal(await repository.finishTurn(id, turn.assistantId, failure), true);
+  assert.deepEqual(await readReceipt(), receipt);
+
+  const requestId = randomUUID();
+  const next = await repository.beginTurn(id, { requestId, text: "What should I measure first?" });
+  assert.equal(await repository.finishTurn(id, next.assistantId, failure), false);
+  assert.equal(await repository.finishTurn(id, turn.assistantId, { ...failure, requestId }), false);
+  const snapshot = await repository.getSnapshot(id);
+  assert.equal(snapshot.busy, true);
+  assert.equal(snapshot.messages.find((message) => message.id === next.assistantId).status, "pending");
+  assert.deepEqual(await readReceipt(), receipt);
 });
 
 test("saved cart removals preserve browser, text and voice history without changing receipts", async () => {

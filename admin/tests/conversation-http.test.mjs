@@ -36,7 +36,7 @@ const bundle = await build({
         );
         build.onLoad({ filter: /.*/, namespace: "gallery-auth" }, () => ({
           contents:
-            "export const authorizeGallery=(...args)=>mock.galleryAuthorize(...args); export const linkAuthorizedGalleryConversation=(...args)=>mock.galleryLink(...args);",
+            "export const authorizeGallery=(...args)=>mock.galleryAuthorize(...args); export const galleryTokenHash=()=> 'verified-gallery-hash'; export const linkAuthorizedGalleryConversation=(...args)=>mock.galleryLink(...args);",
         }));
         build.onResolve(
           {
@@ -57,6 +57,8 @@ const bundle = await build({
                 : args.path.endsWith("repository.server")
                   ? `export const authorizeCredential=(...args)=>mock.authorize(...args);
               export const createConversation=(...args)=>mock.create(...args);
+              export const bindRestoredShopperProfile=(...args)=>mock.bindShopper(...args);
+              export const legacyRomanProfileToken=()=> 'legacy-shopper-profile';
               export const getSnapshot=(...args)=>mock.snapshot(...args);
               export const getHistoryPage=(...args)=>mock.history(...args);
               export const appendJourney=(...args)=>mock.journey(...args);
@@ -111,7 +113,6 @@ function setup() {
     galleryAuthorizations: [],
     galleryLinks: [],
   };
-  let now = Date.now();
   let api;
   const mock = {
     galleryAuthorize: async (...args) => {
@@ -212,11 +213,6 @@ function setup() {
     },
   };
   const module = { exports: {} };
-  class Clock extends Date {
-    static now() {
-      return now;
-    }
-  }
   runInNewContext(bundle.outputFiles[0].text, {
     TextEncoder,
     module,
@@ -228,8 +224,9 @@ function setup() {
     URL,
     TextDecoder,
     Uint8Array,
-    Date: Clock,
-    console: { error: (...args) => logs.push(args) },
+    Date,
+    process: { env: {} },
+    console: { error: (...args) => logs.push(args), info() {} },
   });
   api = module.exports;
   return {
@@ -237,9 +234,6 @@ function setup() {
     mock,
     calls,
     logs,
-    advance: (milliseconds) => {
-      now += milliseconds;
-    },
   };
 }
 
@@ -709,26 +703,32 @@ test("bootstrap cannot resume another shop's conversation", async () => {
   assert.equal(env.calls.create, 0);
 });
 
-test("new conversations have a bounded per-shop throttle but resumes remain possible", async () => {
+test("the signed new-chat route forwards shopper identity and surfaces quota refusal while authenticated restore stays available", async () => {
   const env = setup();
-  for (let index = 0; index < 50; index++)
-    assert.equal(
-      (await run(env.api.bootstrap, bootstrapRequest())).status,
-      200,
-    );
-  assert.equal((await run(env.api.bootstrap, bootstrapRequest())).status, 429);
-  assert.equal(env.calls.create, 50);
-  assert.equal(
-    (
-      await run(
-        env.api.bootstrap,
-        bootstrapRequest({ body: json({ conversationId: ID, token: TOKEN }) }),
-      )
-    ).status,
-    200,
-  );
-  env.advance(10 * 60 * 1000);
-  assert.equal((await run(env.api.bootstrap, bootstrapRequest())).status, 200);
+  const sessionToken = "S".repeat(43);
+  const admissions = [];
+  env.mock.create = async (...args) => {
+    admissions.push(args);
+    throw new env.api.ConversationError(429, "Roman is busy. Please try again later.");
+  };
+  const post = (body) => run(env.api.bootstrap, bootstrapRequest({ body: json(body) }));
+  for (const invalid of [null, 42, "short", "/".repeat(43)])
+    assert.equal((await post({ sessionToken: invalid })).status, 400);
+  assert.equal(admissions.length, 0);
+  const rejected = await post({ sessionToken });
+  assert.equal(rejected.status, 429);
+  assert.equal((await rejected.json()).error.message, "Roman is busy. Please try again later.");
+  assert.deepEqual(admissions, [[SHOP, ORIGIN, undefined, sessionToken]]);
+  const binds = [];
+  const original = env.mock.authorize;
+  env.mock.authorize = async (...args) => ({ ...await original(...args), status: "active", romanProfileId: null });
+  env.mock.bindShopper = async (credential, value) => binds.push([credential.id, value]);
+  assert.equal((await post({ conversationId: ID, token: TOKEN, sessionToken })).status, 200);
+  assert.deepEqual(binds, [[ID, sessionToken]]);
+  env.mock.authorize = async (...args) => ({ ...await original(...args), status: "active", romanProfileId: REQUEST_ID });
+  assert.equal((await post({ conversationId: ID, token: TOKEN, sessionToken: "T".repeat(43) })).status, 200);
+  assert.equal(binds.length, 1);
+  assert.equal(admissions.length, 1);
 });
 
 test("direct conversation reads require exact Origin, bearer credential and stored shop/origin", async (t) => {

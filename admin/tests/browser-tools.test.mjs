@@ -29,6 +29,7 @@ const bundle = await build({
         export const completeToolInvocation=(...args)=>mock.complete(...args);
         export const failToolInvocation=(...args)=>mock.fail(...args);
         export const getBrowserToolContext=(...args)=>mock.context(...args);
+        export const takeBrowserToolDelivery=(...args)=>mock.take(...args);
         export const claimToolInvocation=(...args)=>mock.claim(...args);
       `,
           }),
@@ -64,7 +65,7 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function setup() {
+function setup(deliveries = new Map()) {
   const calls = { create: [], complete: [], fail: [], context: [] };
   const deadlines = [];
   let sequence = 0;
@@ -81,6 +82,12 @@ function setup() {
     complete: async (...args) => {
       calls.complete.push(args);
       await mock.beforeComplete?.(...args);
+      deliveries.set(args[1], args[4]);
+    },
+    take: async (_conversationId, invocationId) => {
+      const delivery = deliveries.get(invocationId);
+      deliveries.delete(invocationId);
+      return delivery;
     },
     fail: async (...args) => {
       calls.fail.push(args);
@@ -103,6 +110,8 @@ function setup() {
     URL,
     Intl,
     TextEncoder,
+    setTimeout,
+    clearTimeout,
     AbortSignal: {
       any: (signals) => AbortSignal.any(signals),
       timeout: (milliseconds) => {
@@ -114,6 +123,18 @@ function setup() {
   });
   return { api: module.exports, mock, calls, deadlines };
 }
+
+test("an independent result handler delivers the full catalog response to the waiting owner", async () => {
+  const deliveries = new Map();
+  const owner = setup(deliveries);
+  const replica = setup(deliveries);
+  const pending = request(owner);
+  await flush();
+  await replica.api.submitBrowserToolResult("conversation-1", "invocation-1", claim, result);
+  assert.deepEqual(plain(await pending), result);
+  assert.equal(owner.calls.complete.length, 0);
+  assert.equal(deliveries.size, 0);
+});
 
 function request(env, signal = new AbortController().signal, onUpdate) {
   return env.api.requestBrowserTool(
@@ -510,7 +531,7 @@ test("cart discount evidence survives validation and durable completion", async 
   assert.deepEqual(plain(env.calls.complete[0][3]), { productIds: [], outcome: cart });
 });
 
-test("browser result reaches its waiter only after durable IDs-only completion", async () => {
+test("browser result reaches its waiter after committing the compact receipt and transient delivery", async () => {
   const env = setup();
   const creation = deferred();
   env.mock.beforeCreate = () => creation.promise;
@@ -550,9 +571,10 @@ test("browser result reaches its waiter only after durable IDs-only completion",
     "invocation-1",
     claim,
     { productIds: [product.id], catalogQueries: result.queries },
+    result,
   ]);
   assert.doesNotMatch(
-    JSON.stringify(env.calls.complete),
+    JSON.stringify(env.calls.complete[0][3]),
     /Current catalog shade|Current details|imageUrl|priceLabel|cdn.shopify.com/,
   );
   gate.resolve();

@@ -3,6 +3,7 @@ import { createVisualizationTurn } from "../visualizations/tools.server";
 import { prepareUploadAnalysis, withUploadAnalysis } from "./upload-analysis.server";
 import type { GuideReuse } from "./guide-turn.server";
 import type { ModelMemory } from "./memory.server";
+import type { ModelMessage } from "./history.server";
 import type { ModelUsageUpdate } from "../usage/contracts";
 import { createGuideSummaryReader } from "../guides/summary-reader.server";
 import type {
@@ -24,7 +25,8 @@ import {
 } from "./availability.server";
 import { requestBrowserTool } from "./browser-tools.server";
 import { wasRequestedQuoteDisclosed } from "./quoted-configuration.server";
-import { finishedReplyEvents, ReplyEventChannel } from "./reply-events.server";
+import { subscribeReplyEvents, ReplyEventChannel } from "./reply-events.server";
+import { readReplyProgress } from "./reply-stream-repository.server";
 import {
   generateReply,
   providerFailureDiagnostics,
@@ -54,13 +56,16 @@ import {
 } from "../guides/library.server";
 import {
   beginTurn,
+  replayTextTurn,
   failPending,
   finishTurn,
   getGuideProductPage,
   getFinishedTurn,
   getSnapshot,
-  getReadRevision,
+  getConversationReadHead,
   endConversation,
+  renewTurnLease,
+  TURN_LEASE_SECONDS,
   type TurnWriter,
 } from "./repository.server";
 
@@ -71,14 +76,15 @@ interface ActiveTurn {
   events?: ReplyEventChannel;
   readingGuides?: ProductGuideKind[];
   ready: Promise<void>;
+  stopLease?: () => void;
   controller: AbortController;
   voiceId?: string;
   resumeQuestion?: QuestionPart;
   onToolActivity?: (name: string, active: boolean) => void;
 }
 
-// One process owns generation in the single-VM deployment. A durable pending row
-// survives disconnects; the bounded map owns cancellation and transient activity.
+// SQL owns admission and expiry. Only the process running a provider call can
+// cancel its socket; observing a lost lease aborts that call on this process.
 const active = new Map<string, ActiveTurn>();
 const ending = new Set<string>();
 const configuredTurnLimit = process.env.ROMAN_MAX_CONCURRENT_TURNS ?? "100";
@@ -86,6 +92,35 @@ if (!/^[1-9]\d{0,2}$/.test(configuredTurnLimit) || Number(configuredTurnLimit) >
   throw new Error("ROMAN_MAX_CONCURRENT_TURNS must be an integer from 1 to 500.");
 }
 const MAX_CONCURRENT_TURNS = Number(configuredTurnLimit);
+
+// A disconnected SQL client may have committed either publication. Retry only
+// its terminal write when the shopper returns. The durable lease handles longer
+// outages, processes that exit and entries displaced from this bounded map.
+type FailedPublication = {
+  assistantId: string;
+  result: Parameters<typeof finishTurn>[2] & { requestId: string };
+  recovery?: Promise<void>;
+};
+const failedPublications = new Map<string, FailedPublication>();
+
+function rememberFailedPublication(id: string, publication: FailedPublication) {
+  if (!failedPublications.has(id) && failedPublications.size >= MAX_CONCURRENT_TURNS) {
+    const oldest = failedPublications.keys().next();
+    if (!oldest.done) failedPublications.delete(oldest.value);
+  }
+  failedPublications.set(id, publication);
+}
+
+async function recoverFailedPublication(id: string) {
+  const pending = failedPublications.get(id);
+  if (!pending) return;
+  pending.recovery ??= finishTurn(id, pending.assistantId, pending.result)
+    .then(() => {})
+    .finally(() => {
+      if (failedPublications.get(id) === pending) failedPublications.delete(id);
+    });
+  await pending.recovery;
+}
 
 /** The caller owns a replay-safe write and keeps its original request or row ID. */
 async function retryDatabaseConflict<T>(
@@ -121,7 +156,7 @@ function finishCancelledVoiceTurn(id: string, assistantId: string) {
 }
 
 export function openReplyEvents(id: string, signal: AbortSignal) {
-  return active.get(id)?.events?.subscribe(signal) ?? finishedReplyEvents();
+  return subscribeReplyEvents(id, signal, () => active.get(id)?.events);
 }
 
 export function readConversation(id: string): Promise<ConversationReadSnapshot>;
@@ -140,13 +175,15 @@ export async function readConversation(
   reply?: { assistantId: string; requestId: string },
 ): Promise<ConversationRead | ConversationTurnFinished> {
   await active.get(id)?.ready;
+  await recoverFailedPublication(id);
   if (known && known.streamRevision === 0 && reply && !active.has(id)) {
     const finished = await getFinishedTurn(id, { revision: known.revision, ...reply });
     if (finished && !active.has(id)) return finished;
   }
-  const revision = await getReadRevision(id, !active.has(id));
+  const { revision, pendingRequestId } = await getConversationReadHead(id, !active.has(id));
   const current = active.get(id);
-  const streamRevision = current?.streamRevision ?? 0;
+  const remote = !current?.assistantId && pendingRequestId ? await readReplyProgress(id, pendingRequestId) : undefined;
+  const streamRevision = current?.streamRevision ?? remote?.progress?.streamRevision ?? 0;
   if (known?.revision === revision && known.streamRevision === streamRevision)
     return { id, revision, streamRevision, unchanged: true };
   const snapshot = await getSnapshot(id);
@@ -164,13 +201,81 @@ export async function readConversation(
     projectedStreamRevision = turn.streamRevision;
     if (turn.readingGuides && !turn.controller.signal.aborted)
       snapshot.readingGuides = [...turn.readingGuides];
+  } else if (remote?.progress && snapshot.revision === revision &&
+    (remote.voice ? snapshot.busy : snapshot.messages.some((message) =>
+      message.id === remote.assistantId && message.status === "pending"))) {
+    projectedStreamRevision = remote.progress.streamRevision;
+    snapshot.readingGuides = remote.progress.readingGuides;
   }
   return { ...snapshot, streamRevision: projectedStreamRevision };
 }
 
 function releaseTurn(id: string, turn: ActiveTurn) {
+  turn.stopLease?.();
   if (active.get(id) === turn) active.delete(id);
   turn.events?.finish();
+}
+
+// Renew while preparing and generating. A stalled SQL connection cannot keep
+// a provider call alive past our own deadline.
+async function maintainTurnLease(id: string, turn: ActiveTurn, admissionStarted: number) {
+  const renewMs = 5_000;
+  let stopped = false;
+  let renewal: ReturnType<typeof setTimeout>;
+  let deadline: ReturnType<typeof setTimeout>;
+  const stop = () => {
+    stopped = true;
+    clearTimeout(renewal);
+    clearTimeout(deadline);
+    turn.controller.signal.removeEventListener("abort", stop);
+  };
+  turn.stopLease = stop;
+  if (turn.controller.signal.aborted) return;
+  turn.controller.signal.addEventListener("abort", stop, { once: true });
+  const armDeadline = (started: number) => {
+    clearTimeout(deadline);
+    deadline = setTimeout(() => turn.controller.abort(),
+      Math.max(0, started + TURN_LEASE_SECONDS * 1_000 - performance.now()));
+    deadline.unref();
+  };
+  const schedule = () => {
+    renewal = setTimeout(() => { void renew(); }, renewMs);
+    renewal.unref();
+  };
+  const renew = async () => {
+    const started = performance.now();
+    try {
+      const owned = await renewTurnLease(id, turn.requestId);
+      if (stopped) return;
+      if (!owned) {
+        turn.controller.abort();
+        return;
+      }
+      armDeadline(started);
+    } catch (error) {
+      if (stopped) return;
+      console.warn("[Roman] Could not renew a reply lease.", {
+        conversationId: id, prismaCode: prismaRequestErrorCode(error),
+      });
+    }
+    if (!stopped) schedule();
+  };
+  // A slow admission may outlive its first lease before returning a snapshot.
+  if (performance.now() - admissionStarted >= renewMs) {
+    const started = performance.now();
+    try {
+      if (!await renewTurnLease(id, turn.requestId))
+        throw new ConversationError(409, "This reply is no longer pending.");
+    } catch (error) {
+      stop();
+      throw error;
+    }
+    if (stopped) return;
+    armDeadline(started);
+  } else {
+    armDeadline(admissionStarted);
+  }
+  schedule();
 }
 
 export async function startTurn(
@@ -182,24 +287,21 @@ export async function startTurn(
   if (ending.has(id))
     throw new ConversationError(409, "This conversation is ending.");
   const existing = active.get(id);
-  if (existing) {
-    if (existing.requestId !== input.requestId) {
-      throw new ConversationError(
-        409,
-        "Roman is still replying. Wait for that reply before sending another message.",
-      );
-    }
+  if (existing?.requestId === input.requestId) {
     await existing.ready;
     if (!active.has(id)) return startTurn(id, input);
     // The repository checks the idempotency key before reporting a busy turn.
     const replay = await beginTurn(id, input, undefined, undefined, undefined, writeText);
     return { ...replay.snapshot, streamRevision: 0 };
   }
-  if (active.size >= MAX_CONCURRENT_TURNS) {
-    throw new ConversationError(
-      429,
-      "Roman is helping other customers. Please try again shortly.",
-    );
+  if (existing || active.size >= MAX_CONCURRENT_TURNS) {
+    const replay = await replayTextTurn(id, input);
+    if (replay) return { ...replay, streamRevision: 0 };
+    if (existing)
+      throw new ConversationError(
+        409, "Roman is still replying. Wait for that reply before sending another message.",
+      );
+    throw new ConversationError(429, "Roman is helping other customers. Please try again shortly.");
   }
   let initialized!: () => void;
   const turn: ActiveTurn = {
@@ -212,13 +314,16 @@ export async function startTurn(
     }),
   };
   active.set(id, turn);
+  const admissionStarted = performance.now();
   try {
+    await recoverFailedPublication(id);
     await writeText(() => failPending(id), "admission");
     // Retry a database operation, never the preparation of an already-claimed reply.
     const started = await beginTurn(id, input, undefined, undefined, undefined, writeText, fromRevision);
     if ("accepted" in started) {
       const { accepted, prepare } = started;
       turn.assistantId = accepted.assistantId;
+      await maintainTurnLease(id, turn, admissionStarted);
       turn.events = new ReplyEventChannel(accepted.assistantId);
       // Return the durable receipt without making the HTTP connection own preparation.
       const ownsTurn = () => active.get(id) === turn && !turn.controller.signal.aborted;
@@ -257,6 +362,7 @@ export async function startTurn(
       return { ...started.snapshot, streamRevision: 0 };
     }
     turn.assistantId = started.assistantId;
+    await maintainTurnLease(id, turn, admissionStarted);
     turn.events = new ReplyEventChannel(started.assistantId);
     // Generation belongs to the server, not to the lifetime of the HTTP request.
     void completeTurn(
@@ -282,7 +388,7 @@ export async function startTurn(
 async function completeTurn(
   id: string,
   assistantId: string,
-  history: Parameters<typeof generateReply>[0],
+  history: ModelMessage[],
   origin: string,
   turn: ActiveTurn,
   initial: ConversationCurrentState,
@@ -340,7 +446,7 @@ async function completeTurn(
     if (turn.readingGuides?.join(",") === next?.join(",")) return;
     turn.readingGuides = next ? [...next] : undefined;
     turn.streamRevision++;
-    turn.events?.refresh();
+    turn.events?.guideActivity(turn.streamRevision, turn.readingGuides);
   };
   const clearGuideReading = () => setGuideReading();
   const onAbort = () => {
@@ -379,12 +485,12 @@ async function completeTurn(
         };
       }
     }
-    let reply = await generateReply(
+    let reply = await generateReply({
       history,
       // Unvalidated provider text and private voice briefings stay server-side.
-      () => {},
+      onText: () => {},
       signal,
-      async (callId, name, input) => {
+      execute: async (callId, name, input) => {
         await assertServiceAvailable();
         if (name === "set_measurements" || name === "get_measurements") {
           const result = await executeMeasurementTool(id, assistantId, callId, name, input);
@@ -409,14 +515,14 @@ async function completeTurn(
         }
         return result;
       },
-      turn.voiceId ? "voice" : "text",
+      mode: turn.voiceId ? "voice" : "text",
       onUsage,
-      origin,
-      turn.resumeQuestion,
-      (kinds) => {
+      storefrontOrigin: origin,
+      resumeQuestion: turn.resumeQuestion,
+      onGuideReading: (kinds) => {
         if (!signal.aborted) setGuideReading(kinds);
       },
-      {
+      guideReuse: {
         cached,
         summaries,
         read: (context) => {
@@ -432,7 +538,7 @@ async function completeTurn(
           clearGuideSession(id);
         },
       },
-      {
+      libraryReuse: {
         inventory: readLibraryInventory(id, origin),
         bound: boundLibrary,
         summaries: (bound) => readBoundLibrarySummaries(id, origin, bound),
@@ -467,26 +573,25 @@ async function completeTurn(
           return bindLibrarySource(id, origin, source, page);
         },
       },
-      (name, active) => {
+      onToolActivity: (name, active) => {
         metrics.activity(name, active);
         turn.onToolActivity?.(name, active);
       },
-      undefined,
       memory,
-      memory?.recall,
-      turn.resumeQuestion || !initial?.galleryEnabled
+      recallHistory: memory?.recall,
+      visualizations: turn.resumeQuestion || !initial?.galleryEnabled
         ? undefined
         : await createVisualizationTurn(id, assistantId, signal),
-      (event) => metrics.diagnostic(event),
+      onDiagnostic: (event) => metrics.diagnostic(event),
       deadlineAtMonotonicMs,
-      turn.events ? (draft) => {
+      onDraft: !turn.voiceId && turn.events ? (draft) => {
         if (active.get(id) !== turn || signal.aborted) return;
         if (draft?.text.trim()) metrics.previewProseReady();
         turn.events?.updateDraft(draft);
       } : undefined,
-      (configuration) => wasRequestedQuoteDisclosed(id, assistantId, configuration),
+      requestedQuoteWasDisclosed: (configuration) => wasRequestedQuoteDisclosed(id, assistantId, configuration),
       chosenProductPath,
-    );
+    });
     signal.throwIfAborted();
     await assertServiceAvailable();
     const publication = {
@@ -560,18 +665,22 @@ async function completeTurn(
       ...databaseFailureDetails(error),
       ...providerFailureDiagnostics(error),
     });
-    try {
-      await persist("failedReplyPublication", () => finishTurn(id, assistantId, {
+    const failedReply = {
+        requestId: turn.requestId,
         text: "",
-        status: "failed",
+        status: "failed" as const,
         error: isServiceSuspended()
           ? UNAVAILABLE_MESSAGE
           : "Roman could not finish this reply. Please send another message to continue.",
         model: TEXT_MODEL,
         voiceId: turn.voiceId,
         resumeQuestionId: turn.resumeQuestion?.invocationId,
-      }), turn.controller.signal);
+    };
+    try {
+      await persist("failedReplyPublication", () => finishTurn(id, assistantId, failedReply), turn.controller.signal);
     } catch (error) {
+      if (!turn.controller.signal.aborted && active.get(id) === turn)
+        rememberFailedPublication(id, { assistantId, result: failedReply });
       console.error("[Roman] Could not save the failed reply.", {
         conversationId: id,
         ...databaseFailureDetails(error),
@@ -633,7 +742,10 @@ export async function runVoiceDelegation(
   const abort = () => turn.controller.abort(signal.reason);
   signal.addEventListener("abort", abort, { once: true });
   active.set(id, turn);
+  const admissionStarted = performance.now();
   try {
+    await recoverFailedPublication(id);
+    await writeVoice(() => failPending(id), "admission");
     const started = await beginTurn(
       id,
       { requestId, text: "" },
@@ -644,8 +756,10 @@ export async function runVoiceDelegation(
     );
     const { assistantId } = started;
     turn.assistantId = assistantId;
+    if (assistantId) turn.events = new ReplyEventChannel(assistantId);
     initialized();
     if (!assistantId) return;
+    await maintainTurnLease(id, turn, admissionStarted);
     if (options?.resumeQuestionId) {
       const question = latestQuestion(started.snapshot.messages);
       if (question?.invocationId !== options.resumeQuestionId) {
@@ -675,6 +789,7 @@ export async function runVoiceDelegation(
   } finally {
     initialized();
     signal.removeEventListener("abort", abort);
+    turn.stopLease?.();
     if (active.get(id) === turn) active.delete(id);
   }
 }

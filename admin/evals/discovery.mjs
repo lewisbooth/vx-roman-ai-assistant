@@ -317,11 +317,11 @@ for (const sample of samples) {
   const products = currentProductFixture?.products ?? new Map();
   let attempts = 0;
   try {
-    const reply = await generateReply(
-      currentProductFixture?.history ?? visualizationFixture?.history ?? sample.history,
-      () => {},
-      AbortSignal.timeout(60_000),
-      async (_callId, name, input) => {
+    const reply = await generateReply({
+      history: currentProductFixture?.history ?? visualizationFixture?.history ?? sample.history,
+      onText: () => {},
+      signal: AbortSignal.timeout(60_000),
+      execute: async (_callId, name, input) => {
         if (currentProductFixture) {
           await delay(100);
           return currentProductFixture.execute(_callId, name, input);
@@ -394,7 +394,7 @@ for (const sample of samples) {
         return { products: [...products.values()], messages: [], queries };
       },
       mode,
-      async (usage) => {
+      onUsage: async (usage) => {
         if (usage.status === "pending") {
           if (attempts >= 4 || providerRequests >= maxRequests)
             throw new Error("Evaluation provider request budget exhausted.");
@@ -403,18 +403,13 @@ for (const sample of samples) {
         }
         metrics.usage(usage);
       },
-      origin,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      (name, active) => metrics.activity(name, active),
-      effort,
-      { memo: {}, throughSequence: 0, checkpoints: [] },
-      undefined,
-      visualizationFixture?.visualizations,
-      (event) => metrics.diagnostic(event),
-    );
+      storefrontOrigin: origin,
+      onToolActivity: (name, active) => metrics.activity(name, active),
+      reasoningEffort: effort,
+      memory: { memo: {}, throughSequence: 0, checkpoints: [] },
+      visualizations: visualizationFixture?.visualizations,
+      onDiagnostic: (event) => metrics.diagnostic(event),
+    });
     metrics.ready(!!reply.presentation, mode === "voice");
     const selected = reply.presentation?.productIds ?? [];
     const families = [

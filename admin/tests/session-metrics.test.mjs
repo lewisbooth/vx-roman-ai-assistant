@@ -90,21 +90,23 @@ function conversationData(overrides = {}) {
   };
 }
 
-test("chat volume fills a shop's 24-hour timeline with accurate ten-minute buckets", async () => {
-  const start = at.getTime() - 24 * 60 * 60 * 1000;
-  const dates = [start - 1, start, start + 599_999, start + 600_000, at.getTime() - 1, at.getTime()];
+test("chat volume counts each shop's hourly starts in the 24 hours ending at refresh", async () => {
+  const refresh = new Date("2026-10-09T12:37:15.123Z");
+  const hourMs = 3_600_000;
+  const start = refresh.getTime() - 24 * hourMs;
+  const dates = [start - 1, start, start + hourMs - 1, start + hourMs, refresh.getTime() - 1, refresh.getTime()];
   await database.conversation.createMany({
     data: [
       ...dates.map((time) => conversationData({ createdAt: new Date(time) })),
       conversationData({ shop: "other.myshopify.com", createdAt: new Date(start) }),
     ],
   });
-  const report = await repository.getChatVolume(shop, at);
-  const counts = Array(144).fill(0);
+  const report = await repository.getChatVolume(shop, refresh);
+  const counts = Array(24).fill(0);
   counts[0] = 2;
   counts[1] = 1;
-  counts[143] = 1;
-  assert.deepEqual(report, { limit: 50, windowMs: 600_000, start, counts });
+  counts[23] = 1;
+  assert.deepEqual(report, { windowMs: hourMs, start, counts });
 });
 
 async function conversation(overrides = {}) {

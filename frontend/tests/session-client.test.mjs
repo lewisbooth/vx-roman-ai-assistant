@@ -86,6 +86,8 @@ function setup(
   {
     saved,
     gallery,
+    sharedLocalStorage,
+    locks,
     url = "https://hd-dev-single.myshopify.com/",
     executor,
     mediaOptions,
@@ -97,6 +99,8 @@ function setup(
 ) {
   const dom = new JSDOM("<!doctype html>", { url, runScripts: "outside-only" });
   const { window } = dom;
+  if (sharedLocalStorage) Object.defineProperty(window, "localStorage", { value: sharedLocalStorage });
+  if (locks) Object.defineProperty(window.navigator, "locks", { value: locks });
   const media = mediaOptions ? voiceMedia(window, mediaOptions) : undefined;
   // Use the browser-standard AbortSignal.any/timeout behavior available in Node;
   // JSDOM's subset need not implement these transport primitives itself.
@@ -202,6 +206,22 @@ function setup(
     notifications: () => notifications,
   };
 }
+
+test("a modern shopper's first new chat reuses the profile admitted by an older tab with the same gallery", async (t) => {
+  const { createHash, webcrypto } = await import("node:crypto");
+  const gallery = { ownerId: conversationId, token: "G".repeat(43) };
+  const ctx = setup(t, { gallery });
+  Object.defineProperty(ctx.window.crypto, "subtle", { value: webcrypto.subtle });
+  const credentialHash = createHash("sha256").update(gallery.token).digest("hex");
+  const legacyProfileToken = createHash("sha256").update("roman-profile-v1:" + credentialHash).digest("base64url");
+  const starting = ctx.client.ensureMediaConversation();
+  await until(() => ctx.calls.length === 1, "Shopper profile migration did not complete");
+  assert.equal(ctx.calls[0].body.sessionToken, legacyProfileToken);
+  assert.notEqual(legacyProfileToken, gallery.token);
+  ctx.respond(0, { ...access, conversation: empty });
+  await starting;
+  assert.equal(ctx.window.localStorage.getItem("roman:shopper"), legacyProfileToken);
+});
 
 test("a suspended service pauses a restored chat and resumes it after availability recovers", async (t) => {
   const ctx = setup(t, { saved: access });
@@ -386,9 +406,11 @@ test("a rejected Gallery capability does not discard or block an independent cha
   ctx.window.localStorage.setItem("roman-gallery-v1", JSON.stringify(gallery));
   const sending = ctx.client.sendMessage("Hello");
   assert.deepEqual(ctx.calls[0].body.gallery, { ownerId: gallery.ownerId, token: gallery.token });
+  const sessionToken = ctx.calls[0].body.sessionToken;
+  assert.match(sessionToken, /^[A-Za-z0-9_-]{43}$/);
   ctx.respond(0, { error: { message: "Gallery authorization failed." } }, 401);
   await until(() => ctx.calls.length === 2, "Independent chat bootstrap was not retried");
-  assert.deepEqual(ctx.calls[1].body, {});
+  assert.deepEqual(ctx.calls[1].body, { sessionToken });
   ctx.respond(1, { ...access, conversation: empty });
   await until(() => ctx.calls.length === 3, "First chat message was blocked by Gallery");
   ctx.respond(2, pending);
@@ -401,9 +423,11 @@ test("a conflicting Gallery capability preserves the existing chat during restor
   const gallery = { ownerId: "22222222-2222-4222-8222-222222222222", token: "g".repeat(43), apiBaseUrl: "https://roman.example/api/gallery" };
   const ctx = setup(t, { saved: access, gallery });
   assert.deepEqual(ctx.calls[0].body.gallery, { ownerId: gallery.ownerId, token: gallery.token });
+  const sessionToken = ctx.calls[0].body.sessionToken;
+  assert.match(sessionToken, /^[A-Za-z0-9_-]{43}$/);
   ctx.respond(0, { error: { message: "This chat is linked to a different gallery or has ended." } }, 409);
   await until(() => ctx.calls.length === 2, "Conflicting Gallery blocked chat restoration");
-  assert.deepEqual(ctx.calls[1].body, { conversationId, token: access.token });
+  assert.deepEqual(ctx.calls[1].body, { conversationId, token: access.token, sessionToken });
   ctx.respond(1, { ...access, conversation: complete });
   await until(() => ctx.calls.length === 3, "Restored chat was not refreshed");
   ctx.respond(2, complete);
@@ -433,7 +457,8 @@ test("session creation is lazy and first send uses the signed proxy then the aut
   assert.equal(ctx.calls[0].init.credentials, "same-origin");
   assert.equal(ctx.calls[0].init.mode, "same-origin");
   assert.equal(ctx.calls[0].init.redirect, "error");
-  assert.deepEqual(ctx.calls[0].body, {});
+  assert.match(ctx.calls[0].body.sessionToken, /^[A-Za-z0-9_-]{43}$/);
+  assert.deepEqual(Object.keys(ctx.calls[0].body), ["sessionToken"]);
   ctx.respond(0, { ...access, conversation: empty });
   await until(
     () => ctx.calls.length === 2,
@@ -466,6 +491,69 @@ test("session creation is lazy and first send uses the signed proxy then the aut
   );
 });
 
+test("concurrent first photo and chat requests share the shopper credential across tabs and reload", async (t) => {
+  const pendingLocks = new Map();
+  const locks = {
+    request(name, ...options) {
+      const previous = pendingLocks.get(name) ?? Promise.resolve();
+      const next = previous.then(options.at(-1));
+      pendingLocks.set(name, next.catch(() => {}));
+      return next;
+    },
+  };
+  const photoTab = setup(t, { locks });
+  const sharedLocalStorage = photoTab.window.localStorage;
+  const chatTab = setup(t, { locks, sharedLocalStorage });
+  chatTab.client.setOpen(true);
+  chatTab.respondAvailability(0, { status: "available" });
+  await until(() => chatTab.client.getSnapshot().availabilityChecked, "Availability did not settle");
+  assert.equal(photoTab.calls.length + chatTab.calls.length, 0);
+
+  const photo = photoTab.client.ensureMediaConversation();
+  const sending = chatTab.client.sendMessage("Hello");
+  await until(() => photoTab.calls.length === 1 && chatTab.calls.length === 1, "Both signed bootstraps should be ready");
+  const sessionToken = photoTab.calls[0].body.sessionToken;
+  assert.match(sessionToken, /^[A-Za-z0-9_-]{43}$/);
+  assert.deepEqual(chatTab.calls[0].body, { sessionToken });
+
+  const photoConversationId = "22222222-2222-4222-8222-222222222222";
+  const photoAccess = { ...access, conversationId: photoConversationId, token: "p".repeat(43) };
+  photoTab.respond(0, { ...photoAccess, conversation: { ...empty, id: photoConversationId } });
+  chatTab.respond(0, { ...access, conversation: empty });
+  assert.equal((await photo).conversationId, photoConversationId);
+  await until(() => chatTab.calls.length === 2, "Chat did not submit its first message");
+  chatTab.respond(1, complete);
+  await sending;
+
+  const saved = JSON.parse(photoTab.window.sessionStorage.getItem("roman:conversation"));
+  const reloaded = setup(t, { locks, sharedLocalStorage, saved });
+  await until(() => reloaded.calls.length === 1, "Reload did not verify its saved conversation");
+  assert.deepEqual(reloaded.calls[0].body, { sessionToken, conversationId: photoConversationId, token: photoAccess.token });
+  reloaded.respond(0, { ...photoAccess, conversation: { ...empty, id: photoConversationId } });
+  await until(() => reloaded.calls.length === 2, "Restored gallery conversation did not load");
+  reloaded.respond(1, { ...empty, id: photoConversationId });
+  await until(() => !reloaded.client.getSnapshot().restoring, "Gallery conversation restore did not finish");
+});
+
+test("privacy restrictions on shared storage and Web Locks preserve the shopper credential in the tab", async (t) => {
+  const ctx = setup(t);
+  const blocked = () => { throw new ctx.window.DOMException("Storage is blocked", "SecurityError"); };
+  Object.defineProperty(ctx.window, "localStorage", { get: blocked });
+  Object.defineProperty(ctx.window.navigator, "locks", { value: { request: async () => blocked() } });
+  const first = ctx.client.ensureMediaConversation();
+  await until(() => ctx.calls.length === 1, "Blocked shared storage prevented the first request");
+  const sessionToken = ctx.calls[0].body.sessionToken;
+  assert.match(sessionToken, /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(ctx.window.sessionStorage.getItem("roman:shopper"), sessionToken);
+  ctx.calls[0].reject(new TypeError("Offline"));
+  await assert.rejects(first);
+  const retry = ctx.client.ensureMediaConversation();
+  await until(() => ctx.calls.length === 2, "Tab-scoped retry did not start");
+  assert.equal(ctx.calls[1].body.sessionToken, sessionToken);
+  ctx.respond(1, { ...access, conversation: empty });
+  await retry;
+});
+
 test("resumption verifies through the signed proxy and adopts its current backend origin", async (t) => {
   const old = {
     ...access,
@@ -478,7 +566,9 @@ test("resumption verifies through the signed proxy and adopts its current backen
     ctx.calls[0].url,
     "https://hd-dev-single.myshopify.com/apps/roman/bootstrap?storefront_origin=https%3A%2F%2Fhd-dev-single.myshopify.com",
   );
-  assert.deepEqual(ctx.calls[0].body, { conversationId, token: access.token });
+  const sessionToken = ctx.calls[0].body.sessionToken;
+  assert.match(sessionToken, /^[A-Za-z0-9_-]{43}$/);
+  assert.deepEqual(ctx.calls[0].body, { conversationId, token: access.token, sessionToken });
   ctx.respond(0, { ...access, conversation: complete });
   await until(
     () => ctx.calls.length === 2,
@@ -835,6 +925,8 @@ test("connection failures use customer-facing feedback and preserve the original
 test("bootstrap failure removes unconfirmed local text and retry retains the original submission identity", async (t) => {
   const ctx = setup(t);
   const sending = ctx.client.sendMessage("Hello");
+  const sessionToken = ctx.calls[0].body.sessionToken;
+  assert.match(sessionToken, /^[A-Za-z0-9_-]{43}$/);
   const requestId = ctx.client.getSnapshot().optimisticMessage.requestId;
   const rejected = assert.rejects(sending, /could not connect/);
   ctx.calls[0].reject(new TypeError("Offline"));
@@ -844,6 +936,7 @@ test("bootstrap failure removes unconfirmed local text and retry retains the ori
   assert.equal(ctx.client.getSnapshot().pending, false);
   assert.equal(ctx.window.sessionStorage.getItem("roman:conversation"), null);
   const retry = ctx.client.sendMessage("Hello");
+  assert.equal(ctx.calls[1].body.sessionToken, sessionToken);
   assert.equal(ctx.client.getSnapshot().optimisticMessage.id, requestId);
   ctx.respond(1, { ...access, conversation: empty });
   await until(
@@ -1889,6 +1982,35 @@ test("a streamed reply completes with a carousel and question through the real r
     recommendations.messages,
   );
   assert.equal(ctx.timers.size, 0);
+});
+
+test("restored carousels validate optional product references and voice display associations", async (t) => {
+  const part = recommendations.messages[1].parts[1];
+  const ref = { id: part.productIds[0], title: "Ivory roller", productPath: "/products/ivory-roller" };
+  const voiceReply = { voiceId: invocationId, afterSequence: 0 };
+  const cases = [
+    ["current carousel", { productRefs: [ref], voiceReply }, true],
+    ["older reference without a product path", { productRefs: [{ id: ref.id, title: ref.title }] }, true],
+    ["reference belongs to another card", { productRefs: [{ ...ref, id: "gid://shopify/Product/999" }] }, false],
+    ["reference points outside a product page", { productRefs: [{ ...ref, productPath: "/cart" }] }, false],
+    ["invalid voice display sequence", { voiceReply: { ...voiceReply, afterSequence: -1 } }, false],
+  ];
+  for (const [name, fields, valid] of cases) {
+    await t.test(name, async (t) => {
+      const carousel = { ...part, ...fields };
+      const saved = { ...complete, messages: [{ ...complete.messages[1], role: "context", parts: [carousel] }] };
+      const ctx = setup(t, { saved: access });
+      if (valid) {
+        await resume(ctx, saved);
+        const restored = ctx.client.getSnapshot().conversation.messages[0].parts;
+        assert.deepEqual(JSON.parse(JSON.stringify(restored)), [carousel]);
+      } else {
+        ctx.respond(0, { ...access, conversation: saved });
+        await until(() => !!ctx.client.getSnapshot().error, "Invalid carousel metadata was accepted");
+        assert.match(ctx.client.getSnapshot().error, /invalid session response/i);
+      }
+    });
+  }
 });
 
 test("saved questions, including voice associations and answered history, survive bootstrap and reload", async (t) => {
@@ -3129,7 +3251,9 @@ test("End chat followed by manual voice creates a fresh conversation without old
   const starting = ctx.client.startVoice();
   await until(() => ctx.calls.length === 5, "Fresh voice did not bootstrap");
   assert.match(ctx.calls[4].url, /\/apps\/roman\/bootstrap\?/);
-  assert.deepEqual(ctx.calls[4].body, {}, "End chat cannot resume the previous conversation");
+  const sessionToken = ctx.calls[0].body.sessionToken;
+  assert.match(sessionToken, /^[A-Za-z0-9_-]{43}$/);
+  assert.deepEqual(ctx.calls[4].body, { sessionToken }, "End Chat preserves the shopper credential for the new conversation");
   const nextId = "44444444-4444-4444-8444-444444444444";
   const nextAccess = { ...access, conversationId: nextId, token: "b".repeat(43) };
   ctx.respond(4, { ...nextAccess, conversation: { ...empty, id: nextId } });
@@ -5243,4 +5367,29 @@ test("voice recovery settlement wait ends on explicit stop or its bounded deadli
     assert.ok(![...ctx.timers.values()].some(({ ms }) => ms > 89_000 || ms === 1500 || ms === 3000));
     if (!stop) assert.match(ctx.client.getSnapshot().voice.error, /waiting for interrupted work/);
   }
+});
+
+test("quota refusals display the server's customer message and preserve any restored transcript", async (t) => {
+  for (const existing of [false, true]) await t.test(existing ? "next turn" : "new session", async (t) => {
+    const ctx = setup(t, existing ? { saved: access } : {});
+    if (existing) await resume(ctx, complete);
+    const message = existing
+      ? "Please come back later to continue using Roman."
+      : "Roman is busy. Please try again later.";
+    const before = ctx.calls.length;
+    const sending = ctx.client.sendMessage("One more question");
+    const rejected = assert.rejects(sending, { message });
+    await until(() => ctx.calls.length === before + 1, "Customer request did not reach the server");
+    ctx.respond(before, { error: { code: existing ? "session_spend_limit" : "service_spend_limit", message } }, 429);
+    if (existing) {
+      await until(() => ctx.calls.length > before + 1, "Conversation was not reconciled");
+      ctx.respond(before + 1, complete);
+    }
+    await rejected;
+    const state = ctx.client.getSnapshot();
+    assert.equal(state.error, message);
+    assert.equal(state.pending, false);
+    assert.equal(state.optimisticMessage, null);
+    assert.equal(state.conversation?.revision ?? null, existing ? complete.revision : null);
+  });
 });

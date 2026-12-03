@@ -1,11 +1,12 @@
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
+import { measureAdmission } from "../conversations/admission-metrics.server";
 import prisma from "../db.server";
 import { handleJsonRequest, readJsonObject } from "../conversations/http.server";
 import { ConversationError } from "../conversations/errors.server";
 import { authenticateGallery, linkGalleryConversation } from "../visualizations/auth.server";
 import { deleteVisualization, deleteWindow, gallerySnapshot, jobDto, ownedJob, productVisualizations, renameWindow, saveWindow, selectWindow, uploadStatus } from "../visualizations/repository.server";
 import { photoDto } from "../visualizations/photo-metadata.server";
-import { claimPreparation, completePreparation, recoverImageJobs, startVisualization } from "../visualizations/jobs.server";
+import { claimPreparation, completePreparation, startVisualization } from "../visualizations/jobs.server";
 import { isMediaId, type VisualizationPreparation } from "../../shared/visualizations";
 
 const string = (body: Record<string, unknown>, key: string) => {
@@ -16,7 +17,6 @@ const uploadOwners = new Set<string>();
 export function loader({ request, params }: LoaderFunctionArgs) {
   return handleJsonRequest(request, "GET", async () => {
     const owner = await authenticateGallery(request, params.ownerId);
-    await recoverImageJobs();
     const query = new URL(request.url).searchParams;
     switch (params.operation) {
       case "list": return gallerySnapshot(owner.id, query.get("windowsCursor"), query.get("jobsCursor"));
@@ -34,7 +34,6 @@ export function loader({ request, params }: LoaderFunctionArgs) {
 export function action({ request, params }: ActionFunctionArgs) {
   return handleJsonRequest(request, "POST", async () => {
     const owner = await authenticateGallery(request, params.ownerId);
-    await recoverImageJobs();
     if (params.operation === "upload") {
       if (uploadOwners.size >= 4 || uploadOwners.has(owner.id)) throw new ConversationError(429, "A photo is already uploading. Please try again in a moment.");
       uploadOwners.add(owner.id);
@@ -76,9 +75,9 @@ export function action({ request, params }: ActionFunctionArgs) {
       case "retry": {
         const conversationId = await linkGalleryConversation(owner, string(body, "conversationId"), string(body, "conversationToken"));
         const requestId = string(body, "requestId");
-        return startVisualization(owner, conversationId, params.operation === "retry"
+        return measureAdmission("preview", owner.shop, () => startVisualization(owner, conversationId, params.operation === "retry"
           ? { requestId, retryJobId: string(body, "jobId") }
-          : { requestId, windowId: string(body, "windowId"), productPath: string(body, "productPath"), cleanup: true, targetDescription: body.targetDescription as string | undefined });
+          : { requestId, windowId: string(body, "windowId"), productPath: string(body, "productPath"), cleanup: true, targetDescription: body.targetDescription as string | undefined }));
       }
       case "claim": return claimPreparation(owner.id, string(body, "jobId"), string(body, "clientId"));
       case "prepare": return completePreparation(owner, string(body, "jobId"), string(body, "claimToken"), body.preparation as VisualizationPreparation | undefined, body.error as string | undefined);

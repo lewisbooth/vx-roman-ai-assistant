@@ -40,6 +40,8 @@ export interface GallerySnapshot {
   enabled: boolean;
   liveWindowIds: string[];
   liveVisualizationIds: string[];
+  /** False when older historical attempts require an exact owner-scoped lookup. */
+  visualizationInventoryComplete?: boolean;
   windows: WindowPhotoDto[];
   visualizations: VisualizationJobDto[];
   nextWindowsCursor: string | null;
