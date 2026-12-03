@@ -1,4 +1,5 @@
 import process from "node:process";
+import { monitorEventLoopDelay } from "node:perf_hooks";
 import { PrismaClient } from "@prisma/client";
 
 // This preload runs only in the benchmark child. Emit fixed categories, never
@@ -70,6 +71,14 @@ console.error = (message, ...args) => {
   return logError(message, ...args);
 };
 
+const eventLoopDelay = monitorEventLoopDelay({ resolution: 20 });
+eventLoopDelay.enable();
 process.on("message", (value) => {
-  if (value === "benchmark:cpu") process.send(process.cpuUsage());
+  if (value !== "benchmark:runtime") return;
+  const { user, system } = process.cpuUsage();
+  process.send({
+    cpuSeconds: (user + system) / 1_000_000, rssMiB: Math.round(process.memoryUsage.rss() / 1048576),
+    loopP99Ms: eventLoopDelay.count ? Math.round(eventLoopDelay.percentile(99) / 1_000_000) : null,
+  });
+  eventLoopDelay.reset();
 });

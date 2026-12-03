@@ -39,12 +39,18 @@ const { values: args } = parseArgs({
     mode: { type: "string", default: "turn" },
     "text-transport": { type: "string" },
     "linked-gallery": { type: "boolean", default: false },
+    "background-reads": { type: "boolean", default: false },
     concurrency: { type: "string", default: "30,50,100" },
     "history-turns": { type: "string", default: "0,132" },
     "pace-ms": { type: "string", default: "0" },
     "provider-ms": { type: "string", default: "4000" },
     "deadline-ms": { type: "string", default: "110000" },
     repeats: { type: "string", default: "1" },
+    instances: { type: "string", default: "1" },
+    "duration-s": { type: "string", default: "0" },
+    "interval-ms": { type: "string", default: "0" },
+    "expect-session-refusals": { type: "string", default: "0" },
+    "sessions-per-hour": { type: "string" },
     "sql-connections": { type: "string" },
     "app-worker-threads": { type: "string" },
     "assert-clean": { type: "boolean", default: false },
@@ -54,7 +60,7 @@ const options = {
   build: resolve(root, args.build),
   mode: args.mode,
   ...(args.mode === "turn" ? {
-    textTransport: args["text-transport"] ?? "full", linkedGallery: args["linked-gallery"],
+    textTransport: args["text-transport"] ?? "full", linkedGallery: args["linked-gallery"], backgroundReads: args["background-reads"],
   } : {}),
   concurrency: args.concurrency.split(",").map((v) => integer(v, "concurrency", 1, 500)),
   histories: args["history-turns"].split(",").map((v) => integer(v, "history-turns", 0, 250)),
@@ -62,6 +68,11 @@ const options = {
   providerMs: integer(args["provider-ms"], "provider-ms", 0, 30_000),
   deadlineMs: integer(args["deadline-ms"], "deadline-ms", 150, 180_000),
   repeats: integer(args.repeats, "repeats", 1, 10),
+  instances: integer(args.instances, "instances", 1, 8),
+  durationSeconds: integer(args["duration-s"], "duration-s", 0, 7200),
+  intervalMs: integer(args["interval-ms"], "interval-ms", 0, 60_000),
+  expectedSessionRefusals: integer(args["expect-session-refusals"], "expect-session-refusals", 0, 500),
+  sessionsPerHour: args["sessions-per-hour"] === undefined ? undefined : integer(args["sessions-per-hour"], "sessions-per-hour", 1, 10000),
   sqlConnections: args["sql-connections"] === undefined ? undefined : integer(args["sql-connections"], "sql-connections", 1, 500),
   appWorkerThreads: args["app-worker-threads"] === undefined ? undefined : integer(args["app-worker-threads"], "app-worker-threads", 1, 32),
 };
@@ -72,6 +83,14 @@ if (args["text-transport"] !== undefined &&
   throw new Error("text-transport must be full or compact and is only valid in turn mode.");
 if (args["linked-gallery"] && options.mode !== "turn")
   throw new Error("linked-gallery is only valid in turn mode.");
+if (args["background-reads"] && options.mode !== "turn")
+  throw new Error("background-reads is only valid in turn mode.");
+if ((options.durationSeconds || options.intervalMs) && options.mode !== "turn")
+  throw new Error("duration-s and interval-ms repeat turns on the same admitted conversations.");
+if (options.expectedSessionRefusals && options.mode === "turn")
+  throw new Error("expect-session-refusals is for fresh chat bootstrap scenarios.");
+if (!/^sqlserver:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?;/i.test(process.env.ROMAN_TEST_DATABASE_URL ?? ""))
+  throw new Error("The database benchmark requires a loopback SQL Server master fixture.");
 await access(options.build);
 
 async function listen(server) {
@@ -200,13 +219,13 @@ async function startRoman(databaseUrl, providerUrl, mediaEnv, concurrency) {
     await stop();
     throw new Error("The isolated Roman server did not start.", { cause: processError });
   }
-  const cpuSeconds = async () => {
+  const sample = async () => {
     const reply = once(child, "message", { signal: AbortSignal.timeout(5_000) });
-    child.send("benchmark:cpu");
-    const [{ user, system }] = await reply;
-    return (user + system) / 1_000_000;
+    child.send("benchmark:runtime");
+    const [usage] = await reply;
+    return usage;
   };
-  return { url: `http://${loopback}:${port}`, stop, prismaLogMentions, prismaDiagnostics, cpuSeconds };
+  return { url: `http://${loopback}:${port}`, stop, prismaLogMentions, prismaDiagnostics, sample };
 }
 
 async function seed(database, count, historyTurns) {
@@ -252,21 +271,52 @@ async function seed(database, count, historyTurns) {
   return lanes;
 }
 
-async function bootstrap(baseUrl, lane, signal, result) {
+function signedPath(operation, lane) {
   const query = new URLSearchParams({ shop: lane.shop, storefront_origin: lane.origin, timestamp: String(Math.floor(Date.now() / 1000)) });
   query.sort();
   const canonical = [...query].map(([key, value]) => `${key}=${value}`).join("");
   query.set("signature", createHmac("sha256", secret).update(canonical).digest("hex"));
-  const response = await fetch(`${baseUrl}/api/storefront/bootstrap?${query}`, {
+  return `/api/storefront/${operation}?${query}`;
+}
+
+async function bootstrap(baseUrl, lane, signal, result, resume = false) {
+  const response = await fetch(baseUrl + signedPath("bootstrap", lane), {
     method: "POST", signal, headers: { Origin: lane.origin, "Content-Type": "application/json" },
-    body: JSON.stringify(options.mode === "bootstrap-gallery" ? { gallery: { ownerId: lane.ownerId, token: lane.galleryToken } } : {}),
+    body: JSON.stringify({
+      ...(resume && { conversationId: lane.id, token: lane.token }),
+      ...(options.mode === "bootstrap-gallery" && { gallery: { ownerId: lane.ownerId, token: lane.galleryToken } }),
+    }),
   });
   result.admissionStatus = response.status;
   const body = await response.json();
-  if (!response.ok) return;
+  if (!response.ok) {
+    result.refusalCode = body.error?.code;
+    return;
+  }
   result.conversationId = body.conversationId ?? null;
-  result.outcome = result.conversationId && body.token && body.conversation?.id === result.conversationId
+  result.outcome = result.conversationId && body.token && body.conversation?.id === result.conversationId &&
+    (!resume || (lane.id === body.conversationId && lane.token === body.token))
     ? "complete" : "invalid_bootstrap_response";
+  if (!resume && result.outcome === "complete") {
+    lane.id = body.conversationId;
+    lane.token = body.token;
+  }
+}
+
+async function backgroundRead(baseUrl, lane, index, signal) {
+  const mix = index % (options.linkedGallery ? 3 : 2);
+  if (mix === 1) {
+    const resume = {};
+    await bootstrap(baseUrl, lane, signal, resume, true);
+    return resume.outcome === "complete" ? "resume_ok" : "resume_failed";
+  }
+  const gallery = mix === 2;
+  const path = gallery ? `/api/gallery/${lane.ownerId}/list` : signedPath("availability", lane);
+  const response = await fetch(baseUrl + path, {
+    headers: { Origin: lane.origin, ...(gallery && { Authorization: `Bearer ${lane.galleryToken}` }) }, signal,
+  });
+  await response.arrayBuffer();
+  return `${gallery ? "gallery" : "availability"}_${response.ok ? "ok" : "failed"}`;
 }
 
 async function readEvents(response, result, started) {
@@ -323,8 +373,9 @@ function validFinishedCurrent(current, reply) {
       part?.type === "question" && part.invocationId === question.invocationId);
 }
 
-async function turn(baseUrl, lane, signal, result, started) {
+async function turn(baseUrl, readUrl, lane, signal, result, started) {
   const path = `${baseUrl}/api/conversations/${lane.id}`;
+  const readPath = `${readUrl}/api/conversations/${lane.id}`;
   const headers = { Origin: lane.origin, Authorization: `Bearer ${lane.token}` };
   const optIn = options.textTransport === "compact";
   const admission = await fetch(`${path}/messages${optIn ? `?fromRevision=${lane.previousRevision}` : ""}`, {
@@ -334,7 +385,10 @@ async function turn(baseUrl, lane, signal, result, started) {
   result.admissionStatus = admission.status;
   const admitted = await admission.json();
   result.admissionMs = performance.now() - started;
-  if (admission.status !== 202) return;
+  if (admission.status !== 202) {
+    result.refusalCode = admitted.error?.code;
+    return;
+  }
   const compact = optIn && admitted.kind === "turnAccepted";
   let assistant;
   if (compact) {
@@ -355,7 +409,7 @@ async function turn(baseUrl, lane, signal, result, started) {
   }
   result.admissionTransport = compact ? "compact" : "full";
   result.assistantId = assistant.id;
-  const events = await fetch(`${path}/events`, {
+  const events = await fetch(`${readPath}/events`, {
     signal, headers: { ...headers, Accept: "text/event-stream", "Accept-Encoding": "identity" },
   });
   await readEvents(events, result, started);
@@ -366,9 +420,10 @@ async function turn(baseUrl, lane, signal, result, started) {
     replyId: assistant.id, replyRequestId: lane.requestId,
   }) : null;
   const finalStarted = performance.now();
-  const final = await fetch(version ? `${path}?${version}` : path, { signal, headers });
+  const final = await fetch(version ? `${readPath}?${version}` : readPath, { signal, headers });
   result.snapshotStatus = final.status;
   const snapshot = await final.json();
+  result.revision = snapshot.revision;
   result.finalReadMs = performance.now() - finalStarted;
   if (!final.ok) {
     result.outcome = "snapshot_error";
@@ -419,6 +474,7 @@ async function checkDurability(database, lanes, results) {
     const acknowledged = results.filter(({ outcome }) => outcome === "complete");
     return {
       unacknowledgedConversations: rows.length - acknowledged.length,
+      unmatchedSessionAdmissions: await database.romanSession.count() - acknowledged.length,
       invalidOrMissingOwnedConversation: results.filter((result, index) => {
         if (result.outcome !== "complete") return false;
         const row = rowById.get(result.conversationId);
@@ -451,68 +507,128 @@ async function sqlCpuSeconds(database) {
   return Number(row.milliseconds) / 1_000;
 }
 
+async function runWave(servers, provider, database, lanes, wave) {
+  const concurrency = lanes.length;
+  const cpuUsage = () => Promise.all([sqlCpuSeconds(database), ...servers.map((server) => server.sample())]);
+  const before = await cpuUsage();
+  const previousCalls = provider.calls();
+  let inFlight = 0;
+  let peakInFlight = 0;
+  const burstStart = performance.now();
+  const results = await Promise.all(lanes.map(async (lane, index) => {
+    const wait = concurrency > 1 ? Math.round(options.paceMs * index / (concurrency - 1)) : 0;
+    if (wait) await delay(wait);
+    const write = servers[(index + wave) % servers.length];
+    const read = servers[(index + wave + 1) % servers.length];
+    inFlight++;
+    peakInFlight = Math.max(peakInFlight, inFlight);
+    const started = performance.now();
+    const signal = AbortSignal.timeout(options.deadlineMs);
+    const result = { outcome: "admission_rejected" };
+    try {
+      if (options.mode === "turn") {
+        const background = options.backgroundReads ? backgroundRead(read.url, lane, index + wave, signal) : undefined;
+        const [reply, reader] = await Promise.allSettled([turn(write.url, read.url, lane, signal, result, started), background]);
+        result.backgroundRead = reader.status === "fulfilled" ? reader.value : "read_failed";
+        if (reply.status === "rejected") throw reply.reason;
+      } else {
+        await bootstrap(write.url, lane, signal, result);
+        result.admissionMs = performance.now() - started;
+        if (result.outcome === "complete" && servers.length > 1) {
+          const resume = {};
+          await bootstrap(read.url, lane, signal, resume, true);
+          result.resumeStatus = resume.admissionStatus;
+          if (resume.outcome !== "complete") result.outcome = "resume_failed";
+        }
+      }
+    } catch (error) {
+      result.outcome = signal.aborted ? "deadline" : `client_${error.name}`;
+    }
+    result.elapsedMs = performance.now() - started;
+    inFlight--;
+    result.admissionMs ??= result.elapsedMs;
+    return result;
+  }));
+  const elapsedMs = Math.round(performance.now() - burstStart);
+  const after = await cpuUsage();
+  const cpu = {
+    elapsedMs,
+    romanSecondsByInstance: after.slice(1).map((value, i) => Math.round((value.cpuSeconds - before[i + 1].cpuSeconds) * 1000) / 1000),
+    rssMiBByInstance: after.slice(1).map((value) => value.rssMiB),
+    eventLoopP99MsByInstance: after.slice(1).map((value) => value.loopP99Ms),
+    sqlServerSeconds: Math.round((after[0] - before[0]) * 1000) / 1000,
+  };
+  const complete = results.filter(({ outcome }) => outcome === "complete");
+  const integrity = await checkDurability(database, lanes, results);
+  const providerRequests = provider.calls() - previousCalls;
+  const sessionRefusals = results.filter((r) => r.admissionStatus === 429 && r.refusalCode === "session_rate_limit").length;
+  for (const [i, result] of results.entries()) {
+    if (options.mode === "turn" && result.outcome === "complete") {
+      lanes[i].requestId = randomUUID();
+      lanes[i].previousRevision = result.revision;
+      lanes[i].nextSequence += 2;
+    }
+  }
+  return {
+    wave: wave + 1, peakInFlight, sessionRefusals,
+    backgroundReads: histogram(results.flatMap(({ backgroundRead }) => backgroundRead ? [backgroundRead] : [])),
+    refusalCodes: histogram(results.flatMap(({ refusalCode }) => refusalCode ? [refusalCode] : [])),
+    resumeStatus: histogram(results.flatMap(({ resumeStatus }) => resumeStatus ? [resumeStatus] : [])),
+    admissionStatus: histogram(results.map(({ admissionStatus }) => admissionStatus ?? "no_response")),
+    outcomes: histogram(results.map(({ outcome }) => outcome)),
+    sseStatus: histogram(results.flatMap(({ sseStatus }) => sseStatus ? [sseStatus] : [])),
+    snapshotStatus: histogram(results.flatMap(({ snapshotStatus }) => snapshotStatus ? [snapshotStatus] : [])),
+    ...(options.mode === "turn" ? {
+      admissionTransport: histogram(results.map(({ admissionTransport }) => admissionTransport ?? "notReceived")),
+      finalTransport: histogram(results.map(({ finalTransport }) => finalTransport ?? "notReceived")),
+      finalReadMs: percentiles(results.map(({ finalReadMs }) => finalReadMs)),
+    } : {}),
+    completionMs: percentiles(complete.map(({ elapsedMs }) => elapsedMs)),
+    admissionMs: percentiles(results.map(({ admissionMs }) => admissionMs)),
+    firstDraftMs: percentiles(results.map(({ firstDraftMs }) => firstDraftMs)),
+    providerRequests, integrity, cpu,
+    clean: complete.length + sessionRefusals === concurrency && sessionRefusals === options.expectedSessionRefusals &&
+      (!options.backgroundReads || results.every((result) => result.backgroundRead?.endsWith("_ok"))) &&
+      Object.values(integrity).every((count) => count === 0) &&
+      (options.mode !== "turn" || (providerRequests === concurrency && results.every((result) => result.sseStatus === 200 && result.refreshes > 0))),
+  };
+}
+
 async function runScenario(concurrency, historyTurns, repeat) {
   let fixture;
   let media;
   let database;
   let provider;
-  let roman;
+  const servers = [];
   try {
     fixture = await createTestDatabase();
     if (options.linkedGallery) media = await createTestMedia();
     database = new PrismaClient({ datasourceUrl: fixture.url });
+    if (options.sessionsPerHour !== undefined)
+      await database.romanQuotaSettings.update({ where: { id: 1 }, data: { sessionsPerHour: options.sessionsPerHour } });
+    const quota = await database.romanQuotaSettings.findUniqueOrThrow({ where: { id: 1 } });
     const lanes = await seed(database, concurrency, historyTurns);
     provider = await localProvider();
-    roman = await startRoman(fixture.url, provider.url, media?.env, concurrency);
-    const before = await Promise.all([roman.cpuSeconds(), sqlCpuSeconds(database)]);
-    const burstStart = performance.now();
-    const results = await Promise.all(lanes.map(async (lane, index) => {
-      const wait = concurrency > 1 ? Math.round(options.paceMs * index / (concurrency - 1)) : 0;
-      if (wait) await delay(wait);
-      const started = performance.now();
-      const signal = AbortSignal.timeout(options.deadlineMs);
-      const result = { outcome: "admission_rejected" };
-      try {
-        if (options.mode === "turn") await turn(roman.url, lane, signal, result, started);
-        else await bootstrap(roman.url, lane, signal, result);
-      } catch (error) {
-        result.outcome = signal.aborted ? "deadline" : `client_${error.name}`;
+    for (let i = 0; i < options.instances; i++)
+      servers.push(await startRoman(fixture.url, provider.url, media?.env, concurrency));
+    const start = performance.now();
+    let wave = 0;
+    do {
+      const result = await runWave(servers, provider, database, lanes, wave++);
+      console.log(JSON.stringify({ type: "scenario", repeat, historyTurns, concurrency, quota, ...result,
+        elapsedSeconds: Math.round((performance.now() - start) / 1000),
+        prismaDiagnostics: servers.map((s) => s.prismaDiagnostics), prismaLogMentions: servers.map((s) => s.prismaLogMentions),
+      }));
+      if (!result.clean) {
+        if (args["assert-clean"]) process.exitCode = 1;
+        break;
       }
-      result.elapsedMs = performance.now() - started;
-      result.admissionMs ??= result.elapsedMs;
-      return result;
-    }));
-    const elapsedMs = Math.round(performance.now() - burstStart);
-    const after = await Promise.all([roman.cpuSeconds(), sqlCpuSeconds(database)]);
-    const cpu = {
-      elapsedMs,
-      romanSeconds: Math.round((after[0] - before[0]) * 1000) / 1000,
-      sqlServerSeconds: Math.round((after[1] - before[1]) * 1000) / 1000,
-    };
-    const complete = results.filter(({ outcome }) => outcome === "complete");
-    const integrity = await checkDurability(database, lanes, results);
-    return {
-      concurrency, historyTurns, repeat,
-      admissionStatus: histogram(results.map(({ admissionStatus }) => admissionStatus ?? "no_response")),
-      outcomes: histogram(results.map(({ outcome }) => outcome)),
-      sseStatus: histogram(results.flatMap(({ sseStatus }) => sseStatus ? [sseStatus] : [])),
-      snapshotStatus: histogram(results.flatMap(({ snapshotStatus }) => snapshotStatus ? [snapshotStatus] : [])),
-      ...(options.mode === "turn" ? {
-        admissionTransport: histogram(results.map(({ admissionTransport }) => admissionTransport ?? "notReceived")),
-        finalTransport: histogram(results.map(({ finalTransport }) => finalTransport ?? "notReceived")),
-        finalReadMs: percentiles(results.map(({ finalReadMs }) => finalReadMs)),
-      } : {}),
-      completionMs: percentiles(complete.map(({ elapsedMs }) => elapsedMs)),
-      admissionMs: percentiles(results.map(({ admissionMs }) => admissionMs)),
-      firstDraftMs: percentiles(results.map(({ firstDraftMs }) => firstDraftMs)),
-      providerRequests: provider.calls(), integrity, cpu, prismaLogMentions: roman.prismaLogMentions,
-      prismaDiagnostics: roman.prismaDiagnostics,
-      clean: complete.length === concurrency && Object.values(integrity).every((count) => count === 0) &&
-        (options.mode !== "turn" || (provider.calls() === concurrency && results.every((result) => result.sseStatus === 200 && result.refreshes > 0))),
-    };
+      const remainingMs = options.durationSeconds * 1000 - (performance.now() - start);
+      if (remainingMs > 0 && options.intervalMs) await delay(Math.min(options.intervalMs, remainingMs));
+    } while (performance.now() - start < options.durationSeconds * 1000);
   } finally {
     try {
-      await roman?.stop();
+      await Promise.all(servers.map((server) => server.stop()));
       if (provider) await closeServer(provider.server);
     } finally {
       try {
@@ -529,9 +645,7 @@ console.log(JSON.stringify({ type: "settings", node: process.version, platform: 
 for (let repeat = 1; repeat <= options.repeats; repeat++) {
   for (const concurrency of options.concurrency) {
     for (const historyTurns of options.mode === "turn" ? options.histories : [0]) {
-      const result = await runScenario(concurrency, historyTurns, repeat);
-      console.log(JSON.stringify({ type: "scenario", ...result }));
-      if (args["assert-clean"] && !result.clean) process.exitCode = 1;
+      await runScenario(concurrency, historyTurns, repeat);
     }
   }
 }

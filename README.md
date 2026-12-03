@@ -1,22 +1,17 @@
 # Roman AI Assistant
 
-A customer assistant foundation for SelectBlinds and Blinds 2go stores. A compact Ask Roman launcher beside the header search bar opens a fullscreen shopping experience, loads the Preact app on demand and preserves its instance across successful in-place storefront navigation. Normal page loads restore its open/closed state for the current tab. Customer conversations combine GPT-6.1 Terra Fast text chat with transparent GPT-6 Luna Standard availability failover, GPT-Live voice captions, selected product cards, source-grounded measuring with flexible text inputs, fitting guidance and a browsing timeline. Both modes can search, navigate, save product measurements and add the chosen product after one priced customer decision and fresh native configuration validation, without repeated options reviews or an approval panel. Explicit product changes, item removals, quantity changes and whole-cart clearing execute without another approval. Established no-drill intent also authorizes its supported fitting option; Roman selects it when available and states the actual surcharge and configured price. Other optional paid extras and the measurement guarantee retain their consent rules. Confirmed product and sample additions show a non-blocking notification beneath Cart for five seconds. Roman confirms the outcome and continues with the relevant quick answers in the same reply; no extra customer message is sent. Additions remain in the transcript with submitted dimensions when available. Background navigation and manual page visits stay quiet context. The [embedded admin](admin/README.md#conversation-inspection-and-usage) shows this store's sessions, transcripts, recorded usage and estimated costs from dated model rates. The private Gallery saves named room photos, mood boards and reference images in Your Uploads, and Sunburst room previews in Your Visualizations, with one eligible Sunburst 2.5 retry. Photos and previews survive End Chat on the same browser until deleted.
+Roman helps shoppers choose, measure and configure blinds on supported Shopify storefronts. It can quote a configured product, act on a confirmed cart choice, guide measuring from a verified source and show a private preview in the shopper's room. The native theme controls and receipts determine what actually happened.
 
-Home tiles start a conversation about measuring, style, no-drill products or room visualization. Roman can select supported PDP options, enter clear customer-provided dimensions in mm/cm/in, offer the available measurement guarantee with its native terms and price, and use the theme's separate free-sample control. A product addition submits the requested number of identical configured blinds in one native action, including theme-managed linked extras. Product and sample additions remain distinct; unsupported customization controls stay with the theme.
+| Work on | Start here |
+| --- | --- |
+| Shopper interface, accessibility and native theme adapters | [Frontend](frontend/README.md) |
+| Shopify embed and lazy launcher | [Extension](extensions/vx-roman-ai-assistant) |
+| Chat, voice, provider settings, tools and media | [Backend ownership](admin/README.md#backend-ownership) |
+| Merchant reporting and global budgets | [Admin](admin/README.md#conversation-inspection-and-usage) and [quota policy](docs/engineering-handover.md#shopper-session-and-budget-contract) |
+| SQL and private Blob Storage | [Migrations](prisma) and [Azure deployment](admin/README.md#azure-deployment) |
+| Release, diagnosis, rollback and load qualification | [Engineering handover](docs/engineering-handover.md) |
 
-If an add request arrives before the customer has seen the configured quote, Roman gives one priced review with the requested count and applicable separate fees. Accepting it authorizes the addition without a second options review. Existing readings and harmless defaults are retained; only a material change or unresolved paid choice needs another decision.
-
-Long conversations retain original history and private working notes with a bounded recent context. Roman checkpoints her notes as she replies, can recall older evidence, pause one window or product layer, work on another and return to unfinished goals. Customer history loads automatically on upward scroll; the [backend README](admin/README.md#long-conversations-and-private-memory) documents memory, recovery and operation limits.
-
-The Preact storefront and React admin use React Router and Tailwind CSS 4, sharing one npm installation and lockfile:
-
-| Location                                                              | Owns                                                         | Runs on                                   |
-| --------------------------------------------------------------------- | ------------------------------------------------------------ | ----------------------------------------- |
-| [frontend/](frontend/README.md)                                       | Customer experience and theme navigation                        | Storefront browser; assets on Shopify CDN |
-| [admin/](admin/README.md)                                             | Embedded admin console, authentication, webhooks and backend | Local Docker or Azure with SQL and Blob Storage |
-| [extensions/vx-roman-ai-assistant/](extensions/vx-roman-ai-assistant) | Liquid app embed and asset loader                            | Shopify                                   |
-
-Root `shared/` contains browser-safe code used by both apps; `prisma/` owns persistence and migrations. Prisma's `Session` stores Shopify authentication; separate conversation and voice models persist customer chat and captions. AI credentials and privileged calls belong on the admin/backend server. OpenAI hosts the models; browser voice audio travels directly over WebRTC. Roman stores captions, not audio. Opening Roman uses text mode; microphone permission and voice startup begin only when the customer selects Start voice. In-place navigation and internal Chat/Cart/Gallery views retain an active connection. Closing the overlay stops voice and preserves the conversation; the header Ask Roman button reopens it in text mode.
+The customer app runs Preact in a Shadow DOM. Shopify serves its extension assets. The separately hosted backend runs the React merchant dashboard and the authenticated customer API. Both apps share one lockfile and browser-safe contracts in `shared/`.
 
 ## Setup and development
 
@@ -69,20 +64,18 @@ Shopify's build includes Theme Check. Generated `build/`, `.react-router/`, exte
 
 ## Publish
 
+For the installed development registration, run this from the release checkout with its development environment configured. Replace the example version with the revision being released.
+
 ```powershell
-npm run deploy
+npm run deploy -- --config local --version vx-roman-ai-assistant-your-release
 ```
 
-This runs checks, rebuilds the frontend and releases Shopify configuration and extension assets. Use `npm run deploy -- --version vx-roman-ai-assistant-your-release` with a unique label for predictable release names. The Shopify display name remains **Roman AI Assistant**.
+The publisher checks the selected registration and callback origin before releasing the Shopify configuration and rebuilt extension. A release reaches every store with that app installed. Keep `web_directories = ["."]`, the extension UID and the `roman-assistant` block handle stable. Open the app in each authorized shop's admin to approve any changed scope, then enable **Assistant icon** under **App embeds** in its theme.
 
-Keep `web_directories = ["."]` in app configs so Shopify CLI uses the root `shopify.web.toml` and skips web configs in archived test folders.
-
-After adding the app-proxy scope, open Roman in each development store's Shopify admin and approve the updated permissions. Enable **Assistant icon** under **App embeds** in the target theme, save and refresh the storefront. An app release reaches every store where this app is installed; a theme preview does not isolate it. Use a separate development app registration before experimenting with an app installed on production stores. Preserve the extension UID and `roman-assistant` block handle.
-
-**Run the admin/backend separately.** The named Cloudflare Tunnel exposes local Docker at `https://roman-ai-dev.fastlanekarting.co.uk`. Keep Docker and the Windows `cloudflared` service running for the installed stores. Publish their configuration explicitly with `npm run deploy -- --config local`. See the [backend setup](admin/README.md#local-docker-backend) and [Shopify configuration](admin/README.md#shopify-configuration) for the environment and callback URLs. For hosted environments, use the [Azure deployment guide](admin/README.md#azure-deployment).
+Deploy the backend and matching schema before publishing the storefront assets. The local registration uses the named tunnel at `https://roman-ai-dev.fastlanekarting.co.uk`. Hosted environments use separate registrations, secrets and data. For promotion, retain the image digest, migration revision, extension hashes and Shopify version together. See the [Azure deployment guide](admin/README.md#azure-deployment), [phased handover](docs/engineering-handover.md) and [shopper journey checks](docs/testing/README.md).
 
 ## Conventions and references
 
-Read [AGENTS.md](AGENTS.md) before changing code. Keep React Router packages aligned and API versions consistent. The lockfile's `qs` and Prisma `deepmerge-ts` overrides address security fixes; remove them only when supported upstream dependencies include those fixes.
+Read [AGENTS.md](AGENTS.md) before changing code. Keep React Router packages aligned and API versions consistent. The root manifest overrides `qs` and Prisma config's `deepmerge-ts` and `effect` dependencies for security fixes. Remove an override once supported upstream versions include its fix.
 
 See [Shopify React Router](https://shopify.dev/docs/api/shopify-app-react-router), [theme app extensions](https://shopify.dev/docs/apps/build/online-store/theme-app-extensions/configuration), [Shopify deployment](https://shopify.dev/docs/api/shopify-cli/app/app-deploy) and [Tailwind with Vite](https://tailwindcss.com/docs/installation/using-vite).
