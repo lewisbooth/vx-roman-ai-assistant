@@ -63,11 +63,11 @@ export function ImageViewer({ title, roomName, loadImage, filename, width, heigh
         {saveError && <p role="status" className="roman-visualization-viewer-error">{saveError}</p>}
       </footer>
     </VisualizationDialog>
-    {confirming && onDelete && <DeleteImageDialog onDelete={onDelete} onCancel={() => setConfirming(false)} onDeleted={onClose} />}
+    {confirming && onDelete && <DeleteImageDialog upload={before === undefined} onDelete={onDelete} onCancel={() => setConfirming(false)} onDeleted={onClose} />}
   </>;
 }
 
-function DeleteImageDialog({ onDelete, onCancel, onDeleted }: { onDelete: () => Promise<void>; onCancel: () => void; onDeleted: () => void }) {
+function DeleteImageDialog({ upload, onDelete, onCancel, onDeleted }: { upload: boolean; onDelete: () => Promise<void>; onCancel: () => void; onDeleted: () => void }) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const locked = useRef(false);
@@ -84,7 +84,10 @@ function DeleteImageDialog({ onDelete, onCancel, onDeleted }: { onDelete: () => 
       setError(reason instanceof Error ? reason.message : "Unable to delete this image. Please try again.");
     }
   };
-  return <VisualizationDialog title="Delete this image?" description="This action is permanent." className="roman-image-delete-confirmation" showClose={false} pending={pending} onClose={onCancel}>
+  const description = upload
+    ? "This removes the image from Your Uploads. Previews using it keep the original for Before/After. Delete those previews too to remove the original."
+    : "This permanently deletes this preview.";
+  return <VisualizationDialog title="Delete this image?" description={description} className="roman-image-delete-confirmation" showClose={false} pending={pending} onClose={onCancel}>
     <div className="roman-visualization-viewer-actions">
       <button type="button" className="roman-visualization-viewer-button" onClick={onCancel} disabled={pending}>Cancel</button>
       <button type="button" className="roman-visualization-viewer-button roman-image-delete-confirm" data-roman-confirm-delete-image onClick={() => { void remove(); }} disabled={pending}>{pending ? "Deleting…" : "Delete image"}</button>

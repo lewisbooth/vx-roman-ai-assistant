@@ -111,6 +111,7 @@ test("fullscreen image deletion requires confirmation and blocks repeated or can
   let dialog = await open();
   assert.equal(calls, 0);
   assert.equal(dialog.querySelector("h2").textContent, "Delete this image?");
+  assert.match(dialog.textContent, /Previews using it keep the original for Before\/After/);
   assert.equal(window.document.activeElement.textContent, "Cancel");
   dialog.querySelector("button").click(); await delay(5);
   assert.equal(confirmation(), null);
@@ -135,9 +136,10 @@ test("fullscreen image deletion requires confirmation and blocks repeated or can
 test("failed full-size image deletion keeps the common confirmation open for retry", async (t) => {
   const {window, mount, api} = setup(t, "viewer");
   let calls = 0, closed = 0;
-  api.render({title: "Linen blind", roomName: "Kitchen", width: 600, height: 800, loadImage: async () => null,
+  api.render({title: "Linen blind", roomName: "Kitchen", width: 600, height: 800, loadImage: async () => null, before: async () => null,
     filename: "preview.jpg", onClose: () => { closed++; }, onDelete: async () => { if (++calls === 1) throw new window.Error("Please retry."); }});
   [...mount.querySelectorAll("button")].find((button) => button.textContent === "Delete this image").click(); await delay(5);
+  assert.match(mount.querySelector(".roman-image-delete-confirmation").textContent, /permanently deletes this preview/);
   mount.querySelector("[data-roman-confirm-delete-image]").click(); await delay(5);
   assert.equal(mount.querySelector('[role="alert"]').textContent, "Please retry.");
   assert.equal(mount.querySelector("[data-roman-confirm-delete-image]").disabled, false);
