@@ -4,6 +4,17 @@ For concurrent or repeated configuration and discovery trials, set `ROMAN_EVAL_R
 
 For a regression comparison, run the same fixture revisions against the reference and candidate prompts with the same model, service tier and reasoning effort. Use Terra Fast with Medium reasoning for the current advisor unless the comparison is testing a different setting. Repeat each selected case independently at least five times. Keep the first result and its operations, and distinguish model misses, grader misses and request or deadline failures. The captured cases reproduce selected shopper actions and tool evidence without running the storefront or changing a Cart.
 
+## Shopper scope
+
+Replay chat `1e729ec8` at the ambiguous opener, the selection from the previously offered out-of-scope menu and the later request after Roman had promised slide help. A mixed sliding-door request checks that Roman still helps with the window treatment. The evaluation checks the reply and quick answers and detects attempted workflow calls for unrelated requests.
+
+```powershell
+$env:ROMAN_EVAL_RUN = 'shopper-scope-replay'
+node admin/evals/configuration.mjs --live --mode=text --case=shopper-scope-ambiguous-slides,shopper-scope-presentation-choice,shopper-scope-legacy-slide-promise,shopper-scope-mixed-sliding-door --max-requests=8
+```
+
+The opt-in replay uses the configured text provider and synthetic history. It does not change a storefront or customer conversation. It does not exercise audible GPT-Live behavior.
+
 ## Configuration
 
 ```powershell

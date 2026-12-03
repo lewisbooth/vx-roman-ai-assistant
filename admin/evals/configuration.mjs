@@ -29,6 +29,7 @@ import {
 } from "./measurement-units.mjs";
 import { verticalFittingCases, createVerticalFittingFixture, gradeVerticalFittingReply } from "./vertical-fitting-options.mjs";
 import { currentPageCartCases, createCurrentPageCartFixture, gradeCurrentPageCartReply } from "./current-page-cart.mjs";
+import { shopperScopeCases, createShopperScopeFixture, gradeShopperScopeReply } from "./shopper-scope.mjs";
 
 const origin = "https://synthetic.example";
 const productPath = "/products/synthetic-ivory-roman";
@@ -388,6 +389,7 @@ function applicationState(activeBlind = { path: productPath, title: "Synthetic I
 
 /** Mutable fixture state models only the two explicit option writes under test. */
 export function createConfigurationFixture(sample, boundedHistory, orderEntryDimensions) {
+  if (sample.shopperScope) return createShopperScopeFixture(sample);
   if (sample.name === rillCase.name) return createRillFixture();
   if (sample.name === mallowClearanceCase.name) return createMallowClearanceFixture();
   if (sample.rillTileExtent) return createRillTileExtentFixture(sample);
@@ -630,6 +632,7 @@ export async function executeConfigurationFixtureTool(fixture, parseApplyMeasure
 
 /** Topic/choice checks use fixture meaning, never an exact generated sentence. */
 export function gradeConfigurationReply(sample, fixture, reply) {
+  if (sample.shopperScope) return gradeShopperScopeReply(sample, fixture, reply);
   if (sample.name === rillCase.name) return gradeRillFixture(fixture, reply);
   if (sample.name === mallowClearanceCase.name) return gradeMallowClearanceFixture(fixture, reply);
   if (sample.rillTileExtent) return gradeRillTileExtentFixture(sample, fixture, reply);
@@ -2367,6 +2370,7 @@ export function parseEvaluationOptions(args) {
   const textReplays = [
     rillCase, mallowClearanceCase, ...rillTileExtentCases, ...fittingMethodReplays,
     ...memoryProvenanceTextReplays, sureSizeBeforeFittingReadCase, ...sureSizeMatchingPaneCases,
+    ...shopperScopeCases,
   ];
   const availableCases = [...configurationCases, ...textReplays];
   assert.ok(

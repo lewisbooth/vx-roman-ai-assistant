@@ -46,6 +46,7 @@ const {
   ROMAN_CORE_PROMPT,
   ROMAN_CORE_RULES,
   ROMAN_CHARACTER,
+  ROMAN_SHOPPER_SCOPE,
   ROMAN_KNOWLEDGE_BASE,
   ROMAN_KNOWLEDGE_MODULES: kb,
   ROMAN_TEXT_PROMPT,
@@ -133,7 +134,7 @@ test("every domain module has one explicit owner in the stable knowledge prefix"
 });
 
 test("text and voice advisors share the identical core and knowledge base exactly once", () => {
-  assert.equal(ROMAN_CORE_PROMPT, `${ROMAN_CHARACTER}\n\n${ROMAN_CORE_RULES}`);
+  assert.equal(ROMAN_CORE_PROMPT, `${ROMAN_CHARACTER}\n\n${ROMAN_SHOPPER_SCOPE}\n\n${ROMAN_CORE_RULES}`);
   const prefix = `${ROMAN_CORE_PROMPT}\n\n${ROMAN_KNOWLEDGE_BASE}\n\n`;
   assert.equal(ROMAN_TEXT_PROMPT, prefix + ROMAN_TEXT_PRESENTATION);
   assert.equal(
@@ -143,12 +144,24 @@ test("text and voice advisors share the identical core and knowledge base exactl
   for (const prompt of [ROMAN_TEXT_PROMPT, ROMAN_VOICE_BRIEFING_PROMPT]) {
     for (const policy of [
       ROMAN_CHARACTER,
+      ROMAN_SHOPPER_SCOPE,
       ROMAN_CORE_RULES,
       ROMAN_NUMBER_FORMATTING,
       ...Object.values(kb),
     ])
       includesOnce(prompt, policy);
     assert.doesNotMatch(prompt, /show_products|Current pending follow-up/);
+  }
+});
+
+test("live speech uses the same shopper scope as the backend without importing its workflows", () => {
+  for (const voice of ["marin", "willow"]) {
+    const live = romanVoicePrompt(voice);
+    includesOnce(live, ROMAN_SHOPPER_SCOPE);
+    assert.ok(!live.includes(ROMAN_CORE_RULES));
+    assert.ok(!live.includes(ROMAN_KNOWLEDGE_BASE));
+    assert.match(live, /give the brief scope redirect yourself without delegation/);
+    assert.match(live, /resumed question or its choices offer work outside Shopper scope/);
   }
 });
 
@@ -353,7 +366,7 @@ test("spoken answers hand off the displayed question even when they interrupt it
     .split("Backchannel policy:")[0];
   assert.match(
     delegation,
-    /Delegate every spoken answer to the current displayed question/,
+    /Delegate every in-scope spoken answer to the current displayed question/,
   );
   assert.match(
     delegation,
@@ -369,7 +382,7 @@ test("spoken answers hand off the displayed question even when they interrupt it
   );
   assert.match(
     live,
-    /listen to the full answer or correction, then delegate its latest meaning/,
+    /listen to the full answer or correction, then follow the delegation policy for its latest meaning/,
   );
   assert.match(
     live,
