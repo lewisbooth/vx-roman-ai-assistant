@@ -1,15 +1,13 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
-import path from "node:path";
 import process from "node:process";
 import { after, before, beforeEach, test } from "node:test";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
+import { metadataOnlyMediaEnv } from "./helpers/blob.mjs";
 import { createTestDatabase } from "./helpers/database.mjs";
 import { applyLegacyMigrations } from "./helpers/legacy-sqlite.mjs";
 
@@ -31,7 +29,7 @@ const bundle = await build({
 });
 const shop = "hd-dev-multi.myshopify.com";
 const origin = `https://${shop}`;
-let fixture, directory;
+let fixture;
 let database;
 let repository;
 const queries = [];
@@ -96,7 +94,6 @@ async function captureProbeQueries(run) {
 }
 
 before(async () => {
-  directory = await mkdtemp(path.join(tmpdir(), "roman-conversations-"));
   fixture = await createTestDatabase();
   const databaseUrl = fixture.url;
   database = new PrismaClient({
@@ -133,7 +130,6 @@ beforeEach(async () => {
 after(async () => {
   await database?.$disconnect();
   await fixture?.dispose();
-  if (directory) await rm(directory, { recursive: true, force: true });
   global.prismaGlobal = previousGlobal;
   if (previousAppUrl === undefined) delete process.env.SHOPIFY_APP_URL;
   else process.env.SHOPIFY_APP_URL = previousAppUrl;
@@ -290,13 +286,13 @@ test("saved photos stay current outside loaded history and terminal photo widget
     "ROMAN_VISUALIZATIONS_ENABLED",
     "ROMAN_VISUALIZATIONS_SHOPS",
     "OPENAI_API_KEY",
-    "ROMAN_MEDIA_ROOT",
+    ...Object.keys(metadataOnlyMediaEnv),
   ];
   const prior = envKeys.map((key) => process.env[key]);
   process.env.ROMAN_VISUALIZATIONS_ENABLED = "true";
   process.env.ROMAN_VISUALIZATIONS_SHOPS = shop;
   process.env.OPENAI_API_KEY = "synthetic-unused";
-  process.env.ROMAN_MEDIA_ROOT = directory;
+  Object.assign(process.env, metadataOnlyMediaEnv);
   const id = (await repository.createConversation(shop, origin)).conversationId;
   const ownerId = randomUUID(),
     photoId = randomUUID();

@@ -30,7 +30,10 @@ function Reset-Fixture {
     StartFails = $false
     StartImage = $null
     BuildFails = $false
+    DependenciesFail = $false
     Database = 'sqlserver'
+    LegacyMediaImages = @()
+    UseIndexId = $false
     ConcurrentTagImage = $null
   }
 }
@@ -72,16 +75,29 @@ function docker {
       return
     }
     '^image inspect --format \{\{json \.Config\.Labels\}\} sha256:[a-f0-9]{64}$' {
-      @{ 'org.vx.roman.database' = $fixture.Database } | ConvertTo-Json -Compress
+      $labels = @{ 'org.vx.roman.database' = $fixture.Database }
+      if ($args[-1] -notin $fixture.LegacyMediaImages) { $labels['org.vx.roman.media'] = 'blob' }
+      $labels | ConvertTo-Json -Compress
+      return
+    }
+    '^image inspect --format \{\{\.Id\}\} sha256:[a-f0-9]{64}$' {
+      if ($args[-1] -in $fixture.Images) { $args[-1] }
+      else { $global:LASTEXITCODE = 1 }
       return
     }
     '^compose ps --all --quiet admin$' {
       if ($fixture.Container) { $fixture.Container }
       return
     }
-    '^container inspect --format \{\{\.Image\}\} \{\{\.State\.Status\}\} \{\{\.State\.StartedAt\}\} [0-9]{64}$' {
+    '^container inspect --format \{\{\.Image\}\} \{\{\.State\.Status\}\} \{\{\.State\.StartedAt\}\} \{\{json \.Config\.Labels\}\} [0-9]{64}$' {
       if ($args[-1] -ne $fixture.Container) { Reject-Mock "Inspected unknown container: $command" }
-      "$($fixture.Image) running 2026-11-20T09:00:00.000Z"
+      $runtime = $fixture.Image
+      $labels = @{}
+      if ($fixture.UseIndexId) {
+        $runtime = 'sha256:' + ('9' * 64)
+        $labels['com.docker.compose.image'] = $fixture.Image
+      }
+      "$runtime running 2026-11-20T09:00:00.000Z $($labels | ConvertTo-Json -Compress)"
       return
     }
     '^container exec [0-9]{64} node -e ' {
@@ -104,6 +120,11 @@ function docker {
       $fixture.Events.Add($command)
       if ($fixture.BuildFails) { $global:LASTEXITCODE = 1 }
       else { $fixture.Tags[$latestTag] = $fixture.BuildImage }
+      return
+    }
+    '^compose up -d --wait --wait-timeout 180 sql azurite$' {
+      $fixture.Events.Add($command)
+      if ($fixture.DependenciesFail) { $global:LASTEXITCODE = 1 }
       return
     }
     '^compose up -d --no-build --pull never admin$' {
@@ -181,6 +202,7 @@ Assert-Equal $runningImage $fixture.Tags[$rollbackTag] 'Rollback must come from 
 Assert-Equal $false $fixture.Tags.ContainsKey($previousTag) 'The temporary tag must be cleared after readiness.'
 Assert-EventOrder "probe $runningImage" "image tag $runningImage $previousTag"
 Assert-EventOrder "image tag $runningImage $previousTag" 'compose build admin'
+Assert-EventOrder 'compose up -d --wait --wait-timeout 180 sql azurite' 'compose up -d --no-build --pull never admin'
 Assert-EventOrder "probe $nextImage" "image tag $runningImage $rollbackTag"
 Assert-Retired $oldLatest $true
 Assert-Retired $oldRollback $true
@@ -193,16 +215,24 @@ Assert-Equal $false $fixture.Tags.ContainsKey($rollbackTag) 'A first start has n
 
 Reset-Fixture
 Set-ExistingDeployment
+$fixture.UseIndexId = $true
+Invoke-Start
+Assert-Equal $nextImage $fixture.Image 'Compose readiness must match the tagged index, not the platform config ID.'
+Assert-Equal $runningImage $fixture.Tags[$rollbackTag] 'Rollback must retain the prior tagged index.'
+
+Reset-Fixture
+Set-ExistingDeployment
 $fixture.Tags[$latestTag] = $runningImage
 Invoke-Start -Option SkipBuild
 Assert-Equal $false $fixture.Events.Contains('compose build admin') 'SkipBuild must reuse latest.'
 Assert-Equal $oldRollback $fixture.Tags[$rollbackTag] 'A same-image start must retain the distinct rollback.'
 
-foreach ($failureMode in @('build', 'compose', 'readiness', 'wrongImage')) {
+foreach ($failureMode in @('build', 'dependencies', 'compose', 'readiness', 'wrongImage')) {
   Reset-Fixture
   Set-ExistingDeployment
   switch ($failureMode) {
     'build' { $fixture.BuildFails = $true }
+    'dependencies' { $fixture.DependenciesFail = $true }
     'compose' { $fixture.StartFails = $true }
     'readiness' { $fixture.ReadyImages = @($runningImage, $oldRollback) }
     'wrongImage' { $fixture.StartImage = $oldRollback }
@@ -213,6 +243,10 @@ foreach ($failureMode in @('build', 'compose', 'readiness', 'wrongImage')) {
   Assert-Equal $false $fixture.Events.Contains("image tag $runningImage $rollbackTag") "$failureMode must not rotate rollback."
   Assert-Retired $runningImage $false
   Assert-Retired $oldRollback $false
+  if ($failureMode -eq 'dependencies') {
+    Assert-Equal $runningImage $fixture.Image 'A failed dependency must not replace the serving image.'
+    Assert-Equal $false $fixture.Events.Contains('compose up -d --no-build --pull never admin') 'Admin must not start before both dependencies are healthy.'
+  }
   if ($failureMode -in @('compose', 'readiness')) { Assert-Retired $nextImage $false }
 }
 
@@ -272,4 +306,16 @@ try {
 }
 Assert-Equal $runningImage $fixture.Image 'A SQLite rollback rejection must leave the serving container unchanged.'
 
-Write-Host 'Roman image retention tests passed (13 mocked scenarios).'
+Reset-Fixture
+Set-ExistingDeployment
+$fixture.LegacyMediaImages = @($oldRollback)
+try {
+  Invoke-Start -Option Rollback
+  throw 'Expected to reject rollback to filesystem storage after cutover.'
+} catch {
+  if ($_.Exception.Message -notlike '*uses filesystem media*') { throw }
+}
+Assert-Equal $oldLatest $fixture.Tags[$latestTag] 'Rejecting a pre-Blob rollback must not change the active tag.'
+Assert-Equal $runningImage $fixture.Image 'Rejecting a pre-Blob rollback must leave the serving container unchanged.'
+
+Write-Host 'Roman deployment tests passed (16 mocked scenarios).'

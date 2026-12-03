@@ -8,7 +8,7 @@ Admin-owned static assets live in `assets/` and are imported by the app. Vite ha
 
 ## Private uploads and visualizations
 
-`visualizations/` owns private photo storage, normalization, product-reference fetching, durable jobs and the image provider. A single server-only `OPENAI_API_KEY` is used for the advisor, GPT-Live, room analysis and image generation. Set `ROMAN_MEDIA_ROOT=/data/roman-media` in Docker. Photos stay outside public assets in the `roman-ai-data` volume. SQL Server stores their metadata. Include both in backup and restore planning. `ROMAN_VISUALIZATIONS_ENABLED` defaults to false and enables upload/generation after model and storage verification; existing photo reads and management remain independent of chat availability.
+`visualizations/` owns private photo storage, normalization, product-reference fetching, durable jobs and the image provider. A single server-only `OPENAI_API_KEY` is used for the advisor, GPT-Live, room analysis and image generation. SQL stores ownership, lifecycle state and opaque image keys. Azure Blob Storage, or Roman's own Azurite in Docker, stores the JPEG bytes in one private container. Gallery and merchant image requests still go through authenticated Roman routes. Roman does not issue public or signed Blob URLs to the browser. Include SQL and Blob in the same backup and restore plan. `ROMAN_VISUALIZATIONS_ENABLED` defaults to false and enables upload/generation after model and storage verification; existing photo reads and management remain independent of chat availability.
 
 Use optional `ROMAN_VISUALIZATIONS_SHOPS` (comma-separated permanent Shopify domains) for a pilot before clearing it to enable all installed stores.
 
@@ -26,7 +26,7 @@ Uploads accept still JPEG, PNG and WebP up to 25MiB and 52 megapixels, strip met
 
 Generation starts one JPEG edit on `gpt-image-2.6-sunburst` at medium quality and low complexity. A primary request with no response headers after 45 seconds, an eligible model-unavailable or overload response, or a complete HTTP 500 error without image or usage evidence can trigger one retry on `gpt-image-2.5-sunburst`. The retry uses the same assets and prompt, medium quality and a 60-second timeout within the original job deadline. Cancellation, lost connections and incomplete responses require explicit recovery. A timed-out primary request or a server error can still incur a charge. Provider usage is recorded before decoding or saving output. `pricing/image-estimate.server.ts` pins the dated five-component price before each physical attempt. Missing usage remains unknown, and undisclosed cache counts use a labelled full-input estimate.
 
-Jobs survive End Chat. Process restart marks possibly dispatched work unknown, without another charge; awaiting product preparation remains recoverable through its one-use claim. Per browser Gallery, allow one active generation, ten starts per hour, 100 photos, 500 results and 500MiB. The service allows 50 active preview jobs, 20GiB stored or reserved, and requires at least 1GiB free disk. Files are never evicted to meet quotas. The embedded session transcript opens saved photos and Before/After previews in the shared fullscreen viewer. Merchants can download either and delete images saved by the inspected conversation after confirming in the viewer. Image costs appear in the existing session pricing area.
+Jobs survive End Chat. Process restart marks possibly dispatched work unknown, without another charge; awaiting product preparation remains recoverable through its one-use claim. Per browser Gallery, allow one active generation, ten starts per hour, 100 photos, 500 results and 500MiB. The service allows 50 active preview jobs and 20GiB stored or reserved. Images are never evicted to meet quotas. The embedded session transcript opens saved photos and Before/After previews in the shared fullscreen viewer. Merchants can download either and delete images saved by the inspected conversation after confirming in the viewer. Image costs appear in the existing session pricing area.
 
 After one restart recovery, an independent 30-second pass expires preparations and cleans up deleted media. Gallery polling does not trigger a maintenance write. Reads report overdue preparations immediately, and accepting work still checks its deadline and quota. While work is pending, the client checks the known job and upload IDs and periodically reconciles with the full Gallery.
 
@@ -244,23 +244,26 @@ docker compose logs -f admin
 
 Open localhost on the chosen port. The production-style app binds only to `127.0.0.1` (host port 3000 by default, container port 3000). The `sql` service in the same Compose project runs the pinned SQL Server Developer image. The app connects to `sql:1433` over Compose networking and applies Prisma migrations after SQL is healthy. For host development tools, SQL listens on `127.0.0.1:11433` by default. Set `ROMAN_SQL_PORT` in the shell if you need a different host port, so Compose and the local connection helper use the same value. This does not change the app's container-to-container connection.
 
-`./dev/start.ps1` creates an ignored `.env.sql` containing the local SQL password if one does not exist. Keep the file private and with the local SQL volume. It belongs to local Docker, not a hosted environment. Use `./dev/start.ps1 -SkipBuild` for environment-only changes. SQL data persists in `roman-ai-sql-data` and private media remains in `roman-ai-data`. Use `docker compose down` without `--volumes` to stop the stack. Back up both volumes before moving hosts.
+`./dev/start.ps1` creates an ignored `.env.sql` containing the local SQL password if one does not exist. Keep it with the local SQL volume. The pinned `azurite` service in this Compose project uses the `roman` emulator account, `roman-media` private container and its own `roman-ai-blob-data` volume. It does not use Visualizer's service or data. Compose supplies the internal Blob endpoint. The optional host port is loopback only and defaults to `11010`. Do not use the emulator credential on a hosted service. Use `./dev/start.ps1 -SkipBuild` for environment-only changes. Preserve `roman-ai-sql-data` and `roman-ai-blob-data`; do not stop the stack with `docker compose down --volumes`.
 
-For an existing SQLite installation, follow the [one-time SQLite import runbook](../prisma/legacy-sqlite/README.md) before starting the new backend. Do not let the old backend write between the backup and cutover. Leave its source file and media in `roman-ai-data`.
+For an existing SQLite installation, follow the [one-time SQLite import runbook](../prisma/legacy-sqlite/README.md) first. For all file-backed installations, follow the [one-time Blob cutover](../dev/blob-migration.md) before starting the new backend. The original `roman-ai-data` volume is mounted read-only for import and retained as a migration source.
 
-The start script captures the serving container's image ID before replacement and checks the replacement image and loopback HTTP response before keeping the prior verified image as `roman-ai-admin:rollback`. A failed start preserves the rollback tag and restores `roman-ai-admin:latest` to the prior verified image when available. Check `docker compose logs admin` for the startup error. Once both builds use SQL Server, `./dev/start.ps1 -Rollback` starts and verifies the retained image against the same database. Do not use it to run a pre-migration SQLite image against the new environment. Image rollback never reverts database writes or undoes migrations.
+The start script captures the serving container's image ID and verifies the replacement's loopback HTTP response before keeping a compatible prior image as `roman-ai-admin:rollback`. `./dev/start.ps1 -Rollback` only starts SQL Server and Blob-capable releases. Check `docker compose logs admin` for a failed start. Image rollback never reverts stored data. A filesystem release cannot see Blob-only writes and is not a routine rollback target.
 
-### Local database checks
+### Local integration checks
 
-For the Node.js integration tests and database benchmark, use `ROMAN_TEST_DATABASE_URL` pointing to the local SQL Server's `master` database. It needs permission to create and remove disposable fixture databases. Never use a production endpoint for this variable. Start just SQL and set the connection without printing the password.
+For Node.js integration tests, use a local SQL Server `master` connection that can create disposable databases, and Roman's loopback Azurite endpoint for disposable private containers. Tests never use the application gallery container. The linked-gallery database benchmark also needs both resources; other database benchmark scenarios only need SQL. Never use hosted endpoints for test variables.
 
 ```powershell
 . ./dev/sql-env.ps1
 Initialize-RomanSqlEnvironment
-docker compose up -d --wait sql
+docker compose up -d --wait sql azurite
 $env:ROMAN_TEST_DATABASE_URL = Get-RomanLocalSqlConnectionString
+$env:ROMAN_TEST_BLOB_CONNECTION_STRING = 'DefaultEndpointsProtocol=http;AccountName=roman;AccountKey=cm9tYW4tbG9jYWwtZW11bGF0b3Itb25seS1ub3QtYS1jbG91ZC1zZWNyZXQ=;BlobEndpoint=http://127.0.0.1:11010/roman;'
 npm run check
 ```
+
+Match the endpoint port to `ROMAN_BLOB_PORT` if you override it. The example key is a public emulator-only value, not an Azure key.
 
 The `Roman AI Dev` Cloudflare Tunnel runs through the Windows `cloudflared` service. Its published application route maps `roman-ai-dev.fastlanekarting.co.uk` to `http://127.0.0.1:3100`. Shopify reaches the embedded admin, signed storefront bootstrap and webhooks at this stable public origin. After bootstrap the shopper's browser sends authenticated API requests there directly, including the pending text reply's event stream. [Cloudflare published application routes](https://developers.cloudflare.com/tunnel/concepts/routing/)
 
@@ -268,7 +271,7 @@ To check connectivity, use `Get-Service cloudflared` on the Windows host, then o
 
 ## Native hot reload
 
-As an alternative to running the app in Docker, stop only the `admin` container and keep the `sql` service running. After the app database has been created, set `DATABASE_URL` to its local host endpoint, not the `master` fixture URL. Then run:
+As an alternative to running the app in Docker, stop only the `admin` container and keep `sql` and `azurite` running. After the app database and private media container have been initialized, set `DATABASE_URL` to its local host endpoint, not the `master` fixture URL. For Gallery work, use the loopback emulator connection shown above as `ROMAN_BLOB_CONNECTION_STRING` and leave `ROMAN_BLOB_SERVICE_URL` empty. Then run:
 
 ```powershell
 . ./dev/sql-env.ps1
@@ -292,7 +295,7 @@ The build and type check explicitly generate Prisma's client from the schema; th
 
 Run `./dev/start.test.ps1` for the mocked image retention checks. To verify the Docker build separately from the local deployment, run `docker build --tag roman-ai-admin-check:runtime .`.
 
-For Azure hosting, build the same app image and supply the hosted Azure SQL Database connection as a private `DATABASE_URL`. Leave `ROMAN_LOCAL_SQL` unset. The target database must use the `dbo` schema, `Latin1_General_100_BIN2` collation, `ALLOW_SNAPSHOT_ISOLATION ON`, and `READ_COMMITTED_SNAPSHOT ON`. The binary collation preserves case-sensitive comparisons for opaque IDs and receipts. Use TLS with certificate validation (`encrypt=true;trustServerCertificate=false`) and a database identity authorized for the startup migrations. Do not use the Compose `sa` login or restore the local SQL volume over a hosted database. Provision a persistent private media location separately. [Prisma SQL Server connection options](https://www.prisma.io/docs/orm/v6/overview/databases/sql-server)
+For Azure hosting, build the same app image and supply the hosted Azure SQL Database connection as a private `DATABASE_URL`. Leave `ROMAN_LOCAL_SQL` unset. The target database must use the `dbo` schema, `Latin1_General_100_BIN2` collation, `ALLOW_SNAPSHOT_ISOLATION ON`, and `READ_COMMITTED_SNAPSHOT ON`. The binary collation preserves case-sensitive comparisons for opaque IDs and receipts. Use TLS with certificate validation (`encrypt=true;trustServerCertificate=false`) and a database identity authorized for the startup migrations. Do not use the Compose `sa` login or restore the local SQL volume over a hosted database. Provision the private image container and managed identity as described in the [Azure Blob setup](../dev/blob-migration.md#azure-deployment). [Prisma SQL Server connection options](https://www.prisma.io/docs/orm/v6/overview/databases/sql-server)
 
 Keep the development store configuration in the ignored `shopify.app.local.toml`, copied from `shopify.app.toml` on first setup. Preserve the app identity and relative app proxy and webhook paths. Set `application_url` to the same public HTTPS origin as `SHOPIFY_APP_URL` and set `auth.redirect_urls` to that origin followed by `/auth/callback`. After a hostname change, apply the environment with `./dev/start.ps1 -SkipBuild` and release the local Shopify configuration.
 

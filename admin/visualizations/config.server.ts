@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { blobStorageConfigured } from "./blob-client.server.mjs";
 
 export const MEDIA_CONSENT_VERSION = "roman-window-photo-v2";
 // v1 permitted visualization; v2 additionally covers advisory image analysis.
@@ -14,12 +14,7 @@ export const JOB_DEADLINE_MS = 210_000;
 export const PRIMARY_RESPONSE_HEADERS_MS = 45_000;
 export const FALLBACK_ATTEMPT_MS = 60_000;
 export const MINIMUM_FALLBACK_TIME_MS = 30_000;
-export function mediaRoot() {
-  const root = process.env.ROMAN_MEDIA_ROOT;
-  if (!root) throw new Error("ROMAN_MEDIA_ROOT is required for the private gallery.");
-  return resolve(root);
-}
 export function visualizationsEnabled(shop?: string) {
   const shops = process.env.ROMAN_VISUALIZATIONS_SHOPS?.split(",").map((value) => value.trim()).filter(Boolean);
-  return process.env.ROMAN_VISUALIZATIONS_ENABLED === "true" && !!process.env.OPENAI_API_KEY?.trim() && !!process.env.ROMAN_MEDIA_ROOT && (!shop || !shops?.length || shops.includes(shop));
+  return process.env.ROMAN_VISUALIZATIONS_ENABLED === "true" && !!process.env.OPENAI_API_KEY?.trim() && blobStorageConfigured() && (!shop || !shops?.length || shops.includes(shop));
 }

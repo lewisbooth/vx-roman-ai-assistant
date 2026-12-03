@@ -1,21 +1,14 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { stat } from "node:fs/promises";
+import { opendir, stat } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { PrismaClient } from "@prisma/client";
+import { ensurePrivateMediaContainer, isMediaKey, MEDIA_IMPORT_MARKER } from "../admin/visualizations/blob-client.server.mjs";
+import { getRomanDatabaseUrl, RomanSqlConfigurationError } from "./sql-connection.mjs";
 
 const require = createRequire(import.meta.url);
-const localName = "Roman";
 class StartupError extends Error {}
-
-function localConnection(database) {
-  const password = process.env.MSSQL_SA_PASSWORD;
-  if (!password || !/^[A-Za-z0-9!_-]{12,128}$/.test(password)) {
-    throw new StartupError("Initialize the local SQL password with dev/start.ps1.");
-  }
-  return `sqlserver://sql:1433;database=${database};user=sa;password=${password};encrypt=true;trustServerCertificate=true;schema=dbo;connectionLimit=16`;
-}
 
 async function withDatabase(url, task) {
   const db = new PrismaClient({ datasourceUrl: url });
@@ -27,7 +20,7 @@ async function withDatabase(url, task) {
 }
 
 async function prepareLocalDatabase() {
-  await withDatabase(localConnection("master"), async (db) => {
+  await withDatabase(getRomanDatabaseUrl("master"), async (db) => {
     await db.$executeRaw`IF DB_ID(N'Roman') IS NULL
       EXEC(N'CREATE DATABASE [Roman] COLLATE Latin1_General_100_BIN2')`;
     const [state] = await db.$queryRaw`SELECT
@@ -40,7 +33,6 @@ async function prepareLocalDatabase() {
     if (!state.snapshot) await db.$executeRaw`ALTER DATABASE [Roman] SET ALLOW_SNAPSHOT_ISOLATION ON`;
     if (!state.readCommittedSnapshot) await db.$executeRaw`ALTER DATABASE [Roman] SET READ_COMMITTED_SNAPSHOT ON`;
   });
-  return localConnection(localName);
 }
 
 function childRun(script, args) {
@@ -83,18 +75,58 @@ async function verifyLegacyImport(url) {
   }
 }
 
+async function hasLegacyMedia() {
+  let directory;
+  try {
+    directory = await opendir("/data/roman-media");
+  } catch (error) {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  }
+  for await (const entry of directory) {
+    if (isMediaKey(entry.name) || isMediaKey(entry.name.replace(/\.pending$/, ""))) return true;
+  }
+  return false;
+}
+
+async function preparePrivateMedia(url) {
+  const local = process.env.ROMAN_LOCAL_BLOB === "1";
+  try {
+    const legacy = local && await hasLegacyMedia();
+    let container;
+    try {
+      container = await ensurePrivateMediaContainer();
+    } catch (error) {
+      if (!local || error.statusCode !== 404 || error.details?.errorCode !== "ContainerNotFound") throw error;
+      if (legacy) throw new StartupError("Legacy images exist. Run the stopped-writer Blob migration before starting Roman.");
+      const existing = await withDatabase(url, async (db) =>
+        await db.windowPhoto.findFirst({ where: { bytes: { gt: 0 } }, select: { id: true } }) ||
+        await db.visualizationJob.findFirst({ where: { resultKey: { not: null } }, select: { id: true } }));
+      if (existing) throw new StartupError("Roman's image container is missing but SQL references images. Restore Blob Storage before starting Roman.");
+      container = await ensurePrivateMediaContainer({ initialize: true });
+    }
+    if (legacy && !await container.getBlobClient(MEDIA_IMPORT_MARKER).exists({ abortSignal: AbortSignal.timeout(8_000) })) {
+      throw new StartupError("Legacy images exist. Run the stopped-writer Blob migration before starting Roman.");
+    }
+  } catch (error) {
+    if (error instanceof StartupError) throw error;
+    throw new StartupError("Check that Roman Blob Storage is configured, reachable and the image container is private.");
+  }
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const prepare = args.length === 1 && args[0] === "--prepare";
   if (args.length && !prepare) throw new StartupError("Use no arguments or --prepare.");
   const local = process.env.ROMAN_LOCAL_SQL === "1";
-  const url = local ? await prepareLocalDatabase() : process.env.DATABASE_URL;
-  if (!url?.startsWith("sqlserver://")) throw new StartupError("Set DATABASE_URL to a SQL Server connection string.");
+  const url = getRomanDatabaseUrl();
+  if (local) await prepareLocalDatabase();
   process.env.DATABASE_URL = url;
   await verifyDatabase(url);
   const result = await childRun(require.resolve("prisma/build/index.js"), ["migrate", "deploy"]);
   if (result !== 0 || prepare) return result;
   if (local) await verifyLegacyImport(url);
+  await preparePrivateMedia(url);
   const serve = path.join(require.resolve("@react-router/serve/package.json"), "../dist/cli.js");
   return childRun(serve, ["./build/server/index.js"]);
 }
@@ -102,7 +134,8 @@ async function main() {
 try {
   process.exitCode = await main();
 } catch (error) {
-  const detail = error instanceof StartupError ? error.message : "Check that SQL Server is reachable and the connection can access the Roman database.";
+  const detail = error instanceof StartupError || error instanceof RomanSqlConfigurationError
+    ? error.message : "Check that SQL Server is reachable and the connection can access the Roman database.";
   console.error(`Roman startup failed. ${detail}`);
   process.exitCode = 1;
 }

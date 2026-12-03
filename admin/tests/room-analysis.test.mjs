@@ -1,15 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import process from "node:process";
 import { after, before, beforeEach, test } from "node:test";
 import { setTimeout as pause } from "node:timers/promises";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
 import sharp from "sharp";
+import { createTestMedia } from "./helpers/blob.mjs";
 import { createTestDatabase } from "./helpers/database.mjs";
 
 const require = createRequire(import.meta.url);
@@ -19,7 +17,7 @@ const observation = {
 };
 const bundle = await build({
   stdin: { contents: `export * from './admin/visualizations/repository.server'; export * from './admin/visualizations/analysis.server'; export * from './shared/room-analysis';`, resolveDir: process.cwd() },
-  bundle: true, write: false, format: "cjs", platform: "node", external: ["@prisma/client", "sharp"],
+  bundle: true, write: false, format: "cjs", platform: "node", external: ["@azure/identity", "@azure/storage-blob", "@prisma/client", "sharp"],
   plugins: [{ name: "analysis-provider", setup(builder) {
     builder.onLoad({ filter: /visualizations[\\/]analysis-provider\.server\.ts$/ }, () => ({
       contents: `export const ROOM_ANALYSIS_TIMEOUT_MS=30000;
@@ -29,11 +27,11 @@ const bundle = await build({
   } }],
 });
 const load = () => { const module = { exports: {} }; new Function("require", "module", "exports", bundle.outputFiles[0].text)(require, module, module.exports); return module.exports; };
-const envNames = ["ROMAN_MEDIA_ROOT", "ROMAN_VISUALIZATIONS_ENABLED", "ROMAN_VISUALIZATIONS_SHOPS", "OPENAI_API_KEY"];
+const envNames = ["ROMAN_BLOB_CONNECTION_STRING", "ROMAN_BLOB_CONTAINER", "ROMAN_BLOB_SERVICE_URL", "ROMAN_VISUALIZATIONS_ENABLED", "ROMAN_VISUALIZATIONS_SHOPS", "OPENAI_API_KEY"];
 const savedEnv = Object.fromEntries(envNames.map(name => [name, process.env[name]]));
 const savedPrisma = global.prismaGlobal;
 const savedProvider = global.__roomAnalysis;
-let databaseFixture, directory, database, api, bytes, calls, provider;
+let databaseFixture, mediaFixture, database, api, bytes, calls, provider;
 function gate() { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; }
 async function until(check) { for (let i = 0; i < 200; i++) { if (await check()) return; await pause(10); } throw new Error("Analysis did not settle."); }
 async function settled(id) {
@@ -49,11 +47,11 @@ async function fixture() {
   return { owner, conversation, upload };
 }
 before(async () => {
-  directory = await mkdtemp(path.join(tmpdir(), "roman-room-analysis-"));
+  mediaFixture = await createTestMedia();
   databaseFixture = await createTestDatabase();
   const datasourceUrl = databaseFixture.url;
   database = new PrismaClient({ datasourceUrl }); global.prismaGlobal = database;
-  Object.assign(process.env, { ROMAN_MEDIA_ROOT: path.join(directory, "media"), ROMAN_VISUALIZATIONS_ENABLED: "true", ROMAN_VISUALIZATIONS_SHOPS: "", OPENAI_API_KEY: "synthetic" });
+  Object.assign(process.env, { ...mediaFixture.env, ROMAN_VISUALIZATIONS_ENABLED: "true", ROMAN_VISUALIZATIONS_SHOPS: "", OPENAI_API_KEY: "synthetic" });
   bytes = await sharp({ create: { width: 64, height: 64, channels: 3, background: "#e0d0c0" } }).jpeg().toBuffer();
 });
 beforeEach(async () => {
@@ -69,7 +67,7 @@ beforeEach(async () => {
 after(async () => {
   await database?.$disconnect();
   await databaseFixture?.dispose();
-  if (directory) await rm(directory, { recursive: true, force: true });
+  await mediaFixture?.dispose();
   global.prismaGlobal = savedPrisma; global.__roomAnalysis = savedProvider;
   for (const key of envNames) { if (savedEnv[key] === undefined) delete process.env[key]; else process.env[key] = savedEnv[key]; }
 });

@@ -1,13 +1,11 @@
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import process from "node:process";
 import { after, before, beforeEach, test } from "node:test";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
+import { metadataOnlyMediaEnv } from "./helpers/blob.mjs";
 import { createTestDatabase } from "./helpers/database.mjs";
 
 const require = createRequire(import.meta.url);
@@ -25,7 +23,7 @@ const bundle = await build({
   platform: "node",
   external: ["@prisma/client"],
 });
-let fixture, directory;
+let fixture;
 let database;
 let conversation;
 let voice;
@@ -54,7 +52,6 @@ function load() {
   return module.exports;
 }
 before(async () => {
-  directory = await mkdtemp(path.join(tmpdir(), "roman-voice-integration-"));
   fixture = await createTestDatabase();
   const databaseUrl = fixture.url;
   database = new PrismaClient({
@@ -75,7 +72,6 @@ beforeEach(async () => {
 after(async () => {
   await database?.$disconnect();
   await fixture?.dispose();
-  if (directory) await rm(directory, { recursive: true, force: true });
   global.prismaGlobal = previousGlobal;
   if (previousAppUrl === undefined) delete process.env.SHOPIFY_APP_URL;
   else process.env.SHOPIFY_APP_URL = previousAppUrl;
@@ -760,12 +756,12 @@ test("a delegated presentation persists only its selected widget beside actual p
 
 for (const kind of ["windows", "upload"]) {
   test(`a delegated ${kind} photo picker preserves its voice owner and follows actual captions`, async () => {
-    const envKeys = ["ROMAN_VISUALIZATIONS_ENABLED", "ROMAN_VISUALIZATIONS_SHOPS", "OPENAI_API_KEY", "ROMAN_MEDIA_ROOT"];
+    const envKeys = ["ROMAN_VISUALIZATIONS_ENABLED", "ROMAN_VISUALIZATIONS_SHOPS", "OPENAI_API_KEY", ...Object.keys(metadataOnlyMediaEnv)];
     const prior = envKeys.map((key) => process.env[key]);
     process.env.ROMAN_VISUALIZATIONS_ENABLED = "true";
     process.env.ROMAN_VISUALIZATIONS_SHOPS = "hd-dev-single.myshopify.com";
     process.env.OPENAI_API_KEY = "synthetic-test-only";
-    process.env.ROMAN_MEDIA_ROOT = directory;
+    Object.assign(process.env, metadataOnlyMediaEnv);
     const ownerId = randomUUID(), photoId = randomUUID();
     try {
       await database.galleryOwner.create({ data: {

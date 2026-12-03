@@ -13,7 +13,7 @@ The Preact storefront and React admin use React Router and Tailwind CSS 4, shari
 | Location                                                              | Owns                                                         | Runs on                                   |
 | --------------------------------------------------------------------- | ------------------------------------------------------------ | ----------------------------------------- |
 | [frontend/](frontend/README.md)                                       | Customer experience and theme navigation                        | Storefront browser; assets on Shopify CDN |
-| [admin/](admin/README.md)                                             | Embedded admin console, authentication, webhooks and backend | Local Docker or Azure host with Azure SQL |
+| [admin/](admin/README.md)                                             | Embedded admin console, authentication, webhooks and backend | Local Docker or Azure with SQL and Blob Storage |
 | [extensions/vx-roman-ai-assistant/](extensions/vx-roman-ai-assistant) | Liquid app embed and asset loader                            | Shopify                                   |
 
 Root `shared/` contains browser-safe code used by both apps; `prisma/` owns persistence and migrations. Prisma's `Session` stores Shopify authentication; separate conversation and voice models persist customer chat and captions. AI credentials and privileged calls belong on the admin/backend server. OpenAI hosts the models; browser voice audio travels directly over WebRTC. Roman stores captions, not audio. Opening Roman uses text mode; microphone permission and voice startup begin only when the customer selects Start voice. In-place navigation and internal Chat/Cart/Gallery views retain an active connection. Closing the overlay stops voice and preserves the conversation; the header Ask Roman button reopens it in text mode.
@@ -38,13 +38,13 @@ Build and start the backend, then start the customer preview:
 npm run dev:frontend
 ```
 
-The customer preview is at http://127.0.0.1:5173 and Compose defaults to host port 3000. The installed development stores use host port 3100 and the public HTTPS origin documented in the [local Docker workflow](admin/README.md#local-docker-backend). Docker runs a private SQL Server service in Roman's Compose project and applies the Azure SQL-compatible migrations at backend startup. Preserve both the SQL volume and `roman-ai-data`, which still holds media and any legacy SQLite source. Use `docker compose logs -f admin` for logs and `docker compose down` to stop without removing volumes.
+The customer preview is at http://127.0.0.1:5173 and Compose defaults to host port 3000. The installed development stores use host port 3100 and the public HTTPS origin documented in the [local Docker workflow](admin/README.md#local-docker-backend). Roman's Compose project runs its own SQL Server and Azurite. SQL stores image metadata and Azurite stores private JPEGs. Preserve `roman-ai-sql-data` and `roman-ai-blob-data` together, as well as the read-only `roman-ai-data` volume if it contains a legacy migration source. For existing installs, follow the [one-time image migration](dev/blob-migration.md) before starting this release. Use `docker compose logs -f admin` for logs and `docker compose down` to stop without removing volumes.
 
 For stores eligible for Shopify CLI previews, `npm run dev` manages the tunnel and builds the extension once; run `npm run watch:frontend` alongside it for subsequent changes. For the existing `hd-dev-multi` and `hd-dev-single` installations, use the local preview and publish an app version to test on the stores. Each store has its own [navigation profile](frontend/README.md#theme-integrations).
 
 ## Check and build
 
-Set the [local SQL test connection](admin/README.md#local-database-checks) before running checks.
+Set the [local SQL and Azurite test connections](admin/README.md#local-integration-checks) before running checks.
 
 ```powershell
 npm run check
@@ -53,7 +53,7 @@ npm run build
 
 `check` runs lint, TypeScript and frontend/backend tests. `build` builds both apps. GitHub Actions runs these commands after `npm ci` on pushes and pull requests; it does not publish. Use `npm test`, `build:frontend` or `build:admin` for focused iteration.
 
-Database tests require `ROMAN_TEST_DATABASE_URL` to point to `master` on a local test SQL Server instance with permission to create fixture databases. The test runner creates uniquely named databases and applies Prisma migrations to each. CI starts its own SQL Server and uses synthetic service credentials. It does not need a local `.env` or production credentials.
+Integration tests use uniquely named SQL fixture databases and isolated private Blob containers. CI starts a disposable SQL Server and Azurite under synthetic credentials. It does not use a local `.env`, the dev gallery or production credentials.
 
 Use the [database burst benchmark](admin/README.md#database-burst-benchmark) to compare concurrent chat admissions and replies on a disposable database without calling live services.
 
@@ -79,7 +79,7 @@ Keep `web_directories = ["."]` in app configs so Shopify CLI uses the root `shop
 
 After adding the app-proxy scope, open Roman in each development store's Shopify admin and approve the updated permissions. Enable **Assistant icon** under **App embeds** in the target theme, save and refresh the storefront. An app release reaches every store where this app is installed; a theme preview does not isolate it. Use a separate development app registration before experimenting with an app installed on production stores. Preserve the extension UID and `roman-assistant` block handle.
 
-**Run the admin/backend separately.** The named Cloudflare Tunnel exposes local Docker at `https://roman-ai-dev.fastlanekarting.co.uk`. Keep Docker and the Windows `cloudflared` service running for the installed stores. Publish their configuration explicitly with `npm run deploy -- --config local`. See the [backend setup](admin/README.md#local-docker-backend) and [Shopify configuration](admin/README.md#build-and-shopify-configuration) for the environment and callback URLs. Retain the SQL and media volumes across deployments.
+**Run the admin/backend separately.** The named Cloudflare Tunnel exposes local Docker at `https://roman-ai-dev.fastlanekarting.co.uk`. Keep Docker and the Windows `cloudflared` service running for the installed stores. Publish their configuration explicitly with `npm run deploy -- --config local`. See the [backend setup](admin/README.md#local-docker-backend) and [Shopify configuration](admin/README.md#build-and-shopify-configuration) for the environment and callback URLs. Retain the SQL and Blob data across deployments.
 
 ### Roll back the fullscreen experiment
 

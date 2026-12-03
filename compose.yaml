@@ -22,6 +22,23 @@ services:
       start_period: 15s
     restart: unless-stopped
 
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite:3.37.0@sha256:830430c1da1a2d537e08f3e6764dd1f5ae00cf0346bcaf625b968ec3f0971fd5
+    command: azurite-blob --blobHost 0.0.0.0 --location /data --silent --disableTelemetry --disableProductStyleUrl
+    environment:
+      # Public development emulator credential, never an Azure account key.
+      AZURITE_ACCOUNTS: roman:cm9tYW4tbG9jYWwtZW11bGF0b3Itb25seS1ub3QtYS1jbG91ZC1zZWNyZXQ=
+    ports:
+      - "127.0.0.1:${ROMAN_BLOB_PORT:-11010}:10000"
+    volumes:
+      - roman-ai-blob-data:/data
+    healthcheck:
+      test: [CMD, node, -e, "const s=require('net').connect(10000,'127.0.0.1',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+    restart: unless-stopped
+
   admin:
     build: .
     image: roman-ai-admin
@@ -33,14 +50,21 @@ services:
       NODE_ENV: production
       PORT: "3000"
       ROMAN_LOCAL_SQL: "1"
+      ROMAN_LOCAL_BLOB: "1"
+      # The connection is internal to this Compose project, not the host port.
+      ROMAN_BLOB_CONNECTION_STRING: 'DefaultEndpointsProtocol=http;AccountName=roman;AccountKey=cm9tYW4tbG9jYWwtZW11bGF0b3Itb25seS1ub3QtYS1jbG91ZC1zZWNyZXQ=;BlobEndpoint=http://azurite:10000/roman;'
+      ROMAN_BLOB_CONTAINER: roman-media
       TOKIO_WORKER_THREADS: "4"
     depends_on:
       sql:
         condition: service_healthy
+      azurite:
+        condition: service_healthy
     ports:
       - "127.0.0.1:${ROMAN_ADMIN_PORT:-3000}:3000"
     volumes:
-      - roman-ai-data:/data
+      # Legacy SQLite and media are preserved for read-only import/verification.
+      - roman-ai-data:/data:ro
     restart: unless-stopped
 
 volumes:
@@ -48,3 +72,5 @@ volumes:
     name: roman-ai-data
   roman-ai-sql-data:
     name: roman-ai-sql-data
+  roman-ai-blob-data:
+    name: roman-ai-blob-data

@@ -1,13 +1,11 @@
 import assert from "node:assert/strict";
 import {createHash, randomUUID} from "node:crypto";
-import {mkdtemp, rm} from "node:fs/promises";
 import {createRequire} from "node:module";
-import {tmpdir} from "node:os";
-import path from "node:path";
 import process from "node:process";
 import {after, before, test} from "node:test";
 import {PrismaClient} from "@prisma/client";
 import {build} from "esbuild";
+import { metadataOnlyMediaEnv } from "./helpers/blob.mjs";
 import { createTestDatabase } from "./helpers/database.mjs";
 
 const require = createRequire(import.meta.url);
@@ -19,10 +17,9 @@ const bundle = await build({
 });
 const origin = "https://hd-dev-single.myshopify.com";
 const previousGlobal = global.prismaGlobal;
-let databaseFixture, directory, database, repository;
+let databaseFixture, database, repository;
 
 before(async () => {
-  directory = await mkdtemp(path.join(tmpdir(), "roman-photo-projection-"));
   databaseFixture = await createTestDatabase();
   const databaseUrl = databaseFixture.url;
   database = new PrismaClient({datasourceUrl: databaseUrl});
@@ -34,7 +31,6 @@ before(async () => {
 after(async () => {
   await database?.$disconnect();
   await databaseFixture?.dispose();
-  if (directory) await rm(directory, { recursive: true, force: true });
   global.prismaGlobal = previousGlobal;
 });
 
@@ -171,13 +167,13 @@ test("preview display provenance accepts an exact request UUID without making it
 });
 
 test("upload pickers persist their complete owner-scoped Gallery snapshot once, including an empty Gallery", async () => {
-  const envKeys = ["ROMAN_VISUALIZATIONS_ENABLED", "ROMAN_VISUALIZATIONS_SHOPS", "OPENAI_API_KEY", "ROMAN_MEDIA_ROOT", "SHOPIFY_APP_URL"];
+  const envKeys = ["ROMAN_VISUALIZATIONS_ENABLED", "ROMAN_VISUALIZATIONS_SHOPS", "OPENAI_API_KEY", "SHOPIFY_APP_URL", ...Object.keys(metadataOnlyMediaEnv)];
   const prior = envKeys.map((key) => process.env[key]);
   const shop = "hd-dev-single.myshopify.com";
   process.env.ROMAN_VISUALIZATIONS_ENABLED = "true";
   process.env.ROMAN_VISUALIZATIONS_SHOPS = shop;
   process.env.OPENAI_API_KEY = "synthetic-unused";
-  process.env.ROMAN_MEDIA_ROOT = directory;
+  Object.assign(process.env, metadataOnlyMediaEnv);
   process.env.SHOPIFY_APP_URL = "https://synthetic.example";
   const ownerId = randomUUID(), otherOwnerId = randomUUID();
   let id;

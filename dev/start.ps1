@@ -20,20 +20,52 @@ function Get-ImageId([string]$Tag) {
     $ids[0]
 }
 
+function Get-ImageLabels([string]$ImageId) {
+    Invoke-Docker image inspect --format '{{json .Config.Labels}}' $ImageId | ConvertFrom-Json
+}
+
+function Get-ImageLabel($Labels, [string]$Name) {
+    $label = if ($Labels) { $Labels.PSObject.Properties[$Name] }
+    if ($label) { $label.Value }
+}
+
+function Assert-CompatibleImage([string]$ImageId) {
+    $labels = Get-ImageLabels $ImageId
+    if ((Get-ImageLabel $labels 'org.vx.roman.database') -cne 'sqlserver') {
+        throw 'The candidate image uses the old SQLite database. It cannot be started by the SQL Server deployment script.'
+    }
+    if ((Get-ImageLabel $labels 'org.vx.roman.media') -cne 'blob') {
+        throw 'The candidate image uses filesystem media. Do not roll back across the Blob Storage cutover.'
+    }
+}
+
 function Get-AdminContainer {
     $containers = @(Invoke-Docker compose ps --all --quiet admin)
     if (!$containers.Count) { return }
     if ($containers.Count -ne 1) { throw 'Expected one Roman admin container.' }
 
-    $state = Invoke-Docker container inspect --format '{{.Image}} {{.State.Status}} {{.State.StartedAt}}' $containers[0]
-    if ($state -cnotmatch '^(sha256:[0-9a-f]{64}) (\w+) (\S+)$') {
+    $state = Invoke-Docker container inspect --format '{{.Image}} {{.State.Status}} {{.State.StartedAt}} {{json .Config.Labels}}' $containers[0]
+    if ($state -cnotmatch '^(sha256:[0-9a-f]{64}) (\w+) (\S+) (\{.*\})$') {
         throw 'Could not read the Roman admin container state.'
     }
+    $runtimeImage, $status, $startedAt, $labelJson = $Matches[1], $Matches[2], $Matches[3], $Matches[4]
     [pscustomobject]@{
         Id = $containers[0]
-        Image = $Matches[1]
-        Status = $Matches[2]
-        StartedAt = $Matches[3]
+        Image = $runtimeImage
+        ComposeImage = Get-ImageLabel ($labelJson | ConvertFrom-Json) 'com.docker.compose.image'
+        Status = $status
+        StartedAt = $startedAt
+    }
+}
+
+function Find-TaggableImage($Container) {
+    if (!$Container) { return }
+    # Engine and Compose can report different IDs for a multi-manifest image.
+    foreach ($reference in @($Container.Image, $Container.ComposeImage)) {
+        if ($reference -cnotmatch '^sha256:[0-9a-f]{64}$') { continue }
+        try { $id = & docker image inspect --format '{{.Id}}' $reference 2>$null }
+        catch { continue }
+        if ($LASTEXITCODE -eq 0 -and $id -cmatch '^sha256:[0-9a-f]{64}$') { return $id }
     }
 }
 
@@ -58,7 +90,7 @@ fetch('http://127.0.0.1:3000/', { redirect: 'error', signal: AbortSignal.timeout
     if ($response -ne 'ready') { return $false }
 
     $current = Get-AdminContainer
-    return $null -ne $current -and $current.Id -eq $Container.Id -and $current.Image -eq $Container.Image -and
+    return $null -ne $current -and $current.Id -eq $Container.Id -and $current.Image -eq $Container.Image -and $current.ComposeImage -eq $Container.ComposeImage -and
         $current.Status -eq 'running' -and $current.StartedAt -eq $Container.StartedAt
 }
 
@@ -92,13 +124,16 @@ try {
     $oldLatest = Get-ImageId $latestTag
     $oldRollback = Get-ImageId $rollbackTag
     $oldPrevious = Get-ImageId $previousTag
-    if ($Rollback -and !$oldRollback) { throw "No verified image is tagged $rollbackTag." }
+    if ($Rollback) {
+        if (!$oldRollback) { throw "No verified image is tagged $rollbackTag." }
+        Assert-CompatibleImage $oldRollback
+    }
     if ($SkipBuild -and !$oldLatest) { throw "No image is tagged $latestTag. Run without -SkipBuild first." }
 
     $oldAdmin = Get-AdminContainer
-    $oldAdminImage = if ($oldAdmin) { $oldAdmin.Image }
+    $oldAdminImage = Find-TaggableImage $oldAdmin
     $previous = $oldPrevious
-    if (Test-AdminReady $oldAdmin) { $previous = $oldAdmin.Image }
+    if ($oldAdminImage -and (Test-AdminReady $oldAdmin)) { $previous = $oldAdminImage }
     # Pin the serving image until readiness succeeds, including across an interrupted start.
     if ($previous -and $previous -ne $oldPrevious) { Invoke-Docker image tag $previous $previousTag | Out-Host }
 
@@ -111,16 +146,13 @@ try {
         }
         $candidate = Get-ImageId $latestTag
         if (!$candidate) { throw "No candidate image is tagged $latestTag." }
-        $labels = Invoke-Docker image inspect --format '{{json .Config.Labels}}' $candidate | ConvertFrom-Json
-        $database = if ($labels) { $labels.PSObject.Properties['org.vx.roman.database'] }
-        if (!$database -or $database.Value -ne 'sqlserver') {
-            throw 'The candidate image uses the old SQLite database. It cannot be started by the SQL Server deployment script.'
-        }
+        Assert-CompatibleImage $candidate
+        Invoke-Docker compose up -d --wait --wait-timeout 180 sql azurite | Out-Host
         Invoke-Docker compose up -d --no-build --pull never admin | Out-Host
 
         for ($attempt = 1; $attempt -le 30; $attempt++) {
             $admin = Get-AdminContainer
-            if ($admin -and $admin.Image -eq $candidate -and (Test-AdminReady $admin)) { break }
+            if ($admin -and ($candidate -in @($admin.Image, $admin.ComposeImage)) -and (Test-AdminReady $admin)) { break }
             if ($attempt -eq 30) {
                 throw 'Roman admin did not become ready. See docker compose logs --tail 100 admin.'
             }
@@ -132,7 +164,11 @@ try {
             try {
                 if ((Get-ImageId $latestTag) -ne $restore) { Invoke-Docker image tag $restore $latestTag | Out-Host }
                 if ($candidate -and $candidate -ne $restore) { Remove-UnusedDeploymentImage $candidate }
-                Write-Warning "Start failed. $latestTag points to the prior image. Run ./dev/start.ps1 -SkipBuild to start it."
+                if ((Get-ImageLabel (Get-ImageLabels $restore) 'org.vx.roman.media') -ceq 'blob') {
+                    Write-Warning "Start failed. $latestTag points to the prior image. Run ./dev/start.ps1 -SkipBuild to start it."
+                } else {
+                    Write-Warning "Start failed. $latestTag points to the prior filesystem-backed image. Use the media migration runbook to recover before any Blob-backed writes."
+                }
             } catch {
                 Write-Warning "Could not restore $latestTag to $restore. $($_.Exception.Message)"
             }

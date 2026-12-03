@@ -2,10 +2,9 @@ import { Buffer } from "node:buffer";
 import { spawn } from "node:child_process";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { access, mkdtemp, rm } from "node:fs/promises";
+import { access } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import process from "node:process";
@@ -13,6 +12,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { PrismaClient } from "@prisma/client";
+import { createTestMedia } from "../tests/helpers/blob.mjs";
 import { createTestDatabase } from "../tests/helpers/database.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -25,7 +25,7 @@ const replyText = "The isolated database benchmark reply is ready.";
 const replyQuestion = "What would you like to do next?";
 const replyAnswers = ["Explore products", "Help me measure"];
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
-const runtimeProbe = fileURLToPath(new URL("./runtime-probe.mjs", import.meta.url));
+const runtimeProbe = new URL("./runtime-probe.mjs", import.meta.url).href;
 
 function integer(value, label, min, max) {
   if (!/^\d+$/.test(value) || +value < min || +value > max)
@@ -133,7 +133,7 @@ async function localProvider() {
   return { server, url: `http://${loopback}:${port}/v1`, calls: () => requests };
 }
 
-async function startRoman(databaseUrl, providerUrl, directory, concurrency) {
+async function startRoman(databaseUrl, providerUrl, mediaEnv, concurrency) {
   const reservation = createServer();
   const port = await listen(reservation);
   await closeServer(reservation);
@@ -150,7 +150,7 @@ async function startRoman(databaseUrl, providerUrl, directory, concurrency) {
         ? databaseUrl : `${databaseUrl.replace(/;+$/, "")};connectionLimit=${options.sqlConnections}`,
       OPENAI_BASE_URL: providerUrl, OPENAI_API_KEY: "synthetic-not-a-real-key",
       SHOPIFY_APP_URL: "https://localhost", SHOPIFY_API_KEY: "synthetic-not-a-real-key", SHOPIFY_API_SECRET: secret,
-      SCOPES: "write_app_proxy", ROMAN_VISUALIZATIONS_ENABLED: String(!!options.linkedGallery), ROMAN_MEDIA_ROOT: join(directory, "media"),
+      SCOPES: "write_app_proxy", ROMAN_VISUALIZATIONS_ENABLED: String(!!options.linkedGallery), ...mediaEnv,
       ROMAN_MAX_CONCURRENT_TURNS: String(Math.max(100, concurrency)),
       ...(options.appWorkerThreads === undefined ? {} : { TOKIO_WORKER_THREADS: String(options.appWorkerThreads) }),
     },
@@ -452,17 +452,18 @@ async function sqlCpuSeconds(database) {
 }
 
 async function runScenario(concurrency, historyTurns, repeat) {
-  const directory = await mkdtemp(join(tmpdir(), "roman-db-burst-"));
   let fixture;
+  let media;
   let database;
   let provider;
   let roman;
   try {
     fixture = await createTestDatabase();
+    if (options.linkedGallery) media = await createTestMedia();
     database = new PrismaClient({ datasourceUrl: fixture.url });
     const lanes = await seed(database, concurrency, historyTurns);
     provider = await localProvider();
-    roman = await startRoman(fixture.url, provider.url, directory, concurrency);
+    roman = await startRoman(fixture.url, provider.url, media?.env, concurrency);
     const before = await Promise.all([roman.cpuSeconds(), sqlCpuSeconds(database)]);
     const burstStart = performance.now();
     const results = await Promise.all(lanes.map(async (lane, index) => {
@@ -518,7 +519,7 @@ async function runScenario(concurrency, historyTurns, repeat) {
         await database?.$disconnect();
         await fixture?.dispose();
       } finally {
-        await rm(directory, { recursive: true, force: true, maxRetries: 3 });
+        await media?.dispose();
       }
     }
   }

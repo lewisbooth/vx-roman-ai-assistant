@@ -11,6 +11,7 @@ import {
   type VisualizationReference,
 } from "../../shared/visualizations";
 import { galleryTokenHash, type GalleryIdentity } from "./auth.server";
+import { blobStorageConfigured } from "./blob-client.server.mjs";
 import {
   ACTIVE_JOB_STATUSES,
   MAX_ACTIVE_VISUALIZATION_JOBS,
@@ -106,7 +107,7 @@ export function recoverImageJobs() {
 }
 
 export function startGalleryMaintenance() {
-  if (maintenanceTimer || !process.env.ROMAN_MEDIA_ROOT) return;
+  if (maintenanceTimer || !blobStorageConfigured()) return;
   const schedule = () => {
     maintenanceTimer = setTimeout(() => {
       const pass = recovering ? recovering.then(maintainGallery) : recoverImageJobs();

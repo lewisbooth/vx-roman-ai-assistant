@@ -1,23 +1,16 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import {
-  mkdir,
-  mkdtemp,
-  rm,
-  writeFile,
-} from "node:fs/promises";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import process from "node:process";
-import { after, before, beforeEach, test } from "node:test";
+import { after, afterEach, before, beforeEach, test } from "node:test";
 import { setTimeout as pause } from "node:timers/promises";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
+import { createTestMedia } from "./helpers/blob.mjs";
 import { createTestDatabase } from "./helpers/database.mjs";
 import sharp from "sharp";
 
-// Real SQL transactions and private file I/O; only remote image dependencies are
+// Real SQL transactions and private Blob I/O; only remote image dependencies are
 // replaced. The provider stub still must persist a physical receipt first.
 const bundle = await build({
   stdin: {
@@ -34,7 +27,7 @@ const bundle = await build({
   write: false,
   format: "cjs",
   platform: "node",
-  external: ["@prisma/client", "sharp"],
+  external: ["@azure/identity", "@azure/storage-blob", "@prisma/client", "sharp"],
   plugins: [
     {
       name: "remote-image-boundary",
@@ -76,7 +69,9 @@ const names = [
   "SHOPIFY_API_SECRET",
   "SHOPIFY_APP_URL",
   "SCOPES",
-  "ROMAN_MEDIA_ROOT",
+  "ROMAN_BLOB_CONNECTION_STRING",
+  "ROMAN_BLOB_CONTAINER",
+  "ROMAN_BLOB_SERVICE_URL",
   "ROMAN_VISUALIZATIONS_ENABLED",
   "ROMAN_VISUALIZATIONS_SHOPS",
   "OPENAI_API_KEY",
@@ -94,7 +89,7 @@ const references = [
     alt: "Test blind",
   },
 ];
-let dbFixture, directory, database, api, rawPhoto, calls;
+let dbFixture, mediaFixture, database, api, rawPhoto, calls;
 const load = () => {
   const module = { exports: {} };
   new Function("require", "module", "exports", bundle.outputFiles[0].text)(
@@ -278,9 +273,6 @@ async function failPreparation(f, input = f.input) {
 }
 
 before(async () => {
-  directory = await mkdtemp(
-    path.join(tmpdir(), "roman-visualization-lifecycle-"),
-  );
   dbFixture = await createTestDatabase();
   const databaseUrl = dbFixture.url;
   database = new PrismaClient({
@@ -292,7 +284,6 @@ before(async () => {
     SHOPIFY_API_SECRET: "test-shopify-api-secret",
     SHOPIFY_APP_URL: "https://roman.example.test",
     SCOPES: "write_app_proxy",
-    ROMAN_MEDIA_ROOT: path.join(directory, "media"),
     ROMAN_VISUALIZATIONS_ENABLED: "true",
     ROMAN_VISUALIZATIONS_SHOPS: "",
     OPENAI_API_KEY: "test-main-key",
@@ -310,10 +301,10 @@ beforeEach(async () => {
   await database.conversation.deleteMany();
   await database.galleryOwner.deleteMany();
   await database.session.deleteMany();
-  process.env.ROMAN_MEDIA_ROOT = path.join(directory, "media");
+  mediaFixture = await createTestMedia();
+  Object.assign(process.env, mediaFixture.env);
   process.env.ROMAN_VISUALIZATIONS_ENABLED = "true";
   process.env.ROMAN_VISUALIZATIONS_SHOPS = "";
-  await rm(process.env.ROMAN_MEDIA_ROOT, { recursive: true, force: true });
   calls = [];
   global.__romanImageTest = {
     references: async (refs) =>
@@ -331,10 +322,13 @@ beforeEach(async () => {
   api = load();
   await api.recoverImageJobs();
 });
+afterEach(async () => {
+  await mediaFixture?.dispose();
+  mediaFixture = undefined;
+});
 after(async () => {
   await database?.$disconnect();
   await dbFixture?.dispose();
-  if (directory) await rm(directory, { recursive: true, force: true });
   global.prismaGlobal = previousGlobal;
   global.__romanImageTest = previousRemote;
   for (const [name, value] of Object.entries(previousEnvironment)) {
@@ -483,6 +477,21 @@ test("window consent, owner isolation, idempotency, rename revisions and End Cha
     }),
     errorStatus(409),
   );
+});
+
+test("the stored JPEG matches its SQL metadata and is not anonymously downloadable", async () => {
+  const f = await fixture();
+  const stored = await database.windowPhoto.findUniqueOrThrow({ where: { id: f.photo.id } });
+  const blob = mediaFixture.container.getBlobClient(stored.assetKey);
+  const properties = await blob.getProperties();
+  assert.equal(properties.contentType, "image/jpeg");
+  assert.equal(properties.contentLength, stored.bytes);
+  const { bytes } = await api.readGalleryAsset(f.owner.id, "window", f.photo.id);
+  assert.equal(createHash("sha256").update(bytes).digest("hex"), stored.sha256);
+
+  const anonymous = await fetch(blob.url, { signal: AbortSignal.timeout(5000) });
+  await anonymous.body?.cancel();
+  assert.ok([403, 404].includes(anonymous.status));
 });
 
 test("selecting an already uploaded window does not duplicate its chat card", async () => {
@@ -1043,11 +1052,11 @@ test("selected-product previews include older results and exclude other owners, 
 
 test("storage failure after a known successful receipt remains failed with the provider cost intact", async () => {
   const f = await fixture();
-  const brokenRoot = path.join(directory, "not-a-directory");
-  await writeFile(brokenRoot, "not a folder");
+  const connectionString = mediaFixture.env.ROMAN_BLOB_CONNECTION_STRING;
+  const unauthorized = connectionString.replace(/AccountKey=[^;]+/, "AccountKey=cm9tYW4tdGVzdC1iYWQta2V5");
   global.__romanImageTest.provider = async (input, options) => {
     const result = await success(input, options);
-    process.env.ROMAN_MEDIA_ROOT = brokenRoot;
+    process.env.ROMAN_BLOB_CONNECTION_STRING = unauthorized;
     return result;
   };
   const job = await prepare(f);
@@ -1059,13 +1068,12 @@ test("storage failure after a known successful receipt remains failed with the p
     assert.ok(attempt.costUsd > 0);
     assert.equal(calls.length, 1);
   } finally {
-    process.env.ROMAN_MEDIA_ROOT = path.join(directory, "media");
+    process.env.ROMAN_BLOB_CONNECTION_STRING = connectionString;
     await api.cleanupDeletedMedia();
-    await rm(brokenRoot);
   }
 });
 
-test("restart recovery preserves ambiguous receipts, reclaims durable file intent and never regenerates", async () => {
+test("restart recovery preserves ambiguous receipts, reclaims durable Blob intent and never regenerates", async () => {
   const f = await fixture();
   const job = await api.startVisualization(f.owner, f.conversation.id, f.input);
   const key = `${job.id}.jpg`;
@@ -1140,36 +1148,41 @@ test("restart recovery preserves ambiguous receipts, reclaims durable file inten
   assert.equal(interruptedPreparation.status, "failed");
   assert.equal(interruptedPreparation.reservedBytes, 0);
   assert.equal(calls.length, 0);
-  await assert.rejects(api.readAsset(key), (error) => error.code === "ENOENT");
+  await assert.rejects(api.readAsset(key), { statusCode: 404 });
 });
 
-test("failed physical cleanup keeps bytes charged until a bounded retry actually removes files", async () => {
+test("failed physical cleanup keeps bytes charged until a bounded retry removes the blob", async () => {
   const f = await fixture();
   const stored = await database.windowPhoto.findUniqueOrThrow({
     where: { id: f.photo.id },
   });
-  const assetPath = path.join(process.env.ROMAN_MEDIA_ROOT, stored.assetKey);
-  await rm(assetPath);
-  await mkdir(assetPath);
-  await api.deleteWindow(f.owner.id, f.photo.id);
-  assert.equal(
-    (
-      await database.windowPhoto.findUniqueOrThrow({
-        where: { id: f.photo.id },
-      })
-    ).bytes,
-    stored.bytes,
-  );
-  await database.windowPhoto.update({
-    where: { id: f.photo.id },
-    data: { bytes: 500 * 1024 * 1024 },
-  });
-  await assert.rejects(
-    database.$transaction((tx) => api.galleryCapacity(tx, f.owner, 1)),
-    errorStatus(429),
-  );
-  await rm(assetPath, { recursive: true });
+  const blob = mediaFixture.container.getBlobClient(stored.assetKey);
+  const lease = blob.getBlobLeaseClient();
+  await lease.acquireLease(-1);
+  try {
+    await api.deleteWindow(f.owner.id, f.photo.id);
+    assert.equal(
+      (
+        await database.windowPhoto.findUniqueOrThrow({
+          where: { id: f.photo.id },
+        })
+      ).bytes,
+      stored.bytes,
+    );
+    assert.equal(await blob.exists(), true);
+    await database.windowPhoto.update({
+      where: { id: f.photo.id },
+      data: { bytes: 500 * 1024 * 1024 },
+    });
+    await assert.rejects(
+      database.$transaction((tx) => api.galleryCapacity(tx, f.owner, 1)),
+      errorStatus(429),
+    );
+  } finally {
+    await lease.releaseLease();
+  }
   await api.cleanupDeletedMedia();
+  assert.equal(await blob.exists(), false);
   assert.equal(
     (
       await database.windowPhoto.findUniqueOrThrow({
