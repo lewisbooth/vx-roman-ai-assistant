@@ -3,7 +3,6 @@ import type { ConversationCurrentState } from "../../../shared/conversation";
 import {
   CATALOGUE_RETRY_ANSWER,
   formatMeasurementAnswer,
-  MAX_QUESTION_ANSWER_LENGTH,
   questionActions,
   questionNavigationView,
   type MeasurementQuestionRange,
@@ -13,24 +12,22 @@ import {
 
 const unitTenthsOfMillimetre = { mm: 10, cm: 100, in: 254 } as const;
 
-function measurementRangeLabel(
+function measurementRangeInUnit(
   range: MeasurementQuestionRange | undefined,
   unit: MeasurementUnit,
 ) {
   if (!range) return undefined;
-  const nativeLabel = `Range: ${range.min}-${range.max}${range.unit}`;
-  if (range.unit === unit) return nativeLabel;
-  // Round inward on conversion so the label never widens a native range.
+  // Keep the displayed bounds and the input's 0.1 steps on the same grid.
   const scaled = (value: number) => {
-    const converted = value * unitTenthsOfMillimetre[range.unit] * 100 / unitTenthsOfMillimetre[unit];
+    const converted = value * unitTenthsOfMillimetre[range.unit] * 10 / unitTenthsOfMillimetre[unit];
     const nearest = Math.round(converted);
-    // Keep exact hundredths from moving by 0.01 due to binary rounding.
+    // Don't round exact tenths inward because of floating-point noise.
     return Math.abs(converted - nearest) <= converted * Number.EPSILON * 2
       ? nearest : converted;
   };
-  const min = Math.ceil(scaled(range.min)) / 100;
-  const max = Math.floor(scaled(range.max)) / 100;
-  return min <= max ? `Range: ${min}-${max}${unit}` : nativeLabel;
+  const min = Math.ceil(scaled(range.min)) / 10;
+  const max = Math.floor(scaled(range.max)) / 10;
+  return min <= max ? { min, max, unit } : range;
 }
 
 export function Question({
@@ -152,7 +149,9 @@ export function Question({
   const remaining = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
   const measurement = part.measurement;
   const measurementUnit = selectedMeasurementUnit ?? measurement?.unit ?? "mm";
-  const rangeLabel = measurement && measurementRangeLabel(measurementRange, measurementUnit);
+  const displayRange = measurement && measurementRangeInUnit(measurementRange, measurementUnit);
+  const inputRange = displayRange?.unit === measurementUnit ? displayRange : undefined;
+  const rangeLabel = displayRange && `Range: ${displayRange.min}-${displayRange.max}${displayRange.unit}`;
   const actionButtons = questionActions(part)
     .filter((action) => action.kind !== "navigation" || onNavigate)
     .map((action) => {
@@ -213,12 +212,14 @@ export function Question({
           )}
           <form
             className="roman-measurement-form"
+            // The range and step guide entry. Roman can still interpret typed readings.
             noValidate
             onSubmit={(event) => {
               event.preventDefault();
               if (disabled || sending.current) return;
               try {
-                void answer(formatMeasurementAnswer(part, measurementValue, measurementUnit));
+                const reading = measurementValue && `${measurementValue} ${measurementUnit}`;
+                void answer(formatMeasurementAnswer(part, reading));
               } catch (cause) {
                 setInvalid(true);
                 setError(
@@ -234,11 +235,11 @@ export function Question({
                 <div className="roman-text-entry-glow" aria-hidden="true" />
                 <input
                   id={`${id}-measurement`}
-                  type="text"
+                  type="number"
+                  step="0.1"
+                  min={inputRange?.min}
+                  max={inputRange?.max}
                   aria-label={part.question}
-                  maxLength={
-                    MAX_QUESTION_ANSWER_LENGTH - measurement.label.length - 2
-                  }
                   required
                   value={measurementValue}
                   disabled={disabled}

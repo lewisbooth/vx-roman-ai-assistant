@@ -1199,7 +1199,7 @@
     isolation: isolate;
   }
 
-  .roman-text-entry:has(:is(textarea, input[type="text"], select):focus) {
+  .roman-text-entry:has(:is(textarea, input[type="text"], input[type="number"], select):focus) {
     --roman-input-border: transparent;
     --roman-input-shadow: none;
   }
@@ -1227,7 +1227,7 @@
     transform: translate(-50%, -50%);
   }
 
-  .roman-text-entry:has(:is(textarea, input[type="text"], select):focus)::after {
+  .roman-text-entry:has(:is(textarea, input[type="text"], input[type="number"], select):focus)::after {
     content: "";
     position: absolute;
     inset: 0;
@@ -1238,11 +1238,11 @@
     pointer-events: none;
   }
 
-  .roman-text-entry:has(:is(textarea, input[type="text"], select):focus) > .roman-text-entry-glow {
+  .roman-text-entry:has(:is(textarea, input[type="text"], input[type="number"], select):focus) > .roman-text-entry-glow {
     opacity: var(--roman-input-glow-opacity, 0.45);
   }
 
-  .roman-text-entry:has(:is(textarea, input[type="text"], select):focus) > .roman-text-entry-glow::before {
+  .roman-text-entry:has(:is(textarea, input[type="text"], input[type="number"], select):focus) > .roman-text-entry-glow::before {
     animation: roman-text-entry-focus-glow 4.8s linear infinite;
   }
 
@@ -1255,7 +1255,7 @@
     .roman-text-entry-glow {
       display: none;
     }
-    .roman-text-entry:has(:is(textarea, input[type="text"], select):focus) {
+    .roman-text-entry:has(:is(textarea, input[type="text"], input[type="number"], select):focus) {
       outline: 2px solid Highlight;
       outline-offset: 2px;
     }
