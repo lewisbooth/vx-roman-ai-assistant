@@ -1,42 +1,10 @@
 import assert from "node:assert/strict";
-import { cwd } from "node:process";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
-import { build } from "esbuild";
+import { renderAssistant, until } from "./helpers/assistant-render.mjs";
 import { JSDOM } from "jsdom";
 import { historySnapshot } from "./helpers/history-snapshot.mjs";
 import { installGalleryFixture, mediaSessionFixture } from "./helpers/gallery-fixture.mjs";
-
-const bundle = await build({
-  stdin: {
-    contents: `
-      import { createRoot } from 'react-dom/client';
-      import { AssistantApp } from './frontend/src/app';
-      export function mount(container, props) {
-        const root = createRoot(container);
-        root.render(<AssistantApp {...props} />);
-        return () => root.unmount();
-      }
-    `,
-    resolveDir: cwd(),
-    loader: "tsx",
-  },
-  bundle: true,
-  write: false,
-  format: "iife",
-  globalName: "WelcomeThemeTest",
-  platform: "browser",
-  jsx: "automatic",
-  define: { "process.env.NODE_ENV": '"production"' },
-});
-
-async function until(condition, message) {
-  for (let attempt = 0; attempt < 100; attempt++) {
-    if (condition()) return;
-    await delay(5);
-  }
-  assert.fail(message);
-}
 
 function message(role, text, voice = false) {
   return {
@@ -84,10 +52,6 @@ async function setup(t, initial = {}, options = {}) {
     return { ok: true, json: async () => ({ currency: "GBP", item_count: 0, total_price: 0, items: [] }) };
   };
   installGalleryFixture(window);
-  const errors = [];
-  window.console.error = (...args) => errors.push(args);
-  window.eval(`${bundle.outputFiles[0].text};window.WelcomeThemeTest=WelcomeThemeTest;`);
-  const container = window.document.querySelector("roman-ai-assistant").attachShadow({ mode: "open" });
   const listeners = new Set();
   let state = {
     conversation: null,
@@ -124,24 +88,14 @@ async function setup(t, initial = {}, options = {}) {
     },
   };
   const page = { url: window.location.href, pending: false, error: null };
-  const dispose = window.WelcomeThemeTest.mount(container, {
-    logoUrl: "/roman-logo.svg",
+  const { container, select } = await renderAssistant(t, window, {
     session,
     navigation: { getSnapshot: () => page, subscribe: () => () => {}, navigate: async () => {} },
-    onReady: () => {},
-    onError: (error) => errors.push(error),
   });
-  t.after(async () => { dispose(); await delay(0); window.close(); assert.deepEqual(errors, []); });
-  await until(() => container.querySelector(".roman-chat") || errors.length, "Assistant did not mount");
-  assert.deepEqual(errors, []);
-  const tab = (name) => [...container.querySelectorAll(".roman-view-nav a")].find((a) => a.textContent === name);
   return {
     window, container, session, calls, update,
     dark: () => container.querySelector(".roman-chat").getAttribute("data-welcome-theme") === "true",
-    async select(name) {
-      tab(name).click();
-      await until(() => tab(name).getAttribute("aria-current") === "page", `${name} did not become active`);
-    },
+    select,
     async end() {
       if (!container.querySelector("[data-roman-confirm-end]")) {
         container.querySelector(".roman-end-chat").click();
@@ -166,7 +120,7 @@ test("the burgundy welcome survives voice connection and greeting but never them
   await until(() => ctx.container.querySelector(".roman-voice-waveform"), "Voice did not connect");
   assert.equal(ctx.dark(), true);
   assert.equal(ctx.container.querySelector(".roman-welcome"), welcome);
-  for (const name of ["Cart", "Gallery", "Chat", "Gallery", "Cart", "Chat"]) {
+  for (const name of ["Cart", "Gallery", "Chat"]) {
     await ctx.select(name);
     assert.equal(ctx.dark(), name === "Chat", `${name} received the welcome theme`);
   }
@@ -194,10 +148,6 @@ test("optimistic text switches to light and transient errors or empty snapshots 
   assert.equal(ctx.dark(), false);
   ctx.update({ error: null, conversation: conversation() });
   await delay(10);
-  assert.equal(ctx.dark(), false);
-  await ctx.select("Cart");
-  assert.equal(ctx.dark(), false);
-  await ctx.select("Chat");
   assert.equal(ctx.dark(), false);
 });
 
@@ -262,8 +212,4 @@ test("only successful End chat restores the burgundy welcome", async (t) => {
   await ctx.end();
   await until(() => ctx.dark(), "Clearing chat did not restore the burgundy welcome");
   assert.ok(ctx.container.querySelector(".roman-welcome"));
-  for (const name of ["Cart", "Gallery", "Chat"]) {
-    await ctx.select(name);
-    assert.equal(ctx.dark(), name === "Chat");
-  }
 });

@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import tailwindcss from "@tailwindcss/vite";
 import { defineConfig } from "vite";
 import { activeRomanLogo, ivoryLogo } from "./brand-assets";
+import { preactAliases } from "./preact-aliases.mjs";
 
 const designAssetUrl = (fileName: string) =>
   new URL(`./src/assets/${fileName === "roman-logo.svg" ? activeRomanLogo : fileName}`, import.meta.url);
@@ -121,13 +122,10 @@ export default defineConfig(({ mode }) => ({
   ],
   // Keep the storefront on Preact without changing the admin's React runtime.
   resolve: {
-    alias: [
-      { find: /^react$/, replacement: "preact/compat" },
-      { find: /^react-dom$/, replacement: "preact/compat" },
-      { find: /^react-dom\/client$/, replacement: "preact/compat/client" },
-      { find: /^react\/jsx-runtime$/, replacement: "preact/jsx-runtime" },
-      { find: /^react\/jsx-dev-runtime$/, replacement: "preact/jsx-dev-runtime" },
-    ],
+    alias: Object.entries(preactAliases).map(([name, replacement]) => ({
+      find: new RegExp(`^${name}$`),
+      replacement,
+    })),
   },
   esbuild: { jsx: "automatic", jsxImportSource: "preact" },
   define: {

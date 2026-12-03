@@ -1,42 +1,10 @@
 import assert from "node:assert/strict";
-import { cwd } from "node:process";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
-import { build } from "esbuild";
+import { renderAssistant, until } from "./helpers/assistant-render.mjs";
 import { JSDOM } from "jsdom";
 import { historySnapshot } from "./helpers/history-snapshot.mjs";
 import { installGalleryFixture, mediaSessionFixture } from "./helpers/gallery-fixture.mjs";
-
-const bundle = await build({
-  stdin: {
-    contents: `
-      import { createRoot } from 'react-dom/client';
-      import { AssistantApp } from './frontend/src/app';
-      export function mount(container, props) {
-        const root = createRoot(container);
-        root.render(<AssistantApp {...props} />);
-        return () => root.unmount();
-      }
-    `,
-    resolveDir: cwd(),
-    loader: "tsx",
-  },
-  bundle: true,
-  write: false,
-  format: "iife",
-  globalName: "ViewsTest",
-  platform: "browser",
-  jsx: "automatic",
-  define: { "process.env.NODE_ENV": '"production"' },
-});
-
-async function until(condition, message) {
-  for (let attempt = 0; attempt < 100; attempt++) {
-    if (condition()) return;
-    await delay(5);
-  }
-  assert.fail(message);
-}
 
 function conversation(messages = []) {
   return {
@@ -113,8 +81,6 @@ async function setup(t, initial = {}, options = {}) {
         }
       },
     );
-  const errors = [];
-  window.console.error = (...args) => errors.push(args);
   const fetches = [];
   window.fetch = async (url) => {
     fetches.push(String(url));
@@ -130,10 +96,6 @@ async function setup(t, initial = {}, options = {}) {
     };
   };
   installGalleryFixture(window);
-  window.eval(`${bundle.outputFiles[0].text};window.ViewsTest=ViewsTest;`);
-  const container = window.document
-    .querySelector("roman-ai-assistant")
-    .attachShadow({ mode: "open" });
   const listeners = new Set();
   let state = {
     conversation: engagedConversation([
@@ -180,8 +142,7 @@ async function setup(t, initial = {}, options = {}) {
   const navigationCalls = [];
   let page = { url: window.location.href, pending: false, error: null };
   const navigationListeners = new Set();
-  const dispose = window.ViewsTest.mount(container, {
-    logoUrl: "/roman-logo.svg",
+  const { container, select, unmount } = await renderAssistant(t, window, {
     session,
     navigation: {
       getSnapshot: () => page,
@@ -191,34 +152,7 @@ async function setup(t, initial = {}, options = {}) {
       },
       navigate: async (path) => navigationCalls.push(path),
     },
-    onReady: () => {},
-    onError: (error) => errors.push(error),
   });
-  let disposed = false;
-  function unmount() {
-    if (disposed) return;
-    disposed = true;
-    dispose();
-  }
-  t.after(async () => {
-    unmount();
-    await delay(0);
-    window.close();
-    assert.deepEqual(errors, []);
-  });
-  await until(() => container.querySelector(".roman-chat") || errors.length, "Assistant did not mount");
-  assert.deepEqual(errors, []);
-  const tab = (name) =>
-    [...container.querySelectorAll(".roman-view-nav a")].find(
-      (a) => a.textContent === name,
-    );
-  async function select(name) {
-    tab(name).click();
-    await until(
-      () => tab(name).getAttribute("aria-current") === "page",
-      `${name} did not become active`,
-    );
-  }
   return {
     window,
     container,
@@ -484,9 +418,7 @@ test("submitting text from Cart immediately returns to the visible conversation"
   ).set.call(textarea, "Show me more blinds");
   textarea.dispatchEvent(new ctx.window.Event("input", { bubbles: true }));
   await until(
-    () =>
-      !ctx.container.querySelector('.roman-composer button[type="submit"]')
-        .disabled,
+    () => ctx.container.querySelector('.roman-composer button[type="submit"]:enabled'),
     "Composer did not accept text",
   );
   ctx.container
@@ -836,7 +768,7 @@ test("a new numeric measurement reveals Chat without interrupting voice or reope
     () => !ctx.container.querySelector(".roman-chat-history").hidden,
     "Numeric voice question stayed hidden on Gallery",
   );
-  assert.ok(ctx.container.querySelector('.roman-question input[type="number"]'));
+  assert.ok(ctx.container.querySelector('[aria-label="What is the width?"]'));
   await ctx.select("Cart");
   ctx.update({
     conversation: {
@@ -996,9 +928,7 @@ test("first text or tile reply immediately opens the transcript and tiles preser
       text = "Blackout blinds for my bedroom";
       enterText(ctx, text);
       await until(
-        () =>
-          !ctx.container.querySelector('.roman-composer button[type="submit"]')
-            .disabled,
+        () => ctx.container.querySelector('.roman-composer button[type="submit"]:enabled'),
         "Text entry stayed unavailable during the opening",
       );
       ctx.container
@@ -1128,6 +1058,7 @@ function noticeClock(window) {
   };
   return {
     pending: () => timers.size,
+    nextDeadline: () => Math.min(...Array.from(timers.values(), ({ deadline }) => deadline)),
     async advance(milliseconds) {
       now += milliseconds;
       for (const [id, timer] of timers) {
@@ -1176,13 +1107,14 @@ test("Cart notice lasts five seconds without stealing focus, and a new receipt r
   await waitForNotice(ctx);
   await until(() => clock.pending() === 1, "Sample deadline missing");
   assert.equal(cartNotice(ctx).textContent, "Linen blind sample added to cart");
+  const sampleDeadline = clock.nextDeadline();
   await clock.advance(2000);
   receiveCart(ctx, "another-product");
   await until(
     () => cartNotice(ctx)?.textContent === "Linen blind added to cart",
     "New receipt did not replace notice",
   );
-  await delay(0);
+  await until(() => clock.nextDeadline() === sampleDeadline + 2000, "Replacement deadline was not scheduled");
   assert.equal(clock.pending(), 1, "Replacement must cancel the earlier timer");
   await clock.advance(4999);
   assert.ok(cartNotice(ctx), "Replacement gets its own five-second deadline");
@@ -1295,8 +1227,8 @@ test("unmounting Roman cancels the active Cart notice deadline", async (t) => {
   receiveCart(ctx, "before-unmount");
   await waitForNotice(ctx);
   await until(() => clock.pending() === 1, "Notice deadline missing");
-  ctx.unmount();
-  assert.equal(clock.pending(), 0);
+  await ctx.unmount();
+  await until(() => clock.pending() === 0, "Unmount did not clean up the active notice timer");
   await clock.advance(5000);
   assert.equal(ctx.container.childElementCount, 0);
 });

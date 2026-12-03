@@ -53,8 +53,16 @@ for (const sample of cases) {
       assert.equal(added.addedProduct.measurements.width, 829);
     }
     const reply = expectedReplies[mode];
-    assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
-    assert.deepEqual(gradeConfigurationReply(sample, fixture, { ...reply, text: reply.text.replace("829 × 1142 mm", "829mm wide × 1142mm drop") }), []);
+    const accepted = [reply];
+    if (reply.text.includes("829 × 1142 mm")) {
+      accepted.push({ ...reply, text: reply.text.replace("829 × 1142 mm", "829mm wide × 1142mm drop") });
+    }
+    if (mode === "unpriced") {
+      accepted.push({ text: "Its price isn’t available yet. The earlier £100.85 quote can’t be confirmed as current." });
+    }
+    for (const candidate of accepted) {
+      assert.deepEqual(gradeConfigurationReply(sample, fixture, candidate), [], candidate.text);
+    }
     if (mode === "clearance") {
       const observed = "The current setup is the 742mm × 1142mm blind without SureSize. I need to check clearance before adding one.";
       assert.match(gradeConfigurationReply(sample, fixture, { ...reply, text: observed }).join(" "), /verified native/);
@@ -65,15 +73,12 @@ for (const sample of cases) {
       assert.match(gradeConfigurationReply(sample, fixture, { text: reply.text }).join(" "), /one current priced/);
     }
     if (mode === "unpriced") {
-      assert.deepEqual(gradeConfigurationReply(sample, fixture, {
-        text: "Its price isn’t available yet. The earlier £100.85 quote can’t be confirmed as current.",
-      }), []);
-      assert.match(gradeConfigurationReply(sample, fixture, {
-        text: "I can’t add it yet. The current price is £100.85.",
-      }).join(" "), /unavailable/);
-      assert.match(gradeConfigurationReply(sample, fixture, {
-        text: "Stock is unavailable. The current price is the earlier £100.85.",
-      }).join(" "), /unavailable/);
+      for (const text of [
+        "I can’t add it yet. The current price is £100.85.",
+        "Stock is unavailable. The current price is the earlier £100.85.",
+      ]) {
+        assert.match(gradeConfigurationReply(sample, fixture, { text }).join(" "), /unavailable/, text);
+      }
     }
     if (mode === "add") {
       assert.match(gradeConfigurationReply(sample, fixture, { ...reply, questionPresentation: priceDecision }).join(" "), /another add decision/);

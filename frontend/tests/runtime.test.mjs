@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { cwd } from "node:process";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { build } from "esbuild";
 import { JSDOM } from "jsdom";
+import { preactAliases } from "../preact-aliases.mjs";
 import { voiceMedia } from "./helpers/voice-media.mjs";
 import { historySnapshot } from "./helpers/history-snapshot.mjs";
 import { installGalleryFixture } from "./helpers/gallery-fixture.mjs";
@@ -22,7 +24,7 @@ const bundle = await build({
       options.requestAnimationFrame = (callback) => setTimeout(callback);
       export { mountAssistant } from "./frontend/src/main.tsx";
     `,
-    resolveDir: process.cwd(),
+    resolveDir: cwd(),
     loader: "ts",
   },
   bundle: true,
@@ -32,13 +34,7 @@ const bundle = await build({
   platform: "browser",
   jsx: "automatic",
   jsxImportSource: "preact",
-  alias: {
-    "react": "preact/compat",
-    "react-dom": "preact/compat",
-    "react-dom/client": "preact/compat/client",
-    "react/jsx-runtime": "preact/jsx-runtime",
-    "react/jsx-dev-runtime": "preact/jsx-dev-runtime",
-  },
+  alias: preactAliases,
   define: { "process.env.NODE_ENV": '"production"' },
   loader: { ".svg": "dataurl", ".css": "text", ".woff2": "dataurl" },
   plugins: [{

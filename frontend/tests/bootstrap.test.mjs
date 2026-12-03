@@ -3,6 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { build } from "esbuild";
 import { JSDOM } from "jsdom";
+import { preactAliases } from "../preact-aliases.mjs";
 
 const origin = "https://hd-dev-multi.myshopify.com";
 const runtimeUrl =
@@ -438,6 +439,20 @@ function headerButton(document) {
     ".r-header",
   );
 }
+
+test("opening reports one content-free event per shopper interaction or restore", (t) => {
+  const ctx = setup(t);
+  const opens = [];
+  ctx.document.addEventListener("roman:open", (event) => opens.push({ ...event.detail }));
+  ctx.launcher().click();
+  ctx.close().click();
+  ctx.launcher().click();
+  assert.deepEqual(opens, [{ restored: false }, { restored: false }]);
+  ctx.close().click();
+  ctx.window.sessionStorage.setItem(openStorageKey, "1");
+  ctx.window.dispatchEvent(new ctx.window.PageTransitionEvent("pageshow", { persisted: true }));
+  assert.deepEqual(opens, [{ restored: false }, { restored: false }, { restored: true }]);
+});
 
 test("the production bootstrap excludes React, the app and storefront navigation", () => {
   const inputs = Object.keys(bundle.metafile.inputs).join("\n");
@@ -1317,7 +1332,7 @@ test("a missing header does not create another entry point or load React for a n
   assert.ok(loadingScript(ctx.document));
 });
 
-test("the actual React runtime keeps its rendered content and storefront state across close and reopen", async (t) => {
+test("the storefront Preact runtime keeps its rendered content and storefront state across close and reopen", async (t) => {
   const runtimeBundle = await build({
     entryPoints: ["frontend/src/main.tsx"],
     bundle: true,
@@ -1327,13 +1342,7 @@ test("the actual React runtime keeps its rendered content and storefront state a
     platform: "browser",
     jsx: "automatic",
     jsxImportSource: "preact",
-    alias: {
-      "react": "preact/compat",
-      "react-dom": "preact/compat",
-      "react-dom/client": "preact/compat/client",
-      "react/jsx-runtime": "preact/jsx-runtime",
-      "react/jsx-dev-runtime": "preact/jsx-dev-runtime",
-    },
+    alias: preactAliases,
     define: { "process.env.NODE_ENV": '"production"' },
     loader: { ".svg": "dataurl", ".css": "text", ".woff2": "dataurl" },
     plugins: [{
