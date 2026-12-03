@@ -1,0 +1,49 @@
+# Roman engineering handover
+
+Roman has two releases. Shopify serves the theme extension and the customer application. The application host runs the merchant dashboard, the customer API and the workers. All backend instances for one environment use the same Azure SQL database and private Blob container. Keep dev, SIT and production data, secrets and Shopify registrations isolated. The two existing development shops are the only authorized storefronts. Enabling another store is a separate authorization change.
+
+## Implementation and promotion phases
+
+| Phase | Owner | Exit criterion |
+| --- | --- | --- |
+| 1. Protect spend and admissions | Service owner and backend team | SQL enforces the same policy on independent instances. Ending a chat leaves the shopper’s budget intact. Concurrent admissions, quota edits, resumes and threshold messages pass integration tests. |
+| 2. Establish ownership of work | Backend and data teams | Two processes sharing SQL can serve the same conversation. Starting or replacing a process preserves a peer’s healthy work. Expired work settles without a duplicate native mutation or a second uncertain paid request. Verify text, browser tools, voice and images independently. |
+| 3. Rehearse storage and release recovery | DevOps and data teams | Deploy a tested, identifiable backend image and matching extension assets to SIT. Verify the previous client with the new server. Exercise a binary rollback against the upgraded schema and a separate SQL/Blob restore to an isolated target. |
+| 4. Qualify behaviour and peak traffic | Storefront, quality and operations teams | A second engineer can run the sanitized journeys, diagnose a failed receipt and reproduce the result against the same theme and revision. Establish latency, refusal and spend targets and run sustained mixed traffic on the intended hosting tier. |
+| 5. Approve a controlled rollout | Service owner and DevOps | Record the release pair, migration and rollback revisions, advisory dispositions, quota settings, provider quotas and on-call owner. Widen access only after a separate decision about production storefronts. |
+
+## Shopper session and budget contract
+
+A Roman session begins with shopper engagement and covers all chats in the same shop and browser profile. End Chat, reload and another tab retain that session. After 30 minutes of inactivity the next engagement starts a new one. An open panel polling for state does not represent fresh engagement. A browser can discard its site data, so anonymous sessions do not identify a person across devices.
+
+| Setting | Default | What it controls |
+| --- | ---: | --- |
+| New sessions per rolling hour | 200 | All authorized shops and backend instances combined. Continuing an active session does not consume another place. |
+| Daily soft spend limit | $1,000 | At the limit new sessions see “Roman is busy. Please try again later.” Active sessions can continue within their other limits. |
+| Daily hard spend limit | $1,100 | Stops new paid turns across the service. Shoppers can still read existing content and stop an active session. |
+| Spend per shopper session | $10 | New paid work in that session returns “Please come back later to continue using Roman.” A new chat in the same session uses the same budget. |
+
+Spend uses estimated USD against Roman’s provider usage. The daily window advances by UTC hour and includes the current partial hour and the preceding 23 hourly buckets. Settings apply service-wide. Any authenticated admin of either authorized shop may manage them in **Quota**. Treat permission to access this dashboard on those shops as permission to change the common budget.
+
+These are admission controls. Calls accepted before a threshold can still finish and incur charges. A provider can report usage after dispatch. Review pending and unpriced usage when reconciling estimates with the provider invoice. During the first rollout, previous billable records in the daily window still contribute to service spend. Historical chats do not retroactively become distinct shopper sessions.
+
+## Trace a shopper issue
+
+1. Find the shop, release pair, conversation and affected turn in the merchant dashboard or sanitized telemetry. Check whether Roman admitted a fresh session, resumed one or refused the request. Check the reason before classifying a busy response as a model failure.
+2. Trace the turn from the authenticated customer route to its SQL claim, provider usage and terminal publication. For a storefront action, look for the browser claim, native result and durable receipt before advising a customer to retry. For an interrupted billable request, distinguish a known failure before dispatch from an unknown provider outcome.
+3. For a private image, check the upload owner, retained source, preview state and Blob key. A completed comparison can still require its original after a shopper deletes the upload. Do not place photos, private notes, credentials or raw customer dialogue in incident tickets.
+4. For a partial outage, check app readiness, worker lease age, SQL and Blob health and provider availability. Use a synthetic storefront session for diagnosis. Give on-call staff the environment, issue time, request identifier, error category and whether any irreversible action already completed.
+
+## Release and recovery decisions
+
+Build and record the source revision, OCI digest, extension asset hashes, schema version and environment-specific Shopify release ID. Apply additive schema changes with a release identity before application rollout. A first migration from a backend that sweeps all pending work on startup requires draining the old revision before allowing a new worker to overlap. For subsequent revisions, verify the old and new worker contracts in SIT. Protect migration, deployment and Shopify release credentials separately.
+
+Release a backward-compatible backend before releasing the extension. Test stale open browser tabs and an earlier extension against it. Roll back by routing traffic to a known compatible image and releasing the corresponding Shopify version. Restoring an older database belongs to a data-loss incident and needs a separate business decision.
+
+Set recovery time, recovery point and data-retention targets with the service owner. Test a paired SQL/Blob restore in an isolated environment with a private container. Verify retained asset keys, lengths and available hashes, then check merchant authentication, private image access and a Before/After comparison. Keep cloud private networking, secrets, registry permissions, backup policy, alert routes and environment approvals under the DevOps team's infrastructure-as-code ownership.
+
+## Release qualification at peak traffic
+
+At 40,000 storefront sessions per hour, a 0.5% new Roman session rate averages 200 starts/hour. A 1% rate averages 400. A global allowance of 200 intentionally rejects excess new sessions even with spare compute capacity. Observe open, start, resume and refusal counts separately. An admitted-session chart alone cannot explain how many shoppers were turned away.
+
+Qualify a sustained hour plus short bursts. Mix cold storefront visits, open idle panels, active and restored text sessions, merchant reporting, uploads, previews and 50 simultaneous voice sessions. Use disposable SQL/Blob resources and a stub provider for repeatable infrastructure tests. Use a bounded live canary for real theme, provider latency and quota checks. Record browser first-word and usable reply percentiles, active work, SQL admission/connection waits, Node and SQL CPU/RAM, Blob failures and estimated spend by release. A single 500-turn burst with pre-created chats cannot measure one hour of new-session admissions or establish voice provider capacity.
