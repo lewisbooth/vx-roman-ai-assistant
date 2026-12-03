@@ -9,6 +9,8 @@ import {
   MAX_GALLERY_BYTES,
   MAX_STORE_BYTES,
   MEDIA_CONSENT_VERSION,
+  PREPARATION_JOB_STATUSES,
+  PREPARATION_TIMEOUT_NOTICE,
   visualizationsEnabled,
 } from "./config.server";
 import { normalizeRoomPhoto } from "./image.server";
@@ -28,20 +30,25 @@ import {
 
 export const requestHash = (value: unknown) =>
   createHash("sha256").update(JSON.stringify(value)).digest("hex");
+export function hasExpiredPreparation(job: Pick<VisualizationJob, "status" | "deadlineAt">) {
+  return PREPARATION_JOB_STATUSES.includes(job.status) && job.deadlineAt.getTime() <= Date.now();
+}
 export function jobDto(job: VisualizationJob): VisualizationJobDto {
+  // Customers see the deadline immediately, without making a read persist it.
+  const expired = hasExpiredPreparation(job);
   return {
     id: job.id,
     windowId: job.windowId,
     windowTitle: job.windowTitle,
     productPath: job.productPath,
     productTitle: job.productTitle,
-    status: job.status as VisualizationJobDto["status"],
+    status: expired ? "failed" : job.status as VisualizationJobDto["status"],
     width: job.width,
     height: job.height,
     createdAt: job.createdAt.toISOString(),
     startedAt: job.startedAt?.toISOString() ?? null,
-    completedAt: job.completedAt?.toISOString() ?? null,
-    error: job.error,
+    completedAt: job.completedAt?.toISOString() ?? (expired ? job.deadlineAt.toISOString() : null),
+    error: expired ? PREPARATION_TIMEOUT_NOTICE : job.error,
     resultAvailable:
       job.status === "completed" && !!job.resultKey && !job.deletedAt,
   };
@@ -653,21 +660,33 @@ export async function ownedJob(ownerId: string, id: string) {
   if (!job) throw notFound();
   return job;
 }
-export async function expirePreparations() {
-  await prisma.visualizationJob.updateMany({
-    where: {
-      status: { in: ["awaiting_product", "preparing_assets"] },
-      deadlineAt: { lte: new Date() },
-    },
+export async function expirePreparations(transaction?: Prisma.TransactionClient) {
+  const now = new Date();
+  const where = {
+    status: { in: PREPARATION_JOB_STATUSES },
+    deadlineAt: { lte: now },
+  };
+  // The background pass stays read-only when there is nothing to expire. An
+  // admission already owns the writer and applies the deadline before quotas.
+  if (!transaction && !await prisma.visualizationJob.findFirst({ where, select: { id: true } })) return;
+  await (transaction ?? prisma).visualizationJob.updateMany({
+    where,
     data: {
       status: "failed",
-      error: "Product preparation timed out. Please try again.",
-      completedAt: new Date(),
+      error: PREPARATION_TIMEOUT_NOTICE,
+      completedAt: now,
       reservedBytes: 0,
     },
   });
 }
-export async function cleanupDeletedMedia() {
+let deletedMediaCleanup: Promise<void> | undefined;
+
+export function cleanupDeletedMedia() {
+  deletedMediaCleanup ??= cleanDeletedMediaBatch().finally(() => { deletedMediaCleanup = undefined; });
+  return deletedMediaCleanup;
+}
+
+async function cleanDeletedMediaBatch() {
   const [photos, jobs] = await Promise.all([
     prisma.windowPhoto.findMany({
       // A live visualization still owns access to its original for Before/After.

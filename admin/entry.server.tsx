@@ -7,9 +7,11 @@ import { isbot } from "isbot";
 import { addDocumentResponseHeaders } from "./shopify.server";
 import { startAvailabilityProbes } from "./conversations/availability.server";
 import { startRoomAnalysisWorker } from "./visualizations/analysis.server";
+import { startGalleryMaintenance } from "./visualizations/jobs.server";
 
 startAvailabilityProbes();
 startRoomAnalysisWorker();
+startGalleryMaintenance();
 
 export const streamTimeout = 5000;
 

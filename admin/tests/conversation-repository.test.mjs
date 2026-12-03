@@ -1841,6 +1841,54 @@ test("turns persist ordered public messages and deduplicate the exact request", 
   );
 });
 
+test("plain text claims commit before constructing the model and public snapshots", async () => {
+  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const queries = await captureProbeQueries(async (probeRepository) => {
+    const started = await probeRepository.beginTurn(id, { requestId: randomUUID(), text: "Help me measure." });
+    assert.equal(started.snapshot.busy, true);
+    assert.equal(started.history[0].text, "Help me measure.");
+  });
+  const commit = queries.findIndex((query) => /^COMMIT\b/.test(query));
+  const evidence = queries.findIndex((query) => /WITH evidence/.test(query));
+  assert.ok(commit >= 0 && evidence > commit, queries.join("\n"));
+});
+
+test("post-claim preparation rechecks the revision if the storefront page changes", async () => {
+  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const phases = [];
+  const path = "/products/boundary-check";
+  const started = await repository.beginTurn(
+    id, { requestId: randomUUID(), text: "Help me measure this blind." }, undefined, undefined, undefined,
+    async (operation, phase) => {
+      phases.push(phase);
+      const result = await operation();
+      if (phase === "admission") await repository.appendJourney(id, pageView({ path }));
+      return result;
+    },
+  );
+  assert.deepEqual(phases, ["admission", "continuation"]);
+  assert.equal(started.guidePage.productPath, path);
+  assert.equal(started.snapshot.busy, true);
+  assert.equal(await database.conversationMessage.count({
+    where: { conversationId: id, role: "assistant", status: "pending" },
+  }), 1);
+});
+
+test("failed preparation closes the exact accepted reply without replaying the input", async () => {
+  const { conversationId: id } = await repository.createConversation(shop, origin);
+  await database.conversation.update({ where: { id }, data: { memoJson: "unreadable" } });
+  const requestId = randomUUID();
+  await assert.rejects(repository.beginTurn(id, { requestId, text: "Help me measure." }), SyntaxError);
+  const snapshot = await repository.getSnapshot(id);
+  assert.equal(snapshot.busy, false);
+  assert.deepEqual(snapshot.messages.map(({ role, status }) => [role, status]), [
+    ["user", "complete"], ["assistant", "failed"],
+  ]);
+  const conversation = await database.conversation.findUniqueOrThrow({ where: { id } });
+  assert.equal(conversation.pendingRequestId, null);
+  assert.equal(conversation.turnCount, 1);
+});
+
 test("simultaneous retries of one message keep one durable pending owner", async () => {
   const { conversationId: id } = await repository.createConversation(shop, origin);
   const input = { requestId: randomUUID(), text: "Help me measure." };

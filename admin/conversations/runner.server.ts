@@ -78,9 +78,8 @@ const active = new Map<string, ActiveTurn>();
 const ending = new Set<string>();
 const MAX_CONCURRENT_TURNS = 100;
 
-// SQLite admits one writer. Let active turn owners wait in process rather than
-// competing for its writer lock. The existing turn cap bounds this backlog,
-// and no model, browser operation or stream waits in the writer itself.
+// SQLite admits one writer. The active-turn cap bounds this FIFO. Model I/O,
+// browser operations and streams stay outside it.
 let turnWriteTail: Promise<void> = Promise.resolve();
 
 function writeTurn<T>(write: () => Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -148,7 +147,7 @@ export async function readConversation(
 export async function startTurn(
   id: string,
   input: SendMessageInput,
-): Promise<ConversationSnapshot> {
+): Promise<ConversationReadSnapshot> {
   await assertServiceAvailable();
   if (ending.has(id))
     throw new ConversationError(409, "This conversation is ending.");
@@ -164,7 +163,7 @@ export async function startTurn(
     if (!active.has(id)) return startTurn(id, input);
     // The repository checks the idempotency key before reporting a busy turn.
     const replay = await beginTurn(id, input);
-    return replay.snapshot;
+    return { ...replay.snapshot, streamRevision: 0 };
   }
   if (active.size >= MAX_CONCURRENT_TURNS) {
     throw new ConversationError(
@@ -185,14 +184,16 @@ export async function startTurn(
   active.set(id, turn);
   try {
     await failPending(id);
-    // Reuse the request ID and keep ownership until the single retry settles.
-    const started = await retryDatabaseTimeout(
-      () => writeTurn(() => beginTurn(id, input)),
-      (code) => console.warn("[Roman] Retrying text turn admission after a database timeout.", { code }),
+    // Retry a database operation, never the preparation of an already-claimed reply.
+    const started = await beginTurn(id, input, undefined, undefined, undefined,
+      (work, phase) => retryDatabaseTimeout(
+        () => writeTurn(work),
+        (code) => console.warn("[Roman] Retrying a text turn write after a database timeout.", { code, phase }),
+      ),
     );
     if (!started.assistantId) {
       active.delete(id);
-      return started.snapshot;
+      return { ...started.snapshot, streamRevision: 0 };
     }
     turn.assistantId = started.assistantId;
     turn.events = new ReplyEventChannel(started.assistantId);
@@ -208,7 +209,7 @@ export async function startTurn(
       started.memory,
       started.chosenProductPath,
     );
-    return started.snapshot;
+    return { ...started.snapshot, streamRevision: 0 };
   } catch (error) {
     active.delete(id);
     throw error;

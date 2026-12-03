@@ -569,6 +569,33 @@ test("generation needs an actively selected blind, admission is idempotent, and 
   assert.equal(calls.length, 0);
 });
 
+test("Gallery reads report preparation expiry without sweeping writes and allow a retry at the deadline", async () => {
+  const f = await fixture();
+  const job = await api.startVisualization(f.owner, f.conversation.id, f.input);
+  const { claim } = await api.claimPreparation(f.owner.id, job.id, randomUUID());
+  assert.ok(claim);
+  await database.visualizationJob.update({
+    where: { id: job.id }, data: { deadlineAt: new Date(Date.now() - 1) },
+  });
+
+  // Routes await this restart fence even after initial recovery has run.
+  await Promise.all([api.recoverImageJobs(), api.recoverImageJobs()]);
+  const gallery = await api.gallerySnapshot(f.owner.id);
+  const expired = gallery.visualizations.find(({ id }) => id === job.id);
+  assert.equal(expired.status, "failed");
+  assert.equal(expired.error, "Product preparation timed out. Please try again.");
+  assert.equal((await database.visualizationJob.findUniqueOrThrow({ where: { id: job.id } })).status, "awaiting_product");
+  assert.equal((await api.claimPreparation(f.owner.id, job.id, randomUUID())).claim, null);
+  assert.equal((await api.completePreparation(f.owner, job.id, claim.token, { productPath, references })).status, "failed");
+
+  const retry = await api.startVisualization(f.owner, f.conversation.id, { requestId: randomUUID(), retryJobId: job.id });
+  assert.equal(retry.status, "awaiting_product");
+  const original = await database.visualizationJob.findUniqueOrThrow({ where: { id: job.id } });
+  assert.equal(original.status, "failed");
+  assert.equal(original.reservedBytes, 0);
+  assert.equal(calls.length, 0);
+});
+
 test("retry admits one new preview for the failed job's blind and opening without changing the current selections", async () => {
   const f = await fixture();
   const targetDescription = "Replace the blind in the left opening.";

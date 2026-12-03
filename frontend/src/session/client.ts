@@ -1208,6 +1208,8 @@ export function createConversationClient(
         activeToolId = undefined;
         activeToolClaimed = false;
       }
+      if (activeToolSettlement === settlement) activeToolSettlement = undefined;
+      settle();
       if (
         submitted &&
         !disposed &&
@@ -1215,17 +1217,24 @@ export function createConversationClient(
         startedEpoch === epoch &&
         startedVoiceEpoch === voiceEpoch
       ) {
-        if (polling) pollAfterCurrent = true;
-        else if (pollFailures === 0) {
-          window.clearTimeout(pollTimer);
-          void poll();
+        const stillListed = state.conversation?.tools.some((item) => item.id === tool.id);
+        // The result response is authoritative and can already carry the next
+        // invocation. Give SSE any further work rather than request it twice.
+        if (!stillListed) void executePendingTool();
+        if (!hasPendingWork()) {
+          schedulePoll();
+        } else if (stillListed || !replyStream?.healthy) {
+          // Older or interrupted streams still need prompt reconciliation.
+          if (polling) pollAfterCurrent = true;
+          else if (pollFailures === 0) {
+            window.clearTimeout(pollTimer);
+            void poll();
+          }
         }
       }
       // A lost claim/result response needs another authoritative read even if
       // the open stream has no new durable mutation to announce.
       if (!submitted && replyStream?.healthy && toolAttempts.has(tool.id)) schedulePoll();
-      if (activeToolSettlement === settlement) activeToolSettlement = undefined;
-      settle();
     }
   }
 

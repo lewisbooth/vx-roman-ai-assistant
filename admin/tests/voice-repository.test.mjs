@@ -30,6 +30,7 @@ let database;
 let repository;
 let conversationId;
 let clock = Date.now();
+let queryCapture;
 const previousGlobal = global.prismaGlobal;
 const clientId = randomUUID();
 class Clock extends Date {
@@ -59,7 +60,9 @@ before(async () => {
   await migrateTestDatabase(databaseUrl);
   database = new PrismaClient({
     datasourceUrl: databaseUrl,
+    log: [{ emit: "event", level: "query" }],
   });
+  database.$on("query", ({ query }) => queryCapture?.push(query));
   global.prismaGlobal = database;
 });
 
@@ -360,6 +363,40 @@ test("an expired heartbeat cannot revive voice, and terminal failure remains vis
   assert.equal((await reserve()).created, true);
 });
 
+test("a healthy heartbeat renews the exact lease with one SQL statement", async () => {
+  const { session } = await reserve();
+  clock += 20000;
+  const statements = [];
+  queryCapture = statements;
+  try {
+    const renewed = await repository.heartbeatVoiceSession(
+      conversationId,
+      session.id,
+      clientId,
+    );
+    assert.equal(renewed.leaseExpiresAt.getTime(), clock + 45000);
+  } finally {
+    queryCapture = undefined;
+  }
+  const queries = statements.filter((sql) => /^(SELECT|UPDATE)\b/i.test(sql));
+  assert.equal(queries.length, 1, statements.join("\n"));
+  assert.match(queries[0], /^UPDATE\b.*\bRETURNING\b/is);
+});
+
+test("a heartbeat cannot renew an unexpired lease from before process startup", async () => {
+  const { session } = await reserve();
+  clock++;
+  const restarted = load();
+  await assert.rejects(
+    restarted.heartbeatVoiceSession(conversationId, session.id, clientId),
+    { status: 409 },
+  );
+  const stored = await database.voiceSession.findUniqueOrThrow({ where: { id: session.id } });
+  assert.equal(stored.status, "failed");
+  assert.equal(stored.closeReason, "transport_lost");
+  assert.equal(stored.leaseExpiresAt.getTime(), session.leaseExpiresAt.getTime());
+});
+
 test("heartbeats renew active sessions beyond ten minutes without changing their identity", async () => {
   const start = clock;
   const { session } = await reserve();
@@ -410,11 +447,17 @@ test("exact captions deduplicate once and share the conversation's global sequen
   });
   const { session } = await reserve();
   const input = caption({ text: "  Exact provider text. " });
-  const first = await repository.appendVoiceTranscript(
-    conversationId,
-    session.id,
-    input,
-  );
+  const statements = [];
+  queryCapture = statements;
+  let first;
+  try {
+    first = await repository.appendVoiceTranscript(conversationId, session.id, input);
+  } finally {
+    queryCapture = undefined;
+  }
+  const conversationSql = statements.filter((sql) => /^(SELECT|UPDATE)\b/i.test(sql) && sql.includes("Conversation"));
+  assert.equal(conversationSql.length, 2, statements.join("\n"));
+  assert.ok(conversationSql.every((sql) => !sql.includes("memoJson")));
   assert.equal(first.sequence, 7);
   assert.equal(first.text, input.text);
   assert.equal(first.providerEventId, input.providerEventId);

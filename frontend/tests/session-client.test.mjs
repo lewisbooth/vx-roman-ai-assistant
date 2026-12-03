@@ -1224,10 +1224,7 @@ async function resume(ctx, value = complete) {
   );
 }
 
-async function openReplyEvents(t, executor) {
-  const ctx = setup(t, { saved: access, replyEvents: true, executor });
-  await resume(ctx, pending);
-  ctx.client.setOpen(true);
+function acceptReplyEvents(ctx) {
   const call = ctx.calls.at(-1);
   assert.equal(call.url, `${access.apiBaseUrl}/${conversationId}/events`);
   assert.equal(call.init.headers.Authorization, `Bearer ${access.token}`);
@@ -1241,13 +1238,49 @@ async function openReplyEvents(t, executor) {
   function event(value) {
     stream.enqueue(encoder.encode(`data: ${JSON.stringify(value)}\r\n\r\n`));
   }
+  return { ctx, call, stream, event, encoder };
+}
+
+async function openReplyEvents(t, executor) {
+  const ctx = setup(t, { saved: access, replyEvents: true, executor });
+  await resume(ctx, pending);
+  ctx.client.setOpen(true);
+  const connected = acceptReplyEvents(ctx);
+  const { event } = connected;
   event({ type: "refresh" });
   await until(() => ctx.calls.length === 4, "Stream handshake did not request an authoritative snapshot");
   ctx.respond(3, { id: conversationId, revision: 1, streamRevision: 0, unchanged: true });
   await delay(0);
   assert.ok(![...ctx.timers.values()].some((timer) => timer.ms === 250), "Healthy stream continued polling");
-  return { ctx, call, stream, event, encoder };
+  return connected;
 }
+
+test("the initial stream refresh uses the read version from the message acknowledgement", async (t) => {
+  for (const versioned of [true, false]) await t.test(versioned ? "versioned acknowledgement" : "older acknowledgement", async (t) => {
+    const ctx = setup(t, { replyEvents: true });
+    ctx.client.setOpen(true);
+    const sent = ctx.client.sendMessage("Hello");
+    ctx.respond(0, { ...access, conversation: empty });
+    await until(() => ctx.calls.length === 2, "Text turn was not submitted");
+    ctx.respond(1, { ...pending, ...(versioned ? { streamRevision: 0 } : {}) }, 202);
+    await sent;
+    await until(() => ctx.calls.length === 3, "Text turn did not open its reply stream");
+    const { stream, event } = acceptReplyEvents(ctx);
+    event({ type: "refresh" });
+    await until(() => ctx.calls.length === 4, "Stream did not reconcile the accepted turn");
+    const url = `${access.apiBaseUrl}/${conversationId}`;
+    assert.equal(ctx.calls[3].url, versioned ? `${url}?revision=1&streamRevision=0` : url);
+    ctx.respond(3, versioned
+      ? { id: conversationId, revision: 1, streamRevision: 0, unchanged: true }
+      : pending);
+    await delay(0);
+    event({ type: "refresh" });
+    stream.close();
+    await until(() => ctx.calls.length === 5, "Stream did not reconcile its terminal wake");
+    ctx.respond(4, complete);
+    await until(() => !ctx.client.getSnapshot().conversation.busy, "Reply did not settle");
+  });
+});
 
 test("reply events stream provisional text and retract retries before committing the authoritative snapshot", async (t) => {
   const { ctx, stream, event, encoder } = await openReplyEvents(t);
@@ -1349,6 +1382,36 @@ test("a stream refresh uses the normal browser claim and retries a lost tool rec
   assert.equal(executions, 1);
   ctx.respond(8, { ...complete, revision: 3 });
   await until(() => !ctx.client.getSnapshot().conversation.busy, "Tool conversation did not settle");
+});
+
+test("a healthy stream shares tool result snapshots and owns later refreshes", async (t) => {
+  let executions = 0;
+  const { ctx, event } = await openReplyEvents(t, {
+    execute: async () => { executions++; return catalogResult; },
+  });
+  event({ type: "refresh" });
+  await until(() => ctx.calls.length === 5, "First tool update was not read");
+  ctx.respond(4, { ...needsTool, revision: 2 });
+  await until(() => ctx.calls.length === 6, "First tool claim was not sent");
+  ctx.respond(5, { claimed: true });
+  await until(() => ctx.calls.length === 7, "First tool result was not sent");
+  const replacementId = "44444444-4444-4444-8444-444444444444";
+  ctx.respond(6, { ...needsTool, revision: 3, streamRevision: 0,
+    tools: [{ ...needsTool.tools[0], id: replacementId }],
+  });
+  await until(() => ctx.calls.length === 8, "Result snapshot did not release the next tool");
+  assert.ok(ctx.calls[7].url.endsWith(`/tools/${replacementId}/claim`));
+  ctx.respond(7, { claimed: true });
+  await until(() => ctx.calls.length === 9, "Second tool result was not sent");
+  ctx.respond(8, { ...pending, revision: 4, streamRevision: 0 });
+  await delay(0);
+  assert.equal(ctx.calls.length, 9, "Result snapshot caused an additional GET beside SSE");
+  event({ type: "refresh" });
+  await until(() => ctx.calls.length === 10, "The later SSE wake was dropped");
+  assert.match(ctx.calls[9].url, /\?revision=4&streamRevision=0$/);
+  ctx.respond(9, { ...complete, revision: 5 });
+  await until(() => !ctx.client.getSnapshot().conversation.busy, "Reply did not settle");
+  assert.equal(executions, 2);
 });
 
 test("guide tools use the claimed read path without shopper approval or catalog parsing", async (t) => {
@@ -4195,12 +4258,8 @@ test("successful tool results queue one immediate poll behind an existing poll a
   );
   assert.equal(executed.length, 2);
   ctx.respond(7, { ...complete, revision: 4 });
-  await until(
-    () => ctx.calls.length === 9,
-    "Final tool did not refresh immediately",
-  );
-  ctx.respond(8, { ...complete, revision: 4 });
-  await delay(0);
+  await until(() => !ctx.client.getSnapshot().conversation.busy, "Result did not settle");
+  assert.equal(ctx.calls.length, 8, "The final result snapshot was fetched again");
   assert.equal(ctx.timers.size, 0);
 });
 

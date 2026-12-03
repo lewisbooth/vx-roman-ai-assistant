@@ -17,6 +17,7 @@ const record = (value: unknown): value is Record<string, unknown> => !!value && 
 const UPLOAD_STATUS_CHECKS = 3;
 const UPLOAD_STATUS_INTERVAL_MS = 500;
 const UPLOAD_STATUS_DEADLINE_MS = 3_000;
+const FULL_GALLERY_REFRESH_INTERVAL_MS = 15_000;
 
 function waitForUploadStatus(signal: AbortSignal) {
   return new Promise<void>((resolve, reject) => {
@@ -56,6 +57,8 @@ export function createGalleryClient(session: ConversationClient) {
   const leases = new Map<string, ImageLease & { key: string; blob: Blob }>();
   let timer: number | undefined;
   let refreshing: Promise<void> | undefined;
+  let polling = false;
+  let lastFullRefresh = 0;
   let productRead: { path: string; promise: Promise<void>; controller: AbortController } | undefined;
   const mediaReads = new Set<MediaReadExclusions>();
   const clientId = crypto.randomUUID();
@@ -79,6 +82,7 @@ export function createGalleryClient(session: ConversationClient) {
     if (!record(value) || !credential(value.credential) || !snapshot(value.gallery)) throw new Error("Roman received an invalid gallery response.");
     access = value.credential;
     persist(access);
+    lastFullRefresh = Date.now();
     update({ ...value.gallery, loading: false, error: null });
     if (session.getSnapshot().conversation) await link();
     schedule();
@@ -166,7 +170,29 @@ export function createGalleryClient(session: ConversationClient) {
     if (disposed) return;
     if (state.enabled) for (const item of state.visualizations) if (item.status === "awaiting_product" && !preparing.has(item.id) && !failedPreparations.has(item.id)) void prepare(item);
     const analyzing = state.windows.some((item) => photoAnalysisProgress(item.analysis) !== null);
-    if (analyzing || state.visualizations.some(pending)) timer = window.setTimeout(() => { void refresh().catch(() => undefined); }, document.hidden ? 10_000 : analyzing ? 500 : 2000);
+    if (!polling && (analyzing || state.visualizations.some(pending))) timer = window.setTimeout(() => { void pollActiveMedia(); }, document.hidden ? 10_000 : analyzing ? 500 : 2000);
+  }
+  async function pollActiveMedia() {
+    if (disposed || polling) return;
+    polling = true;
+    try {
+      if (refreshing || Date.now() - lastFullRefresh >= FULL_GALLERY_REFRESH_INTERVAL_MS) {
+        await refresh().catch(() => undefined);
+      } else {
+        const windowIds = state.windows.filter((item) => photoAnalysisProgress(item.analysis) !== null).map(({id}) => id);
+        const jobIds = state.visualizations.filter(pending).map(({id}) => id);
+        await readReferences(windowIds, jobIds);
+        if (!state.windows.some((item) => photoAnalysisProgress(item.analysis) !== null) && !state.visualizations.some(pending)) {
+          // Catch other-tab changes before stopping this polling cycle.
+          await refresh().catch(() => undefined);
+        }
+      }
+    } catch (error) {
+      update({ error: error instanceof Error ? error.message : "Your gallery could not be loaded." });
+    } finally {
+      polling = false;
+      schedule();
+    }
   }
   async function prepare(item: VisualizationJobDto) {
     if (!state.enabled || disposed) return;
@@ -205,6 +231,7 @@ export function createGalleryClient(session: ConversationClient) {
         for (const {id} of state.visualizations) if (!jobsAtStart.has(id)) jobIds.add(id);
         invalidate("window", [...windowsAtStart].filter((id) => !windowIds.has(id)));
         invalidate("visualization", [...jobsAtStart].filter((id) => !jobIds.has(id)));
+        if (!windowsCursor && !jobsCursor) lastFullRefresh = Date.now();
         update({ ...value, liveWindowIds: [...windowIds], liveVisualizationIds: [...jobIds],
           windows: merge(state.windows, value.windows).filter((item) => windowIds.has(item.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
           visualizations: merge(state.visualizations, value.visualizations).filter((item) => jobIds.has(item.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
@@ -282,6 +309,28 @@ export function createGalleryClient(session: ConversationClient) {
     return lease;
   }
   function onVisibility() { if (!document.hidden && access && (state.visualizations.some(pending) || state.windows.some((item) => photoAnalysisProgress(item.analysis) !== null))) void refresh().catch(() => undefined); }
+  async function readReferences(windowIds: string[], jobIds: string[]) {
+    for (let start = 0; start < Math.max(windowIds.length, jobIds.length); start += 24) {
+      const requestedWindows = windowIds.slice(start, start + 24), requestedJobs = jobIds.slice(start, start + 24);
+      const knownWindows = new Map(state.windows.filter((item) => requestedWindows.includes(item.id)).map((item) => [item.id, item]));
+      const knownJobs = new Map(state.visualizations.filter((item) => requestedJobs.includes(item.id)).map((item) => [item.id, item]));
+      await readMedia("references", { windowIds: requestedWindows, jobIds: requestedJobs }, (value, excluded) => {
+        if (!record(value) || !Array.isArray(value.windows) || value.windows.length > 24 || !value.windows.every(photo) || !Array.isArray(value.visualizations) || value.visualizations.length > 24 || !value.visualizations.every(job)) throw new Error("Roman received invalid private media references.");
+        // Keep newer information from foreground actions or overlapping reads.
+        const windowIds = new Set(requestedWindows.filter((id) => state.windows.find((item) => item.id === id) === knownWindows.get(id)));
+        const jobIds = new Set(requestedJobs.filter((id) => state.visualizations.find((item) => item.id === id) === knownJobs.get(id)));
+        const windows = value.windows.filter((item) => windowIds.has(item.id) && !excluded.window.has(item.id));
+        const visualizations = value.visualizations.filter((item) => jobIds.has(item.id) && !excluded.visualization.has(item.id));
+        const missingWindows = new Set([...windowIds].filter((id) => !windows.some((item) => item.id === id)));
+        const missingJobs = new Set([...jobIds].filter((id) => !visualizations.some((item) => item.id === id)));
+        invalidate("window", [...missingWindows]);
+        invalidate("visualization", [...missingJobs]);
+        update({ windows: merge(state.windows.filter((item) => !windowIds.has(item.id)), windows).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+          visualizations: merge(state.visualizations.filter((item) => !jobIds.has(item.id)), visualizations).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+          liveWindowIds: state.liveWindowIds.filter((id) => !missingWindows.has(id)), liveVisualizationIds: state.liveVisualizationIds.filter((id) => !missingJobs.has(id)) });
+      });
+    }
+  }
   document.addEventListener("visibilitychange", onVisibility);
   return {
     getSnapshot: () => state,
@@ -321,21 +370,7 @@ export function createGalleryClient(session: ConversationClient) {
     async loadReferences(parts: readonly MediaPart[]) {
       const windowIds = [...new Set(parts.flatMap((part) => part.kind === "window" ? [part.windowId] : part.kind === "windows" || part.kind === "upload" ? part.windowIds ?? [] : []))];
       const jobIds = [...new Set(parts.flatMap((part) => part.kind === "visualization" ? [part.jobId] : []))];
-      for (let start = 0; start < Math.max(windowIds.length, jobIds.length); start += 24) {
-        const requestedWindows = windowIds.slice(start, start + 24), requestedJobs = jobIds.slice(start, start + 24);
-        await readMedia("references", { windowIds: requestedWindows, jobIds: requestedJobs }, (value, excluded) => {
-          if (!record(value) || !Array.isArray(value.windows) || value.windows.length > 24 || !value.windows.every(photo) || !Array.isArray(value.visualizations) || value.visualizations.length > 24 || !value.visualizations.every(job)) throw new Error("Roman received invalid private media references.");
-          const windows = value.windows.filter((item) => !excluded.window.has(item.id));
-          const visualizations = value.visualizations.filter((item) => !excluded.visualization.has(item.id));
-          const missingWindows = new Set(requestedWindows.filter((id) => !windows.some((item) => item.id === id)));
-          const missingJobs = new Set(requestedJobs.filter((id) => !visualizations.some((item) => item.id === id)));
-          invalidate("window", [...missingWindows]);
-          invalidate("visualization", [...missingJobs]);
-          update({ windows: merge(state.windows.filter((item) => !requestedWindows.includes(item.id)), windows).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
-            visualizations: merge(state.visualizations.filter((item) => !requestedJobs.includes(item.id)), visualizations).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
-            liveWindowIds: state.liveWindowIds.filter((id) => !missingWindows.has(id)), liveVisualizationIds: state.liveVisualizationIds.filter((id) => !missingJobs.has(id)) });
-        });
-      }
+      await readReferences(windowIds, jobIds);
       schedule();
     },
     windowSource: (item: WindowPhotoDto) => acquire("window", item.id),

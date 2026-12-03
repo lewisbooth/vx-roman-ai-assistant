@@ -90,7 +90,9 @@ const bundle = await build({
                        export const readGuideFile=(...args)=>mock.guideFile(...args);`
                       : args.path.includes("usage")
                         ? `export const recordModelUsage=(...args)=>mock.usage(...args);`
-                        : `export const beginTurn=(...args)=>mock.begin(...args);
+                        : `export const beginTurn=(id,input,voiceId,resumeQuestionId,speech,write)=>write
+               ? write(()=>mock.begin(id,input,voiceId,resumeQuestionId,speech),"admission")
+               : mock.begin(id,input,voiceId,resumeQuestionId,speech);
              export const failPending=(...args)=>mock.recover(...args);
              export const finishTurn=(...args)=>mock.finish(...args);
              export const getSnapshot=(...args)=>mock.snapshot(...args);
@@ -563,6 +565,21 @@ test("the global concurrency bound counts initializing owners and releases finis
   assert.equal(env.calls.requests.length, capacity + 1);
   generations.slice(1).forEach((generation) => generation.complete());
   await flush();
+});
+
+test("a message acknowledgement carries the version of its durable pending snapshot", async () => {
+  const env = setup();
+  const reply = pendingReply();
+  env.streams.push(reply.stream);
+  const first = await env.api.startTurn("accepted", firstInput);
+  assert.equal(first.streamRevision, 0);
+  const unchanged = await env.api.readConversation("accepted", first);
+  assert.equal(unchanged.unchanged, true);
+  reply.complete();
+  await flush();
+  const completed = await env.api.readConversation("accepted", first);
+  assert.equal(completed.busy, false);
+  assert.ok(completed.revision > first.revision);
 });
 
 test("pending snapshots never expose preliminary model narration while HTTP acceptance stays independent", async () => {

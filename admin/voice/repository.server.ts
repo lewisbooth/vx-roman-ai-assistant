@@ -25,6 +25,7 @@ async function requireConversation(
   requireUuid(id);
   const conversation = await transaction.conversation.findUnique({
     where: { id },
+    select: { status: true, pendingRequestId: true, nextSequence: true },
   });
   if (!conversation)
     throw new ConversationError(404, "This chat could not be found.");
@@ -388,9 +389,28 @@ export async function heartbeatVoiceSession(
   voiceId: string,
   clientId: string,
 ): Promise<VoiceSession> {
+  requireUuid(conversationId);
+  requireUuid(voiceId);
+  requireUuid(clientId);
   return voiceTransaction(async (transaction) => {
-    const conversation = await requireConversation(transaction, conversationId);
+    // Read the clock after acquiring SQLite's writer. An expired lease cannot
+    // be renewed by a heartbeat that entered the queue before the deadline.
     const now = new Date();
+    const [renewed] = await transaction.voiceSession.updateManyAndReturn({
+      where: {
+        id: voiceId,
+        conversationId,
+        clientId,
+        status: { in: activeStatuses },
+        NOT: expiredVoiceSessionWhere(now),
+        conversation: { status: "active" },
+      },
+      data: { leaseExpiresAt: new Date(now.getTime() + VOICE_LEASE_MS) },
+    });
+    if (renewed) return renewed;
+
+    // Only rejected renewals need to diagnose ownership and commit recovery.
+    const conversation = await requireConversation(transaction, conversationId);
     await expireVoiceSessions(transaction, conversationId, now);
     const session = await requireSession(
       transaction,
@@ -400,12 +420,7 @@ export async function heartbeatVoiceSession(
     );
     requireActiveConversation(conversation.status);
     requireActiveSession(session);
-    return transaction.voiceSession.update({
-      where: { id: voiceId },
-      data: {
-        leaseExpiresAt: new Date(now.getTime() + VOICE_LEASE_MS),
-      },
-    });
+    throw new Error("A live voice lease did not match its renewal guard.");
   });
 }
 
@@ -626,6 +641,7 @@ export async function appendVoiceTranscript(
     await transaction.conversation.update({
       where: { id: conversationId },
       data: { nextSequence: { increment: 1 }, revision: { increment: 1 } },
+      select: { id: true },
     });
     return fragment(row);
   });

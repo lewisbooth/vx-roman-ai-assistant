@@ -30,6 +30,7 @@ import {
   cleanupDeletedMedia,
   expirePreparations,
   galleryCapacity,
+  hasExpiredPreparation,
   jobDto,
   mediaEvent,
   ownedJob,
@@ -53,7 +54,15 @@ import {
 // Restart recovery never replays a possibly dispatched paid request.
 const tasks = new Map<string, Promise<void>>();
 let recovering: Promise<void> | undefined;
-export async function recoverImageJobs() {
+const GALLERY_MAINTENANCE_INTERVAL_MS = 30_000;
+let maintenanceTimer: ReturnType<typeof setTimeout> | undefined;
+
+async function maintainGallery() {
+  await expirePreparations();
+  await cleanupDeletedMedia();
+}
+
+export function recoverImageJobs() {
   recovering ??= (async () => {
     await prisma.visualizationJob.updateMany({
       where: { status: { in: ["generating", "saving"] } },
@@ -86,13 +95,23 @@ export async function recoverImageJobs() {
       where: { uploadStatus: "saving" },
       data: { uploadStatus: "failed", deletedAt: new Date() },
     });
+    await maintainGallery();
   })().catch((error) => {
     recovering = undefined;
     throw error;
   });
-  await recovering;
-  await expirePreparations();
-  await cleanupDeletedMedia();
+  return recovering;
+}
+
+export function startGalleryMaintenance() {
+  if (maintenanceTimer || !process.env.ROMAN_MEDIA_ROOT) return;
+  const schedule = () => {
+    maintenanceTimer = setTimeout(() => {
+      const pass = recovering ? recovering.then(maintainGallery) : recoverImageJobs();
+      void pass.catch(() => console.warn("[Roman] Gallery maintenance will be retried.")).finally(schedule);
+    }, GALLERY_MAINTENANCE_INTERVAL_MS).unref();
+  };
+  schedule();
 }
 export async function startVisualization(
   owner: GalleryIdentity,
@@ -177,6 +196,8 @@ export async function startVisualization(
         );
       return jobDto(duplicate);
     }
+    // Release expired reservations before applying the exact admission quota.
+    await expirePreparations(tx);
     const previous = retry ? await tx.visualizationJob.findFirst({
       where: { id: input.retryJobId, ownerId: owner.id, conversationId, status: "failed", deletedAt: null },
     }) : null;
@@ -324,7 +345,7 @@ export async function completePreparation(
   error?: string,
 ) {
   const job = await ownedJob(owner.id, jobId);
-  if (job.status !== "awaiting_product") return jobDto(job);
+  if (job.status !== "awaiting_product" || hasExpiredPreparation(job)) return jobDto(job);
   if (!visualizationsEnabled(owner.shop))
     throw new ConversationError(
       503,
@@ -347,6 +368,7 @@ export async function completePreparation(
         400,
         "Send a valid product preparation result.",
       );
+    const now = new Date();
     await prisma.visualizationJob.updateMany({
       where: {
         id: jobId,
@@ -354,13 +376,14 @@ export async function completePreparation(
         deletedAt: null,
         status: "awaiting_product",
         claimTokenHash: job.claimTokenHash,
-        claimExpiresAt: { gt: new Date() },
+        claimExpiresAt: { gt: now },
+        deadlineAt: { gt: now },
       },
       data: {
         status: "failed",
         error: "The product images could not be prepared. Please try again.",
         reservedBytes: 0,
-        completedAt: new Date(),
+        completedAt: now,
       },
     });
     return jobDto(await ownedJob(owner.id, jobId));

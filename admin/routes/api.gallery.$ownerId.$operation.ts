@@ -56,9 +56,11 @@ export function action({ request, params }: ActionFunctionArgs) {
           if (!Array.isArray(value) || value.length > 24 || !value.every(isMediaId)) throw new ConversationError(400, "Send up to 24 private media IDs.");
           return value as string[];
         };
+        const windowIds = ids("windowIds");
+        const jobIds = ids("jobIds");
         const [windows, jobs] = await Promise.all([
-          prisma.windowPhoto.findMany({ where: { ownerId: owner.id, id: { in: ids("windowIds") }, deletedAt: null, uploadStatus: "ready" } }),
-          prisma.visualizationJob.findMany({ where: { ownerId: owner.id, id: { in: ids("jobIds") }, deletedAt: null } }),
+          windowIds.length ? prisma.windowPhoto.findMany({ where: { ownerId: owner.id, id: { in: windowIds }, deletedAt: null, uploadStatus: "ready" } }) : [],
+          jobIds.length ? prisma.visualizationJob.findMany({ where: { ownerId: owner.id, id: { in: jobIds }, deletedAt: null } }) : [],
         ]);
         return { windows: windows.map(photoDto), visualizations: jobs.map(jobDto) };
       }
