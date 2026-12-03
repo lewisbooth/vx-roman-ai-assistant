@@ -29,6 +29,7 @@ const origin = `https://${shop}`;
 let directory;
 let database;
 let repository;
+let recordedQueries;
 
 const previousAppUrl = process.env.SHOPIFY_APP_URL;
 const previousGlobal = global.prismaGlobal;
@@ -51,6 +52,7 @@ before(async () => {
     datasourceUrl: databaseUrl,
     log: [{ emit: "event", level: "query" }],
   });
+  database.$on("query", ({ query }) => recordedQueries?.push(query));
 
   global.prismaGlobal = database;
   process.env.SHOPIFY_APP_URL = "https://roman.example.test";
@@ -78,6 +80,85 @@ after(async () => {
   global.prismaGlobal = previousGlobal;
   if (previousAppUrl === undefined) delete process.env.SHOPIFY_APP_URL;
   else process.env.SHOPIFY_APP_URL = previousAppUrl;
+});
+
+test("a quiet conversation snapshot does not acquire SQLite's write transaction", async () => {
+  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const queries = [];
+  recordedQueries = queries;
+  try {
+    const result = await repository.getSnapshot(id);
+    assert.equal(result.revision, 0);
+    assert.equal(result.history.entries.length, 0);
+  } finally {
+    recordedQueries = undefined;
+  }
+  assert.ok(queries.some((query) => query.includes("Conversation")));
+  assert.ok(!queries.some((query) => /^BEGIN/i.test(query)));
+});
+
+test("a snapshot read interleaved with a committed timeline write returns one coherent revision", async () => {
+  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const requestId = randomUUID();
+  let windowReads = 0;
+  const observed = database.$extends({
+    query: {
+      conversationMessage: {
+        async findMany({ args, query }) {
+          if (args.where?.conversationId !== id || args.where.sequence?.gte === undefined || ++windowReads !== 1)
+            return query(args);
+          const previous = await query(args);
+          await database.$transaction([
+            database.conversation.update({ where: { id }, data: { revision: { increment: 1 }, nextSequence: { increment: 1 } } }),
+            database.conversationMessage.create({ data: {
+              id: randomUUID(), requestId, conversationId: id, sequence: 0, role: "user", status: "complete",
+              completedAt: new Date(), partsJson: JSON.stringify([{ type: "text", text: "New message" }]),
+            } }),
+          ]);
+          return previous;
+        },
+      },
+    },
+  });
+  global.prismaGlobal = observed;
+  try {
+    const result = await loadRepository().getSnapshot(id);
+    assert.equal(windowReads, 2);
+    assert.equal(result.revision, 1);
+    assert.equal(result.history.end, 1);
+    assert.equal(result.history.entries[0].message.requestId, requestId);
+    assert.equal(result.current.hasCustomerReply, true);
+  } finally {
+    global.prismaGlobal = database;
+  }
+});
+
+test("a Gallery snapshot keeps the selected public photo without querying model-only previews or counts", async () => {
+  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const ownerId = randomUUID();
+  const photoId = randomUUID();
+  await database.galleryOwner.create({ data: { id: ownerId, shop, origin, tokenHash: randomUUID() } });
+  await database.windowPhoto.create({ data: {
+    id: photoId, ownerId, conversationId: id, requestId: randomUUID(), requestHash: "synthetic",
+    title: "Study window", assetKey: "private-original.jpg", sha256: "synthetic", width: 600, height: 800,
+    bytes: 100, consentVersion: "roman-window-photo-v1", consentAt: new Date(), uploadStatus: "ready",
+  } });
+  await database.conversation.update({ where: { id }, data: { galleryOwnerId: ownerId, selectedWindowPhotoId: photoId } });
+
+  const queries = [];
+  recordedQueries = queries;
+  try {
+    const result = await repository.getSnapshot(id);
+    assert.equal(result.current.selectedWindow?.id, photoId);
+    assert.ok(!JSON.stringify(result).includes("private-original.jpg"));
+  } finally {
+    recordedQueries = undefined;
+    await database.windowPhoto.delete({ where: { id: photoId } });
+    await database.conversation.update({ where: { id }, data: { galleryOwnerId: null, selectedWindowPhotoId: null } });
+    await database.galleryOwner.delete({ where: { id: ownerId } });
+  }
+  assert.ok(queries.some((query) => query.includes("WindowPhoto")));
+  assert.deepEqual(queries.filter((query) => query.includes("VisualizationJob") || /COUNT\(.*WindowPhoto/i.test(query)), []);
 });
 
 test("bounded snapshot and stable history pages preserve a transcript beyond the former lifetime ceiling", async () => {

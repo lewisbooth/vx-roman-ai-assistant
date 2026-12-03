@@ -24,6 +24,7 @@
     "vite": "vite",
     "typecheck": "prisma generate && react-router typegen && tsc --noEmit",
     "test": "node --test frontend/tests/*.test.mjs admin/tests/*.test.mjs",
+    "bench:db": "node admin/benchmarks/database-burst.mjs",
     "check": "npm run lint && npm run typecheck && npm run test"
   },
   "type": "module",

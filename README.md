@@ -53,6 +53,8 @@ npm run build
 
 Database tests apply the checked-in migrations through Prisma's migration runner to disposable SQLite files before opening their pooled clients. Historical migration tests execute intact SQL scripts through the same test helper. Tests provide synthetic service credentials where needed; CI does not require a local `.env` or production credentials.
 
+Use the [database burst benchmark](admin/README.md#database-burst-benchmark) to compare concurrent chat admissions and replies on a disposable database without calling live services.
+
 Validate Shopify changes without publishing:
 
 ```powershell

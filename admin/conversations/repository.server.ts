@@ -960,6 +960,7 @@ export function conversationApiBaseUrl(): string {
 export async function createConversation(
   shop: string,
   origin: string,
+  galleryOwnerId?: string,
 ): Promise<ConversationBootstrap> {
   const apiBaseUrl = conversationApiBaseUrl();
   const token = randomBytes(32).toString("base64url");
@@ -969,17 +970,29 @@ export async function createConversation(
       id: randomUUID(),
       shop,
       origin,
+      ...(galleryOwnerId ? { galleryOwnerId } : {}),
       credentialHash: tokenHash(token),
       credentialExpiresAt: new Date(now.getTime() + credentialLifetimeMs),
     },
-    include: { ...withMessages, voiceTranscripts: true },
   });
   return {
     conversationId: conversation.id,
     token,
     expiresAt: conversation.credentialExpiresAt.toISOString(),
     apiBaseUrl,
-    conversation: snapshot(conversation),
+    conversation: snapshot({
+      ...conversation,
+      messages: [],
+      toolInvocations: [],
+      voiceSessions: [],
+      voiceTranscripts: [],
+    }, galleryOwnerId ? {
+      activeProduct: null,
+      pendingQuestion: null,
+      hasCustomerReply: false,
+      selectedWindow: null,
+      galleryEnabled: visualizationsEnabled(shop),
+    } : undefined),
   };
 }
 
@@ -992,6 +1005,8 @@ export async function authorizeCredential(id: string, token: string) {
       id: true,
       shop: true,
       origin: true,
+      status: true,
+      galleryOwnerId: true,
       credentialHash: true,
       credentialExpiresAt: true,
     },
@@ -1031,38 +1046,67 @@ export async function authorizeCredential(id: string, token: string) {
     id: conversation.id,
     shop: conversation.shop,
     origin: conversation.origin,
+    status: conversation.status,
+    galleryOwnerId: conversation.galleryOwnerId,
     expiresAt,
   };
 }
 
+async function readSnapshot(
+  transaction: Prisma.TransactionClient,
+  conversation: Conversation,
+  currentContext?: Awaited<ReturnType<typeof getCurrentContext>>,
+): Promise<ConversationSnapshot> {
+  const { id } = conversation;
+  const start = Math.max(0, conversation.nextSequence - CONVERSATION_HISTORY_PAGE_SIZE);
+  const [context, messages, recentResults, pending, voiceTranscripts, toolInvocations, voiceSessions] = await Promise.all([
+    currentContext ?? getCurrentContext(id, transaction, { conversation, modelGalleryFacts: false }),
+    transaction.conversationMessage.findMany({ where: { conversationId: id, sequence: { gte: start } }, orderBy: { sequence: "asc" }, take: CONVERSATION_HISTORY_PAGE_SIZE }),
+    transaction.conversationMessage.findMany({ where: { conversationId: id, completedAt: { not: null }, sequence: { lt: start } }, orderBy: [{ completedAt: "desc" }, { sequence: "desc" }], take: 8 }),
+    transaction.conversationMessage.findMany({ where: { conversationId: id, status: "pending" }, take: 2 }),
+    transaction.voiceTranscript.findMany({ where: { conversationId: id, sequence: { gte: start } }, orderBy: { sequence: "asc" }, take: CONVERSATION_HISTORY_PAGE_SIZE }),
+    transaction.toolInvocation.findMany({ where: { conversationId: id, status: { in: ["pending", "running"] } }, orderBy: { createdAt: "asc" }, take: MAX_TURN_TOOL_CALLS }),
+    Promise.all([
+      transaction.voiceSession.findMany({ where: { conversationId: id, status: { in: ["starting", "active"] } }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 1 }),
+      transaction.voiceSession.findMany({ where: { conversationId: id }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 1 }),
+    ]).then(([active, latest]) => [...new Map([...active, ...latest].map((voice) => [voice.id, voice])).values()]),
+  ]);
+  const snapshotMessages = [...new Map([...messages, ...recentResults, ...pending, ...context.messages].map((message) => [message.id, message])).values()].sort((left, right) => left.sequence - right.sequence);
+  const photoPickerOwners = await readPhotoPickerOwners(id, transaction, snapshotMessages, conversation.origin, context.photoPickerOwners);
+  return snapshot({
+    ...conversation,
+    messages: snapshotMessages,
+    voiceTranscripts,
+    toolInvocations,
+    voiceSessions,
+  }, context.current, photoPickerOwners);
+}
+
 export async function getSnapshot(id: string): Promise<ConversationSnapshot> {
   await recoverVoiceSessions(id);
-  return prisma.$transaction(async (transaction) => {
+  async function readHead(transaction: Prisma.TransactionClient) {
     const conversation = await transaction.conversation.findUnique({ where: { id } });
     if (!conversation) throw new ConversationError(404, "This chat could not be found. Start a new chat.");
-    const context = await getCurrentContext(id, transaction);
-    const start = Math.max(0, conversation.nextSequence - CONVERSATION_HISTORY_PAGE_SIZE);
-    const [messages, recentResults, pending, voiceTranscripts, toolInvocations, voiceSessions] = await Promise.all([
-      transaction.conversationMessage.findMany({ where: { conversationId: id, sequence: { gte: start } }, orderBy: { sequence: "asc" }, take: CONVERSATION_HISTORY_PAGE_SIZE }),
-      transaction.conversationMessage.findMany({ where: { conversationId: id, completedAt: { not: null }, sequence: { lt: start } }, orderBy: [{ completedAt: "desc" }, { sequence: "desc" }], take: 8 }),
-      transaction.conversationMessage.findMany({ where: { conversationId: id, status: "pending" }, take: 2 }),
-      transaction.voiceTranscript.findMany({ where: { conversationId: id, sequence: { gte: start } }, orderBy: { sequence: "asc" }, take: CONVERSATION_HISTORY_PAGE_SIZE }),
-      transaction.toolInvocation.findMany({ where: { conversationId: id, status: { in: ["pending", "running"] } }, orderBy: { createdAt: "asc" }, take: MAX_TURN_TOOL_CALLS }),
-      Promise.all([
-        transaction.voiceSession.findMany({ where: { conversationId: id, status: { in: ["starting", "active"] } }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 1 }),
-        transaction.voiceSession.findMany({ where: { conversationId: id }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 1 }),
-      ]).then(([active, latest]) => [...new Map([...active, ...latest].map((voice) => [voice.id, voice])).values()]),
-    ]);
-    const snapshotMessages = [...new Map([...messages, ...recentResults, ...pending, ...context.messages].map((message) => [message.id, message])).values()].sort((left, right) => left.sequence - right.sequence);
-    const photoPickerOwners = await readPhotoPickerOwners(id, transaction, snapshotMessages, conversation.origin, context.photoPickerOwners);
-    return snapshot({
-      ...conversation,
-      messages: snapshotMessages,
-      voiceTranscripts,
-      toolInvocations,
-      voiceSessions,
-    }, context.current, photoPickerOwners);
-  });
+    return conversation;
+  }
+
+  const conversation = await readHead(prisma);
+  // Non-Gallery timeline, browser tool and voice state changes advance the
+  // conversation revision atomically. Gallery ownership, photo analysis and
+  // internal photo receipts also change independently of that revision.
+  if (!conversation.galleryOwnerId && !conversation.selectedWindowPhotoId) {
+    const candidate = await readSnapshot(prisma, conversation);
+    const unchanged = await prisma.conversation.findFirst({
+      where: { id, revision: conversation.revision, galleryOwnerId: null, selectedWindowPhotoId: null },
+      select: { id: true },
+    });
+    if (unchanged) return candidate;
+  }
+
+  // Do not repeat optimistic reads under churn or return mixed revisions.
+  return prisma.$transaction(async (transaction) =>
+    readSnapshot(transaction, await readHead(transaction)),
+  );
 }
 
 function isPageObservation(row: StoredMessage): boolean {
@@ -1083,26 +1127,24 @@ function pageObservations(conversation: Pick<StoredConversation, "origin" | "mes
 }
 
 /** Reuse prior native limits for display, not authorization, on the same observed page. */
-function latestMeasurementObservation(
-  conversation: Pick<StoredConversation, "origin" | "toolInvocations">,
-  pages: ReturnType<typeof pageObservations>,
+async function readMeasurementObservation(
+  transaction: Prisma.TransactionClient,
+  conversation: Pick<Conversation, "id" | "origin">,
+  latestPage: ReturnType<typeof pageObservations>[number] | undefined,
   now: Date,
-): ModelMessage["measurementObservation"] {
-  const latestPage = pages.at(-1);
+): Promise<ModelMessage["measurementObservation"]> {
   const pagePart = [...(latestPage?.parts ?? [])].reverse()
     .find((part) => part.type === "page_view" || part.type === "navigation");
   const productPath = pagePart && productPagePath(pagePart.path);
   if (!latestPage || !productPath) return;
-  let tool: StoredTool | undefined;
-  for (let index = conversation.toolInvocations.length - 1; index >= 0; index--) {
-    const candidate = conversation.toolInvocations[index];
-    if (candidate.createdAt <= latestPage.createdAt) break;
-    if (isProductConfigurationTool(candidate.name) ||
-      candidate.name === "get_product_guides" || candidate.name === "apply_measurements") {
-      tool = candidate;
-      break;
-    }
-  }
+  const tool = await transaction.toolInvocation.findFirst({
+    where: {
+      conversationId: conversation.id,
+      createdAt: { gt: latestPage.createdAt },
+      name: { in: ["get_product_configuration", "configure_product", "get_product_guides", "apply_measurements"] },
+    },
+    orderBy: { createdAt: "desc" },
+  });
   if (tool?.status !== "complete" || !tool.completedAt || !tool.resultJson ||
     now.getTime() - tool.completedAt.getTime() > GUIDE_SESSION_TTL_MS) return;
   // The newest attempted native read or change supersedes older limits, even
@@ -1124,32 +1166,42 @@ function latestMeasurementObservation(
   }
 }
 
+async function readGuideProductVisit(
+  transaction: Prisma.TransactionClient,
+  conversation: Pick<Conversation, "id" | "origin">,
+) {
+  const batchSize = 32;
+  let before: number | undefined;
+  let visit: ReturnType<typeof latestProductPage>;
+  let latestPage: ReturnType<typeof pageObservations>[number] | undefined;
+  for (;;) {
+    const messages: StoredMessage[] = await transaction.conversationMessage.findMany({
+      where: {
+        conversationId: conversation.id, role: "context", status: "complete",
+        ...(before === undefined ? {} : { sequence: { lt: before } }),
+        OR: [
+          { partsJson: { contains: '"type":"page_view"' } },
+          { partsJson: { contains: '"type":"navigation"' } },
+        ],
+      },
+      orderBy: { sequence: "desc" }, take: batchSize,
+    });
+    const pages = pageObservations({ ...conversation, messages: messages.reverse() });
+    latestPage ??= pages.at(-1);
+    const scan = scanProductVisit(pages, visit);
+    if (scan.boundary || messages.length < batchSize) return { page: scan.page, latestPage };
+    visit = scan.page;
+    before = messages[0].sequence;
+  }
+}
+
 export async function getGuideProductPage(id: string) {
   return prisma.$transaction(async (transaction) => {
     const conversation = await transaction.conversation.findFirst({
-      where: { id, status: "active" }, select: { origin: true },
+      where: { id, status: "active" }, select: { id: true, origin: true },
     });
     if (!conversation) return undefined;
-    const batchSize = 32;
-    let before: number | undefined;
-    let visit: ReturnType<typeof latestProductPage>;
-    for (;;) {
-      const messages: StoredMessage[] = await transaction.conversationMessage.findMany({
-        where: {
-          conversationId: id, role: "context", status: "complete",
-          ...(before === undefined ? {} : { sequence: { lt: before } }),
-          OR: [
-            { partsJson: { contains: '"type":"page_view"' } },
-            { partsJson: { contains: '"type":"navigation"' } },
-          ],
-        },
-        orderBy: { sequence: "desc" }, take: batchSize,
-      });
-      const scan = scanProductVisit(pageObservations({ ...conversation, messages: messages.reverse() }), visit);
-      if (scan.boundary || messages.length < batchSize) return scan.page;
-      visit = scan.page;
-      before = messages[0].sequence;
-    }
+    return (await readGuideProductVisit(transaction, conversation)).page;
   });
 }
 
@@ -1157,6 +1209,7 @@ export async function getGuideProductPage(id: string) {
 export async function getCurrentContext(
   id: string,
   transaction: Prisma.TransactionClient = prisma,
+  options: { conversation?: Conversation; modelGalleryFacts?: boolean } = {},
 ) {
   const where = { conversationId: id, status: "complete" };
   const [navigation, page, question, customer, caption, speech] = await Promise.all([
@@ -1191,7 +1244,15 @@ export async function getCurrentContext(
       orderBy: { sequence: "desc" },
     }),
   ]);
-  const conversation = await transaction.conversation.findUniqueOrThrow({
+  const conversation = options.conversation ? {
+    ...options.conversation,
+    galleryOwner: options.conversation.galleryOwnerId
+      ? await transaction.galleryOwner.findUnique({
+          where: { id: options.conversation.galleryOwnerId },
+          select: { revokedAt: true },
+        })
+      : null,
+  } : await transaction.conversation.findUniqueOrThrow({
     where: { id },
     select: {
       origin: true,
@@ -1208,6 +1269,7 @@ export async function getCurrentContext(
     !!conversation.galleryOwner &&
     !conversation.galleryOwner.revokedAt;
   const ownerId = conversation.galleryOwner?.revokedAt ? null : conversation.galleryOwnerId;
+  const modelGalleryFacts = !!ownerId && options.modelGalleryFacts !== false;
   const [selectedPhoto, windowCount, jobs, mediaIntent] = ownerId
     ? await Promise.all([
         conversation.selectedWindowPhotoId
@@ -1220,10 +1282,10 @@ export async function getCurrentContext(
               },
             })
           : null,
-        transaction.windowPhoto.count({
+        modelGalleryFacts ? transaction.windowPhoto.count({
           where: { ownerId, uploadStatus: "ready", deletedAt: null },
-        }),
-        transaction.visualizationJob.findMany({
+        }) : 0,
+        modelGalleryFacts ? transaction.visualizationJob.findMany({
           where: { ownerId, deletedAt: null },
           select: {
             id: true,
@@ -1236,7 +1298,7 @@ export async function getCurrentContext(
           },
           orderBy: [{ createdAt: "desc" }, { id: "desc" }],
           take: 3,
-        }),
+        }) : [],
         transaction.conversationMessage.findFirst({
           where: { ...where, partsJson: { contains: '"customerIntent":true' } },
           orderBy: { sequence: "desc" },
@@ -1314,7 +1376,7 @@ export async function getCurrentContext(
         ),
       ...(ownerId ? { selectedWindow, galleryEnabled } : {}),
     } satisfies ConversationCurrentState,
-    galleryFacts: ownerId
+    galleryFacts: modelGalleryFacts
       ? {
           enabled: galleryEnabled,
           selectedWindow,
@@ -1914,10 +1976,15 @@ export async function beginTurn(
   }
   return prisma.$transaction(async (transaction) => {
     await expireVoiceSessions(transaction, id);
-    const conversation = await loadConversation(transaction, id);
+    // Voice and explicit card selections can refer to older source rows. Plain
+    // text needs only the conversation head and the exact admission guards.
+    const detailed = voiceId || selectedProduct ? await loadConversation(transaction, id) : undefined;
+    const conversation = detailed ?? await transaction.conversation.findUnique({ where: { id } });
+    if (!conversation)
+      throw new ConversationError(404, "This chat could not be found. Start a new chat.");
     requireActive(conversation);
-    const selection = selectedProduct
-      ? selectedCarouselProduct(conversation, selectedProduct)
+    const selection = selectedProduct && detailed
+      ? selectedCarouselProduct(detailed, selectedProduct)
       : undefined;
     const choice = selection?.choice;
     const userParts = [
@@ -1928,21 +1995,20 @@ export async function beginTurn(
       },
     ];
     if (
-      resumeQuestionId !== undefined &&
-      latestQuestion(conversationTimeline(conversation))?.invocationId !==
+      resumeQuestionId !== undefined && detailed &&
+      latestQuestion(conversationTimeline(detailed))?.invocationId !==
         resumeQuestionId
     )
       return {
-        snapshot: snapshot(conversation),
+        snapshot: snapshot(detailed),
         assistantId: null,
         history: [],
         origin: conversation.origin,
       };
-    const existing = conversation.messages.find(
-      (message) =>
-        message.requestId === input.requestId &&
-        message.role === (voiceId ? "context" : "user"),
-    );
+    const role = voiceId ? "context" : "user";
+    const existing = await transaction.conversationMessage.findUnique({
+      where: { conversationId_requestId_role: { conversationId: id, requestId: input.requestId, role } },
+    });
     if (existing) {
       if (!voiceId && existing.partsJson !== JSON.stringify(userParts))
         throw new ConversationError(
@@ -1952,7 +2018,7 @@ export async function beginTurn(
       if (voiceId && JSON.stringify(parts(existing, conversation.origin).find((part) => part.type === "voice_turn")) !== JSON.stringify(voiceTurn))
         throw new ConversationError(400, "This request ID was already used for a different voice turn.");
       return {
-        snapshot: snapshot(conversation),
+        snapshot: detailed ? snapshot(detailed) : await readSnapshot(transaction, conversation),
         assistantId: null,
         history: [],
         origin: conversation.origin,
@@ -1960,16 +2026,20 @@ export async function beginTurn(
     }
     if (
       conversation.pendingRequestId ||
-      conversation.messages.some((message) => message.status === "pending")
+      await transaction.conversationMessage.findFirst({
+        where: { conversationId: id, status: "pending" },
+        select: { id: true },
+      })
     ) {
       throw new ConversationError(
         409,
         "Roman is still replying. Wait for that reply before sending another message.",
       );
     }
-    const voice = conversation.voiceSessions.find((session) =>
-      ["starting", "active"].includes(session.status),
-    );
+    const voice = await transaction.voiceSession.findFirst({
+      where: { conversationId: id, status: { in: ["starting", "active"] } },
+      select: { id: true },
+    });
     if (voiceId ? voice?.id !== voiceId : !!voice)
       throw new ConversationError(
         409,
@@ -1978,10 +2048,10 @@ export async function beginTurn(
           : "Switch to text before sending a typed message.",
       );
     let chosenProductPath = selection?.chosenProductPath;
-    if (voiceId && !voiceTurn && !resumeQuestionId) {
+    if (voiceId && detailed && !voiceTurn && !resumeQuestionId) {
       // Voice choices are accepted before the advisor starts. Bind only the
       // stored input that owns this exact request and voice session.
-      const accepted = conversation.messages.find((message) =>
+      const accepted = detailed.messages.find((message) =>
         message.id === input.requestId &&
         message.requestId === input.requestId &&
         message.role === "user" &&
@@ -1989,19 +2059,19 @@ export async function beginTurn(
       );
       const part = accepted && parts(accepted, conversation.origin)[0];
       if (part?.type === "text" && part.productChoice?.voiceId === voiceId)
-        chosenProductPath = selectedCarouselProduct(conversation, part.productChoice).chosenProductPath;
+        chosenProductPath = selectedCarouselProduct(detailed, part.productChoice).chosenProductPath;
     }
-    if (voiceTurn) {
+    if (voiceTurn && detailed) {
       const caption = await transaction.voiceTranscript.findFirst({
         where: { conversationId: id, voiceId, sequence: voiceTurn.throughSequence, role: "user" },
       });
-      const previous = conversation.messages.flatMap((message) => parts(message, conversation.origin))
+      const previous = detailed.messages.flatMap((message) => parts(message, conversation.origin))
         .filter((part): part is VoiceTurnPart => part.type === "voice_turn" && part.voiceId === voiceId).at(-1);
       if (!caption || !caption.text.trim() || caption.startMs > voiceTurn.offsetMs ||
         (previous && (voiceTurn.offsetMs <= previous.offsetMs || voiceTurn.throughSequence <= previous.throughSequence)))
         throw new ConversationError(409, "This voice turn has no fresh matching speech.");
     }
-    const claimed = await transaction.conversation.updateMany({
+    const [updated] = await transaction.conversation.updateManyAndReturn({
       where: {
         id,
         status: "active",
@@ -2015,7 +2085,7 @@ export async function beginTurn(
         revision: { increment: 1 },
       },
     });
-    if (!claimed.count)
+    if (!updated)
       throw new ConversationError(
         409,
         "Roman is still replying. Wait for that reply before sending another message.",
@@ -2053,20 +2123,19 @@ export async function beginTurn(
         },
       ],
     });
-    const updated = await loadConversation(transaction, id);
     const context = await getCurrentContext(id, transaction);
     const throughSequence = updated.nextSequence - 1;
     const checkpoints = (await transaction.conversationContext.findMany({ where: { conversationId: id } }))
       .map((checkpoint) => parseCheckpoint({ model: checkpoint.model, throughSequence: checkpoint.throughSequence, input: JSON.parse(checkpoint.inputJson) }));
     const history = await readHistoryForModel(transaction, updated, context, throughSequence, checkpoints, PRIMARY_TEXT_MODEL);
-    const observedPages = pageObservations(updated);
+    const visit = await readGuideProductVisit(transaction, updated);
     const applicationState = history.at(-1);
-    const observation = latestMeasurementObservation(updated, observedPages, now);
+    const observation = await readMeasurementObservation(transaction, updated, visit.latestPage, now);
     if (applicationState?.source === "application_state" && observation)
       applicationState.measurementObservation = observation;
     return {
-      snapshot: snapshot(updated, context.current),
-      guidePage: latestProductPage(observedPages),
+      snapshot: await readSnapshot(transaction, updated, context),
+      guidePage: visit.page,
       assistantId,
       history,
       ...(chosenProductPath ? { chosenProductPath } : {}),
@@ -2273,7 +2342,9 @@ export async function finishTurn(
   },
 ): Promise<boolean> {
   return prisma.$transaction(async (transaction) => {
-    const conversation = await loadConversation(transaction, id);
+    const conversation = await transaction.conversation.findUnique({ where: { id } });
+    if (!conversation)
+      throw new ConversationError(404, "This chat could not be found. Start a new chat.");
     if (conversation.status !== "active") return false;
     const message = await transaction.conversationMessage.findFirst({
       where: {
@@ -2284,11 +2355,15 @@ export async function finishTurn(
       },
     });
     if (!message) return false;
+    // Only a resumed voice question or a numeric guide needs historical evidence.
+    const resumeConversation = result.resumeQuestionId !== undefined
+      ? await loadConversation(transaction, id)
+      : undefined;
     const staleResume =
-      result.resumeQuestionId !== undefined &&
-      (latestQuestion(conversationTimeline(conversation))?.invocationId !==
+      resumeConversation !== undefined &&
+      (latestQuestion(conversationTimeline(resumeConversation))?.invocationId !==
         result.resumeQuestionId ||
-        !conversation.voiceSessions.some(
+        !resumeConversation.voiceSessions.some(
           (session) =>
             session.id === result.voiceId &&
             ["starting", "active"].includes(session.status) &&
@@ -2305,13 +2380,10 @@ export async function finishTurn(
     // outcome, including tools already failed by the browser waiter's abort.
     const interruptedAction =
       result.status === "cancelled" &&
-      conversation.toolInvocations.some(
-        (tool) =>
-          tool.assistantId === assistantId &&
-          (tool.name === "navigate" || isStorefrontMutation(tool.name)) &&
-          tool.claimTokenHash !== null &&
-          (tool.status === "running" || tool.status === "failed"),
-      );
+      (await transaction.toolInvocation.findMany({
+        where: { conversationId: id, assistantId, claimTokenHash: { not: null }, status: { in: ["running", "failed"] } },
+        select: { name: true },
+      })).some((tool) => tool.name === "navigate" || isStorefrontMutation(tool.name));
     const status =
       result.status === "cancelled"
         ? interruptedAction
@@ -2332,9 +2404,10 @@ export async function finishTurn(
     if (
       result.voiceId !== undefined &&
       (message.role !== "context" ||
-        !conversation.voiceSessions.some(
-          (session) => session.id === result.voiceId,
-        ))
+        !await transaction.voiceSession.findFirst({
+          where: { id: result.voiceId, conversationId: id },
+          select: { id: true },
+        }))
     )
       throw new ConversationError(400, "Invalid voice presentation owner.");
     let selectedProducts: ProductPresentation | undefined;
@@ -2367,24 +2440,22 @@ export async function finishTurn(
           400,
           "Product cards and the final question must belong to the same terminal response.",
         );
-      const available = new Set(
-        conversation.toolInvocations
-          .filter(
-            (tool) =>
-              tool.assistantId === assistantId &&
-              tool.status === "complete" &&
-              ["search_products", "get_product", "lookup_catalog"].includes(
-                tool.name,
-              ) &&
-              !tool.error,
-          )
-          .flatMap((tool) => {
-            const ids: unknown = JSON.parse(tool.productIdsJson ?? "[]");
-            if (!validProductIds(ids, MAX_CATALOG_CANDIDATES))
-              throw new Error("Invalid stored catalog references.");
-            return ids;
-          }),
-      );
+      const receipts = await transaction.toolInvocation.findMany({
+        where: {
+          conversationId: id,
+          assistantId,
+          status: "complete",
+          name: { in: ["search_products", "get_product", "lookup_catalog"] },
+          OR: [{ error: null }, { error: "" }],
+        },
+        select: { productIdsJson: true },
+      });
+      const available = new Set(receipts.flatMap((tool) => {
+        const ids: unknown = JSON.parse(tool.productIdsJson ?? "[]");
+        if (!validProductIds(ids, MAX_CATALOG_CANDIDATES))
+          throw new Error("Invalid stored catalog references.");
+        return ids;
+      }));
       if (productIds.some((productId) => !available.has(productId)))
         throw new ConversationError(
           400,
@@ -2419,9 +2490,10 @@ export async function finishTurn(
           "Invalid question presentation call ID.",
         );
       if (selection.measurement) {
+        const guideConversation = resumeConversation ?? await loadConversation(transaction, id);
         if (selected.librarySource)
           validateLibraryMeasurementSource(
-            conversation,
+            guideConversation,
             assistantId,
             selected.sourceCallId,
             selection.measurement.productPath,
@@ -2429,7 +2501,7 @@ export async function finishTurn(
           );
         else {
           const source = guideSourceResult(
-            conversation,
+            guideConversation,
             assistantId,
             selected.sourceCallId,
             selection.measurement.productPath,
@@ -2490,14 +2562,12 @@ export async function finishTurn(
             ? [conversation.selectedWindowPhotoId]
             : [],
         );
-        for (const tool of conversation.toolInvocations) {
-          if (
-            tool.assistantId !== assistantId ||
-            tool.name !== "list_windows" ||
-            tool.status !== "complete" ||
-            !tool.resultJson
-          )
-            continue;
+        const receipts = await transaction.toolInvocation.findMany({
+          where: { conversationId: id, assistantId, name: "list_windows", status: "complete" },
+          select: { resultJson: true },
+        });
+        for (const tool of receipts) {
+          if (!tool.resultJson) continue;
           const output = JSON.parse(tool.resultJson) as {
             windows?: { id: string }[];
           };
@@ -2879,7 +2949,7 @@ export async function endConversation(
 }
 
 function pendingAssistant(
-  conversation: StoredConversation,
+  conversation: Conversation & Pick<StoredConversation, "messages">,
   assistantId: string,
 ): StoredMessage {
   requireActive(conversation);
@@ -2954,11 +3024,16 @@ export async function createToolInvocation(
     throw new ConversationError(400, "Invalid storefront tool arguments.");
   }
   return prisma.$transaction(async (transaction) => {
-    const conversation = await loadConversation(transaction, id);
+    const conversation = await transaction.conversation.findUnique({
+      where: { id },
+      include: { messages: { where: { id: assistantId } } },
+    });
+    if (!conversation)
+      throw new ConversationError(404, "This chat could not be found. Start a new chat.");
     pendingAssistant(conversation, assistantId);
-    const existing = conversation.toolInvocations.find(
-      (tool) => tool.providerCallId === input.providerCallId,
-    );
+    const existing = await transaction.toolInvocation.findUnique({
+      where: { conversationId_providerCallId: { conversationId: id, providerCallId: input.providerCallId } },
+    });
     if (existing) {
       if (existing.assistantId !== assistantId || existing.name !== input.name)
         throw new ConversationError(400, "This storefront call ID already has a different request.");
@@ -2986,9 +3061,7 @@ export async function createToolInvocation(
       return toolSnapshot(existing);
     }
     if (
-      conversation.toolInvocations.filter(
-        (tool) => tool.assistantId === assistantId,
-      ).length >= MAX_TURN_TOOL_CALLS
+      await transaction.toolInvocation.count({ where: { conversationId: id, assistantId } }) >= MAX_TURN_TOOL_CALLS
     )
       throw new ConversationError(
         429,

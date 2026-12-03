@@ -104,6 +104,8 @@ const record = (usage) =>
 test("request UUIDs persist once, retain actual provider fields and cannot be downgraded", async () => {
   const usage = attempt();
   await record(usage);
+  const pending = await database.modelUsage.findUniqueOrThrow({ where: { id: usage.id } });
+  assert.equal(pending.completedAt, null);
   await record(usage);
   await record(complete(usage));
   await record(complete(usage, { totalTokens: 90 }));
@@ -117,7 +119,31 @@ test("request UUIDs persist once, retain actual provider fields and cannot be do
   assert.equal(rows[0].cachedInputTokens, 10);
   assert.equal(rows[0].cacheWriteInputTokens, 3);
   assert.equal(rows[0].reasoningTokens, 2);
+  assert.equal(rows[0].createdAt.getTime(), pending.createdAt.getTime());
   assert.ok(rows[0].completedAt);
+});
+
+test("concurrent pending and terminal callbacks keep one immutable receipt", async () => {
+  const usage = attempt();
+  const firstReport = complete(usage);
+  const laterReport = complete(usage, {
+    model: "gpt-5.6-luna-other",
+    serviceTier: "default",
+    totalTokens: 28,
+  });
+  await Promise.all([
+    record(usage), record(firstReport), record(usage), record(laterReport),
+    record(firstReport), record(usage), record(laterReport), record(usage),
+  ]);
+  const receipt = await database.modelUsage.findUniqueOrThrow({ where: { id: usage.id } });
+  assert.equal(receipt.status, "completed");
+  assert.ok([firstReport.model, laterReport.model].includes(receipt.model));
+  const winner = receipt.model === firstReport.model ? firstReport : laterReport;
+  assert.equal(receipt.serviceTier, winner.serviceTier);
+  assert.equal(receipt.totalTokens, winner.totalTokens);
+  assert.ok(receipt.completedAt);
+  await Promise.all([record(usage), record(firstReport), record(laterReport)]);
+  assert.deepEqual(await database.modelUsage.findMany(), [receipt]);
 });
 
 test("cancelled replies and ended conversations still accept their already incurred usage", async () => {
@@ -203,6 +229,14 @@ test("model usage is scoped to its conversation and assistant, including UUID re
     ),
     /owner/,
   );
+  assert.equal((await database.modelUsage.findUniqueOrThrow({
+    where: { id: usage.id },
+  })).status, "pending");
+  await record(complete(usage));
+  await assert.rejects(
+    repository.recordModelUsage(conversationId, otherAssistant, complete(usage)),
+    /owner/,
+  );
   await database.conversationMessage.update({
     where: { id: otherAssistant },
     data: { role: "user" },
@@ -211,6 +245,11 @@ test("model usage is scoped to its conversation and assistant, including UUID re
     repository.recordModelUsage(conversationId, otherAssistant, attempt()),
     /owner/,
   );
+  await database.conversationMessage.update({
+    where: { id: assistantId },
+    data: { role: "user" },
+  });
+  await assert.rejects(record(complete(usage)), /owner/);
   assert.equal(await database.modelUsage.count(), 1);
 });
 

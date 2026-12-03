@@ -25,7 +25,7 @@ const bundle = await build({
       export * from './admin/visualizations/jobs.server';
       export * from './admin/visualizations/auth.server';
       export * from './admin/visualizations/storage.server';
-      export { getCurrentContext } from './admin/conversations/repository.server';
+      export { authorizeCredential, createConversation, getCurrentContext, getSnapshot } from './admin/conversations/repository.server';
       export { ProductImageError } from './admin/visualizations/product-images.server';
       export { MODEL_PRICES } from './admin/pricing/rates.server';`,
     resolveDir: process.cwd(),
@@ -1305,6 +1305,54 @@ test("gallery bearer is scoped to installed shop, exact origin and revocation", 
     api.authorizeGallery(credential.ownerId, credential.token, origin, shop),
     errorStatus(401),
   );
+});
+
+test("bootstrap creates a linked chat and its empty snapshot from the same write", async () => {
+  const { ownerId } = await api.createGalleryOwner(shop, origin);
+  const created = await api.createConversation(shop, origin, ownerId);
+  const stored = await database.conversation.findUniqueOrThrow({
+    where: { id: created.conversationId },
+  });
+  assert.equal(stored.galleryOwnerId, ownerId);
+  assert.equal(created.conversation.current.galleryEnabled, true);
+  assert.equal(created.conversation.current.selectedWindow, null);
+  assert.equal(created.conversation.current.hasCustomerReply, false);
+  assert.deepEqual(created.conversation, await api.getSnapshot(stored.id));
+});
+
+test("first gallery links publish exactly one revision, including racing and repeated links", async () => {
+  await database.session.create({
+    data: {
+      id: `offline_${shop}`,
+      shop,
+      state: "test",
+      accessToken: "test-install-token",
+      scope: "write_app_proxy",
+    },
+  });
+  const a = await api.createGalleryOwner(shop, origin);
+  const b = await api.createGalleryOwner(shop, origin);
+  const ownerA = await api.authorizeGallery(a.ownerId, a.token, origin, shop);
+  const ownerB = await api.authorizeGallery(b.ownerId, b.token, origin, shop);
+  const created = await api.createConversation(shop, origin);
+  const stale = await api.authorizeCredential(created.conversationId, created.token);
+  const id = created.conversationId;
+
+  assert.deepEqual(await Promise.all([
+    api.linkAuthorizedGalleryConversation(ownerA, stale),
+    api.linkAuthorizedGalleryConversation(ownerA, stale),
+  ]), [id, id]);
+  const marker = new Date("2000-01-01T00:00:00Z");
+  await database.conversation.update({ where: { id }, data: { updatedAt: marker } });
+  assert.equal(await api.linkGalleryConversation(ownerA, id, created.token), id);
+  const linked = await database.conversation.findUniqueOrThrow({ where: { id } });
+  assert.equal(linked.revision, created.conversation.revision + 1);
+  assert.equal(linked.galleryOwnerId, a.ownerId);
+  assert.deepEqual(linked.updatedAt, marker);
+  await assert.rejects(api.linkAuthorizedGalleryConversation(ownerB, stale), errorStatus(409));
+  await assert.rejects(api.linkGalleryConversation(ownerA, id, "A".repeat(43)), errorStatus(401));
+  await database.conversation.update({ where: { id }, data: { status: "ended" } });
+  await assert.rejects(api.linkGalleryConversation(ownerA, id, created.token), errorStatus(409));
 });
 
 test("gallery bootstrap permits 100 new owners per shop per ten minutes", async (t) => {

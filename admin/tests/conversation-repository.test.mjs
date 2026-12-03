@@ -1841,6 +1841,29 @@ test("turns persist ordered public messages and deduplicate the exact request", 
   );
 });
 
+test("simultaneous retries of one message keep one durable pending owner", async () => {
+  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const input = { requestId: randomUUID(), text: "Help me measure." };
+  const results = await Promise.all([
+    repository.beginTurn(id, input),
+    repository.beginTurn(id, input),
+  ]);
+  const claimed = results.find((result) => result.assistantId);
+  assert.ok(claimed);
+  assert.equal(results.filter((result) => result.assistantId === null).length, 1);
+  assert.ok(results.every((result) => result.snapshot.busy));
+  const conversation = await database.conversation.findUniqueOrThrow({
+    where: { id },
+    include: { messages: { orderBy: { sequence: "asc" } } },
+  });
+  assert.equal(conversation.pendingRequestId, input.requestId);
+  assert.equal(conversation.turnCount, 1);
+  assert.deepEqual(conversation.messages.map(({ role, id }) => [role, id]), [
+    ["user", claimed.snapshot.messages[0].id],
+    ["assistant", claimed.assistantId],
+  ]);
+});
+
 test("simultaneous turns cannot create two pending replies", async () => {
   const { conversationId: id } = await repository.createConversation(
     shop,
@@ -4293,6 +4316,38 @@ test("thirty catalog candidates ground a ten-card terminal response without shar
   assert.deepEqual(state.messages[1].parts.map((part) => part.type), ["text", "products", "question"]);
   assert.deepEqual(state.messages[1].parts[1].productIds, productIds);
   assert.equal(await repository.finishTurn(id, turn.assistantId, reply), false);
+});
+
+test("simultaneous reservation and publication replays keep one browser action and one widget", async () => {
+  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { assistantId } = await repository.beginTurn(id, {
+    requestId: randomUUID(), text: "What is in my cart?",
+  });
+  const input = {
+    providerCallId: randomUUID(), name: "get_cart", arguments: {},
+  };
+  const reserve = () => repository.createToolInvocation(id, assistantId, input);
+  const [first, replay] = await Promise.all([reserve(), reserve()]);
+  assert.deepEqual(replay, first);
+
+  const publication = {
+    status: "complete", text: "The cart did not respond.",
+    questionPresentation: {
+      callId: randomUUID(), question: "Would you like to check again?", answers: ["Check cart"],
+    },
+  };
+  const publish = () => repository.finishTurn(id, assistantId, publication);
+  const outcomes = await Promise.all([publish(), publish()]);
+  assert.equal(outcomes.filter(Boolean).length, 1);
+  const records = await database.toolInvocation.findMany({
+    where: { conversationId: id, assistantId }, select: { id: true, name: true, status: true },
+  });
+  assert.equal(records.length, 2);
+  assert.deepEqual(records.find((row) => row.name === "get_cart"), { id: first.id, name: "get_cart", status: "failed" });
+  assert.equal(records.find((row) => row.name === "ask_question").status, "complete");
+  const conversation = await database.conversation.findUniqueOrThrow({ where: { id } });
+  assert.equal(conversation.pendingRequestId, null);
+  assert.equal(conversation.revision, 3, "each admitted turn, reserved action and publication advances once");
 });
 
 test("terminal widgets reject separate ownership and roll back a provider-call collision", async () => {

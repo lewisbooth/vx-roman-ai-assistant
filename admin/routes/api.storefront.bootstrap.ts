@@ -1,7 +1,7 @@
 import type { LoaderFunctionArgs } from "react-router";
 import {
   authorizeGallery,
-  linkGalleryConversation,
+  linkAuthorizedGalleryConversation,
 } from "../visualizations/auth.server";
 import {
   authenticateBootstrap,
@@ -33,17 +33,7 @@ function handle({ request }: LoaderFunctionArgs) {
       : undefined;
     if (!input?.conversationId) {
       throttleConversationCreation(shop);
-      const created = await createConversation(shop, origin);
-      if (!gallery) return created;
-      await linkGalleryConversation(
-        gallery,
-        created.conversationId,
-        created.token,
-      );
-      return {
-        ...created,
-        conversation: await getSnapshot(created.conversationId),
-      };
+      return createConversation(shop, origin, gallery?.id);
     }
     const credential = await authorizeStorefrontCredential(
       input.conversationId,
@@ -52,7 +42,7 @@ function handle({ request }: LoaderFunctionArgs) {
       shop,
     );
     if (gallery)
-      await linkGalleryConversation(gallery, credential.id, input.token);
+      await linkAuthorizedGalleryConversation(gallery, credential);
     return {
       conversationId: credential.id,
       token: input.token,

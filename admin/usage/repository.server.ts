@@ -56,39 +56,46 @@ export async function recordModelUsage(
   ) {
     throw new Error("Invalid model usage.");
   }
-  await prisma.$transaction(async (transaction) => {
-    const assistant = await transaction.conversationMessage.findFirst({
-      where: {
-        id: assistantId,
-        conversationId,
-        role: { in: ["assistant", "context"] },
-      },
-      select: { id: true },
-    });
-    if (!assistant) throw new Error("Usage owner could not be found.");
-    const previous = await transaction.modelUsage.findUnique({
-      where: { id: usage.id },
-    });
-    if (
-      previous &&
-      (previous.conversationId !== conversationId ||
-        previous.assistantId !== assistantId)
+  const now = new Date();
+  // SQLite checks the reply owner, inserts the receipt, or advances it to a
+  // terminal state in one statement. Terminal and repeat pending callbacks are no-ops.
+  const changed = await prisma.$executeRaw`
+    INSERT INTO "ModelUsage" (
+      "id", "conversationId", "assistantId", "model", "serviceTier", "status",
+      "inputTokens", "cachedInputTokens", "cacheWriteInputTokens", "outputTokens",
+      "reasoningTokens", "totalTokens", "createdAt", "completedAt"
     )
-      throw new Error("Usage owner does not match.");
-    // A terminal record is immutable. Repeated callbacks never add usage twice
-    // or let a late initial record overwrite a completed request.
-    if (previous && previous.status !== "pending") return;
-    const data = {
-      ...usage,
-      completedAt: usage.status === "pending" ? null : new Date(),
-    };
-    if (previous)
-      await transaction.modelUsage.update({ where: { id: usage.id }, data });
-    else
-      await transaction.modelUsage.create({
-        data: { ...data, conversationId, assistantId },
-      });
+    SELECT ${usage.id}, "conversationId", "id", ${usage.model}, ${usage.serviceTier}, ${usage.status},
+      ${usage.inputTokens}, ${usage.cachedInputTokens}, ${usage.cacheWriteInputTokens},
+      ${usage.outputTokens}, ${usage.reasoningTokens}, ${usage.totalTokens},
+      ${now}, ${usage.status === "pending" ? null : now}
+    FROM "ConversationMessage"
+    WHERE "id" = ${assistantId} AND "conversationId" = ${conversationId}
+      AND "role" IN ('assistant', 'context')
+    ON CONFLICT ("id") DO UPDATE SET
+      "model" = excluded."model", "serviceTier" = excluded."serviceTier", "status" = excluded."status",
+      "inputTokens" = excluded."inputTokens", "cachedInputTokens" = excluded."cachedInputTokens",
+      "cacheWriteInputTokens" = excluded."cacheWriteInputTokens", "outputTokens" = excluded."outputTokens",
+      "reasoningTokens" = excluded."reasoningTokens", "totalTokens" = excluded."totalTokens",
+      "completedAt" = excluded."completedAt"
+    WHERE "ModelUsage"."conversationId" = excluded."conversationId"
+      AND "ModelUsage"."assistantId" = excluded."assistantId"
+      AND "ModelUsage"."status" = 'pending' AND excluded."status" <> 'pending'
+  `;
+  if (changed === 1) return;
+
+  // Only a no-op needs a read to distinguish an authorized replay from an
+  // unknown reply owner or a receipt UUID already bound to another reply.
+  const replay = await prisma.modelUsage.findFirst({
+    where: {
+      id: usage.id,
+      conversationId,
+      assistantId,
+      assistant: { conversationId, role: { in: ["assistant", "context"] } },
+    },
+    select: { id: true },
   });
+  if (!replay) throw new Error("Usage owner could not be found or does not match.");
 }
 
 function voiceDuration(value: unknown): value is number {

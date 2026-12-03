@@ -36,7 +36,7 @@ const bundle = await build({
         );
         build.onLoad({ filter: /.*/, namespace: "gallery-auth" }, () => ({
           contents:
-            "export const authorizeGallery=(...args)=>mock.galleryAuthorize(...args); export const linkGalleryConversation=(...args)=>mock.galleryLink(...args);",
+            "export const authorizeGallery=(...args)=>mock.galleryAuthorize(...args); export const linkAuthorizedGalleryConversation=(...args)=>mock.galleryLink(...args);",
         }));
         build.onResolve(
           {
@@ -97,6 +97,8 @@ function setup() {
   const calls = {
     proxy: 0,
     create: 0,
+    createdWithGallery: [],
+    snapshot: 0,
     authorize: 0,
     read: 0,
     start: [],
@@ -153,10 +155,13 @@ function setup() {
         shop: SHOP,
         origin: ORIGIN,
         expiresAt: new Date("2026-10-01T00:00:00Z"),
+        status: "active",
+        galleryOwnerId: null,
       };
     },
-    create: async (shop, origin) => {
+    create: async (shop, origin, galleryOwnerId) => {
       calls.create++;
+      calls.createdWithGallery.push(galleryOwnerId);
       assert.equal(shop, SHOP);
       assert.equal(origin, ORIGIN);
       return {
@@ -167,7 +172,10 @@ function setup() {
         conversation: SNAPSHOT,
       };
     },
-    snapshot: async () => SNAPSHOT,
+    snapshot: async () => {
+      calls.snapshot++;
+      return SNAPSHOT;
+    },
     history: async (id, before) => ({
       id,
       revision: 3,
@@ -651,10 +659,19 @@ test("bootstrap links a saved gallery before returning fresh or resumed conversa
       JSON.parse(JSON.stringify(env.calls.galleryAuthorizations)),
       [[REQUEST_ID, TOKEN, ORIGIN, SHOP]],
     );
-    assert.equal(env.calls.galleryLinks.length, 1);
-    assert.equal(env.calls.galleryLinks[0][1], ID);
-    assert.equal(env.calls.galleryLinks[0][2], TOKEN);
-    assert.equal(env.calls.create, saved ? 0 : 1);
+    if (saved) {
+      assert.equal(env.calls.authorize, 1);
+      assert.equal(env.calls.galleryLinks.length, 1);
+      assert.equal(env.calls.galleryLinks[0][1].id, ID);
+      assert.equal(env.calls.snapshot, 1);
+      assert.equal(env.calls.create, 0);
+    } else {
+      assert.equal(env.calls.authorize, 0);
+      assert.equal(env.calls.galleryLinks.length, 0);
+      assert.equal(env.calls.snapshot, 0);
+      assert.equal(env.calls.create, 1);
+      assert.deepEqual(env.calls.createdWithGallery, [REQUEST_ID]);
+    }
     assert.equal(env.calls.start.length, 0);
   }
 });

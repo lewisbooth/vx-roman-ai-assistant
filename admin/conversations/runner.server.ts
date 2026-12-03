@@ -12,7 +12,7 @@ import type {
   ConversationReadVersion,
   SendMessageInput,
 } from "../../shared/conversation";
-import { ConversationError, prismaRequestErrorCode, StaleMeasurementGuideError } from "./errors.server";
+import { ConversationError, prismaRequestErrorCode, prismaSqliteBusyCode, StaleMeasurementGuideError } from "./errors.server";
 import { TurnMetrics, type TurnDatabaseOperation } from "./turn-metrics.server";
 import {
   assertServiceAvailable,
@@ -78,16 +78,30 @@ const active = new Map<string, ActiveTurn>();
 const ending = new Set<string>();
 const MAX_CONCURRENT_TURNS = 100;
 
+// SQLite admits one writer. Let active turn owners wait in process rather than
+// competing for its writer lock. The existing turn cap bounds this backlog,
+// and no model, browser operation or stream waits in the writer itself.
+let turnWriteTail: Promise<void> = Promise.resolve();
+
+function writeTurn<T>(write: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  const result = turnWriteTail.then(() => {
+    signal?.throwIfAborted();
+    return write();
+  });
+  turnWriteTail = result.then(() => undefined, () => undefined);
+  return result;
+}
+
 /** The caller owns a replay-safe write and keeps its original request or row ID. */
 async function retryDatabaseTimeout<T>(
   write: () => Promise<T>,
-  onRetry: (code: "P1008") => void,
+  onRetry: (code: "P1008" | "P2010") => void,
 ): Promise<T> {
   try {
     return await write();
   } catch (error) {
-    const code = prismaRequestErrorCode(error);
-    if (code !== "P1008") throw error;
+    const code = prismaSqliteBusyCode(error);
+    if (!code) throw error;
     onRetry(code);
     return write();
   }
@@ -173,7 +187,7 @@ export async function startTurn(
     await failPending(id);
     // Reuse the request ID and keep ownership until the single retry settles.
     const started = await retryDatabaseTimeout(
-      () => beginTurn(id, input),
+      () => writeTurn(() => beginTurn(id, input)),
       (code) => console.warn("[Roman] Retrying text turn admission after a database timeout.", { code }),
     );
     if (!started.assistantId) {
@@ -231,7 +245,7 @@ async function completeTurn(
     const started = performance.now();
     let retried = false;
     try {
-      return await retryDatabaseTimeout(write, (prismaCode) => {
+      return await retryDatabaseTimeout(() => writeTurn(write, cancellation), (prismaCode) => {
         cancellation?.throwIfAborted();
         retried = true;
         console.warn("[Roman] Retrying advisor persistence after a database timeout.", {
@@ -556,23 +570,24 @@ export async function runVoiceDelegation(
   signal.addEventListener("abort", abort, { once: true });
   active.set(id, turn);
   try {
-    const started = await beginTurn(
+    const started = await writeTurn(() => beginTurn(
       id,
       { requestId, text: "" },
       voiceId,
       options?.resumeQuestionId,
       options?.speech,
-    );
-    turn.assistantId = started.assistantId;
+    ));
+    const { assistantId } = started;
+    turn.assistantId = assistantId;
     initialized();
-    if (!started.assistantId) return;
+    if (!assistantId) return;
     if (options?.resumeQuestionId) {
       const question = latestQuestion(started.snapshot.messages);
       if (question?.invocationId !== options.resumeQuestionId) {
-        await finishTurn(id, started.assistantId, {
+        await writeTurn(() => finishTurn(id, assistantId, {
           text: "",
           status: "cancelled",
-        });
+        }));
         return;
       }
       const range = started.snapshot.current?.measurementRange;
@@ -581,15 +596,15 @@ export async function runVoiceDelegation(
         : question;
     }
     if (turn.controller.signal.aborted) {
-      await finishTurn(id, started.assistantId, {
+      await writeTurn(() => finishTurn(id, assistantId, {
         text: "",
         status: "cancelled",
-      });
+      }));
       return;
     }
     return await completeTurn(
       id,
-      started.assistantId,
+      assistantId,
       started.history,
       started.origin,
       turn,
@@ -610,12 +625,13 @@ export async function cancelVoiceDelegation(id: string, voiceId: string) {
   if (!turn || turn.voiceId !== voiceId) return;
   turn.controller.abort();
   await turn.ready;
-  if (turn.assistantId) {
-    discardLibraryTurn(id, turn.assistantId);
-    await finishTurn(id, turn.assistantId, {
+  const assistantId = turn.assistantId;
+  if (assistantId) {
+    discardLibraryTurn(id, assistantId);
+    await writeTurn(() => finishTurn(id, assistantId, {
       text: "",
       status: "cancelled",
-    });
+    }));
   }
   if (active.get(id) === turn) active.delete(id);
 }

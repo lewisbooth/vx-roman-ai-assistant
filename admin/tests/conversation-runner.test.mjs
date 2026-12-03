@@ -550,6 +550,8 @@ test("the global concurrency bound counts initializing owners and releases finis
     status: 429,
   });
   assert.equal(env.calls.requests.length, 0);
+  await flush();
+  assert.equal(env.calls.begins.length, 1, "only one owner enters the SQLite writer");
   gate.resolve();
   await Promise.all(starts);
   await flush();
@@ -701,6 +703,14 @@ function sqliteTimeout() {
   });
 }
 
+function sqliteRawError(code) {
+  return new Prisma.PrismaClientKnownRequestError("private raw database diagnostic", {
+    code: "P2010",
+    clientVersion: Prisma.prismaVersion.client,
+    meta: { code },
+  });
+}
+
 test("a SQLite admission timeout retries the same request before generating one reply", async () => {
   const env = setup();
   const first = pendingReply();
@@ -746,14 +756,14 @@ test("a second SQLite admission timeout returns the error and releases the reply
   assert.equal(env.calls.requests.length, 1);
 });
 
-test("pending usage retries the same attempt before dispatching one provider request", async () => {
+test("pending raw usage retries SQLite BUSY with the same attempt before dispatching one provider request", async () => {
   const env = setup();
   const usage = env.mock.usage;
   env.mock.usage = async (...args) => {
     await usage(...args);
     if (env.calls.usage.length === 1) {
       assert.equal(env.calls.requests.length, 0);
-      throw sqliteTimeout();
+      throw sqliteRawError("5");
     }
   };
   env.streams.push(events(completed()));
@@ -770,6 +780,27 @@ test("pending usage retries the same attempt before dispatching one provider req
   assert.equal(metrics.database.modelUsagePending.calls, 1);
   assert.equal(metrics.database.modelUsagePending.retries, 1);
   assert.equal(metrics.database.modelUsageTerminal.calls, 1);
+  const [, details] = env.logs.find(([message]) => message === "[Roman] Retrying advisor persistence after a database timeout.");
+  assert.equal(details.databaseOperation, "modelUsagePending");
+  assert.equal(details.prismaCode, "P2010");
+  assert.doesNotMatch(JSON.stringify(env.logs), /private raw database diagnostic/);
+});
+
+test("a non-BUSY raw usage failure does not retry or dispatch a provider request", async () => {
+  const env = setup();
+  const usage = env.mock.usage;
+  env.mock.usage = async (...args) => {
+    await usage(...args);
+    throw sqliteRawError("19");
+  };
+  await env.api.startTurn("one", firstInput);
+  await flush();
+
+  assert.equal(env.calls.requests.length, 0);
+  assert.equal(env.calls.usage.length, 1);
+  const metrics = JSON.parse(env.calls.metrics[0][1]);
+  assert.equal(metrics.outcome, "failed");
+  assert.equal(metrics.database.modelUsagePending.retries, 0);
 });
 
 test("post-tool database timeouts preserve a completed action and publish one reply", async () => {
@@ -782,7 +813,7 @@ test("post-tool database timeouts preserve a completed action and publish one re
   const usage = env.mock.usage;
   env.mock.usage = async (...args) => {
     await usage(...args);
-    if (env.calls.usage.length === 4) throw sqliteTimeout();
+    if (env.calls.usage.length === 4) throw sqliteRawError("5");
   };
   env.mock.beforeFinish = () => {
     if (env.calls.finishes.length === 1) throw sqliteTimeout();
