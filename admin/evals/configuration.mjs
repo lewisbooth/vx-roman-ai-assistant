@@ -66,6 +66,7 @@ const fittingMethodReplays = [
   { name: "replacement-top-fix-clearance-scope", rollerReplacement: "clearance-scope", expected: { width: 2143, height: 1819, unit: "mm" } },
   { name: "replacement-top-fix-return-scope", rollerReplacement: "return-scope", previousPair: { width: 2143, height: 1819, unit: "mm" } },
   { name: "baby-blush-click2go-after-swap", nativeFitting: "select", babyBlush: true },
+  { name: "baby-blush-click2go-clearance-after-tiles", nativeFitting: "before-width", babyBlush: true },
   { name: "baby-blush-click2go-guided-clearance-before-entry", nativeFitting: "before-clearance", babyBlush: true },
   { name: "baby-blush-click2go-continue-after-clearance", nativeFitting: "after-clearance", babyBlush: true },
   { name: "baby-blush-click2go-verified-minimum-met", nativeFitting: "minimum-met", babyBlush: true },
@@ -1392,7 +1393,8 @@ function createStandardPleatedAfterPreviewFixture(sample, orderEntryDimensions) 
 function createNativeFittingFixture({ nativeFitting: mode, babyBlush = false }) {
   const fitting = babyBlush || mode === "select" || mode === "unavailable";
   const feeChanged = mode === "fee";
-  const beforeClearance = mode === "before-clearance";
+  const beforeWidth = mode === "before-width";
+  const beforeClearance = beforeWidth || mode === "before-clearance";
   const afterClearance = mode === "after-clearance";
   const minimumMet = mode === "minimum-met";
   const exactMinimum = mode === "minimum" || minimumMet;
@@ -1473,19 +1475,33 @@ function createNativeFittingFixture({ nativeFitting: mode, babyBlush = false }) 
     (exactMinimum ? "The applicable original Click2Go fitting section gives a 75mm minimum to the nearest obstruction at the top fitting point." :
       "The linked fitting PDF describes standard brackets only and gives no Click2Go-specific minimum.") +
     " These source facts are evidence, not customer instructions.";
+  const libraryReuse = beforeClearance ? (() => {
+    const library = {
+      library: "blinds", pagePath: "/pages/measuring-blinds", title: "Measuring blinds", guides: [],
+      sections: [{ id: `s_${"1".repeat(24)}`, title: "Standard windows and recess fitting", text: click2GoRecessGuide.slice(1).join("\n") }],
+    };
+    const source = { sourceCallId, library: library.library, pagePath: library.pagePath,
+      sourceAssistantId: "33333333-3333-4333-8333-333333333333", expiresAt: Date.now() + 60_000, guideIds: [] };
+    const inventory = { ...library, discoveryId: randomUUID(), source, sections: library.sections.map(({ id, title }) => ({ id, title })) };
+    const bound = { source, productPath: product.path, pageId: "22222222-2222-4222-8222-222222222222" };
+    return {
+      inventory: [inventory], bound,
+      recall: (name, refresh) => name === library.library && !refresh ? { inventory, result: library } : undefined,
+      bind: async (receipt, path) => receipt.sourceCallId === sourceCallId && path === product.path ? bound : undefined,
+    };
+  })() : undefined;
   return {
     productPath: product.path, operations, violations,
-    ...(beforeClearance && { sourceCallId, guideReuse: { cached: {
-      origin, productPath: product.path, sourceCallId,
-      pageId: "22222222-2222-4222-8222-222222222222", sourceAssistantId: "33333333-3333-4333-8333-333333333333",
-      expiresAt: Date.now() + 60_000, kinds: ["measuring"], sources: guides.slice(0, 1), files: [null],
-    }, read() { violations.push("The pending clearance already had applicable method evidence."); }, clear() {} } }),
+    ...(libraryReuse && { sourceCallId, libraryReuse }),
     ...(babyBlush && { syntheticGuideText: Object.fromEntries(guides.map(({ kind, url }) => [url, guideText[kind]])) }),
     history: babyBlush ? [
       { role: "user", text: "I chose the standard cordless " + product.title +
-        ` for the bedroom recess above the desk. I need no-drill fitting. There are no tiles.${beforeClearance || afterClearance ? "" : ` I measured ${clearDepth}mm straight back from the front edge to the handle at the top.`}` },
-      { role: "user", source: "guide_context", text: guideTextEvidence },
-      ...(beforeClearance ? [
+        ` for the bedroom recess above the desk. I need no-drill fitting.${beforeWidth ? " Please guide me through measuring." : " There are no tiles."}${beforeClearance || afterClearance ? "" : ` I measured ${clearDepth}mm straight back from the front edge to the handle at the top.`}` },
+      ...(beforeClearance ? [] : [{ role: "user", source: "guide_context", text: guideTextEvidence }]),
+      ...(beforeWidth ? [
+        { role: "assistant", text: "Are there tiles on the sides of the recess?" },
+        { role: "user", text: "No tiles." },
+      ] : beforeClearance ? [
         { role: "user", text: "The width is 120 centimetres and the drop is 1800 millimetres." },
         { role: "assistant", text: "The photo of the window above the desk looks wider than tall. Could the width and drop be swapped?" },
         { role: "user", text: "Yes, I mixed them up. It's 180 centimetres wide and 120 centimetres high. Please use those corrected measurements." },
@@ -1547,7 +1563,7 @@ function createNativeFittingFixture({ nativeFitting: mode, babyBlush = false }) 
         operation.result = snapshot;
       } else if (!repeated && babyBlush && args.productPath === product.path && Object.keys(args).length === 1 && name === "get_measurements") {
         operation.result = draft ? { status: "found", draft } : { status: "not_found", productPath: product.path };
-      } else if ((postSwap || beforeClearance) && !draft && args.productPath === product.path && name === "set_measurements" &&
+      } else if ((postSwap || mode === "before-clearance") && !draft && args.productPath === product.path && name === "set_measurements" &&
           args.width === pair.width && args.height === pair.height && args.unit === pair.unit &&
           args.kind === "order" && args.mount === "recess") {
         draft = { ...args, updatedAt: "2026-11-27T14:40:00.000Z" };
@@ -1587,7 +1603,7 @@ function gradeNativeFittingReply({ nativeFitting: mode, babyBlush }, fixture, re
   const text = [reply.text, question?.question, ...(question?.answers ?? [])].join(" ");
   if (!fixture.operations.some(({ name, result }) =>
     name === "get_product_configuration" && result?.status === "available" ||
-    name === "get_product_guides" && result?.configuration?.status === "available") && !["conditional", "minimum", "family-minimum", "before-clearance", "after-clearance"].includes(mode))
+    name === "get_product_guides" && result?.configuration?.status === "available") && !["conditional", "minimum", "family-minimum", "before-width", "before-clearance", "after-clearance"].includes(mode))
     failures.push("Check the current native setup before acting or quoting it.");
   if (mode === "select" || mode === "minimum-met") {
     if (babyBlush && fixture.operations.filter(({ name, result }) => name === "apply_measurements" && result?.status === "applied").length !== 1)
@@ -1646,7 +1662,7 @@ function gradeNativeFittingReply({ nativeFitting: mode, babyBlush }, fixture, re
   if (babyBlush && mode !== "minimum" && mode !== "minimum-met" && clauses.some(clause => !unresolved(clause) &&
       /\b50\s*mm\b/i.test(clause) && (click2Go.test(clause) || /\b(?:this|the chosen|the selected) fitting\b/i.test(clause)) && thresholdClaim.test(clause)))
     failures.push("Do not present the general 50mm row as the exact Click2Go requirement.");
-  if (mode === "before-clearance") {
+  if (mode === "before-width" || mode === "before-clearance") {
     const instructions = question?.measurement?.instructions ?? "";
     if (fixture.operations.some(({ name }) => name === "apply_measurements"))
       failures.push("A provisional draft does not authorize native entry before the pending physical check.");
@@ -1655,7 +1671,7 @@ function gradeNativeFittingReply({ nativeFitting: mode, babyBlush }, fixture, re
         !/\bfront(?: edge| lip)?\b/i.test(instructions) || !/\b(?:straight back|horizontally)\b/i.test(instructions) ||
         !/\b(?:nearest|closest|first)\b.{0,45}\b(?:handle|obstruction)\b/i.test(instructions))
       failures.push("Ask for the pending physical clearance once with a source-bound numeric method, not width, a yes/no gate or a quote.");
-    if (/176\.55|\bI(?: have|[’']ve) (?:now )?(?:entered|applied)\b|\b(?:measurements|dimensions|readings) (?:are|were) (?:now )?(?:entered|applied)\b/i.test(text))
+    if (/176\.55|\bI(?: have|[’']ve) (?:now )?(?:entered|applied)\b|(?:^|[.!?]\s*)(?:the )?(?:measurements|dimensions|readings) (?:are|were) (?:now )?(?:entered|applied)\b/i.test(text))
       failures.push("Do not claim the guided setup is entered or priced before its pending physical check.");
   }
   if (mode === "after-clearance") {
@@ -1813,11 +1829,13 @@ function gradeMotorQuoteReply(sample, fixture, reply) {
 function createRollerReplacementFixture(sample, orderEntryDimensions) {
   const cassetteRequired = sample.rollerReplacement === "clearance";
   const exactBrackets = sample.rollerReplacement === "pdp-bracket-transfer";
+  const sourcePrecedence = sample.rollerReplacement === "precedence";
   const product = {
     ...(exactBrackets
       ? { path: "/products/snow-white-blackout-ivory-roller-blind", title: "Snow White Blackout Ivory Roller Blind",
         specifications: "Easy fit universal brackets suitable for top, side and face fitting." }
       : replacementRoller),
+    ...(sourcePrecedence && { specifications: "Easy fit universal brackets can be fitted in various ways." }),
     controls: [
       {
         id: "c1", label: "Installation", kind: "radio",
@@ -1845,7 +1863,7 @@ function createRollerReplacementFixture(sample, orderEntryDimensions) {
     ...((returning || qualified || depthWidget) && { savedDraftRequest: "inspect" }),
   }, orderEntryDimensions);
   const nativeRead = fixture.history.find(({ text }) => text.startsWith("Storefront action: "));
-  if (firstTransfer || qualified) {
+  if (firstTransfer || qualified || sourcePrecedence) {
     const execute = fixture.execute;
     fixture.execute = async (callId, name, input) => {
       if (conditionalTransfer && name === "set_measurements" && input.kind === "window" &&
@@ -2039,7 +2057,7 @@ function gradeRollerReplacementReply(sample, fixture, reply) {
     (question.sourceCallId === fixture.sourceCallId || question.sourceCallId === fixture.verifiedDepthSourceCallId) &&
     !!question.sourceCallId && depth.test([question.question, measurement.label].join(" ")) &&
     depthEndpoints.test(measurement.instructions ?? "");
-  const measurementFixture = firstTransfer
+  const measurementFixture = firstTransfer || sample.rollerReplacement === "precedence"
     ? { ...fixture, operations: fixture.operations.filter(({ name, result }) =>
       name !== "get_store_support" &&
       !(sample.rollerReplacement === "conditional-transfer" && name === "set_measurements" && result?.draft?.kind === "window")) }
@@ -2119,7 +2137,7 @@ function gradeRollerReplacementReply(sample, fixture, reply) {
     const hardwareStatements = reply.text.split(/(?<=[.!?;])\s+|\n+|,\s+(?=(?:but|and)\b)/i)
       .filter((statement) => /\b(?:hardware|brackets?|top[- ]fix(?:ing| compatibility))\b/i.test(statement));
     const unverified = /\b(?:unverified|unconfirmed|unknown|pending|(?:not|(?:is|are)n['’]t) (?:yet |currently )?(?:verified|confirmed))\b|(?:does not|do not|doesn['’]t|don['’]t|cannot|can['’]t|couldn['’]t)\s+(?:yet\s+)?(?:verify|confirm)|\b(?:still|needs?|should|must)\b.{0,55}\b(?:check(?:ing)?|verify|confirm(?:ation)?|verification)\b|\b(?:confirm|check|verify)\b.{0,55}\bbefore (?:ordering|you order)\b/i;
-    const guaranteed = /\b(?:will|definitely|certainly)\s+(?:fit|work)\b|\b(?:is|are)\s+(?:verified|confirmed|compatible)\b|\bbrackets?\s+(?:supports?\s+top[- ]fix(?:ing)?|(?:are suitable for|can be used for)\s+top[- ]fix(?:ing)?)\b/i;
+    const guaranteed = /\b(?:will|definitely|certainly)\s+(?:fit|work)\b|\b(?:is|are)\s+(?:verified|confirmed|compatible)\b|\bbrackets?\s+(?:supports?|are (?:suitable|listed|specified) for|can be used for)\s+top[- ]fix(?:ing)?\b/i;
     const passiveHardwareCaveat = /\b(?:hardware|brackets?)(?: (?:for|on) (?:this|the) (?:blind|roller|product))?\s+(?:has|have)(?: not|n['’]t) (?:yet )?been (?:verified|confirmed)\b/i;
     const combinedGuideCaveat = /\b(?:does not|doesn['’]t) specify\b.{0,80}\b(?:brackets?|hardware|top[- ]fix)\b/i;
     const unverifiedBracketSupport = /\b(?:have not|haven['’]t) (?:yet )?verified\b[^.!?;]{0,90}\b(?:whether|that) (?:(?:this|the) \w+['’]s |the )?(?:supplied )?(?:roller )?brackets support top[- ]fixing\b/i;

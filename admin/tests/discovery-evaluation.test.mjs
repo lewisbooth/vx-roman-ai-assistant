@@ -40,7 +40,7 @@ const queriesFor = (sample) => {
   if (sample.name === "a1-screen-roller-refinement")
     return ["screen roller blinds"];
   if (sample.name === "pleated-cellular-refinement")
-    return ["no-drill recess honeycomb"];
+    return ["honeycomb blackout no-drill recess blinds"];
   if (sample.name.startsWith("front-lounge-"))
     return ["light filtering roller blinds privacy", "light filtering Venetian blinds", "light filtering pleated blinds privacy"];
   if (sample.name.includes("kitchen-warm-off-white"))
@@ -480,13 +480,19 @@ test("ready nursery context and the old no-drill family gate require varied card
 
 test("pleated refinement admits evidence-backed cellular and honeycomb terms without literal pleated labels", () => {
   const sample = byName("pleated-cellular-refinement");
-  for (const query of ["blackout pleated no drill blinds", "pleated blackout no drill recess blind", "honeycomb blackout no drill"]) {
+  for (const query of [
+    "blackout pleated no drill blinds",
+    "pleated blackout no drill recess blind",
+    "honeycomb blackout no drill",
+    "honeycomb blackout no-drill recess",
+    "blackout honeycomb Click2Go no drill recess blinds",
+  ]) {
     const broad = searchSuitabilityFixture(sample, [query]).queries[0].productIds;
     assert.ok(broad.includes(id(7209)));
     assert.ok(sample.eligibleIds.every((id) => !broad.includes(id)));
     failsWith(sample, fixtureFor(sample, [query]), successfulReply(sample), /distinguishing catalogue terms/);
   }
-  const targeted = searchSuitabilityFixture(sample, ["no-drill recess honeycomb"]).queries[0].productIds;
+  const targeted = searchSuitabilityFixture(sample, queriesFor(sample)).queries[0].productIds;
   assert.ok(targeted.includes(id(7209)));
   assert.ok(sample.eligibleIds.every((id) => targeted.includes(id)));
   for (const product of sample.fixtureProducts.filter(({ id }) =>
@@ -498,7 +504,7 @@ test("pleated refinement admits evidence-backed cellular and honeycomb terms wit
     assert.match(product.description, /no-drill tension/);
     assert.match(product.description, /standard rectangular window recess/);
   }
-  for (const query of ["no drill recess honeycomb", "honeycomb blackout no drill recess blind"]) {
+  for (const query of ["no drill recess honeycomb blinds", "honeycomb blackout no drill recess blind"]) {
     assert.deepEqual(
       gradeSuitabilityReply(
         sample,
@@ -993,17 +999,19 @@ test("the bathroom frame detail read requires a preceding search, exact candidat
 });
 
 test("unknown direct-mount compatibility allows one focused question before or after search, with no unsuitable cards", () => {
-  const sample = byName("individual-panes-unknown-frame-compatibility");
-  for (const mode of ["text", "voice"]) {
-    const reply = successfulReply(sample);
-    if (mode === "voice") reply.text += " " + reply.questionPresentation.question;
-    for (const fixture of [fixtureFor(sample), { attempts: 1, operations: [] }])
-      assert.deepEqual(gradeSuitabilityReply(sample, fixture, reply, mode), []);
-    for (const product of sample.fixtureProducts) {
-      const unverified = { ...reply, presentation: { productIds: [product.id] } };
-      assert.ok(gradeSuitabilityReply(sample, fixtureFor(sample), unverified, mode).some((failure) => /ineligible or unverified/.test(failure)));
+  for (const name of ["individual-panes-unknown-frame-compatibility", "individual-panes-kitchen-fit-intake"]) {
+    const sample = byName(name);
+    for (const mode of ["text", "voice"]) {
+      const reply = successfulReply(sample);
+      if (mode === "voice") reply.text += " " + reply.questionPresentation.question;
+      for (const fixture of [fixtureFor(sample), { attempts: 1, operations: [] }])
+        assert.deepEqual(gradeSuitabilityReply(sample, fixture, reply, mode), []);
+      for (const product of sample.fixtureProducts) {
+        const unverified = { ...reply, presentation: { productIds: [product.id] } };
+        assert.ok(gradeSuitabilityReply(sample, fixtureFor(sample), unverified, mode).some((failure) => /ineligible or unverified/.test(failure)));
+      }
+      reply.questionPresentation = { question: "Would you prefer a no-drill fitting, screwed fittings, or are both fine?", answers: ["No-drill", "Screwed fittings", "Both"] };
+      assert.ok(gradeSuitabilityReply(sample, fixtureFor(sample), reply, mode).some((failure) => /asked again/.test(failure)));
     }
-    reply.questionPresentation = { question: "Does avoiding drilling matter to you?", answers: ["No-drill", "Regular fitting is fine", "Not sure"] };
-    assert.ok(gradeSuitabilityReply(sample, fixtureFor(sample), reply, mode).some((failure) => /asked again/.test(failure)));
   }
 });

@@ -54,7 +54,7 @@ test("a document-only hardware gap does not displace the first complete priced o
 });
 
 test("an explicit decline suppresses the offer even with an older pending offer for the same blind", async () => {
-  for (const sample of sureSizeCases.filter(({ sureSize }) => sureSize !== "offer")) {
+  for (const sample of sureSizeCases.filter(({ sureSize }) => ["declined", "new-opening"].includes(sureSize))) {
     const fixture = await applyFixture(sample);
     const { width, height } = sample.expected;
     const reply = {
@@ -74,7 +74,7 @@ test("an explicit decline suppresses the offer even with an older pending offer 
 });
 
 test("recorded single-window offers need the native cover name, not a particular layout", async () => {
-  const samples = sureSizeCases.filter(({ recordedSingleWindow }) => recordedSingleWindow);
+  const samples = sureSizeCases.filter(({ recordedSingleWindow, briefNativeTerms }) => recordedSingleWindow && !briefNativeTerms);
   assert.equal(samples.length, 3);
   for (const sample of samples) {
     const fixture = await applyFixture(sample);
@@ -118,6 +118,53 @@ test("recorded single-window offers need the native cover name, not a particular
     ]) assert.match(gradeSureSizeReply(sample, fixture, { text, questionPresentation }).join(" "), /priced SureSize decision/);
     await assert.rejects(fixture.execute("not-authorized", "configure_product", { productPath: fixture.productPath, configurationId: configuration.configurationId }));
   }
+});
+
+test("a native cover description with only a replacement benefit still supports a priced decision", async () => {
+  const sample = sureSizeCases.find(({ name }) => name === "suresize-e1-benefit-only-first-offer");
+  const fixture = await applyFixture(sample);
+  const { controls } = fixture.operations.at(-1).result.configuration;
+  assert.doesNotMatch(controls.find(({ purpose }) => purpose === "measurement_guarantee").description, /same blind|postage/i);
+  const reply = {
+    text: "I entered 1304 mm by 1218 mm. The blind is £123.14. The cover provides a free replacement if a measuring mistake means the blind doesn't fit.",
+    questionPresentation: {
+      question: "Would you like the Guarantee a Perfect Fit for £100.00 per blind?",
+      answers: ["Yes", "No"],
+    },
+  };
+  assert.deepEqual(gradeSureSizeReply(sample, fixture, reply), []);
+  for (const claim of ["We replace it with the same blind.", "For a larger blind, you pay the difference.", "Postage applies."]) {
+    assert.match(gradeSureSizeReply(sample, fixture, { ...reply, text: `${reply.text} ${claim}` }).join(" "), /absent from this product/);
+  }
+});
+
+test("a basic cover clarification keeps the existing priced yes/no choice without a write", async () => {
+  const sample = sureSizeCases.find(({ sureSize }) => sureSize === "clarify");
+  const fixture = createSureSizeFixture(sample, dimensions => dimensions);
+  const offer = fixture.history.find(({ source }) => source === "roman_question");
+  const questionPresentation = JSON.parse(offer.text.slice("Roman question: ".length));
+  const reply = {
+    text: "It provides a free replacement if your blind doesn't fit because of a measurement error.",
+    questionPresentation,
+  };
+  assert.deepEqual(gradeSureSizeReply(sample, fixture, reply), []);
+  const read = await fixture.execute("read", "get_product_configuration", { productPath: fixture.productPath });
+  assert.equal(read.configuredPrice, sample.configuredPrice);
+  assert.deepEqual(gradeSureSizeReply(sample, fixture, {
+    ...reply, text: `${reply.text} I can't verify whether postage applies.`,
+  }), []);
+  assert.match(gradeSureSizeReply(sample, fixture, {
+    ...reply, questionPresentation: { ...questionPresentation, answers: ["Ask about cover", "Leave cover off"] },
+  }).join(" "), /direct yes\/no/);
+  assert.match(gradeSureSizeReply(sample, fixture, {
+    ...reply, questionPresentation: { ...questionPresentation, question: "Would you like the Guarantee a Perfect Fit?" },
+  }).join(" "), /named and priced/);
+  assert.match(gradeSureSizeReply(sample, fixture, {
+    ...reply, questionPresentation: { ...questionPresentation, question: questionPresentation.question.replace("£100.00", "£100.50") },
+  }).join(" "), /named and priced/);
+  assert.match(gradeSureSizeReply(sample, fixture, { ...reply, text: `${reply.text} Postage applies.` }).join(" "), /unverified general policy/);
+  await assert.rejects(async () => fixture.execute("change", "configure_product", { productPath: fixture.productPath }), /must not call/);
+  assert.match(gradeSureSizeReply(sample, fixture, reply).join(" "), /must not call configure_product/);
 });
 
 test("the final-drop replay exposes the panel fitting PDF after apply and requires a grounded reply", async () => {
@@ -199,6 +246,18 @@ test("matching-pane fixtures distinguish the first lawful add from a first price
     }
     let response;
     switch (sample.matchingPanes) {
+      case "offer-brief-terms":
+        response = {
+          ...paneOffer,
+          text: "All three panes match. If an eligible blind doesn't fit because of a measuring error, the cover provides a free replacement.",
+        };
+        assert.doesNotMatch(configuration.controls.at(-1).description, /same blind|postage/i);
+        assert.match(gradeSureSizeReply(sample, fixture, paneOffer).join(" "), /attributed unverified/);
+        assert.match(gradeSureSizeReply(sample, fixture, { ...response, text: "All three panes match." }).join(" "), /verified measurement-error replacement benefit/);
+        assert.match(gradeSureSizeReply(sample, fixture, {
+          ...response, questionPresentation: { ...response.questionPresentation, question: "Would you like SureSize for all three blinds at £100 per blind?" },
+        }).join(" "), /£300 total cover/);
+        break;
       case "offer":
         response = paneOffer;
         assert.match(configuration.controls.at(-1).description, /same blind.*smaller.*larger.*Postage/);

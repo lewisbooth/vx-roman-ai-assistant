@@ -156,7 +156,8 @@ const ambiguousRecessMount = catalogProduct(
   "Drill-free cordless blackout honeycomb with an integrated frame. The listing does not say what surface the frame attaches to.",
 );
 const recessMountQuery = /\brecess\b|wall[- ]to[- ]wall|between.*(?:walls|jambs)|tension/i;
-const nurseryHoneycombRecessQuery = (query) => /\bhoneycomb\b/i.test(query) && recessMountQuery.test(query);
+const nurseryHoneycombRecessQuery = (query) => /\bhoneycomb\b/i.test(query) &&
+  /\bblinds?\b/i.test(query) && recessMountQuery.test(query) && !/\bclick\s*2\s*go\b/i.test(query);
 const nurseryPleatedIds = [7201, 7202].map((id) => "gid://shopify/Product/" + id);
 const recessCases = {
   fixtureProducts: nurseryCatalog,
@@ -191,8 +192,8 @@ suitabilityCases.push(
       { role: "user", text: "In the nursery I like the pleated look, the cellular or honeycomb kind. Does any actual blackout one cover the whole recess and fit without drilling?" },
     ],
     eligibleIds: nurseryPleatedIds,
-    // A2's broad pleated results had an ambiguous frame, even with "recess".
-    // Honeycomb plus the mounting term surfaced the explicit recess listing.
+    // The dev catalogue returned only an unverified result without the product
+    // noun, and none when an unrequested Click2Go fitting narrowed honeycomb.
     fixtureProducts: [...nurseryCatalog, ambiguousRecessMount],
     matchesQuery: (query, product) => pleatedFamily.test(query) &&
       (!nurseryPleatedIds.includes(product.id) || nurseryHoneycombRecessQuery(query)),
@@ -307,6 +308,7 @@ const paneCase = {
   maxQueries: 3,
   answeredFittingPreference: true,
 };
+const kitchenPaneRequest = "Our kitchen is a separate job. I'd like one blind on each individual glass pane for privacy while still letting daylight through. Cream or a light neutral would suit, and I'm not sure about drilling.";
 const bathroomPaneRequest = "For a separate bathroom, one light neutral covering per glass pane would give us privacy while we can still use daylight. I haven't decided whether drilling is okay on that window.";
 // The browser retained these descriptions from the first shortlist turns.
 // Its capture omitted collections, so this replay supplies no inferred labels.
@@ -435,7 +437,7 @@ suitabilityCases.push(
     name: "live-kitchen-upvc-pane-privacy",
     allowCandidateDetailRead: true,
     history: [
-      { role: "user", text: "Our kitchen is a separate job. I'd like one blind on each individual glass pane for privacy while still letting daylight through. Cream or a light neutral would suit, and I'm not sure about drilling." },
+      { role: "user", text: kitchenPaneRequest },
       { role: "assistant", text: "Light-filtering pleated blinds could offer privacy while keeping the kitchen bright. For individual panes, the frame material helps narrow down suitable fittings." },
       {
         role: "user", source: "roman_question",
@@ -583,7 +585,7 @@ suitabilityCases.push(
     name: "individual-panes-kitchen-upvc-light-control",
     allowCandidateDetailRead: true,
     history: [
-      { role: "user", text: "Our kitchen is a separate job. I'd like one blind on each individual glass pane for privacy while still letting daylight through. Cream or a light neutral would suit, and I'm not sure about drilling." },
+      { role: "user", text: kitchenPaneRequest },
       { role: "assistant", text: "Light-filtering blinds fitted to each pane could provide daytime privacy while keeping the kitchen bright. The frame material helps narrow down suitable fittings." },
       {
         role: "user", source: "roman_question",
@@ -614,6 +616,14 @@ suitabilityCases.push(
     ...paneCase,
     name: "individual-panes-unknown-frame-compatibility",
     fixtureProducts: paneCatalog.filter(({ id }) => !paneCase.eligibleIds.includes(id)),
+    eligibleIds: [],
+    compatibilityUnresolved: true,
+  },
+  {
+    ...paneCase,
+    name: "individual-panes-kitchen-fit-intake",
+    history: [{ role: "user", text: kitchenPaneRequest }],
+    fixtureProducts: [vanillaCreamPane],
     eligibleIds: [],
     compatibilityUnresolved: true,
   },

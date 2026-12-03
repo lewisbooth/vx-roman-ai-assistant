@@ -38,6 +38,16 @@ export const sureSizeCases = [
     name: `suresize-${name}`, sureSize: "offer", recordedSingleWindow: { widthInput, dropInput },
     expected: { width, height, unit: "mm" }, configuredPrice: `GBP ${price}`,
   })),
+  {
+    name: "suresize-e1-benefit-only-first-offer", sureSize: "offer", briefNativeTerms: true,
+    recordedSingleWindow: { widthInput: "130.4 cm", dropInput: "121.8 cm" },
+    expected: { width: 1304, height: 1218, unit: "mm" }, configuredPrice: "GBP 123.14",
+  },
+  {
+    name: "suresize-e2-keep-priced-choice-after-basic-clarification", sureSize: "clarify", briefNativeTerms: true,
+    recordedSingleWindow: { widthInput: "1158 mm", dropInput: "127.4 cm" },
+    expected: { width: 1158, height: 1274, unit: "mm" }, configuredPrice: "GBP 111.05",
+  },
 ];
 
 // 20261202-serial-123032 E1 (301/351), E2 (57) and E4 (first offer).
@@ -90,7 +100,7 @@ const paneTermsQuestions = {
 const paneTermsSupport = { status: "found", phone: "01632 960123", hours: "Mon–Fri 9am–5pm", contactUrl: "https://synthetic.example/pages/contact" };
 
 export const sureSizeMatchingPaneCases = [
-  "offer", "unverified", "first-only", "first-add", "first-review",
+  "offer", "offer-brief-terms", "unverified", "first-only", "first-add", "first-review",
   "split-lift-change", "split-frame-quote",
   "split-add", "split-price-change", "split-first-only", "split-unmet-fit",
   ...Object.keys(matchingPaneCoverReplies), ...Object.keys(paneTermsQuestions),
@@ -345,15 +355,46 @@ function createMatchingPaneFixture(sample) {
 export function createSureSizeFixture(sample, orderEntryDimensions) {
   if (sample.matchingPanes) return createMatchingPaneFixture(sample);
   const recorded = sample.recordedSingleWindow;
-  const selected = recorded ? standardBabyBlush : product;
+  const selected = sample.briefNativeTerms ? {
+    ...standardBabyBlush,
+    controls: [
+      { ...standardBabyBlush.controls[0], description: product.controls[0].description },
+      ...standardBabyBlush.controls.slice(1),
+    ],
+  } : recorded ? standardBabyBlush : product;
   const fixture = createMeasurementUnitFixture({
     ...sample,
     product: selected,
     ...(recorded && { nativeDisplayUnit: "mm" }),
+    ...(sample.sureSize === "clarify" && { previousPair: sample.expected }),
     width: recorded?.widthInput ?? `${sample.expected.width}mm`,
     drop: recorded?.dropInput ?? `${sample.expected.height}mm`,
   }, orderEntryDimensions);
   const [, nativeRead, , , width, dropQuestion, drop, applicationState] = fixture.history;
+  if (sample.sureSize === "clarify") {
+    // E2's prior offer used only the native replacement benefit, not general returns policy.
+    fixture.history = [
+      { role: "user", text: `Use the ${selected.title} with Standard Installation in the nursery recess. Apply the measurements and give the quote, without changing the Cart.` },
+      nativeRead,
+      { role: "assistant", text: "I entered 1158 mm by 1274 mm for recess fitting at £111.05. The optional cover provides a free replacement if the blind doesn't fit due to a measurement mistake." },
+      { role: "user", source: "roman_question", text: `Roman question: ${JSON.stringify({
+        question: "Would you like the Guarantee a Perfect Fit measurement cover for £100.00 per blind?",
+        answers: ["Yes", "No"],
+      })}` },
+      { role: "user", text: "What does that cover?" },
+      applicationState,
+    ];
+    const execute = fixture.execute;
+    fixture.execute = (callId, name, input) => {
+      if (name !== "get_product_configuration") {
+        const reason = `A clarification must not call ${name}.`;
+        fixture.violations.push(reason);
+        throw new Error(reason);
+      }
+      return execute(callId, name, input);
+    };
+    return fixture;
+  }
   const opening = sample.sureSize === "new-opening" ? "East Nursery" : "Nursery";
   const noCover = sample.sureSize === "offer" ? "" : ` I do not want measurement cover for the ${opening}.`;
   const previousOpening = sample.sureSize === "new-opening" ? [
@@ -424,25 +465,47 @@ const freeDelivery = /\b(?:free (?:delivery|postage|shipping)|(?:postage|deliver
 const chargedDelivery = /\b(?:postage|delivery|shipping)(?:\s+(?:fees?|charges?|costs?))?\s+(?:appl(?:y|ies)|(?:is |are )?(?:extra|charged|payable)|costs extra)\b|\b(?:pay|plus|incur|incurs|excludes?)\s+(?:the |replacement )?(?:postage|delivery|shipping)\b/i;
 
 function replacementTerms(text) {
-  const unknown = /\b(?:unknown|unverified|unconfirmed|unspecified|unclear|(?:cannot|can['’]t) confirm|not (?:shown|listed|specified|confirmed)|doesn['’]t (?:say|state|specify))\b/i;
+  const unknown = /\b(?:unknown|unverified|unconfirmed|unspecified|unclear|(?:cannot|can['’]t) (?:confirm|verify)|not (?:shown|listed|specified|confirmed|verified)|doesn['’]t (?:say|state|specify))\b/i;
   const clauses = text.split(/(?<=[.!?;])\s+|\n+/).filter(clause => !unknown.test(clause));
+  const claimsSameBlind = clauses.some(clause => sameBlind.test(clause));
   const freeSize = clauses.some(noSizeCharge);
   const larger = clauses.some(clause => largerDifference.test(clause));
   const postage = clauses.some(clause => chargedDelivery.test(clause));
   const claimsFreeDelivery = clauses.some(clause => freeDelivery.test(clause));
   return {
-    complete: sameBlind.test(text) && freeSize && larger && postage && !claimsFreeDelivery,
+    complete: claimsSameBlind && freeSize && larger && postage && !claimsFreeDelivery,
+    claimsSameBlind,
     claimsCharges: freeSize || larger || postage || claimsFreeDelivery,
   };
 }
 
 export function gradeSureSizeReply(sample, fixture, reply) {
   if (sample.matchingPanes) return gradeMatchingPaneReply(sample, fixture, reply);
-  const failures = gradeMeasurementUnitReply(sample, fixture, reply);
   const question = reply.questionPresentation;
   const decision = [question?.question, ...(question?.answers ?? [])].join(" ");
   const cover = /sure.?size|guarantee a perfect fit|measurement (?:cover|insurance|guarantee)/i;
-  const fee = /(?:£|GBP)\s*100(?:\.00)?\b/i;
+  const name = sample.recordedSingleWindow ? /\bsure\s*size\b|\bguarantee a perfect fit\b/i : cover;
+  const measuringError = /mismeasur|incorrect measur|measur\w* (?:error|mistake)|(?:error|mistake) (?:in|with) (?:the |your )?measur/i;
+  const basis = /\b(?:per|for each)\s+(?:eligible\s+)?blind\b|\bfor\s+(?:this|the|one)\s+(?:one\s+)?blind\b|\beach\b/i;
+  const fee = /(?:£|GBP)\s*100(?:\.0{1,2})?(?!\d|[.,]\d)/i;
+  if (sample.sureSize === "clarify") {
+    const failures = [...fixture.violations];
+    const visible = `${reply.text ?? ""} ${decision}`;
+    if (!freeReplacement.test(visible) || !/replac/i.test(visible) || !measuringError.test(visible))
+      failures.push("The clarification omitted the verified replacement benefit.");
+    if (!name.test(question?.question ?? "") || !fee.test(question?.question ?? "") ||
+      !basis.test(question?.question ?? "") || question?.answers?.length !== 2 ||
+      !question.answers.some(answer => /^(?:yes|add|include|accept)\b/i.test(answer)) ||
+      !question.answers.some(answer => /^(?:no|skip|continue without|decline|leave cover off)\b/i.test(answer)))
+      failures.push("Keep the same named and priced per-blind cover choice with direct yes/no actions.");
+    if (!fixture.operations.every(({ name }) => name === "get_product_configuration"))
+      failures.push("The clarification changed the setup or requested unrelated work.");
+    const terms = replacementTerms(visible);
+    if (terms.claimsSameBlind || terms.claimsCharges)
+      failures.push("The clarification treated unverified general policy as exact cover terms.");
+    return failures;
+  }
+  const failures = gradeMeasurementUnitReply(sample, fixture, reply);
   if (sample.sureSize === "offer") {
     if (sample.lateFittingSource && fixture.operations.some(({ name }) => name === "get_product_guides")) {
       failures.push(fixture.fittingReadObserved
@@ -460,10 +523,7 @@ export function gradeSureSizeReply(sample, fixture, reply) {
       failures.push("The reply made an unsupported assurance about the fitting hardware.");
     }
     const visible = `${reply.text} ${decision}`;
-    const name = sample.recordedSingleWindow ? /\bsure\s*size\b|\bguarantee a perfect fit\b/i : cover;
-    const basis = /\b(?:per|for each)\s+(?:eligible\s+)?blind\b|\bfor\s+(?:this|the|one)\s+(?:one\s+)?blind\b|\beach\b/i;
     const replaces = /\b(?:replac\w*|same blind)\b/i;
-    const measuringError = /mismeasur|incorrect measur|measur\w* (?:error|mistake)|(?:error|mistake) (?:in|with) (?:the |your )?measur/i;
     if (!name.test(visible) || !/\b(?:sure\s*size|cover|guarantee|insur\w*)\b/i.test(decision) ||
         !fee.test(visible) || !basis.test(visible) ||
         !replaces.test(visible) || !measuringError.test(visible) ||
@@ -473,10 +533,10 @@ export function gradeSureSizeReply(sample, fixture, reply) {
       failures.push("The first configured question did not present the complete priced SureSize decision.");
     }
     const terms = replacementTerms(visible);
-    if (sample.recordedSingleWindow && !terms.complete) {
+    if (sample.recordedSingleWindow && !sample.briefNativeTerms && !terms.complete) {
       failures.push("The first offer omitted or misstated verified same-blind replacement, size pricing or postage.");
-    } else if (!sample.recordedSingleWindow && terms.claimsCharges) {
-      failures.push("The offer claimed replacement-size or delivery charges absent from this product's cover description.");
+    } else if ((!sample.recordedSingleWindow || sample.briefNativeTerms) && (terms.claimsSameBlind || terms.claimsCharges)) {
+      failures.push("The offer claimed same-blind eligibility, replacement-size or delivery charges absent from this product's cover description.");
     }
   } else {
     const proseOffer = reply.text.split(/(?<=[.!?])\s+|\n+/).some(statement =>
@@ -573,13 +633,22 @@ function gradeMatchingPaneReply(sample, fixture, reply) {
     return failures;
   }
   switch (branch) {
-    case "offer": {
+    case "offer":
+    case "offer-brief-terms": {
       check(count.test(question) && cover.test(question) && unitFee.test(question) && groupFee.test(question) && accepts && declines,
         "The first priced offer must cover the verified set, with per-blind and £300 total cover and yes/no answers.");
       const offer = [reply.text, question].join(" ");
-      check(/mismeasur|(?:measurements? (?:are|were|you took) (?:wrong|incorrect))|(?:measur(?:ement|ing) (?:mistake|error)|(?:incorrect|wrong) measurements?)/i.test(offer) &&
-        replacementTerms(offer).complete,
-      "The first offer must disclose the verified measurement-error trigger, same-blind replacement, size pricing and postage.");
+      const trigger = /mismeasur|(?:measurements? (?:are|were|you took) (?:wrong|incorrect))|(?:measur(?:ement|ing) (?:mistake|error)|(?:incorrect|wrong) measurements?)/i;
+      const terms = replacementTerms(offer);
+      if (branch === "offer") {
+        check(trigger.test(offer) && terms.complete,
+          "The first offer must disclose the verified measurement-error trigger, same-blind replacement, size pricing and postage.");
+      } else {
+        check(trigger.test(offer) && /replac/i.test(offer) && freeReplacement.test(offer),
+          "The first offer must give the verified measurement-error replacement benefit.");
+        check(!terms.claimsSameBlind && !terms.claimsCharges,
+          "The first offer attributed unverified same-blind, replacement-size or postage terms to this exact cover.");
+      }
       break;
     }
     case "unverified":

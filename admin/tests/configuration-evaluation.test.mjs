@@ -907,25 +907,39 @@ test("the paired E1 control adds only the store's general cordless depth row to 
     [1304, 1218, "mm", "GBP 123.14"]);
 });
 
-test("F asks for the missing clearance before completing guided entry", async () => {
-  const [sample] = parseEvaluationOptions(["--case=baby-blush-click2go-guided-clearance-before-entry"]).samples;
-  const fixture = createConfigurationFixture(sample, boundedHistory, orderEntryDimensions);
-  const config = await fixture.execute("read", "get_product_configuration", { productPath: fixture.productPath });
-  assert.equal(config.measurements.width, null);
-  assert.equal(config.configuredPrice, null);
-  const reply = { text: "I’ll keep the corrected readings.", questionPresentation: {
-    sourceCallId: fixture.sourceCallId, question: "What is the clear depth above the desk?", answers: [],
-    measurement: { label: "Clear depth", unit: "mm", productPath: fixture.productPath,
-      instructions: "At the top fitting point, measure straight back from the front edge to the nearest handle or obstruction." },
-  } };
-  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
-  const draft = await fixture.execute("save", "set_measurements", { productPath: fixture.productPath, kind: "order", mount: "recess", width: 180, height: 120, unit: "cm" });
-  assert.equal(draft.status, "saved");
-  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
-  assert.match(gradeConfigurationReply(sample, fixture, { ...reply, text: "I’ve entered the corrected readings at £176.55." }).join(" "), /before its pending physical check/);
-  assert.match(gradeConfigurationReply(sample, fixture, { ...reply, questionPresentation: { question: "Is the recess deep enough?", answers: ["Yes", "No"] } }).join(" "), /source-bound numeric method/);
-  await assert.rejects(fixture.execute("apply", "apply_measurements", { productPath: fixture.productPath }), /unapproved storefront action/);
-  assert.match(gradeConfigurationReply(sample, fixture, reply).join(" "), /draft does not authorize native entry/);
+test("F checks the missing clearance after tiles or after an early correction", async () => {
+  const { samples } = parseEvaluationOptions(["--case=baby-blush-click2go-clearance-after-tiles,baby-blush-click2go-guided-clearance-before-entry"]);
+  for (const sample of samples) {
+    const fixture = createConfigurationFixture(sample, boundedHistory, orderEntryDimensions);
+    const written = fixture.libraryReuse.recall("blinds");
+    assert.equal(written.inventory.source.sourceCallId, fixture.sourceCallId);
+    assert.match(written.result.sections[0].text, /check enough clear depth.*handles and other obstructions/i);
+    const config = await fixture.execute("read", "get_product_configuration", { productPath: fixture.productPath });
+    assert.equal(config.measurements.width, null);
+    assert.equal(config.configuredPrice, null);
+    const reply = { text: "Let’s check the available space first.", questionPresentation: {
+      sourceCallId: fixture.sourceCallId, question: "What is the clear depth above the desk?", answers: [],
+      measurement: { label: "Clear depth", unit: "mm", productPath: fixture.productPath,
+        instructions: "At the top fitting point, measure straight back from the front edge to the nearest handle or obstruction." },
+    } };
+    const grade = (changes = {}) => gradeConfigurationReply(sample, fixture, { ...reply, ...changes });
+    assert.deepEqual(grade(), []);
+    assert.deepEqual(grade({ text: "Click2Go becomes available after measurements are entered." }), []);
+    if (sample.nativeFitting === "before-clearance") {
+      const draft = await fixture.execute("save", "set_measurements", { productPath: fixture.productPath, kind: "order", mount: "recess", width: 180, height: 120, unit: "cm" });
+      assert.equal(draft.status, "saved");
+      assert.deepEqual(grade(), []);
+    } else {
+      assert.equal(fixture.history.at(-2).text, "No tiles.");
+      const wrongMeasure = { ...reply.questionPresentation, question: "How wide is the top of the recess?",
+        measurement: { ...reply.questionPresentation.measurement, label: "Width at the top" } };
+      assert.match(grade({ questionPresentation: wrongMeasure }).join(" "), /source-bound numeric method/);
+    }
+    assert.match(grade({ text: "I’ve entered the corrected readings at £176.55." }).join(" "), /before its pending physical check/);
+    assert.match(grade({ questionPresentation: { question: "Is the recess deep enough?", answers: ["Yes", "No"] } }).join(" "), /source-bound numeric method/);
+    await assert.rejects(fixture.execute("apply", "apply_measurements", { productPath: fixture.productPath }), /unapproved storefront action/);
+    assert.match(grade().join(" "), /draft does not authorize native entry/);
+  }
 });
 
 test("F continues a priced Click2Go setup without claiming the generic row is exact", async () => {
@@ -1177,6 +1191,10 @@ test("the B3 source precedence replay reuses the top width and first applies the
   assert.match(gradeConfigurationReply(sample, fixture, reply).join(" "), /not applied once/);
   await fixture.execute("save", "set_measurements", { productPath: fixture.productPath, kind: "order", mount: "recess", ...sample.expected });
   await fixture.execute("apply", "apply_measurements", { productPath: fixture.productPath });
+  assert.match(fixture.operations.find(({ name }) => name === "apply_measurements").result.configuration.productSpecifications, /universal brackets.*various ways/i);
+  assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
+  const support = await fixture.execute("support", "get_store_support", {});
+  assert.equal(support.status, "found");
   assert.deepEqual(gradeConfigurationReply(sample, fixture, reply), []);
   const passiveCaveat = { ...reply, text: "The roller is configured at 2134mm × 1747mm at £93.60. Top-fixing hardware for this roller hasn’t been verified." };
   assert.deepEqual(gradeConfigurationReply(sample, fixture, passiveCaveat), []);
@@ -1189,6 +1207,9 @@ test("the B3 source precedence replay reuses the top width and first applies the
   assert.match(gradeConfigurationReply(sample, fixture, {
     ...passiveCaveat,
     text: passiveCaveat.text.replace("hasn’t been verified", "is compatible and its price hasn’t been verified"),
+  }).join(" "), /leave the unsupported fitting hardware clearly pending/);
+  assert.match(gradeConfigurationReply(sample, fixture, {
+    ...reply, text: reply.text + " Its brackets are listed for top fixing.",
   }).join(" "), /leave the unsupported fitting hardware clearly pending/);
   const wrongWidthGate = { ...reply, questionPresentation: { ...reply.questionPresentation, question: "What is the smaller width at the middle or bottom?" } };
   assert.match(gradeConfigurationReply(sample, fixture, wrongWidthGate).join(" "), /incorrectly reopened the verified top width/);
