@@ -22,6 +22,8 @@ const secret = "roman-burst-benchmark-synthetic-app-secret";
 const shops = ["hd-dev-single.myshopify.com", "hd-dev-multi.myshopify.com"];
 const prompt = "This is an isolated database benchmark turn.";
 const replyText = "The isolated database benchmark reply is ready.";
+const replyQuestion = "What would you like to do next?";
+const replyAnswers = ["Explore products", "Help me measure"];
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 const runtimeProbe = fileURLToPath(new URL("./runtime-probe.mjs", import.meta.url));
 
@@ -35,6 +37,8 @@ const { values: args } = parseArgs({
   options: {
     build: { type: "string", default: "build/server/index.js" },
     mode: { type: "string", default: "turn" },
+    "text-transport": { type: "string" },
+    "linked-gallery": { type: "boolean", default: false },
     concurrency: { type: "string", default: "30,50,100" },
     "history-turns": { type: "string", default: "0,132" },
     "pace-ms": { type: "string", default: "0" },
@@ -49,6 +53,9 @@ const { values: args } = parseArgs({
 const options = {
   build: resolve(root, args.build),
   mode: args.mode,
+  ...(args.mode === "turn" ? {
+    textTransport: args["text-transport"] ?? "full", linkedGallery: args["linked-gallery"],
+  } : {}),
   concurrency: args.concurrency.split(",").map((v) => integer(v, "concurrency", 1, 500)),
   histories: args["history-turns"].split(",").map((v) => integer(v, "history-turns", 0, 250)),
   paceMs: integer(args["pace-ms"], "pace-ms", 0, 30_000),
@@ -60,6 +67,11 @@ const options = {
 };
 if (!["turn", "bootstrap", "bootstrap-gallery"].includes(options.mode))
   throw new Error("mode must be turn, bootstrap, or bootstrap-gallery.");
+if (args["text-transport"] !== undefined &&
+    (options.mode !== "turn" || !["full", "compact"].includes(options.textTransport)))
+  throw new Error("text-transport must be full or compact and is only valid in turn mode.");
+if (args["linked-gallery"] && options.mode !== "turn")
+  throw new Error("linked-gallery is only valid in turn mode.");
 await access(options.build);
 
 async function listen(server) {
@@ -92,8 +104,8 @@ async function localProvider() {
       // Only the public message is streamed. The terminal call reviews private
       // memory with null, exactly as a real no-change turn would.
       const parameters = JSON.stringify({
-        productIds: [], question: "What would you like to do next?",
-        answers: ["Explore products", "Help me measure"], navigationActions: [],
+        productIds: [], question: replyQuestion,
+        answers: replyAnswers, navigationActions: [],
         message: replyText, memoryUpdate: null,
       });
       response.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -138,7 +150,7 @@ async function startRoman(databaseUrl, providerUrl, directory, concurrency) {
         ? databaseUrl : `${databaseUrl.replace(/;+$/, "")};connectionLimit=${options.sqlConnections}`,
       OPENAI_BASE_URL: providerUrl, OPENAI_API_KEY: "synthetic-not-a-real-key",
       SHOPIFY_APP_URL: "https://localhost", SHOPIFY_API_KEY: "synthetic-not-a-real-key", SHOPIFY_API_SECRET: secret,
-      SCOPES: "write_app_proxy", ROMAN_VISUALIZATIONS_ENABLED: "false", ROMAN_MEDIA_ROOT: join(directory, "media"),
+      SCOPES: "write_app_proxy", ROMAN_VISUALIZATIONS_ENABLED: String(!!options.linkedGallery), ROMAN_MEDIA_ROOT: join(directory, "media"),
       ROMAN_MAX_CONCURRENT_TURNS: String(Math.max(100, concurrency)),
       ...(options.appWorkerThreads === undefined ? {} : { TOKIO_WORKER_THREADS: String(options.appWorkerThreads) }),
     },
@@ -208,18 +220,20 @@ async function seed(database, count, historyTurns) {
     return {
       id: randomUUID(), requestId: randomUUID(), token: randomBytes(32).toString("base64url"),
       shop, origin: `https://${shop}`, ownerId: randomUUID(), galleryToken: randomBytes(32).toString("base64url"),
+      previousRevision: 2 * historyTurns, nextSequence: 2 * historyTurns,
     };
   });
-  if (options.mode === "bootstrap-gallery") {
+  if (options.mode === "bootstrap-gallery" || options.linkedGallery) {
     await database.galleryOwner.createMany({ data: lanes.map(({ ownerId, galleryToken, shop, origin }) => ({
       id: ownerId, tokenHash: sha256(galleryToken), shop, origin,
     })) });
   }
   if (options.mode !== "turn") return lanes;
-  await database.conversation.createMany({ data: lanes.map(({ id, token, shop, origin }) => ({
+  await database.conversation.createMany({ data: lanes.map(({ id, token, shop, origin, nextSequence, previousRevision, ownerId }) => ({
     id, shop, origin, credentialHash: sha256(token), credentialExpiresAt: future,
-    turnCount: historyTurns, nextSequence: 2 * historyTurns, revision: 2 * historyTurns,
+    turnCount: historyTurns, nextSequence, revision: previousRevision,
     memoThroughSequence: 2 * historyTurns - 1,
+    ...(options.linkedGallery && { galleryOwnerId: ownerId }),
   })) });
   for (const { id } of lanes) {
     if (!historyTurns) break;
@@ -277,10 +291,43 @@ async function readEvents(response, result, started) {
   }
 }
 
+function hasText(message, text) {
+  return Array.isArray(message?.parts) &&
+    message.parts.some((part) => part?.type === "text" && part.text === text);
+}
+
+function compactMessages(update, lane, fromRevision, start, count) {
+  const history = update.history;
+  if (
+    update.id !== lane.id || update.requestId !== lane.requestId ||
+    update.fromRevision !== fromRevision || update.revision !== fromRevision + 1 ||
+    update.streamRevision !== 0 || history?.start !== start ||
+    history.end !== start + count ||
+    (history.before !== null && history.before !== start) ||
+    !Array.isArray(history.entries) || history.entries.length !== count ||
+    !history.entries.every((entry, index) => entry?.sequence === start + index &&
+      typeof entry.message?.id === "string" && entry.message.id.length > 0)
+  ) return;
+  return history.entries.map(({ message }) => message);
+}
+
+function validFinishedCurrent(current, reply) {
+  const question = current?.pendingQuestion;
+  return current?.activeProduct === null && current.hasCustomerReply === true &&
+    question?.type === "question" && question.version === 1 &&
+    typeof question.invocationId === "string" && !!question.invocationId &&
+    question.question === replyQuestion && Array.isArray(question.answers) &&
+    question.answers.length === replyAnswers.length &&
+    replyAnswers.every((answer, index) => question.answers[index] === answer) &&
+    Array.isArray(reply?.parts) && reply.parts.some((part) =>
+      part?.type === "question" && part.invocationId === question.invocationId);
+}
+
 async function turn(baseUrl, lane, signal, result, started) {
   const path = `${baseUrl}/api/conversations/${lane.id}`;
   const headers = { Origin: lane.origin, Authorization: `Bearer ${lane.token}` };
-  const admission = await fetch(`${path}/messages`, {
+  const optIn = options.textTransport === "compact";
+  const admission = await fetch(`${path}/messages${optIn ? `?fromRevision=${lane.previousRevision}` : ""}`, {
     method: "POST", signal, headers: { ...headers, "Content-Type": "application/json" },
     body: JSON.stringify({ requestId: lane.requestId, text: prompt }),
   });
@@ -288,11 +335,25 @@ async function turn(baseUrl, lane, signal, result, started) {
   const admitted = await admission.json();
   result.admissionMs = performance.now() - started;
   if (admission.status !== 202) return;
-  const assistant = admitted.messages?.find((message) => message.role === "assistant" && message.status === "pending");
+  const compact = optIn && admitted.kind === "turnAccepted";
+  let assistant;
+  if (compact) {
+    const [user, pending] = compactMessages(admitted, lane, lane.previousRevision, lane.nextSequence, 2) ?? [];
+    if (user?.role !== "user" || user.status !== "complete" || user.requestId !== lane.requestId ||
+      !hasText(user, prompt) || pending?.id !== admitted.assistantId ||
+      pending?.role !== "assistant" || pending.status !== "pending") {
+      result.outcome = "invalid_admission_update";
+      return;
+    }
+    assistant = pending;
+  } else if (admitted.kind === undefined && admitted.id === lane.id && Array.isArray(admitted.messages)) {
+    assistant = admitted.messages.find((message) => message.role === "assistant" && message.status === "pending");
+  }
   if (!assistant) {
     result.outcome = "missing_admission_receipt";
     return;
   }
+  result.admissionTransport = compact ? "compact" : "full";
   result.assistantId = assistant.id;
   const events = await fetch(`${path}/events`, {
     signal, headers: { ...headers, Accept: "text/event-stream", "Accept-Encoding": "identity" },
@@ -300,18 +361,40 @@ async function turn(baseUrl, lane, signal, result, started) {
   await readEvents(events, result, started);
   // The SSE refresh tells the client to reconcile with the durable snapshot.
   // A missed stream (for example a 429) must not be scored as a finished turn.
-  const final = await fetch(path, { signal, headers });
+  const version = compact ? new URLSearchParams({
+    revision: String(admitted.revision), streamRevision: "0",
+    replyId: assistant.id, replyRequestId: lane.requestId,
+  }) : null;
+  const finalStarted = performance.now();
+  const final = await fetch(version ? `${path}?${version}` : path, { signal, headers });
   result.snapshotStatus = final.status;
   const snapshot = await final.json();
+  result.finalReadMs = performance.now() - finalStarted;
   if (!final.ok) {
     result.outcome = "snapshot_error";
     return;
   }
-  const reply = snapshot.messages?.find((message) => message.id === assistant.id);
+  let reply;
+  if (compact && snapshot.kind === "turnFinished") {
+    [reply] = compactMessages(snapshot, lane, admitted.revision, lane.nextSequence + 1, 1) ?? [];
+    if (snapshot.assistantId !== assistant.id || reply?.id !== assistant.id ||
+      reply.role !== "assistant" || reply.status !== "complete" ||
+      !validFinishedCurrent(snapshot.current, reply) || !hasText(reply, replyText)) {
+      result.outcome = "invalid_finished_update";
+      return;
+    }
+    result.finalTransport = "delta";
+    result.outcome = "complete";
+    return;
+  }
+  if (snapshot.kind === undefined && snapshot.id === lane.id && Array.isArray(snapshot.messages)) {
+    result.finalTransport = compact ? "fullFallback" : "full";
+    reply = snapshot.messages.find((message) => message.id === assistant.id);
+  }
   if (reply?.status !== "complete") {
     result.outcome = reply?.status ?? "missing_reply";
   } else {
-    result.outcome = !snapshot.busy && reply.parts?.some((part) => part.type === "text" && part.text === replyText)
+    result.outcome = snapshot.busy === false && hasText(reply, replyText)
       ? "complete" : "invalid_publication";
   }
 }
@@ -413,6 +496,11 @@ async function runScenario(concurrency, historyTurns, repeat) {
       outcomes: histogram(results.map(({ outcome }) => outcome)),
       sseStatus: histogram(results.flatMap(({ sseStatus }) => sseStatus ? [sseStatus] : [])),
       snapshotStatus: histogram(results.flatMap(({ snapshotStatus }) => snapshotStatus ? [snapshotStatus] : [])),
+      ...(options.mode === "turn" ? {
+        admissionTransport: histogram(results.map(({ admissionTransport }) => admissionTransport ?? "notReceived")),
+        finalTransport: histogram(results.map(({ finalTransport }) => finalTransport ?? "notReceived")),
+        finalReadMs: percentiles(results.map(({ finalReadMs }) => finalReadMs)),
+      } : {}),
       completionMs: percentiles(complete.map(({ elapsedMs }) => elapsedMs)),
       admissionMs: percentiles(results.map(({ admissionMs }) => admissionMs)),
       firstDraftMs: percentiles(results.map(({ firstDraftMs }) => firstDraftMs)),

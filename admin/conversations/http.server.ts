@@ -26,6 +26,14 @@ const errorCodes: Record<number, string> = {
   503: "unavailable",
 };
 
+export function conversationRevisionParam(query: URLSearchParams, name: string): number | undefined {
+  const [value, ...duplicates] = query.getAll(name);
+  if (value === undefined) return;
+  if (duplicates.length || !/^\d{1,16}$/.test(value) || !Number.isSafeInteger(Number(value)))
+    throw new ConversationError(400, "Send a valid conversation read version.");
+  return Number(value);
+}
+
 function headersFor(request: Request) {
   const headers = new Headers({
     "Cache-Control": "no-store",

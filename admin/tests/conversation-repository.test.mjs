@@ -1773,6 +1773,66 @@ test("scope revocation and uninstall deny credentials while retaining the conver
   assert.equal(await database.conversation.count(), 1);
 });
 
+test("authorization reads the bearer and fresh offline installation in one query", async () => {
+  const { conversationId, token } = await repository.createConversation(shop, origin);
+  const offlineId = `offline_${shop}`;
+  await database.session.update({
+    where: { id: offlineId },
+    data: { scope: "read_products, write_app_proxy " },
+  });
+  await database.session.create({
+    data: {
+      id: `online_${shop}`,
+      shop,
+      state: "test",
+      isOnline: true,
+      accessToken: "online-fixture",
+      scope: "write_app_proxy",
+    },
+  });
+  const probes = await captureProbeQueries(async (repo) => {
+    const authorization = await repo.authorizeCredential(conversationId, token);
+    assert.equal(authorization.id, conversationId);
+    assert.equal(authorization.shop, shop);
+    assert.deepEqual(Object.keys(authorization).sort(),
+      ["expiresAt", "galleryOwnerId", "id", "origin", "shop", "status"]);
+  });
+  assert.equal(probes.length, 1);
+  await database.session.update({
+    where: { id: offlineId },
+    data: { accessToken: "" },
+  });
+  await assert.rejects(repository.authorizeCredential(conversationId, token), { status: 401 });
+  await database.session.delete({ where: { id: offlineId } });
+  await assert.rejects(repository.authorizeCredential(conversationId, token), { status: 401 });
+});
+
+test("authorization preserves the selected offline installation when duplicate rows exist", async () => {
+  const { conversationId, token } = await repository.createConversation(shop, origin);
+  await database.session.create({
+    data: {
+      id: `legacy_${shop}`,
+      shop,
+      state: "test",
+      isOnline: false,
+      accessToken: "legacy-test-install-token",
+      scope: "read_products",
+    },
+  });
+  const selected = await database.session.findFirst({
+    where: { shop, isOnline: false },
+    select: { accessToken: true, scope: true },
+  });
+  const probes = await captureProbeQueries(async (repo) => {
+    if (selected.scope === "write_app_proxy") {
+      assert.equal((await repo.authorizeCredential(conversationId, token)).id, conversationId);
+    } else {
+      await assert.rejects(repo.authorizeCredential(conversationId, token), { status: 401 });
+    }
+  });
+  assert.equal(probes.length, 2);
+});
+
 test("turns persist ordered public messages and deduplicate the exact request", async () => {
   const { conversationId: id } = await repository.createConversation(
     shop,
@@ -1840,6 +1900,117 @@ test("turns persist ordered public messages and deduplicate the exact request", 
     next.history.map(({ role }) => role),
     ["user", "assistant", "user"],
   );
+});
+
+test("a finished reply delta projects the exact terminal row and retains authoritative current state", async () => {
+  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const oldProduct = { path: "/products/earlier-blind", title: "Earlier blind" };
+  const history = [
+    { role: "context", parts: [{ type: "navigation", version: 1, invocationId: randomUUID(), ...oldProduct }] },
+    ...Array.from({ length: 264 }, (_, index) => ({
+      role: index % 2 ? "assistant" : "user",
+      parts: [{ type: "text", text: "Earlier text" }],
+    })),
+  ];
+  await database.conversationMessage.createMany({
+    data: history.map(({ role, parts }, sequence) => ({
+      id: randomUUID(), requestId: randomUUID(), conversationId: id,
+      sequence, role, partsJson: JSON.stringify(parts), status: "complete",
+    })),
+  });
+  await database.conversation.update({
+    where: { id }, data: { nextSequence: history.length, revision: 10 },
+  });
+  const input = { requestId: randomUUID(), text: "What now?" };
+  const { snapshot: admitted, assistantId } = await repository.beginTurn(id, input);
+  const expected = { revision: admitted.revision, assistantId, requestId: input.requestId };
+  assert.equal(await repository.getFinishedTurn(id, expected), undefined, "pending is not terminal");
+  await repository.finishTurn(id, assistantId, {
+    status: "complete", text: "Both could work.",
+    questionPresentation: { callId: "ordinary-question", question: "Which finish?", answers: ["Wood", "Fabric"] },
+  });
+
+  const delta = await repository.getFinishedTurn(id, expected);
+  const full = await repository.getSnapshot(id);
+  const terminal = full.history.entries.at(-1);
+  assert.ok(full.history.entries.length > 1);
+  assert.deepEqual(delta, {
+    id, kind: "turnFinished", assistantId, requestId: input.requestId,
+    fromRevision: expected.revision, revision: full.revision, streamRevision: 0,
+    history: { start: terminal.sequence, end: terminal.sequence + 1, before: terminal.sequence, entries: [terminal] },
+    current: full.current,
+  });
+  assert.deepEqual(delta.current.activeProduct, oldProduct);
+  assert.equal(delta.current.pendingQuestion.question, "Which finish?");
+  assert.equal(await repository.getFinishedTurn(id, { ...expected, revision: expected.revision - 1 }), undefined);
+  assert.equal(await repository.getFinishedTurn(id, { ...expected, assistantId: randomUUID() }), undefined);
+  assert.equal(await repository.getFinishedTurn(id, { ...expected, requestId: randomUUID() }), undefined);
+  const { conversationId: other } = await repository.createConversation(shop, origin);
+  assert.equal(await repository.getFinishedTurn(other, expected), undefined);
+  await repository.appendJourney(id, pageView({ path: "/products/other" }));
+  assert.equal(await repository.getFinishedTurn(id, expected), undefined, "new durable rows require a snapshot");
+});
+
+test("a finished reply delta follows linked Gallery state without a selected photo", async () => {
+  const owner = await database.galleryOwner.create({
+    data: { id: randomUUID(), shop, origin, tokenHash: randomUUID() },
+  });
+  const { conversationId: id } = await repository.createConversation(shop, origin, owner.id);
+  const requestId = randomUUID();
+  const { snapshot: admitted, assistantId } = await repository.beginTurn(id, { requestId, text: "A plain question." });
+  await repository.finishTurn(id, assistantId, { status: "complete", text: "An ordinary answer." });
+  const expected = { revision: admitted.revision, assistantId, requestId };
+  const linked = await repository.getFinishedTurn(id, expected);
+  assert.equal(linked.current.selectedWindow, null);
+  assert.equal(typeof linked.current.galleryEnabled, "boolean");
+  assert.deepEqual(linked.current, (await repository.getSnapshot(id)).current);
+
+  // An external revocation need not change the conversation revision.
+  await database.galleryOwner.update({ where: { id: owner.id }, data: { revokedAt: new Date() } });
+  const revoked = await repository.getFinishedTurn(id, expected);
+  assert.equal(revoked.revision, linked.revision);
+  assert.equal(revoked.current.galleryEnabled, undefined);
+  assert.deepEqual(revoked.current, (await repository.getSnapshot(id)).current);
+});
+
+test("a finished reply delta declines selected photos, voice, tools and failed replies", async () => {
+  for (const scenario of ["selected photo", "voice", "tool", "navigation", "failed"]) {
+    const { conversationId: id } = await repository.createConversation(shop, origin);
+    const requestId = randomUUID();
+    const { snapshot: admitted, assistantId } = await repository.beginTurn(id, { requestId, text: "A plain question." });
+    await repository.finishTurn(id, assistantId, {
+      ...(scenario === "failed"
+        ? { status: "failed", text: "", error: "Failed." }
+        : { status: "complete", text: "A short answer." }),
+      ...(scenario === "navigation" ? { questionPresentation: {
+        callId: "question-with-navigation", question: "Which finish?", answers: ["Wood", "Fabric"],
+        navigationActions: [{ label: "View Cart", view: "cart" }],
+      } } : {}),
+    });
+    // These fixtures keep the same revision deliberately, so the specific
+    // scope guards prove they fall back without relying on a version mismatch.
+    if (scenario === "selected photo") {
+      const owner = await database.galleryOwner.create({
+        data: { id: randomUUID(), shop, origin, tokenHash: randomUUID() },
+      });
+      await database.conversation.update({
+        where: { id }, data: { galleryOwnerId: owner.id, selectedWindowPhotoId: randomUUID() },
+      });
+    }
+    if (scenario === "voice") await database.voiceSession.create({
+      data: {
+        id: randomUUID(), conversationId: id, clientId: randomUUID(),
+        status: "closed", leaseExpiresAt: new Date(), closedAt: new Date(),
+      },
+    });
+    if (scenario === "tool") await database.toolInvocation.create({
+      data: {
+        id: randomUUID(), conversationId: id, assistantId,
+        providerCallId: "another-tool", argumentsJson: "{}", name: "get_store_support", status: "complete",
+      },
+    });
+    assert.equal(await repository.getFinishedTurn(id, { revision: admitted.revision, assistantId, requestId }), undefined, scenario);
+  }
 });
 
 test("plain text claims commit before constructing the model and public snapshots", async () => {

@@ -98,6 +98,7 @@ const runnerBundle = await build({
          export const finishTurn=(...args)=>mock.finish(...args);
          export const failPending=()=>{};
          export const getReadRevision=()=>0;
+         export const getFinishedTurn=()=>undefined;
          export const endConversation=(...args)=>mock.end(...args);`,
         }));
       },

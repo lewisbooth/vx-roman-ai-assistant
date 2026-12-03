@@ -22,12 +22,12 @@ import {
   randomUUID,
   timingSafeEqual,
 } from "node:crypto";
-import type {
-  Conversation,
-  ConversationMessage as StoredMessage,
-  ToolInvocation as StoredTool,
-  VoiceSession,
-  VoiceTranscript,
+import {
+  type Conversation,
+  type ConversationMessage as StoredMessage,
+  type ToolInvocation as StoredTool,
+  type VoiceSession,
+  type VoiceTranscript,
   Prisma,
 } from "@prisma/client";
 import type {
@@ -36,7 +36,9 @@ import type {
   ConversationHistoryPage,
   ConversationCurrentState,
   ConversationMessage,
+  ConversationTurnFinished,
   ConversationSnapshot,
+  ConversationTurnAccepted,
   SendMessageInput,
   ConversationPart,
   BrowserToolInvocation,
@@ -165,6 +167,8 @@ import {
 const processStartedAt = new Date();
 const credentialLifetimeMs = 7 * 24 * 60 * 60 * 1000;
 const productIdPattern = /^gid:\/\/shopify\/Product\/\d+$/;
+// Bound pool admission independently of database transaction execution.
+const conversationPoolWaitMs = 10_000;
 const uuidPattern =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -1000,21 +1004,26 @@ export async function createConversation(
   };
 }
 
+type CredentialAuthorizationRow = Pick<
+  Conversation,
+  "id" | "shop" | "origin" | "status" | "galleryOwnerId" | "credentialHash" | "credentialExpiresAt"
+> & { hasAccessToken: boolean | null; scope: string | null };
+
 export async function authorizeCredential(id: string, token: string) {
   if (!uuidPattern.test(id) || !/^[A-Za-z0-9_-]{43}$/.test(token))
     unauthorized();
-  const conversation = await prisma.conversation.findUnique({
-    where: { id },
-    select: {
-      id: true,
-      shop: true,
-      origin: true,
-      status: true,
-      galleryOwnerId: true,
-      credentialHash: true,
-      credentialExpiresAt: true,
-    },
-  });
+  const [conversation, duplicateInstallation] = await prisma.$queryRaw<CredentialAuthorizationRow[]>`
+    SELECT c.[id], c.[shop], c.[origin], c.[status], c.[galleryOwnerId],
+      c.[credentialHash], c.[credentialExpiresAt], installation.[hasAccessToken], installation.[scope]
+    FROM [dbo].[Conversation] AS c
+    OUTER APPLY (
+      SELECT TOP (2) CAST(CASE WHEN DATALENGTH(s.[accessToken]) > 0 THEN 1 ELSE 0 END AS bit) AS [hasAccessToken],
+        s.[scope]
+      FROM [dbo].[Session] AS s
+      WHERE s.[shop] = c.[shop] AND s.[isOnline] = 0
+    ) AS installation
+    WHERE c.[id] = ${id}
+  `;
   const suppliedHash = Buffer.from(tokenHash(token), "hex");
   const expectedHash = Buffer.from(
     conversation?.credentialHash ?? "0".repeat(64),
@@ -1027,13 +1036,19 @@ export async function authorizeCredential(id: string, token: string) {
     conversation.credentialExpiresAt.getTime() <= Date.now()
   )
     unauthorized();
-  const installation = await prisma.session.findFirst({
-    where: { shop: conversation.shop, isOnline: false },
-    select: { accessToken: true, scope: true },
-  });
+  let { hasAccessToken, scope } = conversation;
+  if (duplicateInstallation) {
+    // Retain the existing installation selection if old or duplicate rows coexist.
+    const installation = await prisma.session.findFirst({
+      where: { shop: conversation.shop, isOnline: false },
+      select: { accessToken: true, scope: true },
+    });
+    hasAccessToken = Boolean(installation?.accessToken);
+    scope = installation?.scope ?? null;
+  }
   if (
-    !installation?.accessToken ||
-    !installation.scope
+    !hasAccessToken ||
+    !scope
       ?.split(",")
       .map((scope) => scope.trim())
       .includes("write_app_proxy")
@@ -1110,8 +1125,81 @@ export async function getSnapshot(id: string): Promise<ConversationSnapshot> {
   // Do not repeat optimistic reads under churn or return mixed revisions.
   return prisma.$transaction(async (transaction) =>
     readSnapshot(transaction, await readHead(transaction)),
-    { isolationLevel: "Snapshot" },
+    { isolationLevel: "Snapshot", maxWait: conversationPoolWaitMs },
   );
+}
+
+type FinishedTurnVersion = { revision: number; assistantId: string; requestId: string };
+type CurrentContextConversation = Pick<
+  Conversation,
+  "origin" | "shop" | "status" | "galleryOwnerId" | "selectedWindowPhotoId"
+>;
+
+/** Reconcile just the terminal row of an exactly matched, ordinary text turn. */
+export async function getFinishedTurn(
+  id: string,
+  expected: FinishedTurnVersion,
+): Promise<ConversationTurnFinished | undefined> {
+  const revision = expected.revision + 1;
+  if (!Number.isInteger(revision) || revision < 2 || revision > 2_147_483_647) return;
+  return prisma.$transaction(async (transaction) => {
+    // Any other durable transition, extra row, voice, or externally changing
+    // selected photo needs a snapshot. Only a completed terminal question tool
+    // can accompany this delta, since its entire public state is in the reply.
+    const [row] = await transaction.$queryRaw<Array<StoredMessage & Pick<
+      Conversation, "origin" | "shop" | "galleryOwnerId"
+    >>>`
+      SELECT a.*, c.[origin], c.[shop], c.[galleryOwnerId]
+      FROM [dbo].[Conversation] AS c
+      JOIN [dbo].[ConversationMessage] AS a
+        ON a.[conversationId] = c.[id] AND a.[sequence] = c.[nextSequence] - 1
+      JOIN [dbo].[ConversationMessage] AS u
+        ON u.[conversationId] = c.[id] AND u.[sequence] = a.[sequence] - 1
+          AND u.[requestId] = a.[requestId] AND u.[role] = N'user' AND u.[status] = N'complete'
+      WHERE c.[id] = ${id} AND c.[status] = N'active' AND c.[revision] = ${revision}
+        AND c.[pendingRequestId] IS NULL AND c.[selectedWindowPhotoId] IS NULL
+        AND a.[id] = ${expected.assistantId} AND a.[requestId] = ${expected.requestId}
+        AND a.[role] = N'assistant' AND a.[status] = N'complete' AND a.[completedAt] IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM [dbo].[ConversationMessage] AS pending
+          WHERE pending.[conversationId] = c.[id] AND pending.[status] = N'pending'
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM [dbo].[VoiceSession] AS voice WHERE voice.[conversationId] = c.[id]
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM [dbo].[ToolInvocation] AS tool
+          WHERE tool.[conversationId] = c.[id] AND (
+            tool.[status] IN (N'pending', N'running')
+            OR (tool.[assistantId] = a.[id] AND (tool.[name] <> N'ask_question' OR tool.[status] <> N'complete'))
+          )
+        )
+    `;
+    if (!row || row.id !== expected.assistantId || row.requestId !== expected.requestId) return;
+    const { origin, shop, galleryOwnerId, ...assistant } = row;
+    const entry = publicEntry(conversationEntries({
+      origin, messages: [assistant], voiceTranscripts: [],
+    })[0]);
+    if (!("message" in entry) || !entry.message.parts.length ||
+      !entry.message.parts.every((part) => part.type === "text" ||
+        (part.type === "question" && !part.measurement && !part.voiceReply && !part.navigationActions?.length)))
+      return;
+    const { current } = await getCurrentContext(id, transaction, {
+      conversation: { origin, shop, status: "active", galleryOwnerId, selectedWindowPhotoId: null },
+      modelGalleryFacts: false,
+    });
+    return {
+      kind: "turnFinished",
+      id,
+      requestId: expected.requestId,
+      assistantId: expected.assistantId,
+      fromRevision: expected.revision,
+      revision,
+      streamRevision: 0,
+      history: { start: entry.sequence, end: entry.sequence + 1, before: entry.sequence || null, entries: [entry] },
+      current,
+    };
+  }, { isolationLevel: "Snapshot", maxWait: conversationPoolWaitMs });
 }
 
 function isPageObservation(row: StoredMessage): boolean {
@@ -1204,7 +1292,7 @@ export async function getGuideProductPage(id: string) {
 export async function getCurrentContext(
   id: string,
   transaction: Prisma.TransactionClient = prisma,
-  options: { conversation?: Conversation; modelGalleryFacts?: boolean } = {},
+  options: { conversation?: CurrentContextConversation; modelGalleryFacts?: boolean } = {},
 ) {
   const conversation = options.conversation ? {
     ...options.conversation,
@@ -1899,8 +1987,19 @@ type StartedTurn = {
   chosenProductPath?: string;
 };
 
+type ReplyPreparation = Omit<StartedTurn, "snapshot" | "assistantId"> & {
+  assistantId: string;
+  current: ConversationCurrentState;
+};
+
+type AcceptedTurn = {
+  accepted: ConversationTurnAccepted;
+  prepare: () => Promise<ReplyPreparation>;
+};
+
 type TurnClaim = {
   conversation: Conversation;
+  userId: string | null;
   assistantId: string;
   recallSequence: number;
   now: Date;
@@ -1910,7 +2009,17 @@ type TurnClaim = {
 async function prepareAdmittedTurn(
   transaction: Prisma.TransactionClient,
   claim: TurnClaim,
-): Promise<StartedTurn> {
+): Promise<ReplyPreparation & StartedTurn>;
+async function prepareAdmittedTurn(
+  transaction: Prisma.TransactionClient,
+  claim: TurnClaim,
+  includeSnapshot: false,
+): Promise<ReplyPreparation>;
+async function prepareAdmittedTurn(
+  transaction: Prisma.TransactionClient,
+  claim: TurnClaim,
+  includeSnapshot = true,
+): Promise<ReplyPreparation & { snapshot?: ConversationSnapshot }> {
   const { conversation, assistantId, recallSequence, now, chosenProductPath } = claim;
   const { id, origin } = conversation;
   const throughSequence = conversation.nextSequence - 1;
@@ -1923,14 +2032,15 @@ async function prepareAdmittedTurn(
   ]);
   const [history, publicSnapshot, observation] = await Promise.all([
     readHistoryForModel(transaction, conversation, context, throughSequence, checkpoints, PRIMARY_TEXT_MODEL),
-    readSnapshot(transaction, conversation, context),
+    includeSnapshot ? readSnapshot(transaction, conversation, context) : undefined,
     readMeasurementObservation(transaction, conversation, visit.latestPage, now),
   ]);
   const applicationState = history.at(-1);
   if (applicationState?.source === "application_state" && observation)
     applicationState.measurementObservation = observation;
   return {
-    snapshot: publicSnapshot,
+    ...(publicSnapshot && { snapshot: publicSnapshot }),
+    current: context.current,
     guidePage: visit.page,
     assistantId,
     history,
@@ -1948,6 +2058,62 @@ async function prepareAdmittedTurn(
   };
 }
 
+/** The owning conversation row is already locked. A guard miss has no side effects. */
+async function advanceTurnClaim(
+  transaction: Prisma.TransactionClient,
+  id: string,
+  requestId: string,
+  slots: 1 | 2,
+  validatedSequence?: number,
+): Promise<Conversation | undefined> {
+  const guard = validatedSequence === undefined
+    ? Prisma.sql`
+        NOT EXISTS (
+          SELECT 1 FROM [dbo].[ConversationMessage] AS m
+          WHERE m.[conversationId] = c.[id] AND m.[status] = N'pending'
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM [dbo].[ConversationMessage] AS m
+          WHERE m.[conversationId] = c.[id] AND m.[requestId] = ${requestId} AND m.[role] = N'user'
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM [dbo].[VoiceSession] AS v
+          WHERE v.[conversationId] = c.[id] AND v.[status] IN (N'starting', N'active')
+        )
+      `
+    : Prisma.sql`c.[nextSequence] = ${validatedSequence}`;
+  const [claimed] = await transaction.$queryRaw<Conversation[]>`
+    UPDATE c SET
+      [pendingRequestId] = ${requestId},
+      [turnCount] = c.[turnCount] + 1,
+      [nextSequence] = c.[nextSequence] + ${slots},
+      [revision] = c.[revision] + 1,
+      [updatedAt] = ${new Date()}
+    OUTPUT INSERTED.*
+    FROM [dbo].[Conversation] AS c
+    WHERE c.[id] = ${id} AND c.[status] = N'active'
+      AND c.[pendingRequestId] IS NULL AND ${guard}
+  `;
+  return claimed;
+}
+
+export function beginTurn(
+  id: string,
+  input: SendMessageInput,
+  voiceId?: string,
+  resumeQuestionId?: string,
+  speech?: Pick<VoiceTurnPart, "throughSequence" | "offsetMs">,
+  write?: TurnWriter,
+): Promise<StartedTurn>;
+export function beginTurn(
+  id: string,
+  input: SendMessageInput,
+  voiceId: undefined,
+  resumeQuestionId: undefined,
+  speech: undefined,
+  write: TurnWriter,
+  fromRevision: number | undefined,
+): Promise<StartedTurn | AcceptedTurn>;
 export async function beginTurn(
   id: string,
   input: SendMessageInput,
@@ -1955,7 +2121,8 @@ export async function beginTurn(
   resumeQuestionId?: string,
   speech?: Pick<VoiceTurnPart, "throughSequence" | "offsetMs">,
   write: TurnWriter = (work) => work(),
-): Promise<StartedTurn> {
+  fromRevision?: number,
+): Promise<StartedTurn | AcceptedTurn> {
   if (
     !uuidPattern.test(input.requestId) ||
     (!voiceId && !input.text.trim()) ||
@@ -1991,148 +2158,141 @@ export async function beginTurn(
       );
     }
   }
+  const canAcknowledgeCompactly = ({ conversation, userId }: TurnClaim) =>
+    fromRevision !== undefined && conversation.revision === fromRevision + 1 &&
+    userId !== null && !selectedProduct && !conversation.selectedWindowPhotoId;
   // Bound the wait for a pooled SQL connection separately from transaction work.
   const admitted = await write(() => withConversationWrite(id, async (transaction): Promise<StartedTurn | TurnClaim> => {
-    await expireVoiceSessions(transaction, id);
-    // Voice and explicit card selections can refer to older source rows. Plain
-    // text needs only the conversation head and the exact admission guards.
-    const detailed = voiceId || selectedProduct ? await loadConversation(transaction, id) : undefined;
-    const conversation = detailed ?? await transaction.conversation.findUnique({ where: { id } });
-    if (!conversation)
-      throw new ConversationError(404, "This chat could not be found. Start a new chat.");
-    requireActive(conversation);
-    const selection = selectedProduct && detailed
-      ? selectedCarouselProduct(detailed, selectedProduct)
+    const slots = voiceId ? 1 : 2;
+    const userPart: Extract<ConversationPart, { type: "text" }> = { type: "text", text: input.text };
+    let chosenProductPath: string | undefined;
+    // Ordinary typed text can claim the head without separately probing for
+    // duplicates, pending rows or voice. Guard misses retain the exact checks.
+    let updated = !voiceId && !selectedProduct
+      ? await advanceTurnClaim(transaction, id, input.requestId, slots)
       : undefined;
-    const choice = selection?.choice;
-    const userParts = [
-      {
-        type: "text",
-        text: input.text,
-        ...(choice ? { productChoice: choice } : {}),
-      },
-    ];
-    if (
-      resumeQuestionId !== undefined && detailed &&
-      latestQuestion(conversationTimeline(detailed))?.invocationId !==
-        resumeQuestionId
-    )
-      return {
-        snapshot: snapshot(detailed),
-        assistantId: null,
-        history: [],
-        origin: conversation.origin,
-      };
-    const role = voiceId ? "context" : "user";
-    const existing = await transaction.conversationMessage.findUnique({
-      where: { conversationId_requestId_role: { conversationId: id, requestId: input.requestId, role } },
-    });
-    if (existing) {
-      if (!voiceId && existing.partsJson !== JSON.stringify(userParts))
-        throw new ConversationError(
-          400,
-          "This request ID was already used for a different message.",
-        );
-      if (voiceId && JSON.stringify(parts(existing, conversation.origin).find((part) => part.type === "voice_turn")) !== JSON.stringify(voiceTurn))
-        throw new ConversationError(400, "This request ID was already used for a different voice turn.");
-      return {
-        snapshot: detailed ? snapshot(detailed) : await readSnapshot(transaction, conversation),
-        assistantId: null,
-        history: [],
-        origin: conversation.origin,
-      };
-    }
-    if (
-      conversation.pendingRequestId ||
-      await transaction.conversationMessage.findFirst({
-        where: { conversationId: id, status: "pending" },
-        select: { id: true },
-      })
-    ) {
-      throw new ConversationError(
-        409,
-        "Roman is still replying. Wait for that reply before sending another message.",
-      );
-    }
-    const voice = await transaction.voiceSession.findFirst({
-      where: { conversationId: id, status: { in: ["starting", "active"] } },
-      select: { id: true },
-    });
-    if (voiceId ? voice?.id !== voiceId : !!voice)
-      throw new ConversationError(
-        409,
-        voiceId
-          ? "This voice session has ended."
-          : "Switch to text before sending a typed message.",
-      );
-    let chosenProductPath = selection?.chosenProductPath;
-    if (voiceId && detailed && !voiceTurn && !resumeQuestionId) {
-      // Voice choices are accepted before the advisor starts. Bind only the
-      // stored input that owns this exact request and voice session.
-      const accepted = detailed.messages.find((message) =>
-        message.id === input.requestId &&
-        message.requestId === input.requestId &&
-        message.role === "user" &&
-        message.status === "complete",
-      );
-      const part = accepted && parts(accepted, conversation.origin)[0];
-      if (part?.type === "text" && part.productChoice?.voiceId === voiceId)
-        chosenProductPath = selectedCarouselProduct(detailed, part.productChoice).chosenProductPath;
-    }
-    if (voiceTurn && detailed) {
-      const caption = await transaction.voiceTranscript.findFirst({
-        where: { conversationId: id, voiceId, sequence: voiceTurn.throughSequence, role: "user" },
+    if (!updated) {
+      await expireVoiceSessions(transaction, id);
+      // Voice and explicit card selections can refer to older source rows.
+      const detailed = voiceId || selectedProduct ? await loadConversation(transaction, id) : undefined;
+      const conversation = detailed ?? await transaction.conversation.findUnique({ where: { id } });
+      if (!conversation)
+        throw new ConversationError(404, "This chat could not be found. Start a new chat.");
+      requireActive(conversation);
+      const selection = selectedProduct && detailed
+        ? selectedCarouselProduct(detailed, selectedProduct)
+        : undefined;
+      if (selection) userPart.productChoice = selection.choice;
+      if (
+        resumeQuestionId !== undefined && detailed &&
+        latestQuestion(conversationTimeline(detailed))?.invocationId !==
+          resumeQuestionId
+      )
+        return {
+          snapshot: snapshot(detailed),
+          assistantId: null,
+          history: [],
+          origin: conversation.origin,
+        };
+      const role = voiceId ? "context" : "user";
+      const existing = await transaction.conversationMessage.findUnique({
+        where: { conversationId_requestId_role: { conversationId: id, requestId: input.requestId, role } },
       });
-      const previous = detailed.messages.flatMap((message) => parts(message, conversation.origin))
-        .filter((part): part is VoiceTurnPart => part.type === "voice_turn" && part.voiceId === voiceId).at(-1);
-      if (!caption || !caption.text.trim() || caption.startMs > voiceTurn.offsetMs ||
-        (previous && (voiceTurn.offsetMs <= previous.offsetMs || voiceTurn.throughSequence <= previous.throughSequence)))
-        throw new ConversationError(409, "This voice turn has no fresh matching speech.");
+      if (existing) {
+        if (!voiceId && existing.partsJson !== JSON.stringify([userPart]))
+          throw new ConversationError(
+            400,
+            "This request ID was already used for a different message.",
+          );
+        if (voiceId && JSON.stringify(parts(existing, conversation.origin).find((part) => part.type === "voice_turn")) !== JSON.stringify(voiceTurn))
+          throw new ConversationError(400, "This request ID was already used for a different voice turn.");
+        return {
+          snapshot: detailed ? snapshot(detailed) : await readSnapshot(transaction, conversation),
+          assistantId: null,
+          history: [],
+          origin: conversation.origin,
+        };
+      }
+      if (
+        conversation.pendingRequestId ||
+        await transaction.conversationMessage.findFirst({
+          where: { conversationId: id, status: "pending" },
+          select: { id: true },
+        })
+      ) {
+        throw new ConversationError(
+          409,
+          "Roman is still replying. Wait for that reply before sending another message.",
+        );
+      }
+      const voice = await transaction.voiceSession.findFirst({
+        where: { conversationId: id, status: { in: ["starting", "active"] } },
+        select: { id: true },
+      });
+      if (voiceId ? voice?.id !== voiceId : !!voice)
+        throw new ConversationError(
+          409,
+          voiceId
+            ? "This voice session has ended."
+            : "Switch to text before sending a typed message.",
+        );
+      chosenProductPath = selection?.chosenProductPath;
+      if (voiceId && detailed && !voiceTurn && !resumeQuestionId) {
+        // Voice choices are accepted before the advisor starts. Bind only the
+        // stored input that owns this exact request and voice session.
+        const accepted = detailed.messages.find((message) =>
+          message.id === input.requestId &&
+          message.requestId === input.requestId &&
+          message.role === "user" &&
+          message.status === "complete",
+        );
+        const part = accepted && parts(accepted, conversation.origin)[0];
+        if (part?.type === "text" && part.productChoice?.voiceId === voiceId)
+          chosenProductPath = selectedCarouselProduct(detailed, part.productChoice).chosenProductPath;
+      }
+      if (voiceTurn && detailed) {
+        const caption = await transaction.voiceTranscript.findFirst({
+          where: { conversationId: id, voiceId, sequence: voiceTurn.throughSequence, role: "user" },
+        });
+        const previous = detailed.messages.flatMap((message) => parts(message, conversation.origin))
+          .filter((part): part is VoiceTurnPart => part.type === "voice_turn" && part.voiceId === voiceId).at(-1);
+        if (!caption || !caption.text.trim() || caption.startMs > voiceTurn.offsetMs ||
+          (previous && (voiceTurn.offsetMs <= previous.offsetMs || voiceTurn.throughSequence <= previous.throughSequence)))
+          throw new ConversationError(409, "This voice turn has no fresh matching speech.");
+      }
+      updated = await advanceTurnClaim(transaction, id, input.requestId, slots, conversation.nextSequence);
+      if (!updated)
+        throw new ConversationError(
+          409,
+          "Roman is still replying. Wait for that reply before sending another message.",
+        );
     }
-    const claimed = await transaction.conversation.updateMany({
-      where: {
-        id,
-        status: "active",
-        pendingRequestId: null,
-        nextSequence: conversation.nextSequence,
-      },
-      data: {
-        pendingRequestId: input.requestId,
-        turnCount: { increment: 1 },
-        nextSequence: { increment: voiceId ? 1 : 2 },
-        revision: { increment: 1 },
-      },
-    });
-    if (claimed.count !== 1)
-      throw new ConversationError(
-        409,
-        "Roman is still replying. Wait for that reply before sending another message.",
-      );
-    const updated = await transaction.conversation.findUniqueOrThrow({ where: { id } });
+    const firstSequence = updated.nextSequence - slots;
+    const userId = voiceId ? null : randomUUID();
     const assistantId = randomUUID();
     const now = new Date();
     await transaction.conversationMessage.createMany({
       data: [
-        ...(voiceId
-          ? []
-          : [
+        ...(userId
+          ? [
               {
-                id: randomUUID(),
+                id: userId,
                 conversationId: id,
                 requestId: input.requestId,
-                sequence: conversation.nextSequence,
+                sequence: firstSequence,
                 role: "user",
                 status: "complete",
-                partsJson: JSON.stringify(userParts),
+                partsJson: JSON.stringify([userPart]),
                 createdAt: now,
                 completedAt: now,
               },
-            ]),
+            ]
+          : []),
         {
           id: assistantId,
           conversationId: id,
           requestId: input.requestId,
-          sequence: conversation.nextSequence + (voiceId ? 0 : 1),
+          sequence: updated.nextSequence - 1,
           role: voiceId ? "context" : "assistant",
           status: "pending",
           partsJson: JSON.stringify(
@@ -2144,43 +2304,73 @@ export async function beginTurn(
     });
     const claim = {
       conversation: updated,
+      userId,
       assistantId,
-      recallSequence: voiceTurn?.throughSequence ?? conversation.nextSequence,
+      recallSequence: voiceTurn?.throughSequence ?? firstSequence,
       now,
       chosenProductPath,
     };
     // Gallery and voice evidence also changes independently of the text revision.
-    if (voiceId || updated.galleryOwnerId || updated.selectedWindowPhotoId)
+    if (voiceId || updated.selectedWindowPhotoId ||
+      (updated.galleryOwnerId && !canAcknowledgeCompactly(claim)))
       return prepareAdmittedTurn(transaction, claim);
     return claim;
-  }, { maxWait: 10_000 }), "admission");
+  }, { maxWait: conversationPoolWaitMs }), "admission");
   if (!("conversation" in admitted)) return admitted;
 
-  try {
-    const prepared = await prepareAdmittedTurn(prisma, admitted);
+  const claim = admitted;
+  async function prepare<T>(read: (db: Prisma.TransactionClient, claim: TurnClaim) => Promise<T>) {
     const ownsClaim = { id, status: "active", pendingRequestId: input.requestId };
-    const unchanged = await prisma.conversation.findFirst({
-      where: { ...ownsClaim, revision: admitted.conversation.revision },
-      select: { id: true },
-    });
-    if (unchanged) return prepared;
-
-    // A concurrent page or ownership change invalidates the optimistic read.
-    // Prepare once from the latest coherent head, while keeping the same claim.
-    return await write(() => prisma.$transaction(async (transaction) => {
+    const prepareCoherently = () => write(() => prisma.$transaction(async (transaction) => {
       const conversation = await transaction.conversation.findFirst({ where: ownsClaim });
       if (!conversation) throw new ConversationError(409, "This reply is no longer pending.");
-      return prepareAdmittedTurn(transaction, { ...admitted, conversation });
-    }, { isolationLevel: "Snapshot" }), "continuation");
-  } catch (error) {
-    // Never retry the claim after commit. Close out only this exact undispatched reply.
-    await write(() => finishTurn(id, admitted.assistantId, {
-      text: "",
-      status: "failed",
-      error: "Roman could not finish this reply. Please send another message to continue.",
-    }), "continuation");
-    throw error;
+      return read(transaction, { ...claim, conversation });
+    }, { isolationLevel: "Snapshot", maxWait: conversationPoolWaitMs }), "continuation");
+    try {
+      // Gallery state can change without advancing the durable chat revision.
+      if (claim.conversation.galleryOwnerId) return await prepareCoherently();
+      const prepared = await read(prisma, claim);
+      const unchanged = await prisma.conversation.findFirst({
+        where: { ...ownsClaim, revision: claim.conversation.revision },
+        select: { id: true },
+      });
+      if (unchanged) return prepared;
+
+      // Rebuild from a coherent head once if the optimistic read overlapped a write.
+      return await prepareCoherently();
+    } catch (error) {
+      // Never retry the committed claim. Close out this exact undispatched reply.
+      await write(() => finishTurn(id, claim.assistantId, {
+        text: "",
+        status: "failed",
+        error: "Roman could not finish this reply. Please send another message to continue.",
+      }), "continuation");
+      throw error;
+    }
   }
+
+  const { conversation, userId, assistantId, now } = claim;
+  if (fromRevision === undefined || !userId || !canAcknowledgeCompactly(claim))
+    return prepare((db, claim) => prepareAdmittedTurn(db, claim));
+
+  // Append the exact committed receipts. Older or complex clients still get
+  // the authoritative snapshot and do not need to interpret partial state.
+  const end = conversation.nextSequence;
+  const start = end - 2;
+  const createdAt = now.toISOString();
+  return {
+    accepted: {
+      kind: "turnAccepted", id, requestId: input.requestId, assistantId,
+      fromRevision, revision: conversation.revision, streamRevision: 0,
+      history: { start, end, before: start || null, entries: [
+        { sequence: start, message: { id: userId, requestId: input.requestId,
+          role: "user", status: "complete", parts: [{ type: "text", text: input.text }], createdAt } },
+        { sequence: start + 1, message: { id: assistantId,
+          role: "assistant", status: "pending", parts: [{ type: "text", text: "" }], createdAt } },
+      ] },
+    },
+    prepare: () => prepare((db, claim) => prepareAdmittedTurn(db, claim, false)),
+  };
 }
 
 function validateLibraryMeasurementSource(

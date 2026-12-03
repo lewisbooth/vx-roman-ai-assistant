@@ -1282,6 +1282,134 @@ test("the initial stream refresh uses the read version from the message acknowle
   });
 });
 
+const compactAssistantId = "22222222-2222-4222-8222-222222222222";
+
+async function submitCompactReply(t, { badReceipt = false } = {}) {
+  const ctx = setup(t, { replyEvents: true });
+  ctx.client.setOpen(true);
+  const sent = ctx.client.sendMessage("Blue velvet");
+  const previousQuestion = {
+    type: "question", version: 1, invocationId: "33333333-3333-4333-8333-333333333333",
+    question: "Which fabric?", answers: ["Blue velvet", "Linen"],
+  };
+  const base = {
+    ...complete,
+    messages: [complete.messages[0], {
+      ...complete.messages[1],
+      parts: [...complete.messages[1].parts, previousQuestion],
+    }],
+  };
+  ctx.respond(0, { ...access, conversation: base });
+  await until(() => ctx.calls.length === 2, "Message was not submitted");
+  const url = `${access.apiBaseUrl}/${conversationId}`;
+  assert.equal(ctx.calls[1].url, `${url}/messages?fromRevision=2`);
+  assert.equal(ctx.client.getSnapshot().conversation.current.pendingQuestion.invocationId, previousQuestion.invocationId);
+  const { requestId } = ctx.calls[1].body;
+  const user = {
+    ...pending.messages[0],
+    id: "44444444-4444-4444-8444-444444444444",
+    parts: [{ type: "text", text: "Blue velvet" }],
+    requestId,
+  };
+  const assistant = { ...pending.messages[1], id: compactAssistantId };
+  const ack = {
+    kind: "turnAccepted", id: conversationId,
+    requestId, assistantId: compactAssistantId, fromRevision: 2, revision: 3, streamRevision: 0,
+    history: {
+      start: 2, end: 4, before: 2,
+      entries: [{ sequence: 2, message: user }, { sequence: 3, message: assistant }],
+    },
+  };
+  const final = { ...assistant, status: "complete", parts: [{ type: "text", text: "Here's a fabric option." }] };
+  const full = { ...base, revision: 4, messages: [...base.messages, user, final] };
+  if (badReceipt) {
+    ctx.respond(1, { ...ack, requestId: "55555555-5555-4555-8555-555555555555" }, 202);
+    await until(() => ctx.calls.length === 3, "Invalid acknowledgement did not request full state");
+    assert.equal(ctx.calls[2].url, url);
+    ctx.respond(2, full);
+  } else ctx.respond(1, ack, 202);
+  await sent;
+  return { ctx, url, ack, final, full, requestId, base };
+}
+
+test("a compact acknowledgement settles the optimistic message without losing transcript history", async (t) => {
+  const { ctx, url, ack, final, requestId, base } = await submitCompactReply(t);
+  const state = ctx.client.getSnapshot();
+  assert.equal(state.optimisticMessage, null);
+  assert.equal(state.conversation.busy, true);
+  assert.equal(state.conversation.current.pendingQuestion, null);
+  assert.deepEqual(Array.from(state.conversation.messages, (message) => message.id),
+    [...base.messages.map((message) => message.id), ack.history.entries[0].message.id, compactAssistantId]);
+  const { stream, event } = acceptReplyEvents(ctx);
+  const expected = `${url}?revision=3&streamRevision=0&replyId=${compactAssistantId}&replyRequestId=${requestId}`;
+  event({ type: "refresh" });
+  await until(() => ctx.calls.length === 4, "Stream handshake did not reconcile the acknowledgement");
+  assert.equal(ctx.calls[3].url, expected);
+  // The terminal SSE wake can arrive while the initial read is still in flight.
+  event({ type: "refresh" });
+  stream.close();
+  await delay(0);
+  ctx.respond(3, { id: conversationId, revision: 3, streamRevision: 0, unchanged: true });
+  await until(() => ctx.calls.length === 5, "Terminal reply read did not start");
+  assert.equal(ctx.calls[4].url, expected);
+  ctx.respond(4, {
+    kind: "turnFinished", id: conversationId, requestId, assistantId: compactAssistantId,
+    fromRevision: 3, revision: 4, streamRevision: 0,
+    history: { start: 3, end: 4, before: 3, entries: [{ sequence: 3, message: final }] },
+    current: { activeProduct: null, pendingQuestion: null, hasCustomerReply: true },
+  });
+  await until(() => !ctx.client.getSnapshot().conversation.busy, "Final reply did not settle");
+  const settled = ctx.client.getSnapshot().conversation;
+  assert.equal(settled.revision, 4);
+  assert.equal(settled.messages.length, 4);
+  assert.equal(settled.messages.at(-1).parts[0].text, final.parts[0].text);
+  assert.equal(ctx.calls.filter((call) => call.init.method === "POST").length, 2);
+});
+
+test("a compact acknowledgement for a different request reconciles without resubmitting", async (t) => {
+  const { ctx, requestId } = await submitCompactReply(t, { badReceipt: true });
+  const state = ctx.client.getSnapshot();
+  assert.equal(state.optimisticMessage, null);
+  assert.equal(state.conversation.busy, false);
+  assert.equal(state.conversation.messages[2].requestId, requestId);
+  assert.equal(ctx.calls.length, 3);
+});
+
+test("a mismatched finished reply forces a full read and cannot overwrite current state", async (t) => {
+  const { ctx, url, ack, final, full, requestId } = await submitCompactReply(t);
+  const { stream, event } = acceptReplyEvents(ctx);
+  event({ type: "refresh" });
+  stream.close();
+  await until(() => ctx.calls.length === 4, "Terminal reply read did not start");
+  assert.match(ctx.calls[3].url, /&replyId=/);
+  ctx.respond(3, {
+    kind: "turnFinished", id: conversationId, requestId, assistantId: compactAssistantId,
+    fromRevision: ack.revision, revision: ack.revision + 1, streamRevision: 0,
+    history: { start: 3, end: 4, before: 3, entries: [{ sequence: 3, message: { ...final, id: "wrong-reply" } }] },
+    current: { activeProduct: null, pendingQuestion: null, hasCustomerReply: true },
+  });
+  await until(() => ctx.calls.length === 5, "Invalid delta did not request full state");
+  assert.equal(ctx.calls[4].url, url);
+  assert.equal(ctx.client.getSnapshot().conversation.messages.at(-1).status, "pending");
+  ctx.respond(4, full);
+  await until(() => !ctx.client.getSnapshot().conversation.busy, "Full reply did not settle");
+  assert.equal(ctx.client.getSnapshot().conversation.messages.at(-1).id, compactAssistantId);
+});
+
+test("an interrupted compact reply stream recovers with its ordinary snapshot read", async (t) => {
+  const { ctx, url, full } = await submitCompactReply(t);
+  const { stream, encoder } = acceptReplyEvents(ctx);
+  stream.enqueue(encoder.encode("data: " + "x".repeat(40_000)));
+  await until(() => [...ctx.timers.values()].some((timer) => timer.ms === 1000), "Broken stream did not schedule recovery");
+  const [id, timer] = [...ctx.timers].find(([, entry]) => entry.ms === 250);
+  ctx.timers.delete(id);
+  timer.callback();
+  assert.equal(ctx.calls[3].url, `${url}?revision=3&streamRevision=0`);
+  ctx.respond(3, full);
+  await until(() => !ctx.client.getSnapshot().conversation.busy, "Recovered reply did not settle");
+  assert.equal(ctx.client.getSnapshot().conversation.messages.at(-1).id, compactAssistantId);
+});
+
 test("reply events stream provisional text and retract retries before committing the authoritative snapshot", async (t) => {
   const { ctx, stream, event, encoder } = await openReplyEvents(t);
   const marks = [];

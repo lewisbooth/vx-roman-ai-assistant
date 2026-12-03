@@ -13,6 +13,8 @@ import {
   type ConversationSnapshot,
   type ConversationMessage,
   type ConversationReadVersion,
+  type ConversationTurnAccepted,
+  type ConversationTurnFinished,
   type BrowserToolInvocation,
   type ToolClaim,
 } from "../../../shared/conversation";
@@ -464,6 +466,60 @@ function validHistoryPage(value: unknown): value is ConversationHistoryPage {
     new Set(value.entries.map(entry => entry.sequence)).size === value.entries.length;
 }
 
+type ReplyIdentity = Pick<ConversationTurnAccepted, "assistantId" | "requestId" | "revision">;
+
+function supportsReplyEvents() {
+  return typeof ReadableStream !== "undefined" && typeof TextDecoder !== "undefined";
+}
+
+function turnPatch(
+  value: Record<string, unknown>,
+  base: ConversationSnapshot,
+  identity: Omit<ReplyIdentity, "revision">,
+  kind: ConversationTurnAccepted["kind"] | ConversationTurnFinished["kind"],
+): ConversationSnapshot | undefined {
+  const accepted = kind === "turnAccepted";
+  const size = accepted ? 2 : 1;
+  const end = base.history.end + (accepted ? size : 0);
+  const page = value.history;
+  if (
+    value.kind !== kind || value.id !== base.id ||
+    value.requestId !== identity.requestId || value.assistantId !== identity.assistantId ||
+    value.streamRevision !== 0 || value.fromRevision !== base.revision ||
+    value.revision !== base.revision + 1 ||
+    !validHistoryPage(page) || page.start !== end - size || page.end !== end ||
+    page.entries.length !== size
+  )
+    return;
+  const messages = page.entries.flatMap((entry) => "message" in entry ? [entry.message] : []);
+  const assistant = page.entries.at(-1);
+  if (
+    messages.length !== size || !assistant || !("message" in assistant) ||
+    assistant.sequence !== end - 1 || assistant.message.role !== "assistant" ||
+    assistant.message.id !== identity.assistantId ||
+    assistant.message.status !== (accepted ? "pending" : "complete") ||
+    (accepted
+      ? messages[0].role !== "user" || messages[0].status !== "complete" ||
+        messages[0].requestId !== identity.requestId
+      : !base.messages.some((message) =>
+        message.id === identity.assistantId && message.role === "assistant" && message.status === "pending"))
+  )
+    return;
+  const patched = {
+    ...base,
+    revision: value.revision,
+    streamRevision: 0,
+    history: page,
+    historyUpdates: [],
+    messages,
+    busy: accepted,
+    current: accepted
+      ? { ...base.current, pendingQuestion: null, measurementRange: undefined, catalogueRetry: undefined, hasCustomerReply: true }
+      : value.current,
+  };
+  return snapshot(patched) ? patched : undefined;
+}
+
 class SessionRequestError extends Error {
   constructor(
     message: string,
@@ -543,6 +599,7 @@ export function createConversationClient(
     healthy: boolean;
     sawProse?: boolean;
     refreshAt?: number;
+    refreshPending?: boolean;
     controller?: AbortController;
     retryTimer?: number;
   } | undefined;
@@ -550,6 +607,7 @@ export function createConversationClient(
   let apiSequence = 0;
   let appliedSequence = 0;
   let readVersion: ConversationReadVersion | undefined;
+  let compactReply: ReplyIdentity | undefined;
   let history = createConversationHistory();
   let epoch = 0;
   let ending = false;
@@ -914,6 +972,7 @@ export function createConversationClient(
     };
     resumeAccess = null;
     readVersion = undefined;
+    compactReply = undefined;
     persist();
     history = createConversationHistory();
     history.merge(boot.conversation.history, { revision: boot.conversation.revision, streamRevision: 0 }, boot.conversation.historyUpdates);
@@ -956,20 +1015,35 @@ export function createConversationClient(
     return result;
   }
 
-  async function api(path = "", body?: unknown) {
+  async function api(path = "", body?: unknown, forceSnapshot = false) {
     if (!access) throw new SessionRequestError("Start a conversation first.");
     const sequence = ++apiSequence;
     const isRead = path === "" && body === undefined;
-    const requestedVersion = isRead ? readVersion : undefined;
-    const query = requestedVersion
-      ? `?revision=${requestedVersion.revision}&streamRevision=${requestedVersion.streamRevision}`
-      : "";
+    const requestedVersion = isRead && !forceSnapshot ? readVersion : undefined;
+    const postedRequest = path === "/messages" && record(body) ? body : undefined;
+    const postedRequestId = typeof postedRequest?.requestId === "string"
+      ? postedRequest.requestId : undefined;
+    const previous = state.conversation;
+    const admissionBase = postedRequestId && !postedRequest?.productChoice && state.open && !pageHidden &&
+      supportsReplyEvents() && previous?.status === "active" && !previous.busy &&
+      !previous.tools.length && !previous.current.selectedWindow && !voiceId &&
+      state.voice.status !== "starting" && state.voice.status !== "active" && !history.hasGap
+      ? previous.revision : undefined;
     const requestedStream = requestedVersion && replyStream;
+    const expectedReply = requestedStream?.refreshPending && requestedStream.connections === 1 &&
+      compactReply && requestedStream.assistantId === compactReply.assistantId &&
+      requestedVersion?.revision === compactReply.revision && requestedVersion.streamRevision === 0
+      ? compactReply : undefined;
+    if (requestedStream) requestedStream.refreshPending = false;
+    const query = requestedVersion
+      ? `?revision=${requestedVersion.revision}&streamRevision=${requestedVersion.streamRevision}` +
+        (expectedReply ? `&replyId=${expectedReply.assistantId}&replyRequestId=${expectedReply.requestId}` : "")
+      : admissionBase === undefined ? "" : `?fromRevision=${admissionBase}`;
     const timing = requestedStream && replyPerformance();
     const refreshAt = timing ? requestedStream?.refreshAt : undefined;
     if (requestedStream && timing) requestedStream.refreshAt = undefined;
     const requestedAt = timing ? timing.now() : undefined;
-    const result = await rawApi(`${path}${query}`, body);
+    let result = await rawApi(`${path}${query}`, body);
     const version =
       record(result) &&
       Number.isSafeInteger(result.revision) &&
@@ -981,6 +1055,32 @@ export function createConversationClient(
             streamRevision: Number(result.streamRevision),
           }
         : undefined;
+    let acceptedReply: ReplyIdentity | undefined;
+    if (record(result) && (result.kind === "turnAccepted" || result.kind === "turnFinished")) {
+      const base = state.conversation;
+      const accepted = result.kind === "turnAccepted";
+      const identity = accepted
+        ? postedRequestId && typeof result.assistantId === "string" && UUID.test(result.assistantId)
+          ? { requestId: postedRequestId, assistantId: result.assistantId }
+          : undefined
+        : expectedReply === compactReply && requestedStream === replyStream ? expectedReply : undefined;
+      const patched = identity && base && base.id === access?.conversationId &&
+        base.revision === (accepted ? admissionBase : expectedReply?.revision)
+        ? turnPatch(result, base, identity, result.kind)
+        : undefined;
+      if (!patched) {
+        if (forceSnapshot)
+          throw new SessionRequestError("Roman received an invalid conversation response.");
+        compactReply = undefined;
+        await api("", undefined, true);
+        if (postedRequestId && !state.conversation?.messages.some((message) =>
+          message.role === "user" && message.requestId === postedRequestId))
+          throw new SessionRequestError("Roman could not confirm your message.");
+        return;
+      }
+      if (accepted && identity) acceptedReply = { ...identity, revision: patched.revision };
+      result = patched;
+    }
     if (record(result) && result.unchanged === true) {
       if (
         !isRead ||
@@ -1009,9 +1109,7 @@ export function createConversationClient(
     // Older backend snapshots may omit requestId; a valid POST acknowledgement
     // still confirms this exact submission without comparing customer text.
     const acknowledged =
-      path === "/messages" &&
-      record(body) &&
-      body.requestId === state.optimisticMessage?.requestId;
+      postedRequestId !== undefined && postedRequestId === state.optimisticMessage?.requestId;
     const revision = state.conversation?.revision ?? -1;
     const currentStream =
       readVersion?.revision === revision ? readVersion.streamRevision : 0;
@@ -1019,10 +1117,12 @@ export function createConversationClient(
       result.revision > revision ||
       (result.revision === revision &&
         ((version && version.streamRevision > currentStream) ||
-          (!readVersion && sequence >= appliedSequence)))
+          ((!readVersion || (forceSnapshot && version?.streamRevision === currentStream)) &&
+            sequence >= appliedSequence)))
     ) {
       appliedSequence = Math.max(sequence, appliedSequence);
       readVersion = version;
+      compactReply = acceptedReply;
       // A spoken correction can retire work before it completes in this page.
       // Cancel the browser action as soon as its authoritative invocation ends.
       if (
@@ -1113,6 +1213,7 @@ export function createConversationClient(
     epoch++;
     access = null;
     readVersion = undefined;
+    compactReply = undefined;
     history = createConversationHistory();
     resumeAccess = null;
     uncertainSubmission = null;
@@ -1367,6 +1468,7 @@ export function createConversationClient(
   function stopReplyStream() {
     const stream = replyStream;
     replyStream = undefined;
+    if (compactReply?.assistantId === stream?.assistantId) compactReply = undefined;
     stream?.controller?.abort();
     window.clearTimeout(stream?.retryTimer);
   }
@@ -1381,7 +1483,7 @@ export function createConversationClient(
     const assistantId = access && !disposed && !ending && !pageHidden && state.open &&
       !isSuspended() && !state.restoring && !voiceId && voice !== "starting" && voice !== "active" &&
       state.voice.status !== "starting" && state.voice.status !== "active" &&
-      typeof ReadableStream !== "undefined" && typeof TextDecoder !== "undefined"
+      supportsReplyEvents()
       ? state.conversation?.messages.find((row) => row.role === "assistant" && row.status === "pending")?.id
       : undefined;
     if (replyStream && replyStream.assistantId !== assistantId) stopReplyStream();
@@ -1402,6 +1504,7 @@ export function createConversationClient(
         if (stream.connections > 1 && state.replyDraft) update({ replyDraft: null });
       }
       if (event.type === "refresh") {
+        stream.refreshPending = true;
         stream.refreshAt = replyPerformance()?.now();
         requestStreamRefresh();
         return;
@@ -1417,7 +1520,11 @@ export function createConversationClient(
       update({ replyDraft: event.draft && { ...event.draft, assistantId, attempt: event.attempt } });
     }).catch(() => {
       // Network/protocol errors are recoverable through the existing versioned GET.
-      if (stream === replyStream) update({ replyDraft: null });
+      if (stream === replyStream) {
+        compactReply = undefined;
+        stream.refreshPending = false;
+        update({ replyDraft: null });
+      }
     }).finally(() => {
       if (stream !== replyStream) return;
       stream.controller = undefined;

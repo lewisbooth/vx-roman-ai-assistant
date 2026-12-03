@@ -90,14 +90,15 @@ const bundle = await build({
                        export const readGuideFile=(...args)=>mock.guideFile(...args);`
                       : args.path.includes("usage")
                         ? `export const recordModelUsage=(...args)=>mock.usage(...args);`
-                        : `export const beginTurn=(id,input,voiceId,resumeQuestionId,speech,write)=>write
-               ? write(()=>mock.begin(id,input,voiceId,resumeQuestionId,speech),"admission")
-               : mock.begin(id,input,voiceId,resumeQuestionId,speech);
+                        : `export const beginTurn=(id,input,voiceId,resumeQuestionId,speech,write,fromRevision)=>write
+               ? write(()=>mock.begin(id,input,voiceId,resumeQuestionId,speech,fromRevision),"admission")
+               : mock.begin(id,input,voiceId,resumeQuestionId,speech,fromRevision);
              export const failPending=(...args)=>mock.recover(...args);
              export const finishTurn=(...args)=>mock.finish(...args);
              export const getSnapshot=(...args)=>mock.snapshot(...args);
              export const getGuideProductPage=(...args)=>mock.guidePage(...args);
              export const getReadRevision=(...args)=>mock.readRevision(...args);
+             export const getFinishedTurn=(...args)=>mock.finishedTurn?.(...args);
              export const endConversation=(...args)=>mock.end(...args);`,
         }));
       },
@@ -392,7 +393,13 @@ function setup() {
     Buffer,
     URL,
     performance,
+    ReadableStream,
     TextEncoder,
+    setImmediate,
+    setInterval,
+    clearInterval,
+    setTimeout,
+    clearTimeout,
     AbortController,
     AbortSignal: {
       any: (signals) => AbortSignal.any(signals),
@@ -581,6 +588,73 @@ test("a message acknowledgement carries the version of its durable pending snaps
   const completed = await env.api.readConversation("accepted", first);
   assert.equal(completed.busy, false);
   assert.ok(completed.revision > first.revision);
+});
+
+function useCompactAdmission(env, prepare) {
+  const begin = env.mock.begin;
+  env.mock.begin = async (...args) => {
+    const [id, input, , , , fromRevision] = args;
+    const ready = await begin(...args);
+    if (fromRevision === undefined || !ready.assistantId) return ready;
+    return {
+      accepted: {
+        id, requestId: input.requestId, assistantId: ready.assistantId,
+        kind: "turnAccepted", fromRevision, revision: ready.snapshot.revision, streamRevision: 0,
+      },
+      prepare: async () => {
+        await prepare();
+        return { ...ready, current: ready.snapshot.current };
+      },
+    };
+  };
+}
+
+test("compact acceptance and stream ownership precede preparation, then use the exact terminal delta", async () => {
+  const env = setup();
+  const gate = deferred();
+  useCompactAdmission(env, () => gate.promise);
+  const reply = pendingReply();
+  env.streams.push(reply.stream);
+  const accepted = await env.api.startTurn("one", firstInput, 0);
+  assert.equal(accepted.kind, "turnAccepted");
+  assert.equal(accepted.revision, 1);
+  assert.equal(env.calls.requests.length, 0);
+  const identity = { assistantId: accepted.assistantId, requestId: firstInput.requestId };
+  const reader = env.api.openReplyEvents("one", new AbortController().signal).getReader();
+  assert.match(new TextDecoder().decode((await reader.read()).value), /"type":"refresh"/);
+  const finished = { kind: "turnFinished", id: "one" };
+  env.mock.finishedTurn = async (id, version) => {
+    assert.equal(id, "one");
+    assert.deepEqual({ ...version }, { ...identity, revision: accepted.revision });
+    return finished;
+  };
+  const readPending = await env.api.readConversation("one", accepted, identity);
+  assert.equal(readPending.unchanged, true);
+  gate.resolve();
+  await flush();
+  assert.equal(env.calls.requests.length, 1);
+  reply.complete();
+  await flush();
+  assert.equal(await env.api.readConversation("one", accepted, identity), finished);
+  await reader.cancel();
+});
+
+test("ending a compactly acknowledged chat during preparation does not dispatch a model request", async () => {
+  const env = setup();
+  const preparing = deferred();
+  const gate = deferred();
+  useCompactAdmission(env, () => {
+    preparing.resolve();
+    return gate.promise;
+  });
+  await env.api.startTurn("one", firstInput, 0);
+  await preparing.promise;
+  await env.api.endTurn("one");
+  gate.resolve();
+  await flush();
+  assert.equal(env.calls.requests.length, 0);
+  assert.equal(env.snapshot("one").status, "ended");
+  assert.equal(env.snapshot("one").busy, false);
 });
 
 test("pending snapshots never expose preliminary model narration while HTTP acceptance stays independent", async () => {

@@ -221,6 +221,26 @@ export interface ConversationUnchanged extends ConversationReadVersion {
 
 export type ConversationRead = ConversationReadSnapshot | ConversationUnchanged;
 
+interface ConversationTurnUpdate extends ConversationReadVersion {
+  id: string;
+  requestId: string;
+  assistantId: string;
+  fromRevision: number;
+  streamRevision: 0;
+  history: ConversationHistoryPage;
+}
+
+/** Appends two durable rows to the caller's exact previous transcript. */
+export interface ConversationTurnAccepted extends ConversationTurnUpdate {
+  kind: "turnAccepted";
+}
+
+/** Replaces only the acknowledged pending assistant row. */
+export interface ConversationTurnFinished extends ConversationTurnUpdate {
+  kind: "turnFinished";
+  current: ConversationCurrentState;
+}
+
 export interface ConversationCredential {
   conversationId: string;
   token: string;

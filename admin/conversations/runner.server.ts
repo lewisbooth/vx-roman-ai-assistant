@@ -6,10 +6,13 @@ import type { ModelMemory } from "./memory.server";
 import type { ModelUsageUpdate } from "../usage/contracts";
 import { createGuideSummaryReader } from "../guides/summary-reader.server";
 import type {
+  ConversationCurrentState,
   ConversationSnapshot,
   ConversationRead,
   ConversationReadSnapshot,
   ConversationReadVersion,
+  ConversationTurnAccepted,
+  ConversationTurnFinished,
   SendMessageInput,
 } from "../../shared/conversation";
 import { ConversationError, prismaRequestErrorCode, prismaWriteConflictCode, StaleMeasurementGuideError } from "./errors.server";
@@ -54,6 +57,7 @@ import {
   failPending,
   finishTurn,
   getGuideProductPage,
+  getFinishedTurn,
   getSnapshot,
   getReadRevision,
   endConversation,
@@ -125,11 +129,21 @@ export function readConversation(
   id: string,
   known: ConversationReadVersion | undefined,
 ): Promise<ConversationRead>;
+export function readConversation(
+  id: string,
+  known: ConversationReadVersion | undefined,
+  reply: { assistantId: string; requestId: string } | undefined,
+): Promise<ConversationRead | ConversationTurnFinished>;
 export async function readConversation(
   id: string,
   known?: ConversationReadVersion,
-): Promise<ConversationRead> {
+  reply?: { assistantId: string; requestId: string },
+): Promise<ConversationRead | ConversationTurnFinished> {
   await active.get(id)?.ready;
+  if (known && known.streamRevision === 0 && reply && !active.has(id)) {
+    const finished = await getFinishedTurn(id, { revision: known.revision, ...reply });
+    if (finished && !active.has(id)) return finished;
+  }
   const revision = await getReadRevision(id, !active.has(id));
   const current = active.get(id);
   const streamRevision = current?.streamRevision ?? 0;
@@ -154,10 +168,16 @@ export async function readConversation(
   return { ...snapshot, streamRevision: projectedStreamRevision };
 }
 
+function releaseTurn(id: string, turn: ActiveTurn) {
+  if (active.get(id) === turn) active.delete(id);
+  turn.events?.finish();
+}
+
 export async function startTurn(
   id: string,
   input: SendMessageInput,
-): Promise<ConversationReadSnapshot> {
+  fromRevision?: number,
+): Promise<ConversationReadSnapshot | ConversationTurnAccepted> {
   await assertServiceAvailable();
   if (ending.has(id))
     throw new ConversationError(409, "This conversation is ending.");
@@ -195,7 +215,43 @@ export async function startTurn(
   try {
     await writeText(() => failPending(id), "admission");
     // Retry a database operation, never the preparation of an already-claimed reply.
-    const started = await beginTurn(id, input, undefined, undefined, undefined, writeText);
+    const started = await beginTurn(id, input, undefined, undefined, undefined, writeText, fromRevision);
+    if ("accepted" in started) {
+      const { accepted, prepare } = started;
+      turn.assistantId = accepted.assistantId;
+      turn.events = new ReplyEventChannel(accepted.assistantId);
+      // Return the durable receipt without making the HTTP connection own preparation.
+      const ownsTurn = () => active.get(id) === turn && !turn.controller.signal.aborted;
+      const runAccepted = async () => {
+        if (!ownsTurn()) {
+          releaseTurn(id, turn);
+          return;
+        }
+        let prepared: Awaited<ReturnType<typeof prepare>>;
+        try {
+          prepared = await prepare();
+        } catch (error) {
+          if (ownsTurn())
+            console.error("[Roman] Could not prepare the accepted reply.", {
+              conversationId: id, assistantId: accepted.assistantId,
+              category: error instanceof Error ? error.name : "UnknownError",
+              prismaCode: prismaRequestErrorCode(error),
+            });
+          releaseTurn(id, turn);
+          return;
+        }
+        if (!ownsTurn()) {
+          releaseTurn(id, turn);
+          return;
+        }
+        await completeTurn(
+          id, accepted.assistantId, prepared.history, prepared.origin, turn,
+          prepared.current, prepared.guidePage, prepared.memory, prepared.chosenProductPath,
+        );
+      };
+      setImmediate(() => { void runAccepted(); });
+      return accepted;
+    }
     if (!started.assistantId) {
       active.delete(id);
       return { ...started.snapshot, streamRevision: 0 };
@@ -209,7 +265,7 @@ export async function startTurn(
       started.history,
       started.origin,
       turn,
-      started.snapshot,
+      started.snapshot.current,
       started.guidePage,
       started.memory,
       started.chosenProductPath,
@@ -229,7 +285,7 @@ async function completeTurn(
   history: Parameters<typeof generateReply>[0],
   origin: string,
   turn: ActiveTurn,
-  initial: ConversationSnapshot,
+  initial: ConversationCurrentState,
   initialPage: Awaited<ReturnType<typeof getGuideProductPage>>,
   memory?: ModelMemory,
   chosenProductPath?: string,
@@ -313,7 +369,7 @@ async function completeTurn(
   const summaries = createGuideSummaryReader(origin, onUsage,
     (stage, durationMs) => metrics.toolDuration(stage, durationMs));
   try {
-    if (!turn.resumeQuestion && initial.current?.selectedWindow?.analysis) {
+    if (!turn.resumeQuestion && initial?.selectedWindow?.analysis) {
       const gallery = await prepareUploadAnalysis(id, assistantId, signal);
       if (gallery) {
         history = withUploadAnalysis(history, gallery);
@@ -418,7 +474,7 @@ async function completeTurn(
       undefined,
       memory,
       memory?.recall,
-      turn.resumeQuestion || !initial.current?.galleryEnabled
+      turn.resumeQuestion || !initial?.galleryEnabled
         ? undefined
         : await createVisualizationTurn(id, assistantId, signal),
       (event) => metrics.diagnostic(event),
@@ -533,9 +589,8 @@ async function completeTurn(
       discardLibraryTurn(id, assistantId);
     clearGuideReading();
     signal.removeEventListener("abort", onAbort);
-    if (active.get(id) === turn) active.delete(id);
     // A queued follow-up can start as soon as the browser receives this wake.
-    turn.events?.finish();
+    releaseTurn(id, turn);
   }
 }
 
@@ -612,7 +667,7 @@ export async function runVoiceDelegation(
       started.history,
       started.origin,
       turn,
-      started.snapshot,
+      started.snapshot.current,
       started.guidePage,
       started.memory,
       started.chosenProductPath,
