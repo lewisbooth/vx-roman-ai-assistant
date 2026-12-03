@@ -425,13 +425,7 @@ ALTER TABLE [dbo].[VoiceTranscript] ADD CONSTRAINT [VoiceTranscript_voiceId_fkey
 -- AddForeignKey
 ALTER TABLE [dbo].[VoiceTranscript] ADD CONSTRAINT [VoiceTranscript_conversationId_fkey] FOREIGN KEY ([conversationId]) REFERENCES [dbo].[Conversation]([id]) ON DELETE NO ACTION ON UPDATE NO ACTION;
 
--- SQLite's conditional uniqueness had no corresponding Prisma schema syntax.
-CREATE TABLE [dbo].[_RomanSqliteImport] (
-    [id] INT NOT NULL CONSTRAINT [_RomanSqliteImport_pkey] PRIMARY KEY,
-    [importedAt] DATETIME2 NOT NULL CONSTRAINT [_RomanSqliteImport_importedAt_df] DEFAULT SYSUTCDATETIME(),
-    CONSTRAINT [_RomanSqliteImport_singleton] CHECK ([id] = 1)
-);
-
+-- Filtered indexes enforce uniqueness for active records only.
 CREATE UNIQUE INDEX [VoiceSession_one_active_per_conversation]
 ON [dbo].[VoiceSession] ([conversationId])
 WHERE [status] IN (N'starting', N'active');

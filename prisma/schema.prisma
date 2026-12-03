@@ -367,11 +367,3 @@ model GuidePdfSummary {
 
   @@id([sha256, formatVersion])
 }
-
-// Recorded by the one-time legacy SQLite importer after all rows are verified.
-model RomanSqliteImport {
-  id         Int      @id(map: "_RomanSqliteImport_pkey")
-  importedAt DateTime @default(dbgenerated("sysutcdatetime()"), map: "_RomanSqliteImport_importedAt_df")
-
-  @@map("_RomanSqliteImport")
-}

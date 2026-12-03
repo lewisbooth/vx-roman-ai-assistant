@@ -111,7 +111,7 @@ Database conflict retries reuse the same request, attempt, or assistant ID. The 
 
 Model usage records its pending receipt and terminal result with separate atomic writes. A replay cannot change a terminal receipt or another reply's usage. Plain-text admission checks the exact request and claims the next sequence without loading all historical tool and voice rows. Publication and tool reservation read current-reply receipts, retaining older evidence where guide or voice validation requires it. Snapshots without Gallery state use revision-checked reads with a consistent transaction fallback when a write overlaps the read. Fresh chats with an already authorized Gallery save that link in the chat insert.
 
-SQL Server coordinates competing conversation writes in the database. Same-conversation operations contend for its row lock, while unrelated conversations no longer share a SQLite writer queue. Ordinary text uses one guarded update to claim and return the conversation head. An ineligible claim uses the detailed checks. The request bearer and current offline installation are normally verified in one read without returning the Shopify access token. No model call, storefront tool or stream runs inside the database transaction.
+SQL Server coordinates competing conversation writes with row locks scoped to each conversation. Ordinary text uses one guarded update to claim and return the conversation head. An ineligible claim uses the detailed checks. The request bearer and current offline installation are normally verified in one read without returning the Shopify access token. No model call, storefront tool or stream runs inside the database transaction.
 
 An idle text client may send its durable revision as `fromRevision`. Once the claim and exact two receipt rows commit, Roman can acknowledge them and open its existing reply stream before preparing the same model context. A linked Gallery with no selected photo uses a consistent read for current Gallery facts. A concurrent revision change uses one coherent read for the same claim. A failed preparation settles that exact reply without another dispatch. At the end, a client reconciled to that acknowledgement can request just its completed assistant row and authoritative current state. Unknown revisions, unsupported replies, voice, and selected photos use the full snapshot path. Clients that do not opt in still receive full snapshots. Transaction durability and existing capacity limits are unchanged.
 
@@ -246,9 +246,7 @@ Open localhost on the chosen port. The production-style app binds only to `127.0
 
 `./dev/start.ps1` creates an ignored `.env.sql` containing the local SQL password if one does not exist. Keep it with the local SQL volume. The pinned `azurite` service in this Compose project uses the `roman` emulator account, `roman-media` private container and its own `roman-ai-blob-data` volume. It does not use Visualizer's service or data. Compose supplies the internal Blob endpoint. The optional host port is loopback only and defaults to `11010`. Do not use the emulator credential on a hosted service. Use `./dev/start.ps1 -SkipBuild` for environment-only changes. Preserve `roman-ai-sql-data` and `roman-ai-blob-data`; do not stop the stack with `docker compose down --volumes`.
 
-For an existing SQLite installation, follow the [one-time SQLite import runbook](../prisma/legacy-sqlite/README.md) first. For all file-backed installations, follow the [one-time Blob cutover](../dev/blob-migration.md) before starting the new backend. The original `roman-ai-data` volume is mounted read-only for import and retained as a migration source.
-
-The start script captures the serving container's image ID and verifies the replacement's loopback HTTP response before keeping a compatible prior image as `roman-ai-admin:rollback`. `./dev/start.ps1 -Rollback` only starts SQL Server and Blob-capable releases. Check `docker compose logs admin` for a failed start. Image rollback never reverts stored data. A filesystem release cannot see Blob-only writes and is not a routine rollback target.
+The start script captures the serving container's image ID and verifies the replacement's loopback HTTP response before keeping a compatible prior image as `roman-ai-admin:rollback`. Use `./dev/start.ps1 -Rollback` to start that image. Check `docker compose logs admin` for a failed start. Image rollback never reverts stored data.
 
 ### Local integration checks
 
@@ -284,7 +282,7 @@ Local HMR uses port 64999; a remote development URL must route WebSocket request
 
 Each protected loader or action must call `authenticate.admin(request)`; authentication in `routes/app.tsx` does not protect parallel route handlers. Keep credentials and privileged API calls in `.server.ts` files and use the authenticated `session.shop` as the store identifier.
 
-## Build and Shopify configuration
+## Build
 
 ```powershell
 npm run check
@@ -295,7 +293,16 @@ The build and type check explicitly generate Prisma's client from the schema; th
 
 Run `./dev/start.test.ps1` for the mocked image retention checks. To verify the Docker build separately from the local deployment, run `docker build --tag roman-ai-admin-check:runtime .`.
 
-For Azure hosting, build the same app image and supply the hosted Azure SQL Database connection as a private `DATABASE_URL`. Leave `ROMAN_LOCAL_SQL` unset. The target database must use the `dbo` schema, `Latin1_General_100_BIN2` collation, `ALLOW_SNAPSHOT_ISOLATION ON`, and `READ_COMMITTED_SNAPSHOT ON`. The binary collation preserves case-sensitive comparisons for opaque IDs and receipts. Use TLS with certificate validation (`encrypt=true;trustServerCertificate=false`) and a database identity authorized for the startup migrations. Do not use the Compose `sa` login or restore the local SQL volume over a hosted database. Provision the private image container and managed identity as described in the [Azure Blob setup](../dev/blob-migration.md#azure-deployment). [Prisma SQL Server connection options](https://www.prisma.io/docs/orm/v6/overview/databases/sql-server)
+## Azure deployment
+
+Deploy the same app image with Azure SQL Database and a private Azure Blob Storage container. Leave `ROMAN_LOCAL_SQL`, `ROMAN_LOCAL_BLOB` and `ROMAN_BLOB_CONNECTION_STRING` unset outside local development.
+
+- **Azure SQL Database.** Supply a private `DATABASE_URL` with TLS certificate validation (`encrypt=true;trustServerCertificate=false`). The database must use the `dbo` schema, `Latin1_General_100_BIN2` collation, `ALLOW_SNAPSHOT_ISOLATION ON` and `READ_COMMITTED_SNAPSHOT ON`. The binary collation preserves case-sensitive opaque IDs and receipts. Use a database identity authorized to apply the Prisma schema migrations at startup. [Prisma SQL Server connection options](https://www.prisma.io/docs/orm/v6/overview/databases/sql-server)
+- **Azure Blob Storage.** Provision Roman's storage account and private container before startup. Disable anonymous Blob access at the account and require HTTPS. Set `ROMAN_BLOB_SERVICE_URL` to the HTTPS account endpoint and `ROMAN_BLOB_CONTAINER` to the container name (`roman-media` by default). Use the host's system-assigned managed identity, or set `AZURE_CLIENT_ID` for a user-assigned identity. Grant that identity `Storage Blob Data Contributor` on the container. [Managed identity for Azure-hosted JavaScript apps](https://learn.microsoft.com/en-us/azure/developer/javascript/sdk/authentication/azure-hosted-apps)
+
+Verify readiness and an authenticated Gallery image after deployment. Plan SQL and Blob backups and restoration together. Avoid age-based deletion rules for this container because Roman retains some original images while their previews still reference them.
+
+## Shopify configuration
 
 Keep the development store configuration in the ignored `shopify.app.local.toml`, copied from `shopify.app.toml` on first setup. Preserve the app identity and relative app proxy and webhook paths. Set `application_url` to the same public HTTPS origin as `SHOPIFY_APP_URL` and set `auth.redirect_urls` to that origin followed by `/auth/callback`. After a hostname change, apply the environment with `./dev/start.ps1 -SkipBuild` and release the local Shopify configuration.
 
@@ -305,7 +312,7 @@ shopify app config validate --config local --json
 npm run deploy -- --config local
 ```
 
-`config use local` selects the default for subsequent CLI commands on this machine; passing `--config local` makes the release target explicit. This releases configuration and the storefront extension to every store with this Shopify app installed. It does not update the running admin container. Rebuild and recreate that container separately while retaining its database volume. The checked-in base configuration still has placeholder URLs; use a stable hosted origin there when deploying to Azure. Pushing source code to GitHub alone publishes neither app.
+`config use local` selects the default for subsequent CLI commands on this machine. Passing `--config local` makes the release target explicit. This releases configuration and the storefront extension to every store with this Shopify app installed. It does not update the running admin container. Rebuild and recreate that container separately while retaining its SQL and Blob data. The checked-in base configuration still has placeholder URLs. Use a stable hosted origin there when deploying to Azure. Pushing source code to GitHub alone publishes neither app.
 
 ## References
 

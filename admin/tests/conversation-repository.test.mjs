@@ -2,14 +2,12 @@ import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { randomBytes, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
-import { DatabaseSync } from "node:sqlite";
 import process from "node:process";
 import { after, before, beforeEach, test } from "node:test";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
 import { metadataOnlyMediaEnv } from "./helpers/blob.mjs";
 import { createTestDatabase } from "./helpers/database.mjs";
-import { applyLegacyMigrations } from "./helpers/legacy-sqlite.mjs";
 
 const require = createRequire(import.meta.url);
 const bundle = await build({
@@ -3881,7 +3879,7 @@ test("ending a chat and server recovery prevent late catalog writes without losi
   assert.equal(recovered.messages[1].status, "failed");
 });
 
-test("archived cart-removal conversion imports readable history and leaves receipts unchanged", async () => {
+test("saved cart removals preserve browser, text and voice history without changing receipts", async () => {
   const completed = await cartInvocation("remove_from_cart", { lineKeys: ["123:abc"] });
   const claim = executor();
   await repository.claimToolInvocation(completed.id, completed.tool.id, claim);
@@ -3896,72 +3894,27 @@ test("archived cart-removal conversion imports readable history and leaves recei
   await repository.finishTurn(completed.id, completed.turn.assistantId, {
     text: "The shade was removed.", status: "complete",
   });
-  const pending = await cartInvocation("remove_from_cart", { lineKeys: ["456:def"] });
-  const batch = await cartInvocation("remove_from_cart", { lineKeys: ["123:abc", "456:def"] });
-  const quantity = await cartInvocation("set_cart_quantity", { lineKey: "123:abc", quantity: 2 });
-  // Recreate the stored shape before batch removal was introduced, including
-  // the completed action's old approval evidence. No storefront action runs.
-  await database.toolInvocation.update({
-    where: { id: completed.tool.id },
-    data: { argumentsJson: JSON.stringify({ lineKey: "123:abc" }), confirmedAt: new Date() },
-  });
-  await database.toolInvocation.update({
-    where: { id: pending.tool.id },
-    data: { argumentsJson: JSON.stringify({ lineKey: "456:def" }) },
-  });
+  const pending = await cartInvocation("remove_from_cart", { lineKeys: ["456:def", "789:ghi"] });
   const readRows = () => database.toolInvocation.findMany({ orderBy: { id: "asc" } });
   const originalRows = await readRows();
   const originalSnapshot = await repository.getSnapshot(completed.id);
   const conversation = await database.conversation.findUniqueOrThrow({ where: { id: completed.id } });
   const originalHistory = await repository.getHistoryPage(completed.id, conversation.nextSequence);
-  await assert.rejects(repository.getModelHistory(completed.id));
-  await assert.rejects(repository.getSnapshot(pending.id));
-
-  // Apply the archived SQLite conversion before copying its argument
-  // representations into SQL Server, the same order as a real import.
-  const migrate = async () => {
-    const source = new DatabaseSync(":memory:");
-    try {
-      source.exec("CREATE TABLE ToolInvocation (id TEXT PRIMARY KEY, name TEXT NOT NULL, argumentsJson TEXT NOT NULL)");
-      const insert = source.prepare("INSERT INTO ToolInvocation VALUES (?, ?, ?)");
-      const rows = await readRows();
-      for (const { id, name, argumentsJson } of rows) insert.run(id, name, argumentsJson);
-      await applyLegacyMigrations(source, ["20261002170000_cart_removal_batches"]);
-      const original = new Map(rows.map(({ id, argumentsJson }) => [id, argumentsJson]));
-      for (const { id, argumentsJson } of source.prepare("SELECT id, argumentsJson FROM ToolInvocation").all()) {
-        if (argumentsJson !== original.get(id))
-          await database.toolInvocation.update({ where: { id }, data: { argumentsJson } });
-      }
-    } finally {
-      source.close();
-    }
-  };
-  await migrate();
-  const expectedRows = originalRows.map((row) => {
-    const lineKey = row.id === completed.tool.id ? "123:abc" : row.id === pending.tool.id ? "456:def" : undefined;
-    return lineKey ? { ...row, argumentsJson: JSON.stringify({ lineKeys: [lineKey] }) } : row;
-  });
-  assert.deepEqual(await readRows(), expectedRows, "Only the two old argument representations change in place");
-  for (const untouched of [batch.tool, quantity.tool])
-    assert.deepEqual(
-      await database.toolInvocation.findUniqueOrThrow({ where: { id: untouched.id } }),
-      originalRows.find((row) => row.id === untouched.id),
-    );
-  await migrate();
-  assert.deepEqual(await readRows(), expectedRows, "Reapplying the data conversion cannot alter migrated records");
-  assert.deepEqual(await repository.getSnapshot(completed.id), originalSnapshot);
-  assert.deepEqual(await repository.getHistoryPage(completed.id, conversation.nextSequence), originalHistory);
-  assert.deepEqual((await repository.getSnapshot(pending.id)).tools[0].arguments, { lineKeys: ["456:def"] });
-  assert.deepEqual((await repository.getBrowserToolContext(completed.id, completed.tool.id)).arguments, { lineKeys: ["123:abc"] });
   const restored = loadRepository();
+  assert.deepEqual(await restored.getSnapshot(completed.id), originalSnapshot);
+  assert.deepEqual(await restored.getHistoryPage(completed.id, conversation.nextSequence), originalHistory);
+  assert.deepEqual((await restored.getSnapshot(pending.id)).tools[0].arguments, { lineKeys: ["456:def", "789:ghi"] });
+  assert.deepEqual((await restored.getBrowserToolContext(completed.id, completed.tool.id)).arguments, { lineKeys: ["123:abc"] });
   const history = await restored.getModelHistory(completed.id);
   const action = history.find((entry) => entry.text.startsWith("Storefront action:"));
   assert.ok(action, "The completed removal remains available to later model turns");
   assert.deepEqual(JSON.parse(action.text.slice("Storefront action: ".length)).arguments, { lineKeys: ["123:abc"] });
-  await restored.getVoiceStartupContext(completed.id);
+  const startup = await restored.getVoiceStartupContext(completed.id);
+  assert.ok(startup.history.some((entry) => entry.text === action.text));
   const resumed = await restored.beginTurn(completed.id, { requestId: randomUUID(), text: "Show my cart now." });
   assert.ok(resumed.assistantId);
   assert.ok(resumed.history.some((entry) => entry.text === action.text));
+  assert.deepEqual(await readRows(), originalRows);
 });
 
 const libraryResult = () => ({

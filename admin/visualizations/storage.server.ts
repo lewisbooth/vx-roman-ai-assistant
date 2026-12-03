@@ -17,7 +17,7 @@ export async function writeAsset(bytes: Buffer, key = `${randomUUID()}.jpg`) {
 }
 
 export async function readAsset(key: string) {
-  return (await downloadMediaBlob(mediaBlob(key))).bytes;
+  return downloadMediaBlob(mediaBlob(key));
 }
 
 export async function removeAsset(key: string) {

@@ -62,14 +62,9 @@ services:
         condition: service_healthy
     ports:
       - "127.0.0.1:${ROMAN_ADMIN_PORT:-3000}:3000"
-    volumes:
-      # Legacy SQLite and media are preserved for read-only import/verification.
-      - roman-ai-data:/data:ro
     restart: unless-stopped
 
 volumes:
-  roman-ai-data:
-    name: roman-ai-data
   roman-ai-sql-data:
     name: roman-ai-sql-data
   roman-ai-blob-data:

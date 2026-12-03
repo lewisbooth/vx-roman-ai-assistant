@@ -29,13 +29,13 @@ function Get-ImageLabel($Labels, [string]$Name) {
     if ($label) { $label.Value }
 }
 
+function Test-CompatibleImage([string]$ImageId) {
+    return $ImageId -and (Get-ImageLabel (Get-ImageLabels $ImageId) 'org.vx.roman.persistence') -ceq 'sqlserver-blob'
+}
+
 function Assert-CompatibleImage([string]$ImageId) {
-    $labels = Get-ImageLabels $ImageId
-    if ((Get-ImageLabel $labels 'org.vx.roman.database') -cne 'sqlserver') {
-        throw 'The candidate image uses the old SQLite database. It cannot be started by the SQL Server deployment script.'
-    }
-    if ((Get-ImageLabel $labels 'org.vx.roman.media') -cne 'blob') {
-        throw 'The candidate image uses filesystem media. Do not roll back across the Blob Storage cutover.'
+    if (!(Test-CompatibleImage $ImageId)) {
+        throw 'The image does not match the deployment configuration for SQL Server and Blob Storage.'
     }
 }
 
@@ -132,8 +132,8 @@ try {
 
     $oldAdmin = Get-AdminContainer
     $oldAdminImage = Find-TaggableImage $oldAdmin
-    $previous = $oldPrevious
-    if ($oldAdminImage -and (Test-AdminReady $oldAdmin)) { $previous = $oldAdminImage }
+    $previous = if (Test-CompatibleImage $oldPrevious) { $oldPrevious }
+    if ((Test-CompatibleImage $oldAdminImage) -and (Test-AdminReady $oldAdmin)) { $previous = $oldAdminImage }
     # Pin the serving image until readiness succeeds, including across an interrupted start.
     if ($previous -and $previous -ne $oldPrevious) { Invoke-Docker image tag $previous $previousTag | Out-Host }
 
@@ -159,16 +159,12 @@ try {
             Start-Sleep -Seconds 1
         }
     } catch {
-        $restore = if ($previous) { $previous } elseif ($oldRollback) { $oldRollback } else { $oldLatest }
+        $restore = if ($previous) { $previous } elseif (Test-CompatibleImage $oldRollback) { $oldRollback } elseif (Test-CompatibleImage $oldLatest) { $oldLatest }
         if ($restore) {
             try {
                 if ((Get-ImageId $latestTag) -ne $restore) { Invoke-Docker image tag $restore $latestTag | Out-Host }
                 if ($candidate -and $candidate -ne $restore) { Remove-UnusedDeploymentImage $candidate }
-                if ((Get-ImageLabel (Get-ImageLabels $restore) 'org.vx.roman.media') -ceq 'blob') {
-                    Write-Warning "Start failed. $latestTag points to the prior image. Run ./dev/start.ps1 -SkipBuild to start it."
-                } else {
-                    Write-Warning "Start failed. $latestTag points to the prior filesystem-backed image. Use the media migration runbook to recover before any Blob-backed writes."
-                }
+                Write-Warning "Start failed. $latestTag points to the prior image. Run ./dev/start.ps1 -SkipBuild to start it."
             } catch {
                 Write-Warning "Could not restore $latestTag to $restore. $($_.Exception.Message)"
             }
@@ -181,7 +177,7 @@ try {
     } elseif ($oldRollback -eq $candidate) {
         Invoke-Docker image rm --no-prune $rollbackTag | Out-Host
     }
-    if ($previous) { Invoke-Docker image rm --no-prune $previousTag | Out-Host }
+    if ($previous -or $oldPrevious) { Invoke-Docker image rm --no-prune $previousTag | Out-Host }
 
     $superseded = @($oldLatest, $oldRollback, $oldPrevious, $oldAdminImage) | Where-Object {
         $_ -and $_ -ne $candidate -and $_ -ne $previous

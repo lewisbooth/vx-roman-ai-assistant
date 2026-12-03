@@ -31,8 +31,7 @@ function Reset-Fixture {
     StartImage = $null
     BuildFails = $false
     DependenciesFail = $false
-    Database = 'sqlserver'
-    LegacyMediaImages = @()
+    IncompatibleImages = @()
     UseIndexId = $false
     ConcurrentTagImage = $null
   }
@@ -75,8 +74,8 @@ function docker {
       return
     }
     '^image inspect --format \{\{json \.Config\.Labels\}\} sha256:[a-f0-9]{64}$' {
-      $labels = @{ 'org.vx.roman.database' = $fixture.Database }
-      if ($args[-1] -notin $fixture.LegacyMediaImages) { $labels['org.vx.roman.media'] = 'blob' }
+      $labels = @{}
+      if ($args[-1] -notin $fixture.IncompatibleImages) { $labels['org.vx.roman.persistence'] = 'sqlserver-blob' }
       $labels | ConvertTo-Json -Compress
       return
     }
@@ -297,25 +296,26 @@ Assert-Equal $false $fixture.Tags.ContainsKey($rollbackTag) 'The same image must
 
 Reset-Fixture
 Set-ExistingDeployment
-$fixture.Database = 'sqlite'
+$fixture.IncompatibleImages = @($nextImage)
 try {
-  Invoke-Start -Option Rollback
-  throw 'Expected to reject a SQLite image against the new Docker configuration.'
+  Invoke-Start
+  throw 'Expected to reject an incompatible candidate.'
 } catch {
-  if ($_.Exception.Message -notlike '*old SQLite database*') { throw }
+  if ($_.Exception.Message -notlike '*does not match the deployment configuration*') { throw }
 }
-Assert-Equal $runningImage $fixture.Image 'A SQLite rollback rejection must leave the serving container unchanged.'
+Assert-Equal $runningImage $fixture.Image 'An incompatible candidate must leave the serving container unchanged.'
+Assert-Equal $runningImage $fixture.Tags[$latestTag] 'An incompatible candidate must restore the serving tag.'
 
 Reset-Fixture
 Set-ExistingDeployment
-$fixture.LegacyMediaImages = @($oldRollback)
+$fixture.IncompatibleImages = @($oldRollback)
 try {
   Invoke-Start -Option Rollback
-  throw 'Expected to reject rollback to filesystem storage after cutover.'
+  throw 'Expected to reject an incompatible rollback image.'
 } catch {
-  if ($_.Exception.Message -notlike '*uses filesystem media*') { throw }
+  if ($_.Exception.Message -notlike '*does not match the deployment configuration*') { throw }
 }
-Assert-Equal $oldLatest $fixture.Tags[$latestTag] 'Rejecting a pre-Blob rollback must not change the active tag.'
-Assert-Equal $runningImage $fixture.Image 'Rejecting a pre-Blob rollback must leave the serving container unchanged.'
+Assert-Equal $oldLatest $fixture.Tags[$latestTag] 'Rejecting rollback must not change the active tag.'
+Assert-Equal $runningImage $fixture.Image 'Rejecting rollback must leave the serving container unchanged.'
 
 Write-Host 'Roman deployment tests passed (16 mocked scenarios).'

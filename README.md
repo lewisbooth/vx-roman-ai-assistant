@@ -38,7 +38,7 @@ Build and start the backend, then start the customer preview:
 npm run dev:frontend
 ```
 
-The customer preview is at http://127.0.0.1:5173 and Compose defaults to host port 3000. The installed development stores use host port 3100 and the public HTTPS origin documented in the [local Docker workflow](admin/README.md#local-docker-backend). Roman's Compose project runs its own SQL Server and Azurite. SQL stores image metadata and Azurite stores private JPEGs. Preserve `roman-ai-sql-data` and `roman-ai-blob-data` together, as well as the read-only `roman-ai-data` volume if it contains a legacy migration source. For existing installs, follow the [one-time image migration](dev/blob-migration.md) before starting this release. Use `docker compose logs -f admin` for logs and `docker compose down` to stop without removing volumes.
+The customer preview is at http://127.0.0.1:5173 and Compose defaults to host port 3000. The installed development stores use host port 3100 and the public HTTPS origin documented in the [local Docker workflow](admin/README.md#local-docker-backend). Roman's Compose project runs SQL Server and Azurite for local development. SQL stores records and image metadata. Blob Storage holds private JPEGs. Preserve `roman-ai-sql-data` and `roman-ai-blob-data` together. Use `docker compose logs -f admin` for logs and `docker compose down` to stop without removing volumes.
 
 For stores eligible for Shopify CLI previews, `npm run dev` manages the tunnel and builds the extension once; run `npm run watch:frontend` alongside it for subsequent changes. For the existing `hd-dev-multi` and `hd-dev-single` installations, use the local preview and publish an app version to test on the stores. Each store has its own [navigation profile](frontend/README.md#theme-integrations).
 
@@ -79,17 +79,7 @@ Keep `web_directories = ["."]` in app configs so Shopify CLI uses the root `shop
 
 After adding the app-proxy scope, open Roman in each development store's Shopify admin and approve the updated permissions. Enable **Assistant icon** under **App embeds** in the target theme, save and refresh the storefront. An app release reaches every store where this app is installed; a theme preview does not isolate it. Use a separate development app registration before experimenting with an app installed on production stores. Preserve the extension UID and `roman-assistant` block handle.
 
-**Run the admin/backend separately.** The named Cloudflare Tunnel exposes local Docker at `https://roman-ai-dev.fastlanekarting.co.uk`. Keep Docker and the Windows `cloudflared` service running for the installed stores. Publish their configuration explicitly with `npm run deploy -- --config local`. See the [backend setup](admin/README.md#local-docker-backend) and [Shopify configuration](admin/README.md#build-and-shopify-configuration) for the environment and callback URLs. Retain the SQL and Blob data across deployments.
-
-### Roll back the fullscreen experiment
-
-The refinement starting point is also preserved: source tag `roman-before-fullscreen-refinement-20260918` (`937c303`), Docker image `roman-ai-admin:before-fullscreen-refinement-20260918`, and Shopify version `vx-roman-ai-assistant-20260917-fullscreen`. Use these names in the commands below to restore the first fullscreen demo instead of the older sidebar.
-
-The source tag `roman-before-fullscreen-20260917` preserves the previous assistant at `4029e35`. The previous Docker image is retained locally as `roman-ai-admin:before-fullscreen-20260917`.
-
-These historical backend images use SQLite. To recreate the demo after the SQL Server cutover, use the archived source and an isolated copy of the pre-cutover SQLite volume. Do not run the archived images with the current Compose configuration or treat this as a data rollback. Release the matching extension only to its intended development app. The previous sidebar is Shopify version `vx-roman-ai-assistant-20260917-support-approval`.
-
-An extension release restores the previous extension on every store where that app is installed. Do not restore an older database over newer customer conversations.
+**Run the admin/backend separately.** The named Cloudflare Tunnel exposes local Docker at `https://roman-ai-dev.fastlanekarting.co.uk`. Keep Docker and the Windows `cloudflared` service running for the installed stores. Publish their configuration explicitly with `npm run deploy -- --config local`. See the [backend setup](admin/README.md#local-docker-backend) and [Shopify configuration](admin/README.md#shopify-configuration) for the environment and callback URLs. For hosted environments, use the [Azure deployment guide](admin/README.md#azure-deployment).
 
 ## Conventions and references
 

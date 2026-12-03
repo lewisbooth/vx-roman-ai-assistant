@@ -3,8 +3,7 @@ import { env as processEnv } from "node:process";
 import { ManagedIdentityCredential } from "@azure/identity";
 import { BlobServiceClient } from "@azure/storage-blob";
 
-export const MAX_MEDIA_BYTES = 10 * 1024 * 1024;
-export const MEDIA_IMPORT_MARKER = "roman-media-import-v1.json";
+const MAX_MEDIA_BYTES = 10 * 1024 * 1024;
 const JPEG = "image/jpeg";
 const KEY = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.jpg$/;
 const retryOptions = { maxTries: 3, tryTimeoutInMs: 8_000, retryDelayInMs: 250, maxRetryDelayInMs: 1_000 };
@@ -83,5 +82,5 @@ export async function downloadMediaBlob(blob) {
     chunks.push(chunk);
   }
   if (length !== contentLength) throw new Error("Invalid private image length.");
-  return { bytes: Buffer.concat(chunks, length), contentType };
+  return Buffer.concat(chunks, length);
 }
