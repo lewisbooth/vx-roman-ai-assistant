@@ -836,7 +836,7 @@ test("a new numeric measurement reveals Chat without interrupting voice or reope
     () => !ctx.container.querySelector(".roman-chat-history").hidden,
     "Numeric voice question stayed hidden on Gallery",
   );
-  assert.ok(ctx.container.querySelector('.roman-question input[type="text"]'));
+  assert.ok(ctx.container.querySelector('.roman-question input[type="number"]'));
   await ctx.select("Cart");
   ctx.update({
     conversation: {

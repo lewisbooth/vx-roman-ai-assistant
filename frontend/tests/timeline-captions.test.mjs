@@ -451,7 +451,7 @@ test("numeric history keeps the short question and answer while measuring detail
     measurementRange: { questionId: "other-question", range },
     onAnswer: async () => {},
   });
-  assert.ok(ctx.container.querySelector('input[type="text"]'));
+  assert.ok(ctx.container.querySelector('input[type="number"]'));
   assert.equal(ctx.container.querySelector(".roman-measurement-range"), null);
   ctx.render({
     messages,
@@ -462,7 +462,7 @@ test("numeric history keeps the short question and answer while measuring detail
   assert.equal(ctx.container.querySelector(".roman-measurement-range").textContent, "Range: 300-2035mm");
   assert.ok(
     ctx.container
-      .querySelector('input[type="text"]')
+      .querySelector('input[type="number"]')
       .getAttribute("aria-describedby")
       .includes("instructions"),
   );
@@ -492,7 +492,7 @@ test("numeric history keeps the short question and answer while measuring detail
     assert.equal(!!ctx.container.querySelector(".roman-measurement-range"), active);
     if (!active) assert.match(ctx.container.textContent, /Width: 500 mm/);
   }
-  assert.equal(ctx.container.querySelector('input[type="text"]'), null);
+  assert.equal(ctx.container.querySelector('input[type="number"]'), null);
 });
 
 test("voice question history uses provenance across reloads and mode switches, without inventing interrupted speech", (t) => {
