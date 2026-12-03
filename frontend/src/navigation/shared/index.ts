@@ -1,4 +1,5 @@
 import {
+  CartShellConflict,
   commitPage,
   loadPageAssets,
   preparePage,
@@ -6,6 +7,8 @@ import {
 } from "./page";
 import { selectStore } from "../themes";
 import { parseNavigationCall } from "../../../../shared/navigation-tool";
+import { productPagePath } from "../../../../shared/product-path";
+import { cartPagePath } from "../../tools/cart";
 import {
   nativeStorefrontScroll,
   type StorefrontScroll,
@@ -18,7 +21,17 @@ export type NavigationSnapshot = {
 };
 
 export type NavigationOutcome =
-  "navigated" | "handed_off" | "cancelled" | "failed";
+  | "navigated"
+  | "handed_off"
+  | "cancelled"
+  | "failed"
+  | { status: "cart_handoff"; url: string };
+
+type ModelNavigation = {
+  source: "model";
+  currentProduct?: true;
+  cartHandoffProduct?: string;
+};
 
 export type StorefrontNavigation = {
   getSnapshot: () => NavigationSnapshot;
@@ -26,7 +39,7 @@ export type StorefrontNavigation = {
   navigate: (
     path: string,
     signal?: AbortSignal,
-    options?: { source: "model"; currentProduct?: true },
+    options?: ModelNavigation,
   ) => Promise<NavigationOutcome>;
   setSidebarOpen: (open: boolean) => void;
   dispose: () => void;
@@ -162,9 +175,9 @@ export function createStorefrontNavigation(
     path: string,
     fromHistory = false,
     signal?: AbortSignal,
-    source?: "model",
-    currentProduct?: true,
+    options?: ModelNavigation,
   ): Promise<NavigationOutcome> {
+    const { source, currentProduct, cartHandoffProduct } = options ?? {};
     if (disposed || signal?.aborted) return "cancelled";
     if (handingOff) return "handed_off";
     if (currentProduct && (snapshot.pending || window.location.pathname !== path))
@@ -182,11 +195,13 @@ export function createStorefrontNavigation(
     // The theme also updates query parameters for filters, variants and sizes.
     // Preserve its latest URL when creating an outgoing history entry.
     if (!fromHistory) currentUrl = window.location.href;
+    const sourcePath = window.location.pathname;
     const oldMain = document.querySelector("app-provider > main#main");
     const scroll = fromHistory ? savedScroll() : undefined;
     const targetEntry = fromHistory ? historyEntry() : undefined;
     let replacedUrl = false;
     let destination: URL | undefined;
+    let cartHandoffAllowed = false;
 
     try {
       if (!store) {
@@ -260,6 +275,17 @@ export function createStorefrontNavigation(
       // turn a nonfatal asset timeout into a cancelled navigation.
       window.clearTimeout(timeout);
       request.signal.throwIfAborted();
+      if (
+        source === "model" &&
+        cartHandoffProduct &&
+        productPagePath(finalUrl.pathname) === cartHandoffProduct
+      ) {
+        try {
+          cartHandoffAllowed = sourcePath.replace(/\/$/, "") === cartPagePath();
+        } catch {
+          // If the native cart route is invalid, do not grant a full-page handoff.
+        }
+      }
       const page = preparePage(html, finalUrl, store.theme);
       if (currentProduct && !currentPageFailed) {
         if (window.location.pathname !== path)
@@ -330,6 +356,17 @@ export function createStorefrontNavigation(
       }
       const cause = request.signal.aborted ? request.signal.reason : error;
       if (replacedUrl) currentPageFailed = true;
+      if (
+        destination &&
+        !request.signal.aborted &&
+        cause instanceof CartShellConflict &&
+        cartHandoffAllowed &&
+        window.location.pathname === sourcePath
+      ) {
+        // The session must record the pending navigation before unloading.
+        publish({ pending: false, error: null });
+        return { status: "cart_handoff", url: destination.href };
+      }
       if (destination && source !== "model") {
         // Error messages can contain asset/request URLs. Keep useful context
         // without copying their credentials, query parameters or fragments.
@@ -481,8 +518,7 @@ export function createStorefrontNavigation(
         listeners.delete(listener);
       };
     },
-    navigate: (path, signal, options) =>
-      visit(path, false, signal, options?.source, options?.currentProduct),
+    navigate: (path, signal, options) => visit(path, false, signal, options),
     setSidebarOpen(isOpen) {
       if (disposed || !store || open === isOpen) return;
       open = isOpen;

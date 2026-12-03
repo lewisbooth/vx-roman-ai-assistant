@@ -1218,6 +1218,7 @@ export async function generateReply({
           backgroundPath,
           // A confirmed first sample can continue to the other requested layer.
           actions.isSampleContinuation(call.name) ? undefined : chosenProductPath,
+          mode,
         );
         const repair = actions.before(parsed);
         if (repair) {

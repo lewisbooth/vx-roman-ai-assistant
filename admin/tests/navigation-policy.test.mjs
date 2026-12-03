@@ -53,6 +53,27 @@ test("an accepted card binds product destinations while preserving other navigat
   assert.throws(() => resolveModelNavigationCall({ path: "/cart/add?id=123" }, background, chosen));
 });
 
+test("only a verified text card choice allows a cart handoff to its canonical product", () => {
+  const path = "/products/white-totalshade";
+  const handoff = { path, allowCartHandoff: true };
+  assert.deepEqual(resolveModelNavigationCall({ path }, "/cart", path, "text"), handoff);
+  assert.deepEqual(resolveModelNavigationCall({ path: "/products/wrong" }, "/en-gb/cart/", path, "text"), handoff);
+  assert.deepEqual(resolveModelNavigationCall({ path }, "/cart", path, "voice"), { path });
+  assert.deepEqual(resolveModelNavigationCall({ path }, "/cart", undefined, "text"), { path });
+  assert.deepEqual(resolveModelNavigationCall({ path: "/cart" }, "/", path, "text"), { path: "/cart" });
+  assert.deepEqual(resolveModelNavigationCall({ path }, path, path, "text"), { path, currentProduct: true });
+  assert.deepEqual(parseNavigationCommand(handoff), handoff);
+  assert.throws(() => resolveModelNavigationCall(handoff, "/cart", path, "text"));
+  for (const invalid of [
+    { path: "/cart", allowCartHandoff: true },
+    { path: "/en-gb" + path, allowCartHandoff: true },
+    { path: path + "?variant=123", allowCartHandoff: true },
+    { path, allowCartHandoff: false },
+    { path, allowCartHandoff: true, currentProduct: true },
+  ])
+    assert.throws(() => parseNavigationCommand(invalid));
+});
+
 test("navigation results accept old executors and literal bounded titles; notifications remove queries and fragments", () => {
   const result = { status: "navigated", path: "/search?q=roller#results" };
   assert.deepEqual(parseNavigationResult(result), result);

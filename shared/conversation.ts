@@ -125,6 +125,7 @@ export interface BrowserToolInvocation {
   name: BrowserToolName;
   arguments: Record<string, unknown>;
   status: "pending" | "running";
+  allowCartHandoff?: true;
 }
 
 export function requiresDurableReceipt(name: string): boolean {

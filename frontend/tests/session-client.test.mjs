@@ -4,6 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { build } from "esbuild";
 import { JSDOM } from "jsdom";
+import jsdomInternals from "jsdom/lib/jsdom/living/generated/utils.js";
 import { voiceMedia } from "./helpers/voice-media.mjs";
 
 const bundle = await build({
@@ -87,6 +88,7 @@ function setup(
     saved,
     gallery,
     sharedLocalStorage,
+    savedSession,
     locks,
     url = "https://hd-dev-single.myshopify.com/",
     executor,
@@ -112,6 +114,8 @@ function setup(
   }
   if (saved)
     window.sessionStorage.setItem("roman:conversation", JSON.stringify(saved));
+  for (const [key, value] of Object.entries(savedSession ?? {}))
+    window.sessionStorage.setItem(key, value);
   if (gallery)
     window.localStorage.setItem("roman-gallery-v1", JSON.stringify(gallery));
   if (savedVoice !== undefined)
@@ -1316,6 +1320,210 @@ async function resume(ctx, value = complete) {
     "Resume did not settle",
   );
 }
+
+const cartHandoffKey = "roman:cart-navigation-handoff";
+const handoffStore = "https://hd-dev-single.myshopify.com";
+const handoffProduct = "/products/shade";
+const handoffUrl = handoffStore + handoffProduct;
+const handoffPending = {
+  ...pending,
+  tools: [{
+    id: invocationId,
+    name: "navigate",
+    arguments: { path: handoffProduct },
+    allowCartHandoff: true,
+    status: "pending",
+  }],
+};
+const handoffRunning = {
+  ...handoffPending,
+  revision: pending.revision + 1,
+  tools: [{ ...handoffPending.tools[0], status: "running" }],
+};
+
+async function departCartForProduct(t, { keepCart = false } = {}) {
+  const executed = [];
+  const ctx = setup(t, {
+    saved: access,
+    url: handoffStore + "/cart",
+    executor: {
+      execute: async (name, args) => {
+        executed.push([name, JSON.parse(JSON.stringify(args))]);
+        return { status: "cart_handoff", url: handoffUrl };
+      },
+    },
+  });
+  const visits = [];
+  // A traditional load creates a fresh client but keeps the tab's storage.
+  // Capture storage at dispatch to prove the receipt was saved before leaving.
+  jsdomInternals.implForWrapper(ctx.window.location).assign = (url) => {
+    visits.push({ url, savedSession: Object.fromEntries(Object.entries(ctx.window.sessionStorage)) });
+  };
+  await resume(ctx, handoffPending);
+  await until(() => ctx.calls.length === 3, "Navigation was not claimed");
+  assert.match(ctx.calls[2].url, new RegExp(`/tools/${invocationId}/claim$`));
+  assert.equal(executed.length, 0);
+  const claim = ctx.calls[2].body;
+  ctx.respond(2, { claimed: true });
+  await until(() => visits.length > 0, "Product page was not handed off");
+  assert.equal(visits.length, 1);
+  assert.equal(visits[0].url, handoffUrl);
+  assert.deepEqual(executed, [["navigate", { path: handoffProduct, allowCartHandoff: true }]]);
+  const { savedSession } = visits[0];
+  const saved = JSON.parse(savedSession[cartHandoffKey]);
+  assert.deepEqual(saved.claim, claim);
+  assert.equal(saved.toolId, invocationId);
+  assert.equal(saved.conversationId, conversationId);
+  assert.equal(saved.url, handoffUrl);
+  assert.equal(ctx.calls.filter((call) => call.url.endsWith("/result")).length, 0,
+    "Leaving the cart must not report that the destination loaded");
+  if (!keepCart) ctx.client.dispose();
+  return { claim, savedSession, sharedLocalStorage: ctx.window.localStorage, ctx, visits, executed };
+}
+
+test("cart handoff confirms the original claim after reload and continues its guide check", async (t) => {
+  const { claim, savedSession, sharedLocalStorage } = await departCartForProduct(t);
+  const confirmations = [];
+  const executed = [];
+  const guideResult = {
+    status: "found",
+    productPath: handoffProduct,
+    guides: [{ kind: "measuring", url: handoffStore + "/cdn/shop/files/measuring.pdf?v=1" }],
+  };
+  const result = { status: "navigated", path: handoffProduct, title: "Current shade" };
+  const ctx = setup(t, {
+    url: handoffUrl,
+    savedSession,
+    sharedLocalStorage,
+    executor: {
+      confirmCartHandoff(url, productPath) {
+        confirmations.push([url, productPath]);
+        return result;
+      },
+      execute: async (name) => {
+        executed.push(name);
+        return guideResult;
+      },
+    },
+  });
+  assert.equal(ctx.calls[0].body.conversationId, conversationId);
+  assert.equal(ctx.calls[0].body.token, access.token);
+  await resume(ctx, handoffRunning);
+  await until(() => ctx.calls.length === 3, "Restored navigation outcome was not posted");
+  const firstReceipt = ctx.calls[2];
+  assert.match(firstReceipt.url, new RegExp(`/tools/${invocationId}/result$`));
+  assert.equal(firstReceipt.init.headers.Authorization, `Bearer ${access.token}`);
+  assert.deepEqual(firstReceipt.body, { ...claim, result });
+  assert.deepEqual(confirmations, [[handoffUrl, handoffProduct]]);
+  assert.deepEqual(executed, []);
+
+  firstReceipt.reject(new TypeError("Lost response"));
+  await until(() => [...ctx.timers.values()].some((timer) => timer.ms === 250), "Result was not reconciled");
+  const [pollId, poll] = [...ctx.timers].find(([, timer]) => timer.ms === 250);
+  ctx.timers.delete(pollId);
+  poll.callback();
+  await until(() => ctx.calls.length === 4, "Receipt retry did not refresh the invocation");
+  assert.equal(ctx.calls[3].init.method, "GET");
+  ctx.respond(3, { id: conversationId, revision: handoffRunning.revision, streamRevision: 0, unchanged: true });
+  await until(() => ctx.calls.length === 5, "Lost receipt was not retried");
+  assert.equal(ctx.calls[4].url, firstReceipt.url);
+  assert.deepEqual(ctx.calls[4].body, firstReceipt.body);
+  assert.deepEqual(confirmations, [[handoffUrl, handoffProduct]]);
+
+  const guideInvocation = "33333333-3333-4333-8333-333333333333";
+  ctx.respond(4, {
+    ...handoffRunning,
+    revision: handoffRunning.revision + 1,
+    tools: [{
+      id: guideInvocation,
+      name: "get_product_guides",
+      arguments: { productPath: handoffProduct },
+      status: "pending",
+    }],
+  });
+  const guideCall = (operation) =>
+    ctx.calls.findIndex((call) => call.url.endsWith(`/tools/${guideInvocation}/${operation}`));
+  await until(() => guideCall("claim") >= 0, "Original turn did not claim its next guide check");
+  ctx.respond(guideCall("claim"), { claimed: true });
+  await until(() => guideCall("result") >= 0, "Continued guide check did not report its outcome");
+  assert.deepEqual(ctx.calls[guideCall("result")].body.result, guideResult);
+  assert.deepEqual(executed, ["get_product_guides"]);
+  ctx.respond(guideCall("result"), { ...complete, revision: handoffRunning.revision + 2 });
+  await until(() => !ctx.client.getSnapshot().conversation.busy, "Original turn was not completed");
+  assert.equal(ctx.window.sessionStorage.getItem(cartHandoffKey), null);
+  assert.equal(ctx.calls.filter((call) => call.url.endsWith("/messages")).length, 0);
+});
+
+test("cart handoff refuses a different landing page and never repeats navigation", async (t) => {
+  const { claim, savedSession, sharedLocalStorage } = await departCartForProduct(t);
+  const executed = [];
+  const ctx = setup(t, {
+    url: handoffStore + "/products/another-shade",
+    savedSession,
+    sharedLocalStorage,
+    executor: {
+      execute: async (name) => executed.push(name),
+      confirmCartHandoff: () => executed.push("confirmCartHandoff"),
+    },
+  });
+  await resume(ctx, handoffRunning);
+  await until(() => ctx.calls.length === 3, "Wrong landing did not settle its original claim");
+  assert.match(ctx.calls[2].url, new RegExp(`/tools/${invocationId}/result$`));
+  const { error, ...returnedClaim } = ctx.calls[2].body;
+  assert.match(error, /product page|destination/i);
+  assert.deepEqual(returnedClaim, claim);
+  assert.deepEqual(executed, []);
+  ctx.respond(2, { ...complete, revision: handoffRunning.revision + 1 });
+  await until(() => !ctx.client.getSnapshot().conversation.busy, "Wrong landing did not settle");
+  assert.equal(ctx.window.sessionStorage.getItem(cartHandoffKey), null);
+});
+
+test("cart handoff does not leave the cart if the claim receipt cannot be saved", async (t) => {
+  const ctx = setup(t, {
+    saved: access,
+    url: handoffStore + "/cart",
+    executor: { execute: async () => ({ status: "cart_handoff", url: handoffUrl }) },
+  });
+  let visits = 0;
+  jsdomInternals.implForWrapper(ctx.window.location).assign = () => { visits++; };
+  const { setItem } = ctx.window.Storage.prototype;
+  ctx.window.Storage.prototype.setItem = function (key, value) {
+    if (key === cartHandoffKey) throw new ctx.window.Error("Tab storage is disabled");
+    return setItem.call(this, key, value);
+  };
+  await resume(ctx, handoffPending);
+  await until(() => ctx.calls.length === 3, "Navigation was not claimed");
+  const claim = ctx.calls[2].body;
+  ctx.respond(2, { claimed: true });
+  await until(() => ctx.calls.length === 4, "Storage failure did not settle the original claim");
+  assert.match(ctx.calls[3].url, new RegExp(`/tools/${invocationId}/result$`));
+  const { error, ...returnedClaim } = ctx.calls[3].body;
+  assert.match(error, /storage|safely open/i);
+  assert.deepEqual(returnedClaim, claim);
+  assert.equal(visits, 0);
+  ctx.respond(3, { ...complete, revision: handoffRunning.revision + 1 });
+  await until(() => !ctx.client.getSnapshot().conversation.busy, "Failed handoff did not settle");
+});
+
+test("returning to the cart from the back-forward cache does not replay a pending handoff", async (t) => {
+  const { claim, ctx, visits, executed } = await departCartForProduct(t, { keepCart: true });
+  for (const event of ["pagehide", "pageshow"])
+    ctx.window.dispatchEvent(new ctx.window.PageTransitionEvent(event, { persisted: true }));
+  await until(() => ctx.calls.length === 4, "Restored cart did not verify its original session");
+  ctx.respond(3, { ...access, conversation: handoffRunning });
+  await until(() => ctx.calls.length === 5, "Restored cart did not read its active invocation");
+  ctx.respond(4, handoffRunning);
+  await until(() => ctx.calls.length === 6, "Restored cart did not settle the original claim");
+  assert.match(ctx.calls[5].url, new RegExp(`/tools/${invocationId}/result$`));
+  const { error, ...returnedClaim } = ctx.calls[5].body;
+  assert.match(error, /product page|destination/i);
+  assert.deepEqual(returnedClaim, claim);
+  assert.equal(executed.length, 1);
+  assert.equal(visits.length, 1);
+  ctx.respond(5, { ...complete, revision: handoffRunning.revision + 1 });
+  await until(() => !ctx.client.getSnapshot().conversation.busy, "Restored cart did not settle");
+  assert.equal(ctx.window.sessionStorage.getItem(cartHandoffKey), null);
+});
 
 function acceptReplyEvents(ctx) {
   const call = ctx.calls.at(-1);

@@ -95,7 +95,7 @@ export const navigationToolDefinition = {
   type: "function",
   name: "navigate",
   description:
-    "Synchronize the storefront behind Roman after an explicit product choice or replacement. Set path to the literal current_product when the shopper chooses the product verified by Application state's current background page. For a different verified destination, use its exact root-relative path. Redirects or unsafe swaps fail without reloading.",
+    "Synchronize the storefront behind Roman after an explicit product choice or replacement. Set path to the literal current_product when the shopper chooses the product verified by Application state's current background page. For a different verified destination, use its exact root-relative path. A verified card choice in text chat can continue through a normal page load if the cart theme shell prevents a swap; otherwise unsafe swaps fail. Redirecting page fetches fail.",
   strict: true,
   parameters: {
     type: "object",
@@ -109,6 +109,7 @@ export function resolveModelNavigationCall(
   input: unknown,
   backgroundPath?: string,
   chosenProductPath?: string,
+  mode?: "text" | "voice",
 ) {
   const currentProduct =
     input && typeof input === "object" && !Array.isArray(input) &&
@@ -119,7 +120,9 @@ export function resolveModelNavigationCall(
     const path = parseProductPath(chosenProductPath);
     if (backgroundPath && productPagePath(backgroundPath) === path)
       return parseNavigationCommand({ path: backgroundPath, currentProduct: true });
-    return { path };
+    // Crossing documents ends voice and cancels its delegated turn. Text can
+    // settle this same claimed invocation on the confirmed destination.
+    return mode === "text" ? { path, allowCartHandoff: true as const } : { path };
   }
   if (requested) return { path: requested.path };
   if (!backgroundPath)
@@ -127,15 +130,24 @@ export function resolveModelNavigationCall(
   return parseNavigationCommand({ path: backgroundPath, currentProduct: true });
 }
 
-/** A resolved current-product command carries its expected browser location. */
-export function parseNavigationCommand(input: unknown): { path: string; currentProduct?: true } {
+type NavigationCommand = {
+  path: string;
+  currentProduct?: true;
+  allowCartHandoff?: true;
+};
+
+/** The resolved command can carry an observed path or a verified card choice. */
+export function parseNavigationCommand(input: unknown): NavigationCommand {
   if (input && typeof input === "object" && !Array.isArray(input) &&
-    Object.keys(input).length === 2 && "path" in input &&
-    "currentProduct" in input && input.currentProduct === true) {
-    const { path } = parseNavigationCall({ path: input.path });
-    if (!productPagePath(path))
-      throw new Error("The observed background page is not a product page.");
-    return { path, currentProduct: true };
+    Object.keys(input).length === 2 && "path" in input) {
+    if ("currentProduct" in input && input.currentProduct === true) {
+      const { path } = parseNavigationCall({ path: input.path });
+      if (!productPagePath(path))
+        throw new Error("The observed background page is not a product page.");
+      return { path, currentProduct: true };
+    }
+    if ("allowCartHandoff" in input && input.allowCartHandoff === true)
+      return { path: parseProductPath(input.path), allowCartHandoff: true };
   }
   return parseNavigationCall(input);
 }

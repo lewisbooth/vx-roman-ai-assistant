@@ -2789,6 +2789,132 @@ test("a page requiring a missing cart drawer uses native navigation without chan
   );
 });
 
+function productWithCartDrawer(path) {
+  return themePage(path, {
+    extra: `<main-product update-url="true" product-url="${productOne}"></main-product>`,
+  }).replace(
+    "</app-provider>",
+    '<div id="shopify-section-cart-drawer-dialog">Cart drawer</div></app-provider>',
+  );
+}
+
+test("an explicitly selected product prepares a cart handoff without dispatching it", async (t) => {
+  for (const { name, root, fromAssets, productHtml } of [
+    {
+      name: "missing persistent drawer",
+      root: "/",
+      productHtml: productWithCartDrawer(productOne),
+    },
+    {
+      name: "incompatible cart modules on a localized store",
+      root: "/en-gb/",
+      fromAssets: `<script type="module" src="${themeAsset("-core-cart-sections.js")}"></script>`,
+      productHtml: themePage(`/en-gb${productOne}`, {
+        extra: `<main-product update-url="true" product-url="${productOne}"></main-product>`,
+        assets: `<script type="module" src="${themeAsset("-core-cart-sections-foundation.js")}"></script>`,
+      }).replace('class="template-index"', 'class="template-product"'),
+    },
+  ]) {
+    await t.test(name, async (t) => {
+      const source = `${root}cart`;
+      const destination = `${root.slice(0, -1)}${productOne}`;
+      const { calls, document, native, navigation, window } = setup(
+        t,
+        async () => response(destination, { text: async () => productHtml }),
+        {
+          url: `${origin}${source}`,
+          html: themePage(source, { assets: fromAssets }),
+          beforeImport: (window) => {
+            window.Shopify = { routes: { root } };
+          },
+        },
+      );
+      const previousMain = document.querySelector("main");
+      const outcome = await navigation.navigate(destination, undefined, {
+        source: "model",
+        cartHandoffProduct: productOne,
+      });
+
+      assert.deepEqual({ ...outcome }, {
+        status: "cart_handoff",
+        url: `${origin}${destination}`,
+      });
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].options.redirect, "error");
+      assert.deepEqual(native, []);
+      assert.equal(document.querySelector("main"), previousMain);
+      assert.equal(window.location.pathname, source);
+      assert.equal(window.history.length, 1);
+      assert.deepEqual({ ...navigation.getSnapshot() }, {
+        url: `${origin}${source}`,
+        pending: false,
+        error: null,
+      });
+    });
+  }
+});
+
+test("cart handoff only accepts the bound product and a validated document from the native cart", async (t) => {
+  for (const {
+    name,
+    source = "/cart",
+    chosenProduct = productOne,
+    responseOptions,
+  } of [
+    { name: "not authorized", chosenProduct: null },
+    { name: "different product", chosenProduct: productTwo },
+    { name: "non-cart page", source: "/collections/cart" },
+    { name: "different locale's cart path", source: "/fr/cart" },
+    { name: "redirect", responseOptions: { redirected: true } },
+    { name: "bad response", responseOptions: { ok: false, status: 404 } },
+    {
+      name: "non-HTML response",
+      responseOptions: { headers: { get: () => "application/json" } },
+    },
+  ]) {
+    await t.test(name, async (t) => {
+      const { calls, document, native, navigation, window } = setup(
+        t,
+        async () =>
+          response(productOne, {
+            text: async () => productWithCartDrawer(productOne),
+            ...responseOptions,
+          }),
+        { url: `${origin}${source}`, html: themePage(source) },
+      );
+      const previousMain = document.querySelector("main");
+      const outcome = await navigation.navigate(productOne, undefined, {
+        source: "model",
+        ...(chosenProduct ? { cartHandoffProduct: chosenProduct } : {}),
+      });
+
+      assert.equal(outcome, "failed");
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].options.redirect, "error");
+      assert.deepEqual(native, []);
+      assert.equal(document.querySelector("main"), previousMain);
+      assert.equal(window.location.pathname, source);
+      assert.equal(navigation.getSnapshot().pending, false);
+    });
+  }
+});
+
+test("a cart handoff authorization does not force native navigation when a swap is compatible", async (t) => {
+  const { document, native, navigation, window } = setup(t, undefined, {
+    url: `${origin}/cart`,
+    html: page("/cart"),
+  });
+  const previousMain = document.querySelector("main");
+
+  assert.equal(await navigation.navigate(productOne, undefined, {
+    source: "model",
+    cartHandoffProduct: productOne,
+  }), "navigated");
+  assert.deepEqual(native, []);
+  assert.notEqual(document.querySelector("main"), previousMain);
+  assert.equal(window.location.pathname, productOne);
+});
+
 test("a forward page visit changes the browser URL only once", async (t) => {
   const { window, navigation } = setup(t);
   const changes = [];

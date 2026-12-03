@@ -80,6 +80,8 @@ export type BrowserToolResult =
   | GuideLibraryResult
   | StoreSupportResult;
 
+type CartNavigationHandoff = { status: "cart_handoff"; url: string };
+
 const DISPLAY_CACHE_MS = 60_000;
 const MAX_DISPLAY_PRODUCTS = 60;
 const MAX_FOREGROUND_JOBS = 12;
@@ -383,7 +385,7 @@ export function createStorefrontExecutor(
     name: "navigate",
     input: unknown,
     signal?: AbortSignal,
-  ): Promise<NavigationResult>;
+  ): Promise<NavigationResult | CartNavigationHandoff>;
   function execute(
     name: "open_checkout",
     input: unknown,
@@ -424,7 +426,7 @@ export function createStorefrontExecutor(
     name: string,
     input: unknown,
     signal?: AbortSignal,
-  ): Promise<BrowserToolResult> {
+  ): Promise<BrowserToolResult | CartNavigationHandoff> {
     if (name === "open_checkout") {
       const call = parseCheckoutCall(input);
       return enqueue(
@@ -614,14 +616,18 @@ export function createStorefrontExecutor(
       async (signal) => {
         signal?.throwIfAborted();
         if (call.name !== "navigate") return fetchCatalog(call, signal);
-        const { path: destination, currentProduct } = call.arguments;
+        const { path: destination, currentProduct, allowCartHandoff } = call.arguments;
         requireCurrentStore();
         const raw = await tools.execute(call.name, { path: destination }, signal, {
           navigationSource: "model",
           ...(currentProduct ? { currentProduct } : {}),
+          ...(allowCartHandoff ? { cartHandoffProduct: destination } : {}),
         });
         requireCurrentStore();
         signal?.throwIfAborted();
+        if (raw && typeof raw === "object" && "status" in raw && raw.status === "cart_handoff" &&
+            "url" in raw && typeof raw.url === "string" && allowCartHandoff)
+          return { status: "cart_handoff" as const, url: raw.url };
         if (
           !raw ||
           typeof raw !== "object" ||
@@ -672,6 +678,24 @@ export function createStorefrontExecutor(
   }
   return {
     execute,
+    confirmCartHandoff(url: string, productPath: string): NavigationResult {
+      requireCurrentStore();
+      const current = new URL(window.location.href);
+      const main = document.querySelector("app-provider > main#main");
+      if (
+        current.href !== url ||
+        productPagePath(current.pathname) !== productPath ||
+        !document.body.classList.contains("template-product") ||
+        !main
+      )
+        throw new Error("The selected product page could not be confirmed after opening the store.");
+      return {
+        status: "navigated",
+        path: productPath,
+        title: storefrontPageTitle(current.pathname),
+        actions: { sampleAvailable: isSampleAvailable(productPath) },
+      };
+    },
     getCachedProducts(ids: readonly string[]): CatalogProduct[] {
       if (disposed || window.location.origin !== storefrontOrigin) return [];
       return [...displaySelection(ids).products.values()];

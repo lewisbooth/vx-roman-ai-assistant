@@ -22,6 +22,7 @@ import {
   parseNavigationResult,
   type NavigationResult,
 } from "../../shared/navigation-tool";
+import { productPagePath } from "../../shared/product-path";
 import type { ToolClaim } from "../../shared/conversation";
 import {
   isCartTool,
@@ -265,7 +266,11 @@ export async function submitBrowserToolResult(
         outcome = guides;
       } else if (context.name === "navigate") {
         outcome = parseNavigationResult(result);
-        if (context.arguments?.currentProduct === true && outcome.path !== context.arguments.path)
+        if (
+          (context.arguments?.currentProduct === true && outcome.path !== context.arguments.path) ||
+          (context.arguments?.allowCartHandoff === true &&
+            productPagePath(outcome.path.split(/[?#]/, 1)[0]) !== context.arguments.path)
+        )
           throw new Error("The browser confirmed a different product page.");
       } else if (context.name === "apply_measurements") {
         outcome = parseApplyMeasurementsResult(result);

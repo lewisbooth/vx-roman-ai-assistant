@@ -6319,7 +6319,10 @@ test("navigation dispatch uses the accepted card path even when the model misspe
   await flush();
   await env.api.startTurn("one", secondInput);
   await flush();
-  assert.deepEqual(env.calls.browserTools.map((call) => call[4].path), [chosenProductPath, typedPath]);
+  assert.deepEqual(plain(env.calls.browserTools.map((call) => call[4])), [
+    { path: chosenProductPath, allowCartHandoff: true },
+    { path: typedPath },
+  ]);
   assert.deepEqual(env.calls.finishes.map(({ result }) => result.status), ["complete", "complete"]);
 });
 

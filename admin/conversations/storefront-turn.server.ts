@@ -90,6 +90,7 @@ export function parseStorefrontCall(
   input: unknown,
   backgroundPath?: string,
   chosenProductPath?: string,
+  mode?: "text" | "voice",
 ) {
   switch (name) {
     case "open_checkout":
@@ -99,7 +100,7 @@ export function parseStorefrontCall(
     case "get_store_support":
       return { name, arguments: parseStoreSupportCall(input) };
     case "navigate":
-      return { name, arguments: resolveModelNavigationCall(input, backgroundPath, chosenProductPath) };
+      return { name, arguments: resolveModelNavigationCall(input, backgroundPath, chosenProductPath, mode) };
     case "apply_measurements": {
       const { productPath, readings } = parseApplyMeasurementsCall(input);
       return { name, arguments: { productPath, ...(readings ? { readings } : {}) } };

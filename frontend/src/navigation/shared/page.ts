@@ -21,6 +21,8 @@ export class ThemeComponentConflict extends Error {
   override name = "ThemeComponentConflict";
 }
 
+export class CartShellConflict extends ThemeComponentConflict {}
+
 export type PreparedPage = {
   document: Document;
   url: URL;
@@ -242,7 +244,7 @@ export function preparePage(
       "app-provider > #shopify-section-cart-drawer-dialog",
     )
   ) {
-    throw new ThemeComponentConflict(
+    throw new CartShellConflict(
       "The current theme shell is missing its cart drawer. Open this page with normal navigation.",
     );
   }
@@ -270,7 +272,7 @@ export function preparePage(
       ),
   );
   if (cartFamilies.size > 1) {
-    throw new ThemeComponentConflict(
+    throw new CartShellConflict(
       `This theme uses incompatible cart components (${[...cartFamilies].join(", ")}).`,
     );
   }

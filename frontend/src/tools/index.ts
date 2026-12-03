@@ -91,7 +91,7 @@ export function createAssistantTools(
       name: string,
       input: unknown,
       signal?: AbortSignal,
-      options?: { navigationSource?: "model"; currentProduct?: true },
+      options?: { navigationSource?: "model"; currentProduct?: true; cartHandoffProduct?: string },
     ): Promise<unknown> {
       if (disposed) throw new Error("Roman tools have been disposed.");
       signal?.throwIfAborted();
@@ -396,9 +396,14 @@ export function createAssistantTools(
                 path,
                 request.signal,
                 options?.navigationSource === "model"
-                  ? { source: "model", currentProduct: options.currentProduct }
+                  ? {
+                      source: "model",
+                      currentProduct: options.currentProduct,
+                      cartHandoffProduct: options.cartHandoffProduct,
+                    }
                   : undefined,
               );
+              if (typeof status === "object") return status;
               const state = navigation.getSnapshot();
               if (state.error) throw new Error(state.error);
               return { status, url: state.url, pending: state.pending };

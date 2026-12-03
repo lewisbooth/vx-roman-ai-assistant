@@ -400,6 +400,16 @@ function toolSnapshot(tool: StoredTool): BrowserToolInvocation {
   if (tool.status !== "pending" && tool.status !== "running")
     throw new Error("Invalid pending tool status.");
   const call = storedBrowserCall(tool.name, JSON.parse(tool.argumentsJson));
+  // Keep the strict navigation arguments readable by the installed frontend
+  // during a backend-first rollout; older clients ignore invocation metadata.
+  if (call.name === "navigate" && call.arguments.allowCartHandoff === true)
+    return {
+      id: tool.id,
+      name: call.name,
+      arguments: { path: call.arguments.path },
+      status: tool.status,
+      allowCartHandoff: true,
+    };
   return { id: tool.id, ...call, status: tool.status };
 }
 

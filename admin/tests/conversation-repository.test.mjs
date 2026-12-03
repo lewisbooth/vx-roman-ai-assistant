@@ -2376,6 +2376,29 @@ test("journey rejects sensitive URLs and unbounded timestamps but continues beyo
   );
 });
 
+test("a cart handoff adds invocation metadata without changing installed-client navigation arguments", async () => {
+  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const turn = await repository.beginTurn(id, {
+    requestId: randomUUID(), text: "The white TotalShade blind.",
+  });
+  const path = "/products/white-totalshade";
+  const input = {
+    providerCallId: randomUUID(), name: "navigate", arguments: { path, allowCartHandoff: true },
+  };
+  const tool = await repository.createToolInvocation(id, turn.assistantId, input);
+  assert.deepEqual(tool, {
+    id: tool.id, status: "pending", name: "navigate", arguments: { path }, allowCartHandoff: true,
+  });
+  assert.deepEqual(await repository.createToolInvocation(id, turn.assistantId, input), tool);
+  assert.deepEqual((await repository.getSnapshot(id)).tools, [tool]);
+  const claim = executor();
+  assert.deepEqual(await repository.claimToolInvocation(id, tool.id, claim), { claimed: true });
+  assert.deepEqual((await repository.getSnapshot(id)).tools, [{ ...tool, status: "running" }]);
+  assert.deepEqual(await repository.getBrowserToolContext(id, tool.id), {
+    origin, name: input.name, arguments: input.arguments,
+  });
+});
+
 test("competing catalog executors receive one durable claim and cannot complete another claim or conversation", async () => {
   const { conversationId: id } = await repository.createConversation(
     shop,

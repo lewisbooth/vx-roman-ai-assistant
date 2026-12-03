@@ -47,6 +47,7 @@ import {
   parseNavigationCommand,
   parseNavigationPart,
 } from "../../../shared/navigation-tool";
+import { productPagePath } from "../../../shared/product-path";
 import {
   currentQuestion,
   isQuestionAnswer,
@@ -95,10 +96,56 @@ import {
 } from "../../../shared/voice";
 
 const STORAGE_KEY = CONVERSATION_STORAGE_KEY;
+const CART_HANDOFF_KEY = "roman:cart-navigation-handoff";
+const CART_HANDOFF_MS = 45_000;
 const VOICE_STORAGE_KEY = "roman:voice";
 const UNAVAILABLE_MESSAGE = "Roman is currently unavailable";
 const CONNECTION_ERROR = "Roman could not connect. Please try again.";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+type CartHandoff = {
+  conversationId: string;
+  toolId: string;
+  claim: ToolClaim;
+  url: string;
+  productPath: string;
+  expiresAt: number;
+};
+
+function handoffUrl(value: string, productPath: string): URL {
+  const url = new URL(value);
+  if (
+    url.origin !== window.location.origin ||
+    url.username || url.password ||
+    productPagePath(url.pathname) !== productPath
+  )
+    throw new Error("The selected product page could not be confirmed.");
+  return url;
+}
+
+function readCartHandoff(conversationId: string): CartHandoff | undefined {
+  try {
+    const stored = window.sessionStorage.getItem(CART_HANDOFF_KEY);
+    if (!stored) return;
+    const value: unknown = JSON.parse(stored);
+    if (
+      record(value) && value.conversationId === conversationId &&
+      typeof value.toolId === "string" && UUID.test(value.toolId) &&
+      record(value.claim) && typeof value.claim.clientId === "string" && UUID.test(value.claim.clientId) &&
+      typeof value.claim.claimToken === "string" && /^[A-Za-z0-9_-]{43}$/.test(value.claim.claimToken) &&
+      typeof value.productPath === "string" && typeof value.url === "string" &&
+      typeof value.expiresAt === "number" && Number.isSafeInteger(value.expiresAt) && value.expiresAt > Date.now()
+    ) {
+      handoffUrl(value.url, value.productPath);
+      return value as CartHandoff;
+    }
+  } catch { /* An invalid receipt cannot authorize work. */ }
+  clearCartHandoffStorage();
+}
+
+function clearCartHandoffStorage() {
+  try { window.sessionStorage.removeItem(CART_HANDOFF_KEY); }
+  catch { /* The original claim still expires on the server. */ }
+}
 const idleVoice: VoiceClientState = {
   status: "idle",
   muted: false,
@@ -323,8 +370,12 @@ function snapshot(value: unknown): value is ConversationSnapshot {
         return false;
       try {
         const name = String(tool.name);
-        if (tool.name === "navigate") parseNavigationCommand(tool.arguments);
-        else if (tool.name === "show_view") parseViewCall(tool.arguments);
+        if (tool.name === "navigate") {
+          const path = parseNavigationCommand(tool.arguments);
+          if (tool.allowCartHandoff !== undefined &&
+              (tool.allowCartHandoff !== true || path.currentProduct || productPagePath(path.path) !== path.path))
+            return false;
+        } else if (tool.name === "show_view") parseViewCall(tool.arguments);
         else if (tool.name === "open_checkout") parseCheckoutCall(tool.arguments);
         else if (isCartTool(String(tool.name)))
           parseCartCall(String(tool.name), tool.arguments);
@@ -629,6 +680,8 @@ export function createConversationClient(
   let activeToolClaimed = false;
   let activeToolSettlement: Promise<void> | undefined;
   let endingRequested = false;
+  let cartHandoff: CartHandoff | undefined;
+  let leavingForCartHandoff = false;
   const clientId = window.crypto.randomUUID();
   const toolAttempts = new Map<
     string,
@@ -1207,6 +1260,7 @@ export function createConversationClient(
     uncertainVoiceAnswer = null;
     uncertainMeasurement = null;
     toolAttempts.clear();
+    clearCartHandoff();
     pollAfterCurrent = false;
     recoveryRefreshPending = false;
     window.clearTimeout(pollTimer);
@@ -1226,6 +1280,41 @@ export function createConversationClient(
     });
   }
 
+  function clearCartHandoff() {
+    if (cartHandoff) clearCartHandoffStorage();
+    cartHandoff = undefined;
+    leavingForCartHandoff = false;
+  }
+
+  function reconcileCartHandoff() {
+    const receipt = cartHandoff;
+    if (!receipt || !state.conversation) return;
+    const tool = state.conversation.tools.find((item) => item.id === receipt.toolId);
+    if (state.conversation.id !== receipt.conversationId || !tool ||
+        tool.name !== "navigate" || receipt.expiresAt <= Date.now()) {
+      toolAttempts.delete(receipt.toolId);
+      clearCartHandoff();
+      return;
+    }
+    if (leavingForCartHandoff || toolAttempts.has(tool.id)) return;
+    const command = parseNavigationCommand(tool.arguments);
+    if (tool.status !== "running" || !tool.allowCartHandoff || command.path !== receipt.productPath) {
+      clearCartHandoff();
+      return;
+    }
+    let outcome: { result: BrowserToolResult } | { error: string };
+    try {
+      if (receipt.url !== window.location.href || !executor)
+        throw new Error("The selected product page did not open in this tab.");
+      outcome = { result: executor.confirmCartHandoff(receipt.url, receipt.productPath) };
+    } catch (error) {
+      outcome = { error: (error instanceof Error
+        ? error.message : "The selected product page could not be confirmed.").slice(0, 500) };
+    }
+    // Restore the result only. Never reclaim or re-execute the original tool.
+    toolAttempts.set(tool.id, { claim: receipt.claim, attempts: 0, durable: false, outcome });
+  }
+
   async function executePendingTool() {
     if (
       disposed ||
@@ -1238,6 +1327,8 @@ export function createConversationClient(
       state.conversation?.status !== "active"
     )
       return;
+    reconcileCartHandoff();
+    if (leavingForCartHandoff) return;
     const voice = state.conversation.voice;
     if (
       voice &&
@@ -1375,16 +1466,56 @@ export function createConversationClient(
           throw new Error(
             "This action was interrupted. Check the product or cart before requesting another change; Roman will not repeat it automatically.",
           );
-        attempt.outcome = {
+        if (tool.name === "navigate") {
+          const command = parseNavigationCommand(tool.arguments);
+          const result = await executor!.execute(
+            "navigate",
+            tool.allowCartHandoff ? { path: command.path, allowCartHandoff: true } : command,
+            signal,
+          );
+          if (result.status === "cart_handoff") {
+            signal.throwIfAborted();
+            if (!tool.allowCartHandoff || !access ||
+                disposed || ending || endingRequested || pageHidden || isSuspended() ||
+                startedEpoch !== epoch || voiceId ||
+                state.conversation?.voice?.status === "starting" ||
+                state.conversation?.voice?.status === "active")
+              throw new Error("Roman could not safely open the selected product from the cart.");
+            const url = handoffUrl(result.url, command.path);
+            const receipt: CartHandoff = {
+              conversationId: access.conversationId,
+              toolId: tool.id,
+              claim: attempt.claim,
+              url: url.href,
+              productPath: command.path,
+              expiresAt: Date.now() + CART_HANDOFF_MS,
+            };
+            // Refuse to unload if this tab cannot restore both the conversation
+            // and the exact claim that must be completed on the new page.
+            window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(access));
+            window.sessionStorage.setItem(CART_HANDOFF_KEY, JSON.stringify(receipt));
+            cartHandoff = receipt;
+            leavingForCartHandoff = true;
+            try {
+              window.location.assign(url.href);
+              // The old document can return from the back/forward cache. It
+              // must never retry this claim as a fresh browser execution.
+              toolAttempts.delete(tool.id);
+            } catch (error) {
+              clearCartHandoff();
+              throw error;
+            }
+            return;
+          }
+          attempt.outcome = { result };
+        } else attempt.outcome = {
           result: tool.name === "apply_measurements"
               ? await executor!.execute(
                   "apply_measurements",
                   tool.arguments,
                   signal,
                 )
-              : tool.name === "navigate"
-                ? await executor!.execute("navigate", tool.arguments, signal)
-                : tool.name === "open_checkout"
+              : tool.name === "open_checkout"
                   ? await executor!.execute("open_checkout", tool.arguments, signal)
                 : tool.name === "show_view"
                   ? await executor!.execute("show_view", tool.arguments, signal)
@@ -1438,6 +1569,7 @@ export function createConversationClient(
       ...attempt.outcome,
     });
     toolAttempts.delete(tool.id);
+    if (cartHandoff?.toolId === tool.id) clearCartHandoff();
     return true;
   }
 
@@ -2330,6 +2462,8 @@ export function createConversationClient(
     toolController?.abort();
     const restoredEpoch = ++epoch;
     resumeAccess = saved;
+    leavingForCartHandoff = false;
+    cartHandoff = readCartHandoff(saved.conversationId);
     update({ restoring: true });
     // The signed proxy supplies the current backend origin, including tunnel changes.
     void bootstrap(saved)
@@ -2345,6 +2479,7 @@ export function createConversationClient(
         ) {
           access = null;
           resumeAccess = null;
+          clearCartHandoff();
           persist();
         }
         update({

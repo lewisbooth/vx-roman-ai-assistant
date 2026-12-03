@@ -1032,6 +1032,35 @@ test("a browser cannot submit a navigation result for a catalog invocation", asy
   assert.equal(env.calls.complete.length, 0);
 });
 
+test("a cart handoff settles the original browser claim only at the chosen product", async () => {
+  const deliveries = new Map();
+  const owner = setup(deliveries);
+  const arrival = setup(deliveries);
+  const command = { path: "/products/white-totalshade", allowCartHandoff: true };
+  arrival.mock.toolName = "navigate";
+  arrival.mock.toolArguments = command;
+  const pending = owner.api.requestBrowserTool(
+    "conversation-1", "assistant-1", "cart-handoff", "navigate",
+    command, new AbortController().signal,
+  );
+  await flush();
+  assert.deepEqual(plain(owner.calls.create[0][2].arguments), command);
+  for (const result of [
+    { status: "cart_handoff", path: command.path },
+    { status: "navigated", path: "/" },
+    { status: "navigated", path: "/products/cream-totalshade" },
+  ]) {
+    await assert.rejects(arrival.api.submitBrowserToolResult(
+      "conversation-1", "invocation-1", claim, result,
+    ), { status: 400 });
+  }
+  assert.equal(arrival.calls.complete.length, 0);
+  const result = { status: "navigated", path: "/en-gb" + command.path };
+  await arrival.api.submitBrowserToolResult("conversation-1", "invocation-1", claim, result);
+  assert.deepEqual(plain(await pending), result);
+  assert.deepEqual(plain(arrival.calls.complete[0][2]), claim);
+});
+
 test("show_view validates the requested view and persists only its acknowledged outcome", async () => {
   const env = setup();
   env.mock.toolName = "show_view";

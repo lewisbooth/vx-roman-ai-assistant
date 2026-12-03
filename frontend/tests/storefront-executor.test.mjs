@@ -630,6 +630,68 @@ test("navigation title falls back to the document title then the public pathname
   );
 });
 
+test("cart handoff confirmation requires the exact selected product destination and live page", async (t) => {
+  const productPath = "/products/shade";
+  const url = `${origin}/en-gb${productPath}?preview_theme_id=123`;
+  const title = "Live shade";
+
+  function arrive({ href = url, productTemplate = true, mainPresent = true } = {}) {
+    const ctx = setup(() => assert.fail("Confirmation must not reexecute navigation"));
+    Object.assign(ctx.location, {
+      href,
+      pathname: new URL(href).pathname,
+      origin: new URL(href).origin,
+    });
+    const primaryProduct = {
+      getAttribute: (name) => name === "product-url" ? productPath : null,
+    };
+    ctx.document.body = {
+      classList: { contains: (name) => productTemplate && name === "template-product" },
+    };
+    ctx.document.querySelectorAll = (selector) =>
+      mainPresent && selector.includes("main-product") ? [primaryProduct] : [];
+    ctx.document.querySelector = (selector) => {
+      if (selector === "app-provider > main#main")
+        return mainPresent ? { querySelectorAll: ctx.document.querySelectorAll } : null;
+      return selector === "app-provider > main#main h1" && mainPresent
+        ? { textContent: `  ${title}  ` }
+        : null;
+    };
+    return ctx;
+  }
+
+  const confirmed = arrive();
+  assert.deepEqual(plain(confirmed.executor.confirmCartHandoff(url, productPath)), {
+    status: "navigated",
+    path: productPath,
+    title,
+    actions: { sampleAvailable: false },
+  });
+  assert.deepEqual(confirmed.calls, []);
+
+  for (const [name, arrival, path] of [
+    ["changed query on the same product", { href: `${url}&variant=123` }, productPath],
+    ["different product on the reported URL", {}, "/products/another-shade"],
+    ["not a product template", { productTemplate: false }, productPath],
+    ["missing native main", { mainPresent: false }, productPath],
+  ]) {
+    await t.test(name, () => {
+      const ctx = arrive(arrival);
+      assert.throws(
+        () => ctx.executor.confirmCartHandoff(url, path),
+        /selected product page could not be confirmed/,
+      );
+      assert.deepEqual(ctx.calls, []);
+    });
+  }
+
+  await t.test("different origin", () => {
+    const ctx = arrive({ href: url.replace(origin, "https://different.example") });
+    assert.throws(() => ctx.executor.confirmCartHandoff(url, productPath), /storefront changed/);
+    assert.deepEqual(ctx.calls, []);
+  });
+});
+
 test("unsafe model navigation paths never reach the storefront owner", () => {
   const { executor, calls } = setup(() => assert.fail("Must not navigate"));
   for (const path of [
