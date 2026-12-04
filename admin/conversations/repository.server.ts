@@ -519,6 +519,7 @@ function modelHistory(
       role: "user",
       source: "application_state",
       ...(backgroundPage ? { backgroundPath: backgroundPage.path } : {}),
+      ...(activeBlind ? { activeProductPath: activeBlind.path } : {}),
       ...(pendingQuestion ? { pendingQuestion } : {}),
       text: `Application state: ${JSON.stringify({
         activeBlind: activeBlind ?? null,

@@ -26,19 +26,17 @@ const bundle = await build({
         build.onResolve(
           {
             filter:
-              /availability\.server$|repository\.server$|model\.server$|browser-tools\.server$|measurements\/service\.server$|guides\/(?:library|summary-reader)\.server$|quota\/text-spend\.server$/,
+              /availability\.server$|repository\.server$|model\.server$|browser-tools\.server$|measurements\/service\.server$|guides\/(?:library|summary-reader)\.server$/,
           },
           (args) => ({
-            path: args.importer.endsWith("text-allowance.server.ts") && args.path === "./repository.server"
+            path: args.importer.endsWith("reply-usage.server.ts") && args.path === "./repository.server"
               ? "../usage/repository.server"
               : args.path,
             namespace: "stub",
           }),
         );
         build.onLoad({ filter: /.*/, namespace: "stub" }, ({ path }) => ({
-          contents: path.endsWith("text-spend.server")
-            ? "export const createTextSpendGuard=()=>({check(){},committed(){},unconfirmed(){}});"
-            : path.endsWith("model.server")
+          contents: path.endsWith("model.server")
             ? "export const TEXT_MODEL='synthetic'; export const generateReply=(options)=>mock.generate(options); export class ModelResponseError extends Error {}; export const providerFailureDiagnostics=()=>({})"
             : path.endsWith("availability.server")
               ? "export const assertServiceAvailable=async()=>{}; export const isServiceSuspended=()=>false; export const UNAVAILABLE_MESSAGE='Roman is currently unavailable';"
@@ -135,7 +133,7 @@ function setup() {
       rows.set(id, row);
       return {
         assistantId,
-        spend: { sessionId: "fixture-visit", sessionUsd: 0, sessionSpendReadAt: 0 },
+        spend: { sessionId: "fixture-visit" },
         snapshot: await mock.snapshot(id),
         history: [],
         origin: "https://store.example",

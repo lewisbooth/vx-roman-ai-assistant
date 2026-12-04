@@ -2,9 +2,9 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { ImageGenerationAttempt, Prisma } from "@prisma/client";
 import { setTimeout as pause } from "node:timers/promises";
 import prisma from "../db.server";
-import { ConversationError, QuotaError } from "../conversations/errors.server";
+import { ConversationError } from "../conversations/errors.server";
 import { assertTurnQuota } from "../quota/repository.server";
-import { releaseUnsentProviderSpend, reserveProviderSpend, settleProviderSpend } from "../quota/reservation.server";
+import { recordProviderAttempt, releaseUnsentProviderSpend, settleProviderSpend, settleUnconfirmedProviderSpend } from "../quota/reservation.server";
 import { customerContentCutoff, unexpiredPreview } from "../retention/cutoff.server";
 import { lockSqlResource } from "../sql-lock.server";
 import { storefrontInstallationActive } from "../storefront-installation.server";
@@ -74,6 +74,22 @@ const JOB_SETTLEMENT_GRACE_MS = 30_000;
 const PREVIEW_RESERVATION_TOKENS = { textInput: 5_000, imageInput: 100_000, imageOutput: 20_000 };
 let maintenanceTimer: ReturnType<typeof setTimeout> | undefined;
 
+async function settleInterruptedAttempts(
+  tx: Prisma.TransactionClient,
+  scope: Prisma.ImageGenerationAttemptWhereInput,
+  now: Date,
+) {
+  const where = { ...scope, status: "dispatched", completedAt: null };
+  const attempts = await tx.imageGenerationAttempt.findMany({ where, select: { id: true } });
+  for (const { id } of attempts) {
+    const interrupted = await tx.imageGenerationAttempt.updateMany({
+      where: { ...where, id },
+      data: { status: "unknown", errorCode: "process_interrupted", completedAt: now },
+    });
+    if (interrupted.count) await settleUnconfirmedProviderSpend(id, tx);
+  }
+}
+
 export async function recoverImageJobs() {
   const now = await mediaSqlNow();
   await expirePreparations(undefined, now);
@@ -86,10 +102,7 @@ export async function recoverImageJobs() {
   });
   if (candidates.length) await withGalleryWrite(async (tx) => {
     const ids = candidates.map(({ id }) => id);
-    await tx.imageGenerationAttempt.updateMany({
-      where: { jobId: { in: ids }, job: overdue, status: "dispatched", completedAt: null },
-      data: { status: "unknown", errorCode: "process_interrupted", completedAt: now },
-    });
+    await settleInterruptedAttempts(tx, { jobId: { in: ids }, job: overdue }, now);
     await tx.visualizationJob.updateMany({
       where: { id: { in: ids }, ...overdue },
       data: {
@@ -482,24 +495,18 @@ function launchJob(id: string, origin: string) {
   const task = executeJob(id, origin, progress)
     .catch(async (error: unknown) => {
       const productImageError = error instanceof ProductImageError;
-      if (!(error instanceof QuotaError)) {
-        // Keep the failure evidence even if the follow-up SQL read also fails.
-        console.warn("[Roman] Visualization job failed.", {
-          jobId: id,
-          ...progress.snapshot(),
-          ...(productImageError ? { code: error.code } : safeMediaFailure(error)),
-        });
-      }
+      // Keep the failure evidence even if the follow-up SQL read also fails.
+      console.warn("[Roman] Visualization job failed.", {
+        jobId: id,
+        ...progress.snapshot(),
+        ...(productImageError ? { code: error.code } : safeMediaFailure(error)),
+      });
       progress.mark("recover_outcome");
       const latest = await prisma.imageGenerationAttempt.findFirst({
         where: { jobId: id },
         orderBy: { ordinal: "desc" },
       });
       const status = latest && ["dispatched", "unknown"].includes(latest.status) ? "unknown" : "failed";
-      if (error instanceof QuotaError) {
-        await finishJob(id, status, error.message);
-        return;
-      }
       await finishJob(
         id,
         status,
@@ -537,10 +544,7 @@ async function finishJob(
     if (!job) return false;
     if (!ACTIVE_JOB_STATUSES.includes(job.status))
       return job.status === "completed" && job.resultKey === resultKey;
-    if (status === "unknown") await tx.imageGenerationAttempt.updateMany({
-      where: { jobId: id, status: "dispatched", completedAt: null },
-      data: { status: "unknown", errorCode: "process_interrupted", completedAt: new Date() },
-    });
+    if (status === "unknown") await settleInterruptedAttempts(tx, { jobId: id }, new Date());
     if (job.deletedAt) {
       await tx.visualizationJob.update({
         where: { id },
@@ -708,15 +712,15 @@ async function executeJob(id: string, origin: string, progress: ReturnType<typeo
       );
       return;
     }
-    // Reserve each separately billed attempt, including provider failover.
-    // The budget transaction must finish before taking either media lock.
+    // Job admission already checked spend. Record each provider attempt,
+    // including failover, before taking either media lock.
     const attemptId = randomUUID();
     const { prices } = rate;
     let attempt: ImageGenerationAttempt | null = null;
-    let authorization: "reserving" | "fencing" | "ready" | "denied" = "reserving";
+    let dispatch: "recording" | "fencing" | "ready" = "recording";
     try {
-      progress.mark("dispatch_reserve_spend");
-      await reserveProviderSpend({
+      progress.mark("dispatch_record_spend");
+      await recordProviderAttempt({
         id: attemptId,
         kind: "image",
         conversationId: job.conversationId,
@@ -728,7 +732,7 @@ async function executeJob(id: string, origin: string, progress: ReturnType<typeo
         ) / 1_000_000,
         maxDurationMs: index === 0 ? JOB_DEADLINE_MS : FALLBACK_ATTEMPT_MS,
       });
-      authorization = "fencing";
+      dispatch = "fencing";
       attempt = await withGalleryWrite(async (tx) => {
         progress.mark("dispatch_installation_lock");
         await lockSqlResource(tx, `RomanShopInstallation:${shop}`);
@@ -778,17 +782,14 @@ async function executeJob(id: string, origin: string, progress: ReturnType<typeo
         });
         if (currentJob && await storefrontInstallationActive(shop, undefined, queuedAt) &&
           visualizationsEnabled(shop) && !photosHaveExpired() && !signal.aborted)
-          authorization = "ready";
+          dispatch = "ready";
       }
-    } catch (error) {
-      if (authorization === "reserving" && error instanceof QuotaError) authorization = "denied";
-      throw error;
     } finally {
-      if (authorization === "reserving" || authorization === "fencing") {
+      if (dispatch !== "ready") {
         // Neither a failed fence nor a lost commit acknowledgement can start
-        // the provider. Close any committed receipt and release this hold.
+        // the provider. Close any committed receipt as known unsent.
         try {
-          if (authorization === "fencing") {
+          if (dispatch === "fencing") {
             await prisma.$transaction(async (tx) => {
               await tx.imageGenerationAttempt.updateMany({
                 where: { id: attemptId, status: "dispatched" },
@@ -804,14 +805,14 @@ async function executeJob(id: string, origin: string, progress: ReturnType<typeo
             await releaseUnsentProviderSpend(attemptId);
           }
         } catch (error) {
-          console.error("[Roman] Unsent preview reservation could not be released.", {
+          console.error("[Roman] Unsent preview billing attempt could not be closed.", {
             jobId: id,
             ...safeMediaFailure(error),
           });
         }
       }
     }
-    if (!attempt || authorization !== "ready") {
+    if (!attempt || dispatch !== "ready") {
       await finishJob(
         id,
         "failed",
@@ -867,6 +868,7 @@ async function executeJob(id: string, origin: string, progress: ReturnType<typeo
               await releaseUnsentProviderSpend(attempt.id, tx);
             } else {
               await settleProviderSpend(attempt.id, tx);
+              await settleUnconfirmedProviderSpend(attempt.id, tx);
             }
           });
           progress.mark("provider_result");

@@ -2,13 +2,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as pause } from "node:timers/promises";
 import type { Prisma, WindowPhoto } from "@prisma/client";
 import prisma from "../db.server";
-import { ConversationError, QuotaError } from "../conversations/errors.server";
+import { ConversationError } from "../conversations/errors.server";
 import { ROOM_ANALYSIS_VERSION } from "../prompts/room-analysis.server";
 import { ROOM_ANALYSIS_WAIT_MS } from "../../shared/room-analysis";
 import { isMediaId } from "../../shared/visualizations";
 import { recordModelUsage } from "../usage/repository.server";
 import { estimateTokenReservationUsd } from "../quota/reservation-prices.server";
-import { releaseUnsentProviderSpend, reserveProviderSpend, settleProviderSpend } from "../quota/reservation.server";
+import { recordProviderAttempt, releaseUnsentProviderSpend, settleProviderSpend, settleUnconfirmedProviderSpend } from "../quota/reservation.server";
 import { lockSqlResource } from "../sql-lock.server";
 import { customerContentCutoff, unexpiredMedia } from "../retention/cutoff.server";
 import { storefrontInstallationActive } from "../storefront-installation.server";
@@ -75,10 +75,14 @@ async function recoverExpiredAnalyses(tx: Prisma.TransactionClient, now: Date) {
       },
     });
     if (released.count && photo.analysisUsageId && receipt?.status === "pending") {
-      await tx.modelUsage.updateMany({
+      const interrupted = await tx.modelUsage.updateMany({
         where: { id: photo.analysisUsageId, assistantId: photo.id, status: "pending" },
         data: { status: "unavailable", completedAt: now },
       });
+      if (interrupted.count) await settleUnconfirmedProviderSpend(photo.analysisUsageId, tx);
+    } else if (released.count && photo.analysisUsageId && !receipt) {
+      // A claim may have recorded accounting before its dispatch fence.
+      await releaseUnsentProviderSpend(photo.analysisUsageId, tx);
     }
   }
 }
@@ -110,7 +114,7 @@ async function claimAnalysis() {
 }
 async function runAnalysis(photo: WindowPhoto, shop: string, usageId: string) {
   const signal = AbortSignal.timeout(ROOM_ANALYSIS_TIMEOUT_MS);
-  let reservationMayExist = false;
+  let attemptMayExist = false;
   let dispatched = false;
   try {
     if (!visualizationsEnabled(shop) || !await storefrontInstallationActive(shop, undefined, photo.createdAt))
@@ -121,10 +125,11 @@ async function runAnalysis(photo: WindowPhoto, shop: string, usageId: string) {
     const bytes = await readAsset(photo.assetKey);
     if (createHash("sha256").update(bytes).digest("hex") !== photo.sha256) throw new Error("The saved image changed.");
     signal.throwIfAborted();
-    // Keep the shared spend check outside the installation and photo fences.
+    // Upload admission already checked spend. Preserve uncertain-charge
+    // evidence before entering the installation and photo fences.
     const usd = estimateTokenReservationUsd(ROOM_ANALYSIS_MODEL, ROOM_ANALYSIS_CONTEXT_TOKENS, ROOM_ANALYSIS_MAX_OUTPUT_TOKENS);
-    reservationMayExist = true;
-    await reserveProviderSpend({
+    attemptMayExist = true;
+    await recordProviderAttempt({
       id: usageId,
       kind: "model",
       conversationId: photo.conversationId,
@@ -155,6 +160,7 @@ async function runAnalysis(photo: WindowPhoto, shop: string, usageId: string) {
       onUsage: (usage) => prisma.$transaction(async (tx) => {
         await recordModelUsage(photo.conversationId, photo.id, usage, { db: tx, settleUnavailable: true });
         await settleProviderSpend(usageId, tx);
+        await settleUnconfirmedProviderSpend(usageId, tx);
       }),
     });
     // A deleted, revoked or expired photo must never receive fresh observations.
@@ -170,8 +176,12 @@ async function runAnalysis(photo: WindowPhoto, shop: string, usageId: string) {
     // No remote response text, image data or personal observations enter logs.
     try {
       if (dispatched) {
-        await recordModelUsage(photo.conversationId, photo.id, analysisUsage(usageId, "failed"));
-      } else if (reservationMayExist && !(error instanceof QuotaError)) {
+        await prisma.$transaction(async (tx) => {
+          await recordModelUsage(photo.conversationId, photo.id, analysisUsage(usageId, "failed"), { db: tx });
+          await settleProviderSpend(usageId, tx);
+          await settleUnconfirmedProviderSpend(usageId, tx);
+        });
+      } else if (attemptMayExist) {
         // A lost acknowledgement can leave a committed pending receipt even
         // though this worker never reached the provider.
         await prisma.$transaction(async (tx) => {

@@ -14,6 +14,8 @@ export interface ModelMessage {
   pendingQuestion?: QuestionSelection;
   /** Latest storefront observation for resolving a current-product tool target. */
   backgroundPath?: string;
+  /** Latest verified Roman-selected product, distinct from the background. */
+  activeProductPath?: string;
   /** Verified same-visit native display evidence, never a mutation capability. */
   measurementObservation?: ProductConfiguration;
 }

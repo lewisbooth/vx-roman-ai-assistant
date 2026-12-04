@@ -84,6 +84,24 @@ test("automatic navigation still commits an ordinary product page", async (t) =>
   assert.deepEqual(ctx.native, []);
 });
 
+test("a shopper navigation during sample return prevents the prepared DOM from committing", async (t) => {
+  let resolveFetch;
+  const responsePending = new Promise((resolve) => { resolveFetch = resolve; });
+  const sampleUrl = `${origin}${productOne}`;
+  const ctx = setup(t, () => responsePending, { url: sampleUrl, html: page(productOne) });
+  const main = ctx.window.document.querySelector("main");
+  const pending = ctx.navigation.navigate(productTwo, undefined, {
+    source: "model", sampleReturnFrom: sampleUrl,
+  });
+  assert.equal(ctx.calls.length, 1);
+  ctx.window.history.pushState({}, "", "/products/shopper-choice");
+  resolveFetch(response(productTwo));
+  assert.equal(await pending, "failed");
+  assert.equal(ctx.window.location.pathname, "/products/shopper-choice");
+  assert.equal(ctx.window.document.querySelector("main"), main);
+  assert.deepEqual(ctx.native, []);
+});
+
 test("current-product selection verifies the still-open product without replacing its page", async (t) => {
   const ctx = setup(t, undefined, { url: `${origin}${productOne}?variant=123`, html: page(productOne) });
   const main = ctx.window.document.querySelector("main");

@@ -1,10 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import { performance } from "node:perf_hooks";
 import { Prisma, type RomanQuotaSettings } from "@prisma/client";
 import { ConversationError, QuotaError, ServiceUnavailableError, UnlinkedShopperError } from "../conversations/errors.server";
 import prisma from "../db.server";
 import { lockSqlResource } from "../sql-lock.server";
-import { readQuotaSpend, readSessionExposureUsd } from "./spend.server";
+import { readQuotaSpend, readSessionRecordedSpendUsd } from "./spend.server";
 import { hasStorefrontCapacity } from "./storefront-capacity.server";
 import { assertTextSpendAdmission, type TextSpendSnapshot } from "./text-spend.server";
 
@@ -142,12 +141,10 @@ function checkSpend(settings: QuotaSettings, rollingUsd: number, sessionUsd: num
 
 export type AdvisorSpendContext = {
   sessionId: string;
-  sessionUsd: number;
-  sessionSpendReadAt: number;
 };
 
 async function admitProfile(
-  tx: Prisma.TransactionClient, profileId: string, at?: Date, activity: "newWork" | "reservedVoice" = "newWork",
+  tx: Prisma.TransactionClient, profileId: string, at?: Date,
   text?: TextSpendSnapshot,
 ): Promise<AdvisorSpendContext & { admittedAt: Date }> {
   // Serialize rollover and idle-clock changes per browser. Unrelated shoppers
@@ -161,41 +158,33 @@ async function admitProfile(
   if (!profile) throw new Error("Roman session profile does not exist.");
   let now = at ?? profile.now;
   const current = await latestSession(tx, profileId);
-  const sessionSpendReadAt = performance.now();
   if (current && now.getTime() - current.lastActivityAt.getTime() < idleMs) {
-    let sessionUsd: number;
     if (text) {
-      sessionUsd = await readSessionExposureUsd(tx, current.id, Prisma.sql`SYSUTCDATETIME()`);
+      const sessionUsd = await readSessionRecordedSpendUsd(tx, current.id, Prisma.sql`SYSUTCDATETIME()`);
       assertTextSpendAdmission(text, sessionUsd);
     } else {
       const [row, spend] = await Promise.all([
         settingsRow(tx), readQuotaSpend(tx, { now, sessionId: current.id }),
       ]);
-      // Live voice already holds the maximum charge up front. Its confirmed
-      // captions refresh the visit without denying spend it has already reserved.
-      const newWork = activity === "newWork";
-      sessionUsd = spend.sessionUsd + (newWork ? spend.sessionReservedUsd : 0);
-      checkSpend(settingsDto(row), spend.rollingUsd + (newWork ? spend.rollingReservedUsd : 0), sessionUsd);
+      checkSpend(settingsDto(row), spend.rollingUsd, spend.sessionUsd);
     }
     if (now > current.lastActivityAt)
       await tx.romanSession.update({ where: { id: current.id }, data: { lastActivityAt: now } });
-    return { sessionId: current.id, admittedAt: now, sessionUsd, sessionSpendReadAt };
+    return { sessionId: current.id, admittedAt: now };
   }
 
-  // Hold the singleton row until both this reservation and the caller's new
-  // work commit. RCSI readers can still check limits in already active sessions.
+  // The global hourly session count is still transactional across all replicas.
   const row = await lockQuotaSettings(tx);
   now = at ?? row.now;
   const settings = settingsDto(row);
   await assertSessionCapacity(tx, profile.shop, settings.sessionsPerHour, now);
   const spend = await readQuotaSpend(tx, { now });
-  const exposureUsd = spend.rollingUsd + spend.rollingReservedUsd;
-  checkSpend(settings, exposureUsd, 0);
-  if (reachedSpend(exposureUsd, settings.softSpendUsd)) throw new QuotaError("soft_spend");
+  checkSpend(settings, spend.rollingUsd, 0);
+  if (reachedSpend(spend.rollingUsd, settings.softSpendUsd)) throw new QuotaError("soft_spend");
   const session = await tx.romanSession.create({
     data: { id: randomUUID(), profileId, startedAt: now, lastActivityAt: now }, select: { id: true },
   });
-  return { sessionId: session.id, admittedAt: now, sessionUsd: 0, sessionSpendReadAt };
+  return { sessionId: session.id, admittedAt: now };
 }
 
 export async function admitRomanSession(
@@ -219,23 +208,22 @@ export async function checkTurnAdmission(conversationId: string, now = new Date(
     settingsRow(prisma), readQuotaSpend(prisma, { now, sessionId: active?.id }),
   ]);
   const settings = settingsDto(row);
-  const global = spend.rollingUsd + spend.rollingReservedUsd;
-  checkSpend(settings, global, spend.sessionUsd + spend.sessionReservedUsd);
+  checkSpend(settings, spend.rollingUsd, spend.sessionUsd);
   if (active) return;
-  if (reachedSpend(global, settings.softSpendUsd)) throw new QuotaError("soft_spend");
+  if (reachedSpend(spend.rollingUsd, settings.softSpendUsd)) throw new QuotaError("soft_spend");
   await assertSessionCapacity(prisma, chat.shop, settings.sessionsPerHour, now);
 }
 
 /** Called in the same transaction as new customer work, after idempotency checks. */
 export async function assertTurnQuota(
-  tx: Prisma.TransactionClient, conversationId: string, now?: Date, activity: "newWork" | "reservedVoice" = "newWork",
+  tx: Prisma.TransactionClient, conversationId: string, now?: Date,
 ) {
   const chat = await tx.conversation.findUniqueOrThrow({
     where: { id: conversationId },
     select: { romanProfileId: true },
   });
   if (!chat.romanProfileId) throw new UnlinkedShopperError();
-  const { admittedAt } = await admitProfile(tx, chat.romanProfileId, now, activity);
+  const { admittedAt } = await admitProfile(tx, chat.romanProfileId, now);
   return admittedAt;
 }
 
@@ -245,12 +233,12 @@ export function admitAdvisorTurn(
 ) {
   if (!profileId) throw new UnlinkedShopperError();
   if (!snapshot) throw new ServiceUnavailableError();
-  return admitProfile(tx, profileId, undefined, "newWork", snapshot);
+  return admitProfile(tx, profileId, undefined, snapshot);
 }
 
 export function enforceTurnQuota(conversationId: string, now?: Date) {
   return prisma.$transaction(async tx => {
-    await assertTurnQuota(tx, conversationId, now, "reservedVoice");
+    await assertTurnQuota(tx, conversationId, now);
   }, { isolationLevel: "ReadCommitted" });
 }
 

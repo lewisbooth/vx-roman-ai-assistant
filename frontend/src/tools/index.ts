@@ -93,7 +93,7 @@ export function createAssistantTools(
       name: string,
       input: unknown,
       signal?: AbortSignal,
-      options?: { navigationSource?: "model"; currentProduct?: true; cartHandoffProduct?: string },
+      options?: { navigationSource?: "model"; currentProduct?: true; cartHandoffProduct?: string; sampleReturnFrom?: string },
     ): Promise<unknown> {
       if (disposed) throw new Error("Roman tools have been disposed.");
       signal?.throwIfAborted();
@@ -402,6 +402,7 @@ export function createAssistantTools(
                       source: "model",
                       currentProduct: options.currentProduct,
                       cartHandoffProduct: options.cartHandoffProduct,
+                      sampleReturnFrom: options.sampleReturnFrom,
                     }
                   : undefined,
               );

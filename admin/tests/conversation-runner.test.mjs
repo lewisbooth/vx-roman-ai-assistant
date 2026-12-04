@@ -20,7 +20,7 @@ const bundle = await build({
       export { ROMAN_CART_GUIDANCE } from "./admin/prompts/knowledge-base/cart.ts";
       export { readGuideSession, saveGuideSession } from "./admin/guides/session.server.ts";
       export { ConversationError, QuotaError, StaleMeasurementGuideError } from "./admin/conversations/errors.server.ts";
-      export { createTextSpendAllowance } from "./admin/usage/text-allowance.server.ts";
+      export { createReplyUsageRecorder } from "./admin/usage/reply-usage.server.ts";
       export { latestProductPage } from "./admin/guides/product-page.server.ts";
     `,
     resolveDir: process.cwd(),
@@ -33,10 +33,6 @@ const bundle = await build({
     {
       name: "runner-boundaries",
       setup(build) {
-        build.onResolve(
-          { filter: /quota\/text-spend\.server$/ },
-          () => ({ path: "text-spend-guard", namespace: "stub" }),
-        );
         build.onResolve(
           { filter: /visualizations\/tools\.server$|upload-analysis\.server$/ },
           (args) => ({ path: args.path, namespace: "gallery-disabled" }),
@@ -55,7 +51,7 @@ const bundle = await build({
               !args.importer.endsWith("runner.server.ts")
             )
               return;
-            const path = args.importer.endsWith("text-allowance.server.ts") && args.path === "./repository.server"
+            const path = args.importer.endsWith("reply-usage.server.ts") && args.path === "./repository.server"
               ? "../usage/repository.server"
               : args.path;
             return { path, namespace: "stub" };
@@ -63,9 +59,7 @@ const bundle = await build({
         );
         build.onLoad({ filter: /.*/, namespace: "stub" }, (args) => ({
           resolveDir: process.cwd(),
-          contents: args.path === "text-spend-guard"
-            ? "export const createTextSpendGuard=(...args)=>mock.createTextSpendGuard(...args);"
-            : args.path.endsWith("availability.server")
+          contents: args.path.endsWith("availability.server")
             ? `export const PRIMARY_TEXT_MODEL="gpt-5.6-terra";
                 export const TEXT_SERVICE_TIER="fast";
                 export const FALLBACK_TEXT_MODEL="gpt-5.6-luna";
@@ -133,7 +127,7 @@ const firstInput = {
   text: "Help me choose a blind.",
 };
 const guideOrigin = "https://hd-dev-single.myshopify.com";
-const textSpend = { sessionId: "fixture-visit", sessionUsd: 0, sessionSpendReadAt: 0 };
+const textSpend = { sessionId: "fixture-visit" };
 const syntheticGuideFile = (kind) => ({
   type: "input_file",
   filename: `${kind}-guide.pdf`,
@@ -232,10 +226,6 @@ function setup() {
     ends: [],
     usage: [],
     usageBatches: [],
-    spendGuards: [],
-    spendChecks: [],
-    spendCommits: [],
-    unconfirmedSpend: [],
     guideReads: [],
     fileReads: [],
   };
@@ -275,18 +265,6 @@ function setup() {
       const [id, assistantId, , receipts] = args;
       for (const { usage } of receipts) await mock.usage(id, assistantId, usage);
     },
-    createTextSpendGuard: (input) => {
-      calls.spendGuards.push(plain(input));
-      return {
-        check(usd) {
-          calls.spendChecks.push({ id: input.id, usd });
-          mock.checkTextSpend(usd);
-        },
-        committed: (usd) => calls.spendCommits.push({ id: input.id, usd }),
-        unconfirmed: (usd) => calls.unconfirmedSpend.push({ id: input.id, usd }),
-      };
-    },
-    checkTextSpend: () => {},
     guideFiles: async (...args) => {
       calls.guideReads.push(args);
       return mock.readGuides(...args);
@@ -686,7 +664,6 @@ test("compact acceptance and stream ownership precede preparation, then use the 
   gate.resolve();
   await flush();
   assert.equal(env.calls.requests.length, 1);
-  assert.deepEqual(env.calls.spendGuards, [{ id: accepted.assistantId, ...textSpend }]);
   reply.complete();
   await flush();
   assert.equal(await env.api.readConversation("one", accepted, identity), finished);
@@ -938,58 +915,49 @@ test("an ambiguous database timeout does not retry admission or dispatch a model
   assert.equal(env.calls.requests.length, 0);
 });
 
-test("a reply checks local exposure before dispatch and writes one charge against its original visit", async () => {
+test("an admitted reply writes one charge against its original visit, despite later quota state", async () => {
   const env = setup();
   const response = env.mock.createResponse;
   env.mock.createResponse = (...args) => {
-    assert.equal(env.calls.spendChecks.length, 1);
-    assert.ok(env.calls.spendChecks[0].usd > 0);
     assert.deepEqual(env.calls.usageBatches, []);
     return response(...args);
   };
-  env.streams.push(events(completed()));
+  env.streams.push(
+    events(completed("", { output: [catalogCall("cart", "get_cart", {})] })),
+    events(completed("The cart is ready.")),
+  );
+  env.mock.executeTool = async () => ({ currency: "GBP", itemCount: 0, totalPriceMinorUnits: 0, items: [] });
   await env.api.startTurn("one", firstInput);
   await flush();
 
-  assert.equal(env.calls.requests.length, 1);
-  assert.equal(env.calls.usage.length, 1);
-  assert.equal(env.calls.usage[0][2].status, "completed");
+  assert.equal(env.calls.requests.length, 2);
+  assert.equal(env.calls.begins.length, 1);
   assert.equal(env.calls.usageBatches.length, 1);
-  const [conversationId, assistantId, sessionId, , quotaUsd] = env.calls.usageBatches[0];
+  const [conversationId, assistantId, sessionId, receipts] = env.calls.usageBatches[0];
   assert.equal(conversationId, "one");
+  assert.equal(assistantId, env.snapshot("one").messages[1].id);
   assert.equal(sessionId, textSpend.sessionId);
-  assert.deepEqual(env.calls.spendGuards, [{ id: assistantId, ...textSpend }]);
-  assert.deepEqual(env.calls.spendCommits, [{ id: assistantId, usd: quotaUsd }]);
+  assert.deepEqual(receipts.map(({ usage }) => usage.status), ["completed", "completed"]);
   const metrics = JSON.parse(env.calls.metrics[0][1]);
   assert.equal(metrics.outcome, "complete");
-  assert.equal(metrics.completions, 1);
   assert.equal(metrics.database.textSpendSettlement.calls, 1);
 });
 
-test("a spend denial before dispatch leaves no receipt or charge and publishes the quota message", async () => {
+test("a spend denial at admission leaves no accepted turn, receipt or charge", async () => {
   const env = setup();
-  env.mock.checkTextSpend = () => { throw new env.api.QuotaError("session_spend"); };
-  await env.api.startTurn("one", firstInput);
-  await flush();
+  env.mock.beforeBegin = () => { throw new env.api.QuotaError("session_spend"); };
+  await assert.rejects(env.api.startTurn("one", firstInput), {
+    reason: "session_spend", message: "Please come back later to continue using Roman.",
+  });
 
   assert.equal(env.calls.requests.length, 0);
-  assert.equal(env.calls.usage.length, 0);
-  assert.equal(env.calls.spendChecks.length, 1);
+  assert.deepEqual(env.snapshot("one").messages, []);
   assert.deepEqual(env.calls.usageBatches, []);
-  assert.deepEqual(env.calls.spendCommits, []);
-  assert.equal(env.calls.finishes[0].result.error, "Please come back later to continue using Roman.");
-  const metrics = JSON.parse(env.calls.metrics[0][1]);
-  assert.equal(metrics.outcome, "failed");
 });
 
-test("parallel guide attempts share one local spend guard without overlooking pending exposure", async () => {
+test("parallel physical attempts settle once, without booking known unsent work", async () => {
   const env = setup();
-  let cap;
-  env.mock.checkTextSpend = (usd) => {
-    cap ??= usd;
-    if (usd > cap) throw new env.api.QuotaError("session_spend");
-  };
-  const allowance = env.api.createTextSpendAllowance({
+  const recorder = env.api.createReplyUsageRecorder({
     id: "reply", conversationId: "one", ...textSpend,
     signal: new AbortController().signal,
   }, (_operation, write) => write());
@@ -999,38 +967,19 @@ test("parallel guide attempts share one local spend guard without overlooking pe
     outputTokens: null, reasoningTokens: null, totalTokens: null,
   });
   const budget = { maxInputTokens: 50_000, maxOutputTokens: 1_000 };
-  allowance.prepare(pending("a"), budget);
-  assert.throws(() => allowance.prepare(pending("b"), budget), { name: "QuotaError" });
-  assert.ok(env.calls.spendChecks[1].usd > cap);
-
-  allowance.observe({ ...pending("a"), status: "failed" }, true);
-  allowance.prepare(pending("c"), budget);
-  const [settlement, duplicate] = await Promise.all([allowance.close(), allowance.close()]);
+  recorder.prepare(pending("a"), budget);
+  recorder.prepare(pending("b"), budget);
+  assert.throws(() => recorder.prepare(pending("b"), budget), /already registered/);
+  recorder.observe({ ...pending("a"), status: "failed" }, true);
+  assert.deepEqual(env.calls.usageBatches, []);
+  const [settlement, duplicate] = await Promise.all([recorder.close(), recorder.close()]);
   assert.deepEqual(settlement, duplicate);
-  assert.equal(settlement.quotaUsd, cap);
+  assert.ok(settlement.quotaUsd > 0);
   assert.equal(settlement.estimatedAttempts, 1);
   assert.equal(env.calls.usageBatches.length, 1);
   assert.deepEqual(env.calls.usageBatches[0][3].map(({ usage }) => [usage.id, usage.status]), [
-    ["a", "failed"], ["c", "unavailable"],
+    ["a", "failed"], ["b", "unavailable"],
   ]);
-  assert.deepEqual(env.calls.spendCommits, [{ id: "reply", usd: cap }]);
-});
-
-test("plain text projects its estimated spend but books the ceiling if the provider charge is unknown", async () => {
-  const env = setup();
-  const allowance = env.api.createTextSpendAllowance({
-    id: "reply", conversationId: "one", ...textSpend,
-    signal: new AbortController().signal,
-  }, (_operation, write) => write());
-  allowance.prepare({
-    id: "attempt", model: "gpt-5.6-terra", serviceTier: "priority", status: "pending",
-    inputTokens: null, cachedInputTokens: null, cacheWriteInputTokens: null,
-    outputTokens: null, reasoningTokens: null, totalTokens: null,
-  }, { maxInputTokens: 60_000, estimatedInputTokens: 15_000, maxOutputTokens: 1_000 });
-  const settled = await allowance.close();
-  assert.ok(settled.quotaUsd > env.calls.spendChecks[0].usd);
-  assert.equal(env.calls.usageBatches[0][3][0].usage.status, "unavailable");
-  assert.deepEqual(env.calls.spendCommits, [{ id: "reply", usd: settled.quotaUsd }]);
 });
 
 test("post-tool database conflicts preserve a completed action and publish one reply", async () => {
@@ -1068,7 +1017,6 @@ test("post-tool database conflicts preserve a completed action and publish one r
     ["sample", "add_sample_to_cart", { productPath }],
   ]);
   assert.equal(env.calls.requests.length, 2);
-  assert.equal(env.calls.spendGuards.length, 1);
   assert.equal(env.calls.usageBatches.length, 2);
   assert.deepEqual(env.calls.usageBatches[0], env.calls.usageBatches[1]);
   assert.deepEqual(env.calls.usageBatches[1][3].map(({usage}) => usage.status), ["completed", "completed"]);
@@ -1119,7 +1067,7 @@ test("concurrent reads settle a current worker's lost publication without repeat
   assert.equal(env.calls.requests.length, 2);
 });
 
-test("an unconfirmed accounting write retains local exposure without replaying the provider", async () => {
+test("an unconfirmed accounting write is diagnosed without replaying the provider", async () => {
   const env = setup();
   env.mock.usageBatch = async (...args) => {
     env.calls.usageBatches.push(plain(args));
@@ -1135,8 +1083,6 @@ test("an unconfirmed accounting write retains local exposure without replaying t
   const snapshot = await env.api.readConversation("one");
   assert.equal(snapshot.busy, false);
   assert.equal(snapshot.messages[1].status, "complete");
-  assert.deepEqual(env.calls.spendCommits, []);
-  assert.deepEqual(env.calls.unconfirmedSpend, [{ id: snapshot.messages[1].id, usd: env.calls.usageBatches[0][4] }]);
   const [, details] = env.logs.find(([, details]) => details?.databaseOperation === "textSpendSettlement");
   assert.equal(details.assistantId, snapshot.messages[1].id);
   assert.equal(details.prismaCode, "P2010");
@@ -1255,7 +1201,7 @@ test("reported usage retains its original assistant owner after the chat is ende
   await flush();
   assert.equal(env.calls.usage.length, 0);
   const conversationId = "one";
-  const { id: assistantId } = env.calls.spendGuards[0];
+  const { id: assistantId } = env.snapshot("one").messages.find(({ role }) => role === "assistant");
   await env.api.endTurn("one");
   terminal.resolve(
     completed("Late response", {
@@ -8450,5 +8396,52 @@ test("model-specific history loads only when needed and is reused across that mo
     assert.doesNotMatch(serialized, /UNBOUNDED_INITIAL_HISTORY/);
     assert.equal(serialized.includes("PRIMARY_SUFFIX"), index < 2);
     assert.equal(serialized.includes("FALLBACK_RAW_HISTORY"), index >= 2);
+  }
+});
+
+test("a confirmed off-product sample restores the verified pending fitting before publishing", async (t) => {
+  const fitting = "/products/fitting";
+  const swatch = "/products/swatch";
+  for (const restore of [true, false]) {
+    await t.test(restore ? "return confirmed" : "return rejected", async () => {
+      const env = setup();
+      const calls = [];
+      const published = [];
+      env.streams.push(
+        events(completed("", { output: [catalogCall("temporary", "navigate", { path: swatch })] })),
+        events(completed("", { output: [catalogCall("add", "add_sample_to_cart", { productPath: swatch })] })),
+        events(completed("Sample added. What is the available fitting depth?")),
+      );
+      const reply = await env.api.generateReply({
+        history: [
+          { role: "user", text: "Add just this swatch and keep the fitting task." },
+          { role: "user", source: "application_state", text: "Fitting still pending.",
+            backgroundPath: fitting, activeProductPath: fitting,
+            pendingQuestion: { question: "Check the fitting depth?", answers: ["Yes"] } },
+        ],
+        signal: new AbortController().signal,
+        onText: (text) => published.push(text),
+        execute: async (_id, name, args) => {
+          assert.equal(published.length, 0);
+          calls.push([name, plain(args)]);
+          if (name === "add_sample_to_cart")
+            return { status: "added", addedSample: { productPath: swatch, title: "Swatch" }, message: "Sample added." };
+          return args.returnFromSample && !restore
+            ? { error: "The shopper changed pages." }
+            : { status: "navigated", path: args.path };
+        },
+      });
+      assert.deepEqual(calls, [
+        ["navigate", { path: swatch }],
+        ["add_sample_to_cart", { productPath: swatch }],
+        ["navigate", { path: fitting, returnFromSample: swatch }],
+      ]);
+      if (restore) assert.match(reply.text, /Sample added/);
+      else {
+        assert.match(reply.text, /confirmed your sample, but I couldn't confirm a return/);
+        assert.equal(reply.questionPresentation, undefined);
+      }
+      assert.deepEqual(published, [reply.text]);
+    });
   }
 });

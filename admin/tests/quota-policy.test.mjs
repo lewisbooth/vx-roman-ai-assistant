@@ -215,3 +215,22 @@ test("soft spend stops new sessions while hard spend stops existing turns, inclu
   assert.equal((await policy.readQuotaDashboard(rollover)).spendLast24HoursUsd, 0.5);
   await admit(token(), rollover);
 });
+
+test("pending charges do not consume shopper admission budget, but recorded overspend does", async () => {
+  const now = new Date("2030-01-13T12:00:00.000Z");
+  await setLimits(now, { softSpendUsd: 1, hardSpendUsd: 1.5, sessionSpendUsd: 1 });
+  const shopper = await admit(token(), now);
+  const conversation = await chat(shopper.profileId, now);
+  await imageCharge(conversation.id, shopper.sessionId, now, 0.98);
+  const pending = await database.providerSpendReservation.create({ data: {
+    id: randomUUID(), kind: "model", conversationId: conversation.id, sessionId: shopper.sessionId,
+    reservedUsd: 0.5286, createdAt: now, windowEndsAt: afterMs(now, 24 * 60 * minute),
+  } });
+  await startTurn(conversation.id, afterMs(now, 1));
+  await admit(token(), afterMs(now, 2), otherShop, otherOrigin);
+  await database.providerSpendReservation.update({
+    where: { id: pending.id }, data: { chargedUsd: 0.04 },
+  });
+  await assert.rejects(startTurn(conversation.id, afterMs(now, 3)), { status: 429, reason: "session_spend" });
+  await assert.rejects(admit(token(), afterMs(now, 4), otherShop, otherOrigin), { status: 429, reason: "soft_spend" });
+});

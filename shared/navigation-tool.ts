@@ -134,6 +134,7 @@ type NavigationCommand = {
   path: string;
   currentProduct?: true;
   allowCartHandoff?: true;
+  returnFromSample?: string;
 };
 
 /** The resolved command can carry an observed path or a verified card choice. */
@@ -148,6 +149,13 @@ export function parseNavigationCommand(input: unknown): NavigationCommand {
     }
     if ("allowCartHandoff" in input && input.allowCartHandoff === true)
       return { path: parseProductPath(input.path), allowCartHandoff: true };
+    if ("returnFromSample" in input) {
+      const path = parseProductPath(input.path);
+      const returnFromSample = parseProductPath(input.returnFromSample);
+      if (returnFromSample === path)
+        throw new Error("A sample return requires two distinct product pages.");
+      return { path, returnFromSample };
+    }
   }
   return parseNavigationCall(input);
 }

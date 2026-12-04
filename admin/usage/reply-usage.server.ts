@@ -1,6 +1,5 @@
 import { estimateModelUsage } from "../pricing/estimate.server";
 import { estimateTokenReservationUsd, tokenChargeCeilingUsd } from "../quota/reservation-prices.server";
-import { createTextSpendGuard } from "../quota/text-spend.server";
 import { recordModelUsage, recordReplyModelUsage } from "./repository.server";
 import type { ModelRequestBudget, ModelUsageReceipt, ModelUsageUpdate } from "./contracts";
 
@@ -10,36 +9,33 @@ type SpendWrite = <T>(
 ) => Promise<T>;
 
 /** Track physical attempts in memory and post the reply's total once. */
-export function createTextSpendAllowance(
-  { id, conversationId, sessionId, sessionUsd, sessionSpendReadAt, signal }: {
+export function createReplyUsageRecorder(
+  { id, conversationId, sessionId, signal }: {
     id: string;
     conversationId: string;
     sessionId: string;
-    sessionUsd: number;
-    sessionSpendReadAt: number;
     signal: AbortSignal;
   },
   write: SpendWrite,
 ) {
-  const attempts = new Map<string, { usd: number; projectedUsd: number; estimated: boolean; receipt: ModelUsageReceipt }>();
-  const totalUsd = (field: "usd" | "projectedUsd") => [...attempts.values()].reduce((total, attempt) => total + attempt[field], 0);
-  const guard = createTextSpendGuard({ id, sessionId, sessionUsd, sessionSpendReadAt });
+  const attempts = new Map<string, {
+    usd: number | null;
+    requestedModel: string;
+    budget: ModelRequestBudget;
+    receipt: ModelUsageReceipt;
+  }>();
   let closed = false;
   let settlement: Promise<{ quotaUsd: number; estimatedAttempts: number }> | undefined;
 
   return {
     prepare(usage: ModelUsageUpdate, budget: ModelRequestBudget) {
       signal.throwIfAborted();
-      if (closed) throw new Error("The reply allowance has closed.");
+      if (closed) throw new Error("The reply usage recorder has closed.");
+      if (attempts.has(usage.id)) throw new Error("The model attempt is already registered.");
       const startedAt = new Date();
-      const usd = estimateTokenReservationUsd(usage.model, budget.maxInputTokens, budget.maxOutputTokens, startedAt);
-      const projectedUsd = budget.estimatedInputTokens === undefined ? usd
-        : estimateTokenReservationUsd(usage.model, budget.estimatedInputTokens, budget.maxOutputTokens, startedAt);
-      // There is no await between checking and registering this attempt, so
-      // concurrent guide calls also account for one another's projected costs.
-      guard.check(Number((totalUsd("projectedUsd") + projectedUsd).toFixed(9)));
       attempts.set(usage.id, {
-        usd, projectedUsd, estimated: true, receipt: { usage, createdAt: startedAt, completedAt: null },
+        usd: null, requestedModel: usage.model, budget,
+        receipt: { usage, createdAt: startedAt, completedAt: null },
       });
     },
 
@@ -59,11 +55,7 @@ export function createTextSpendAllowance(
         (usage.inputTokens !== null && usage.outputTokens !== null
           ? tokenChargeCeilingUsd(usage.model, usage.inputTokens, usage.outputTokens, createdAt)
           : null);
-      if (priced !== null) {
-        attempt.usd = priced;
-        attempt.estimated = false;
-      }
-      attempt.projectedUsd = attempt.usd;
+      attempt.usd = priced;
     },
 
     async close() {
@@ -72,21 +64,17 @@ export function createTextSpendAllowance(
       if (!attempts.size) return;
       // Unresolved calls may have dispatched. Include their bounded estimates
       // in quota only. Late physical receipts remain independently recordable.
-      const quotaUsd = Number(totalUsd("usd").toFixed(9));
       const estimates = [...attempts.values()];
+      const quotaUsd = Number(estimates.reduce((total, attempt) => total + (attempt.usd ??
+        estimateTokenReservationUsd(attempt.requestedModel, attempt.budget.maxInputTokens,
+          attempt.budget.maxOutputTokens, attempt.receipt.createdAt)), 0).toFixed(9));
       const completedAt = new Date();
       const receipts = estimates.map(({ receipt }) => receipt.completedAt ? receipt : {
         ...receipt, usage: { ...receipt.usage, status: "unavailable" as const }, completedAt,
       });
       settlement = (async () => {
-        try {
-          await write("textSpendSettlement", () => recordReplyModelUsage(conversationId, id, sessionId, receipts, quotaUsd));
-        } catch (error) {
-          guard.unconfirmed(quotaUsd);
-          throw error;
-        }
-        guard.committed(quotaUsd);
-        return { quotaUsd, estimatedAttempts: estimates.filter(attempt => attempt.estimated).length };
+        await write("textSpendSettlement", () => recordReplyModelUsage(conversationId, id, sessionId, receipts, quotaUsd));
+        return { quotaUsd, estimatedAttempts: estimates.filter(attempt => attempt.usd === null).length };
       })();
       return settlement;
     },

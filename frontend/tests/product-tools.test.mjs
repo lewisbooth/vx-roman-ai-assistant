@@ -77,13 +77,19 @@ function setup(
     return remove(name, ...args);
   };
   let deadline;
+  let readDeadline;
   window.setTimeout = (callback, ms) => {
+    if (ms === 2500) {
+      readDeadline = callback;
+      return 2;
+    }
     assert.equal(ms, 15000);
     deadline = callback;
     return 1;
   };
-  window.clearTimeout = () => {
-    deadline = undefined;
+  window.clearTimeout = (id) => {
+    if (id === 1) deadline = undefined;
+    if (id === 2) readDeadline = undefined;
   };
   window.eval(
     `${bundle.outputFiles[0].text}\nwindow.RomanProduct = RomanProduct;`,
@@ -102,6 +108,7 @@ function setup(
     submittedQuantities,
     submissions: () => submissions,
     timeout: () => deadline(),
+    readTimeout: () => readDeadline(),
     hasDeadline: () => deadline !== undefined,
     update: (items, target = product) =>
       target.dispatchEvent(
@@ -626,4 +633,136 @@ test("missing cart baseline cannot turn an unrelated existing item into add conf
   env.update([{ variant_id: 123, quantity: 8 }]);
   env.timeout();
   assert.equal((await action).status, "handed_off");
+});
+
+function reconcileFixture(env, withCover = true) {
+  measurements(env, "cm");
+  env.form.insertAdjacentHTML("afterbegin", `
+    <input type="radio" name="Headrail##82" checked value="Click2Go##204" data-feature-option="82##204">
+    <input type="hidden" name="properties[ProductLevelInsurance]" value="${withCover}">`);
+  env.product.productLevelInsuranceVariantId = "456";
+  const sample = { key: "sample-a", title: "Sample", quantity: 1, variant_id: 777, final_line_price: 0 };
+  const blind = {
+    key: "blind-a", title: "Kitchen shade", quantity: 1, variant_id: 123,
+    final_line_price: 28254, product_type: "Product",
+    properties: {
+      _width: "1235", _drop: "2342.5", _unit: "mm", _group_id: "group-a",
+      _insurance_group: "cover-group-a",
+      _selected_features_data: JSON.stringify([{ feature_id: 82, feature_option_id: 204 }]),
+    },
+  };
+  const cover = {
+    key: "cover-a", title: "Cover", quantity: 1, variant_id: 456,
+    final_line_price: 10000, product_type: "Insurance",
+    parent_relationship: { parent_key: blind.key },
+    properties: {
+      _insurance_type: "product", _associated_product_id: "123",
+      _group_id: "group-a", _insurance_group: "cover-group-a",
+    },
+  };
+  const cart = (items) => ({
+    currency: "GBP", items, item_count: items.reduce((total, line) => total + line.quantity, 0),
+    total_price: items.reduce((total, line) => total + line.final_line_price, 0),
+  });
+  env.product.cart = cart([sample]);
+  const reads = [];
+  function returnCart(items) {
+    env.window.fetch = async (url, init) => {
+      reads.push({ url: String(url), init });
+      return { ok: true, json: async () => cart(items) };
+    };
+  }
+  const error = () => env.product.dispatchEvent(new env.window.CustomEvent("cart:error"));
+  return { sample, blind, cover, cart, reads, returnCart, error };
+}
+
+test("native error recovers via one read when the exact blind and requested linked cover were added", async (t) => {
+  const env = setup(t);
+  const f = reconcileFixture(env);
+  f.returnCart([f.sample, f.blind, f.cover]);
+  const action = env.run();
+  f.error();
+  f.error();
+  const result = await action;
+  assert.equal(result.status, "added");
+  assert.equal(result.addedProduct.lineKey, f.blind.key);
+  assert.equal(result.quantityAdded, 1);
+  assert.equal(env.submissions(), 1);
+  assert.equal(f.reads.length, 1);
+  assert.equal(f.reads[0].url, "https://hd-dev-single.myshopify.com/cart.js");
+  assert.equal(f.reads[0].init.method, undefined);
+  assert.equal(f.reads[0].init.cache, "no-store");
+  assert.equal(env.listeners.size, 0);
+});
+
+test("missing event uses one read-only exact reconciliation without a cover", async (t) => {
+  const env = setup(t);
+  const f = reconcileFixture(env, false);
+  f.returnCart([f.sample, f.blind]);
+  const action = env.run();
+  env.timeout();
+  assert.equal((await action).addedProduct.lineKey, f.blind.key);
+  assert.equal(f.reads.length, 1);
+  assert.equal(env.submissions(), 1);
+});
+
+test("reconciliation does not claim success from partial, wrong or ambiguous native writes", async (t) => {
+  for (const [name, items] of [
+    ["missing cover", (f) => [f.sample, f.blind]],
+    ["unlinked cover", (f) => [f.sample, f.blind, { ...f.cover, parent_relationship: null }]],
+    ["wrong cover group", (f) => [f.sample, f.blind, { ...f.cover, properties: { ...f.cover.properties, _insurance_group: "other" } }]],
+    ["wrong dimensions", (f) => [f.sample, { ...f.blind, properties: { ...f.blind.properties, _width: "1236" } }, f.cover]],
+    ["wrong feature", (f) => [f.sample, { ...f.blind, properties: { ...f.blind.properties, _selected_features_data: '[{"feature_id":82,"feature_option_id":203}]' } }, f.cover]],
+    ["unrelated change", (f) => [{ ...f.sample, quantity: 2 }, f.blind, f.cover]],
+    ["ambiguous blind", (f) => [f.sample, f.blind, { ...f.blind, key: "blind-b" }, f.cover]],
+    ["wrong blind count", (f) => [f.sample, { ...f.blind, quantity: 2 }, f.cover]],
+  ]) {
+    await t.test(name, async (t) => {
+      const env = setup(t);
+      const f = reconcileFixture(env);
+      f.returnCart(items(f));
+      const action = env.run();
+      f.error();
+      await assert.rejects(action, /could not add/);
+      assert.equal(f.reads.length, 1);
+      assert.equal(env.submissions(), 1);
+    });
+  }
+});
+
+test("navigation cancels pending reconciliation without another read or submit", async (t) => {
+  const env = setup(t);
+  const f = reconcileFixture(env);
+  let readStarted;
+  const started = new Promise((resolve) => { readStarted = resolve; });
+  env.window.fetch = (_url, { signal }) => new Promise((_resolve, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    readStarted(signal);
+  });
+  const action = env.run();
+  f.error();
+  const signal = await started;
+  env.document.dispatchEvent(new env.window.CustomEvent("roman:navigation"));
+  assert.equal((await action).status, "handed_off");
+  assert.equal(signal.aborted, true);
+  assert.equal(env.submissions(), 1);
+});
+
+test("a stuck cart read is aborted without accepting a later quantity-only event", async (t) => {
+  const env = setup(t);
+  const f = reconcileFixture(env);
+  let readStarted;
+  const started = new Promise((resolve) => { readStarted = resolve; });
+  env.window.fetch = (_url, { signal }) => new Promise((_resolve, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    readStarted(signal);
+  });
+  const action = env.run();
+  const rejected = assert.rejects(action, /could not add/);
+  f.error();
+  await started;
+  env.update([{ variant_id: 123, quantity: 1 }]);
+  env.readTimeout();
+  await rejected;
+  assert.equal(env.submissions(), 1);
 });

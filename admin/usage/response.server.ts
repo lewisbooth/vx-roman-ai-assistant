@@ -6,10 +6,10 @@ import type { ModelRequestBudget, ModelUsageUpdate } from "./contracts";
 // that can contain a PDF, encrypted context, or provider-rendered tool framing.
 export const TEXT_MODEL_CONTEXT_TOKENS = 1_050_000;
 
-/** Meter known text separately from the ceiling used to book ambiguous charges. */
+/** Compute a billing ceiling only used if a dispatched attempt cannot be priced. */
 export function responseInputTokenBudget({
   input, instructions, tools, tool_choice, context_management,
-}: ResponseCreateParams): Pick<ModelRequestBudget, "maxInputTokens" | "estimatedInputTokens"> {
+}: ResponseCreateParams): Pick<ModelRequestBudget, "maxInputTokens"> {
   const opaque = Array.isArray(input) && input.some((item) => {
     // Function arguments and text results are sent inline. Only their media
     // parts can introduce content not accounted for by the serialized bytes.
@@ -27,11 +27,7 @@ export function responseInputTokenBudget({
   // Text encodings can consume up to one token per byte. Reserve extra for
   // server framing and tool-schema rendering that the byte count cannot see.
   const bytes = Buffer.byteLength(JSON.stringify({ input, instructions, tools, tool_choice }), "utf8");
-  const maxInputTokens = Math.min(TEXT_MODEL_CONTEXT_TOKENS, 2 * bytes + 8_192);
-  // The text gate is an approximate backstop rather than an authorization
-  // for every possible token. Allow roughly one token per three UTF-8 bytes,
-  // plus the same framing margin. Opaque inputs never take this path.
-  return { maxInputTokens, estimatedInputTokens: Math.min(maxInputTokens, Math.ceil(bytes / 3) + 8_192) };
+  return { maxInputTokens: Math.min(TEXT_MODEL_CONTEXT_TOKENS, 2 * bytes + 8_192) };
 }
 
 /** Call only before receiving any response stream or completed response. */

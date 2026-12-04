@@ -112,6 +112,15 @@ export function createStorefrontExecutor(
   let active: StorefrontJob | undefined;
   let disposed = false;
   const storefrontOrigin = window.location.origin;
+  const currentMain = () => document.querySelector("app-provider > main#main");
+  let sampleVisit: {
+    source: URL;
+    destination: string;
+    main: Element;
+    confirmed: boolean;
+  } | undefined;
+  const currentSampleVisit = () => sampleVisit?.destination === window.location.href &&
+    sampleVisit.main === currentMain() ? sampleVisit : undefined;
   const displayProducts = new Map<
     string,
     { product: CatalogProduct; messages: CatalogMessage[]; expiresAt: number }
@@ -581,10 +590,17 @@ export function createStorefrontExecutor(
           signal.throwIfAborted();
           // Removal's owner validates the full key set, then serializes native
           // theme actions with fresh cart/control checks inside this operation.
-          return parseCartResult(
+          const result = parseCartResult(
             call.name,
             await tools.execute(call.name, call.arguments, signal),
           );
+          if (call.name === "add_sample_to_cart") {
+            const visit = currentSampleVisit();
+            if (visit && productPagePath(new URL(visit.destination).pathname) === call.arguments.productPath &&
+                "status" in result && (result.status === "added" || result.status === "already_in_cart"))
+              visit.confirmed = true;
+          }
+          return result;
         },
         signal,
       );
@@ -616,12 +632,23 @@ export function createStorefrontExecutor(
       async (signal) => {
         signal?.throwIfAborted();
         if (call.name !== "navigate") return fetchCatalog(call, signal);
-        const { path: destination, currentProduct, allowCartHandoff } = call.arguments;
+        const { path: destination, currentProduct, allowCartHandoff, returnFromSample } = call.arguments;
         requireCurrentStore();
-        const raw = await tools.execute(call.name, { path: destination }, signal, {
+        const from = new URL(window.location.href);
+        const visit = currentSampleVisit();
+        let target = destination;
+        if (returnFromSample) {
+          sampleVisit = undefined;
+          if (!visit?.confirmed || productPagePath(from.pathname) !== returnFromSample ||
+              productPagePath(visit.source.pathname) !== destination)
+            throw new Error("The fitting page cannot be safely restored from the current storefront.");
+          target = `${visit.source.pathname}${visit.source.search}${visit.source.hash}`;
+        }
+        const raw = await tools.execute(call.name, { path: target }, signal, {
           navigationSource: "model",
           ...(currentProduct ? { currentProduct } : {}),
           ...(allowCartHandoff ? { cartHandoffProduct: destination } : {}),
+          ...(returnFromSample ? { sampleReturnFrom: from.href } : {}),
         });
         requireCurrentStore();
         signal?.throwIfAborted();
@@ -654,15 +681,26 @@ export function createStorefrontExecutor(
           url.username ||
           url.password ||
           url.href !== window.location.href ||
-          (currentProduct && url.pathname !== destination)
+          (currentProduct && url.pathname !== destination) ||
+          (returnFromSample && url.href !== visit?.source.href)
         )
           throw new Error(
             "Storefront navigation did not finish. Check the page before trying again.",
           );
-        const { path } = parseNavigationCall({
+        const { path } = returnFromSample ? { path: destination } : parseNavigationCall({
           path: currentProduct ? url.pathname : `${url.pathname}${url.search}${url.hash}`,
         });
         const productPath = productPagePath(path.split(/[?#]/, 1)[0]);
+        const main = currentMain();
+        if (!returnFromSample && main && productPath && url.href !== from.href &&
+            productPagePath(from.pathname) && !from.searchParams.has("line")) {
+          sampleVisit = {
+            source: visit?.confirmed ? visit.source : from,
+            destination: url.href,
+            main,
+            confirmed: false,
+          };
+        }
         const sampleAvailable = productPath ? isSampleAvailable(productPath) : false;
         return {
           status: "navigated" as const,

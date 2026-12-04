@@ -99,14 +99,14 @@ export default function QuotaPage() {
             <strong>{estimatedUsd(reservedLast24HoursUsd, "cents")}</strong>
           </s-paragraph>
           <s-paragraph color="subdued">
-            Admission uses a trailing 24-hour window. Text estimates help enforce
-            the limits before they appear here as recorded spend. Other provider
-            work can hold a reservation until settlement or expiry.
+            Admission uses recorded spend in a trailing 24-hour window. Accepted
+            replies and Gallery jobs can finish after a limit is reached.
+            Voice and health checks retain their own reservations.
           </s-paragraph>
           {unpricedLast24Hours > 0 && (
             <s-paragraph>
-              Usage records without a price estimate: {unpricedLast24Hours}.
-              Unconfirmed work can count against the backstop as an estimate or reservation.
+              Usage records awaiting a recorded charge: {unpricedLast24Hours}.
+              Terminal attempts with uncertain billing can be recorded at a conservative estimate.
             </s-paragraph>
           )}
         </s-stack>

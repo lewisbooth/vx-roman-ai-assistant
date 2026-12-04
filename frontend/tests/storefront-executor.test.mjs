@@ -35,6 +35,47 @@ const product = {
 };
 const plain = (value) => JSON.parse(JSON.stringify(value));
 const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+test("a guarded sample return uses the locally captured variant and never overrides shopper navigation", async (t) => {
+  for (const shopperMoved of [false, true]) {
+    await t.test(shopperMoved ? "shopper changed pages" : "same native sample visit", async () => {
+      const fitting = "/products/fitting";
+      const sample = "/products/sample";
+      const source = `${origin}${fitting}?variant=315&roman=true#measure`;
+      let main = {};
+      const calls = [];
+      const { executor, location, document } = setup(async (name, args, _signal, options) => {
+        calls.push([name, plain(args), plain(options ?? {})]);
+        if (name === "add_sample_to_cart")
+          return { status: "added", addedSample: { productPath: sample, title: "Sample" }, message: "Sample added." };
+        location.href = new URL(args.path, origin).href;
+        main = {};
+        return { status: "navigated", url: location.href, pending: false };
+      });
+      document.querySelector = (selector) => selector === "app-provider > main#main" ? main : null;
+      location.href = source;
+      await executor.execute("navigate", { path: sample });
+      await executor.execute("add_sample_to_cart", { productPath: sample });
+      const command = { path: fitting, returnFromSample: sample };
+      if (shopperMoved) {
+        location.href = `${origin}/products/new-choice`;
+        await assert.rejects(executor.execute("navigate", command), /cannot be safely restored/);
+        assert.equal(calls.length, 2);
+        assert.equal(location.href, `${origin}/products/new-choice`);
+      } else {
+        const result = await executor.execute("navigate", command);
+        assert.equal(result.path, fitting);
+        assert.equal(location.href, source);
+        assert.deepEqual(calls[2], ["navigate", { path: `${fitting}?variant=315&roman=true#measure` }, {
+          navigationSource: "model", sampleReturnFrom: `${origin}${sample}`,
+        }]);
+        await assert.rejects(executor.execute("navigate", command), /cannot be safely restored/);
+        assert.equal(calls.length, 3);
+      }
+    });
+  }
+});
+
 function deferred() {
   let resolve;
   let reject;

@@ -73,19 +73,17 @@ const runnerBundle = await build({
         build.onResolve(
           {
             filter:
-              /(?:availability|model|repository|browser-tools|service|summary-reader|quota\/text-spend)\.server$/,
+              /(?:availability|model|repository|browser-tools|service|summary-reader)\.server$/,
           },
           (args) => ({
-            path: args.importer.endsWith("text-allowance.server.ts") && args.path === "./repository.server"
+            path: args.importer.endsWith("reply-usage.server.ts") && args.path === "./repository.server"
               ? "../usage/repository.server"
               : args.path,
             namespace: "stub",
           }),
         );
         build.onLoad({ filter: /.*/, namespace: "stub" }, ({ path }) => ({
-          contents: path.endsWith("text-spend.server")
-            ? "export const createTextSpendGuard=()=>({check(){},committed(){},unconfirmed(){}});"
-            : path.endsWith("model.server")
+          contents: path.endsWith("model.server")
             ? `export const TEXT_MODEL="gpt-5.6-terra"; export const generateReply=(options)=>mock.generate(options); export class ModelResponseError extends Error {}; export const providerFailureDiagnostics=()=>({})`
             : path.endsWith("availability.server")
               ? `export const assertServiceAvailable=async()=>{};
@@ -1395,7 +1393,7 @@ function runnerSetup() {
     guidePage: () => status === "active" ? { productPath, pageId } : undefined,
     begin: async () => ({
       assistantId,
-      spend: { sessionId: "fixture-visit", sessionUsd: 0, sessionSpendReadAt: 0 },
+      spend: { sessionId: "fixture-visit" },
       origin,
       history: [],
       snapshot: snapshot(),

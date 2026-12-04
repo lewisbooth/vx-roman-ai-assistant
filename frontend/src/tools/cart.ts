@@ -39,6 +39,12 @@ export function cartPagePath(): string {
   return cartUrl().pathname.replace(/\.js$/, "");
 }
 
+export class StoreCartHttpError extends Error {
+  constructor(readonly status: number) {
+    super(`Shopify cart request failed (${status}).`);
+  }
+}
+
 // Raw cart data is for theme integration only; tool results use summarizeCart.
 export async function getStoreCart(signal: AbortSignal): Promise<StoreCart> {
   signal.throwIfAborted();
@@ -58,7 +64,7 @@ export async function getStoreCart(signal: AbortSignal): Promise<StoreCart> {
   }
   signal.throwIfAborted();
   if (!response.ok)
-    throw new Error(`Shopify cart request failed (${response.status}).`);
+    throw new StoreCartHttpError(response.status);
   // Shopify's cart.js endpoint serves JSON with a text/javascript content type.
   // Parse it as data and validate its shape; never evaluate it as a script.
   let cart: unknown;

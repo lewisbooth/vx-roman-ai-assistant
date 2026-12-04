@@ -33,7 +33,7 @@ import {
   TEXT_MODEL,
   type ModelReply,
 } from "./model.server";
-import { createTextSpendAllowance } from "../usage/text-allowance.server";
+import { createReplyUsageRecorder } from "../usage/reply-usage.server";
 import type { AdvisorSpendContext } from "../quota/repository.server";
 import { executeMeasurementTool } from "../measurements/service.server";
 import { latestQuestion, type QuestionPart } from "../../shared/questions";
@@ -467,12 +467,12 @@ async function completeTurn(
   let readGuides:
     | (Parameters<GuideReuse["read"]>[0] & { pageId: string; sourceAssistantId: string })
     | undefined;
-  const allowance = createTextSpendAllowance({
+  const usageRecorder = createReplyUsageRecorder({
     id: assistantId, conversationId: id, ...spendContext, signal,
   }, persist);
-  let closingAllowance: ReturnType<typeof allowance.close> | undefined;
-  const closeAllowance = () => closingAllowance ??= allowance.close().catch((error: unknown) => {
-    console.error("[Roman] Could not settle the reply allowance.", {
+  let usageSettlement: ReturnType<typeof usageRecorder.close> | undefined;
+  const settleUsage = () => usageSettlement ??= usageRecorder.close().catch((error: unknown) => {
+    console.error("[Roman] Could not settle the reply usage.", {
       conversationId: id, assistantId,
       category: error instanceof Error ? error.name : "UnknownError",
       ...databaseFailureDetails(error),
@@ -483,9 +483,9 @@ async function completeTurn(
     metrics.usage(usage);
     if (usage.status === "pending") {
       if (!budget || budget === "no_charge") throw new Error("Pending model usage has no request budget.");
-      return allowance.prepare(usage, budget);
+      return usageRecorder.prepare(usage, budget);
     }
-    return allowance.observe(usage, budget === "no_charge");
+    return usageRecorder.observe(usage, budget === "no_charge");
   };
   const summaries = createGuideSummaryReader(origin, onUsage,
     (stage, durationMs) => metrics.toolDuration(stage, durationMs));
@@ -609,9 +609,8 @@ async function completeTurn(
     });
     signal.throwIfAborted();
     await assertServiceAvailable();
-    // Normally this is settled before publishing the reply so the next queued
-    // shopper message cannot compete against the previous turn's spare budget.
-    await closeAllowance();
+    // Settle before publication so the next shopper turn sees the recorded cost.
+    await settleUsage();
     signal.throwIfAborted();
     const publication = {
       status: "complete" as const,
@@ -698,7 +697,7 @@ async function completeTurn(
         resumeQuestionId: turn.resumeQuestion?.invocationId,
     };
     try {
-      await closeAllowance();
+      await settleUsage();
       await persist("failedReplyPublication", () => finishTurn(id, assistantId, failedReply), turn.controller.signal);
     } catch (error) {
       if (!turn.controller.signal.aborted && active.get(id) === turn)
@@ -710,7 +709,7 @@ async function completeTurn(
     }
   } finally {
     if (signal.aborted && outcome !== "complete") outcome = "cancelled";
-    const spend = await closeAllowance();
+    const spend = await settleUsage();
     console.info("[Roman] Advisor turn metrics.", JSON.stringify({
       conversationId: id, assistantId, requestId: turn.requestId,
       mode: turn.voiceId ? "voice" : "text",

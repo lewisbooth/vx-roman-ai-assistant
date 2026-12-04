@@ -14,7 +14,7 @@ function output(value) {
   return { type: "function_call_output", call_id: call.call_id, output: value };
 }
 
-test("ordinary tool rounds estimate their serialized text and retain a separate billing ceiling", () => {
+test("ordinary tool rounds retain only a billing ceiling based on serialized text", () => {
   const request = {
     input: [
       { role: "user", content: "Show me alternatives." },
@@ -27,10 +27,9 @@ test("ordinary tool rounds estimate their serialized text and retain a separate 
   const bytes = Buffer.byteLength(JSON.stringify(request), "utf8");
   assert.deepEqual(responseInputTokenBudget(request), {
     maxInputTokens: 2 * bytes + 8_192,
-    estimatedInputTokens: Math.ceil(bytes / 3) + 8_192,
   });
   assert.deepEqual(responseInputTokenBudget({ input: "Hello" }), {
-    maxInputTokens: 8_226, estimatedInputTokens: 8_198,
+    maxInputTokens: 8_226,
   });
   assert.equal(
     responseInputTokenBudget({ input: [call, output("x".repeat(TEXT_MODEL_CONTEXT_TOKENS))] }).maxInputTokens,

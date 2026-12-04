@@ -14,7 +14,7 @@ const module = { exports: {} };
 new Function("require", "module", "exports", bundle.outputFiles[0].text)(
   createRequire(import.meta.url), module, module.exports,
 );
-const { readQuotaSpend, readSessionExposureUsd, rollingSpendMs } = module.exports;
+const { readQuotaSpend, readSessionRecordedSpendUsd, rollingSpendMs } = module.exports;
 let fixture, db;
 before(async () => {
   fixture = await createTestDatabase();
@@ -39,18 +39,19 @@ test("quota totals count each priced entry once and age out expired global spend
     row("text", sessionId, offset(-rollingSpendMs + 1), 3, 0, offset(1)),
     row("voice", randomUUID(), offset(-500), 4, 5, offset(1)),
     row("model", sessionId, offset(-400), null, 1, offset(1)),
+    row("voice", sessionId, offset(-350), null, 0.25, offset(1)),
     row("model", sessionId, offset(-300), null, 0, offset(1)), // unknown historical usage
     row("image", sessionId, offset(-200), null, 9, now),      // expired uncertain exposure
     row("probe", null, offset(1), 60, 60, offset(rollingSpendMs)),
   ] });
   const spend = await readQuotaSpend(db, { now, sessionId });
   assert.deepEqual(spend, {
-    rollingUsd: 7, sessionUsd: 5, rollingReservedUsd: 1, sessionReservedUsd: 1,
-    rollingUnpriced: 2, sessionUnpriced: 2,
+    rollingUsd: 7, sessionUsd: 5, rollingReservedUsd: 0.25, sessionReservedUsd: 0.25,
+    rollingUnpriced: 3, sessionUnpriced: 3,
   });
   assert.deepEqual(await readQuotaSpend(db, { now, conversationId }), spend);
   assert.equal((await readQuotaSpend(db, { now: offset(1), sessionId })).sessionReservedUsd, 0);
-  assert.equal(await readSessionExposureUsd(db, sessionId, now), spend.sessionUsd + spend.sessionReservedUsd);
-  assert.equal(await readSessionExposureUsd(db, sessionId, offset(1)), spend.sessionUsd);
-  assert.equal(await readSessionExposureUsd(db, randomUUID(), now), 0);
+  assert.equal(await readSessionRecordedSpendUsd(db, sessionId, now), spend.sessionUsd);
+  assert.equal(await readSessionRecordedSpendUsd(db, sessionId, offset(1)), spend.sessionUsd);
+  assert.equal(await readSessionRecordedSpendUsd(db, randomUUID(), now), 0);
 });

@@ -432,9 +432,10 @@ test("preview admission allows 50 active jobs across Galleries and one per Galle
   assert.equal(calls.length, 0);
 });
 
-test("a session reaching its spend limit blocks new Gallery work and the provider fallback, while keeping receipts readable", async () => {
+test("spend above the session threshold blocks new Gallery work but not an admitted job's fallback", async () => {
   const f = await fixture();
-  global.__romanImageTest.provider = async (input) => {
+  global.__romanImageTest.provider = async (input, options) => {
+    if (input.model !== "gpt-image-2.6-sunburst") return success(input, options);
     calls.push(input);
     const physical = receipt(input, "failed", true);
     // Retain actual provider usage even when the primary failed before returning an image.
@@ -443,13 +444,12 @@ test("a session reaching its spend limit blocks new Gallery work and the provide
     return { receipt: physical, image: null, imageErrorCode: null };
   };
   const job = await prepare(f);
-  const failed = await settled(job.id);
+  const completed = await settled(job.id);
   const notice = "Please come back later to continue using Roman.";
-  assert.equal(failed.status, "failed");
-  assert.equal(failed.error, notice);
-  assert.equal(failed.reservedBytes, 0);
-  assert.equal(calls.length, 1);
-  assert.equal(await database.imageGenerationAttempt.count(), 1);
+  assert.equal(completed.status, "completed");
+  assert.equal(completed.reservedBytes, 0);
+  assert.equal(calls.length, 2);
+  assert.equal(await database.imageGenerationAttempt.count({ where: { jobId: job.id } }), 2);
   assert.equal((await api.startVisualization(f.owner, f.conversation.id, f.input)).id, job.id);
   assert.equal((await api.saveWindow(f.owner, f.conversation.id, f.upload)).id, f.photo.id);
   const capped = (error) => error.status === 429 && error.message === notice;
@@ -984,7 +984,7 @@ test("eligible primary failure keeps one job and two physical receipts, ambiguou
   assert.equal(calls.length, 3);
 });
 
-test("unpriced primary work counts against the session before dispatching a fallback", async () => {
+test("unpriced primary work is accounted for without blocking the admitted job's fallback", async () => {
   const f = await fixture();
   const where = { id: 1 };
   const settings = await database.romanQuotaSettings.findUniqueOrThrow({ where });
@@ -1000,18 +1000,23 @@ test("unpriced primary work counts against the session before dispatching a fall
     };
     const job = await prepare(f);
     const final = await settled(job.id);
-    assert.equal(final.status, "unknown");
-    assert.equal(final.error, "Please come back later to continue using Roman.");
-    assert.equal(calls.length, 1);
-    const hold = await database.providerSpendReservation.findUniqueOrThrow({ where: { id: calls[0].requestId } });
-    assert.equal(hold.chargedUsd, null);
-    assert.equal(await database.imageGenerationAttempt.count({ where: { jobId: job.id } }), 1);
+    assert.equal(final.status, "failed");
+    assert.match(final.error, /Your preview could not finish/);
+    assert.equal(calls.length, 2);
+    const accounting = await database.providerSpendReservation.findMany({ where: { id: { in: calls.map(call => call.requestId) } } });
+    assert.equal(accounting.length, 2);
+    for (const entry of accounting) {
+      assert.ok(Number(entry.chargedUsd) > 0);
+      assert.equal(Number(entry.chargedUsd), Number(entry.reservedUsd));
+    }
+    assert.equal(await database.imageGenerationAttempt.count({ where: { jobId: job.id, costEvidence: "unknown" } }), 2);
+    await assert.rejects(api.startVisualization(f.owner, f.conversation.id, { ...f.input, requestId: randomUUID() }), { status: 429 });
   } finally {
     await database.romanQuotaSettings.update({ where, data: { sessionSpendUsd: settings.sessionSpendUsd } });
   }
 });
 
-test("fallback needs enough time for another paid attempt at reservation", async () => {
+test("fallback needs enough time for another paid attempt at dispatch", async () => {
   const f = await fixture();
   global.__romanImageTest.provider = async (input) => {
     calls.push(input);

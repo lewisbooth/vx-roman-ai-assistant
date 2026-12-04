@@ -1,6 +1,6 @@
 import type { Prisma } from "@prisma/client";
 
-type LockResource = "RomanApiAvailability" | "RomanGalleryCapacity" | "RomanRoomAnalysis" | "RomanVoiceCapacity" | "RomanQuotaLedgerSeed" | `RomanProfile:${string}` | `RomanGalleryBootstrap:${string}` | `RomanShopInstallation:${string}` | `RomanJourney:${string}` | `RomanChatStarts:${string}` | `RomanModelUsage:${string}`;
+type LockResource = "RomanApiAvailability" | "RomanGalleryCapacity" | "RomanRoomAnalysis" | "RomanVoiceCapacity" | "RomanQuotaLedgerSeed" | `RomanProfile:${string}` | `RomanGalleryBootstrap:${string}` | `RomanShopInstallation:${string}` | `RomanJourney:${string}` | `RomanChatStarts:${string}` | `RomanModelUsage:${string}` | `RomanProviderSpend:${string}`;
 
 export class SqlResourceLockError extends Error {
   constructor(

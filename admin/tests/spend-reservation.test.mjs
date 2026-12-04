@@ -19,7 +19,7 @@ const bundle = await build({
 });
 const previousGlobal = global.prismaGlobal;
 let fixture, first, second;
-let reserveProviderSpend, settleProbeSpend, releaseUnsentProviderSpend, settleProviderSpend;
+let reserveProviderSpend, recordProviderAttempt, settleProbeSpend, releaseUnsentProviderSpend, settleProviderSpend, settleUnconfirmedProviderSpend;
 let recordTextSpend, readQuotaSpend, rollingSpendMs;
 
 before(async () => {
@@ -31,7 +31,8 @@ before(async () => {
   new Function("require", "module", "exports", bundle.outputFiles[0].text)(
     createRequire(import.meta.url), module, module.exports,
   );
-  ({ reserveProviderSpend, settleProbeSpend, releaseUnsentProviderSpend, settleProviderSpend,
+  ({ reserveProviderSpend, recordProviderAttempt, settleProbeSpend, releaseUnsentProviderSpend, settleProviderSpend,
+    settleUnconfirmedProviderSpend,
     recordTextSpend, readQuotaSpend, rollingSpendMs } = module.exports);
 });
 after(async () => {
@@ -74,7 +75,7 @@ test("two replicas cannot allocate the same budget and provider probes settle on
   assert.equal((await readQuotaSpend(first, { now: new Date() })).rollingReservedUsd, 0);
 });
 
-test("missing usage retains the original visit's hold and priced usage is charged only once", async () => {
+test("media attempts bind the original visit without reserving its budget and price usage once", async () => {
   await first.romanQuotaSettings.update({ where: { id: 1 }, data: { hardSpendUsd: 100, sessionSpendUsd: 2 } });
   const shop = "test.myshopify.com";
   const origin = `https://${shop}`;
@@ -96,16 +97,18 @@ test("missing usage retains the original visit's hold and priced usage is charge
     sequence: 1, role: "assistant", status: "complete", createdAt: initiatedAt,
   } });
   const request = { id: randomUUID(), kind: "model", conversationId: chatId, initiatedAt, usd: 1.5, maxDurationMs: 90_000 };
-  await first.$transaction(tx => reserveProviderSpend(request, tx));
-  await assert.rejects(second.$transaction(tx => reserveProviderSpend({ ...request, id: randomUUID() }, tx)),
-    error => error.reason === "session_spend");
+  await Promise.all([first, second].map(db => db.$transaction(tx => recordProviderAttempt(request, tx))));
+  await assert.rejects(second.$transaction(tx => recordProviderAttempt({ ...request, usd: 1 }, tx)),
+    /already bound or closed/);
   await settleProviderSpend(request.id, first);
   const hold = await first.providerSpendReservation.findUniqueOrThrow({ where: { id: request.id } });
   assert.equal(hold.windowEndsAt.getTime() - hold.createdAt.getTime(), rollingSpendMs + request.maxDurationMs);
-  assert.equal((await readQuotaSpend(first, { now: new Date(), sessionId: earlier.id })).sessionReservedUsd, 1.5);
+  const pending = await readQuotaSpend(first, { now: new Date(), sessionId: earlier.id });
+  assert.equal(pending.sessionReservedUsd, 0);
+  assert.equal(pending.sessionUnpriced, 1);
   assert.equal((await readQuotaSpend(first, { now: new Date(), sessionId: later.id })).sessionReservedUsd, 0);
-  assert.equal((await readQuotaSpend(first, { now: new Date(hold.windowEndsAt.getTime() - 1) })).rollingReservedUsd, 1.5);
-  assert.equal((await readQuotaSpend(first, { now: hold.windowEndsAt })).rollingReservedUsd, 0);
+  assert.equal((await readQuotaSpend(first, { now: new Date(hold.windowEndsAt.getTime() - 1) })).rollingUnpriced, 1);
+  assert.equal((await readQuotaSpend(first, { now: hold.windowEndsAt })).rollingUnpriced, 0);
 
   await first.$transaction(async tx => {
     await tx.modelUsage.create({ data: {
@@ -121,7 +124,7 @@ test("missing usage retains the original visit's hold and priced usage is charge
   assert.equal(spend.sessionUsd, 0.05);
 
   const secondRequest = { ...request, id: randomUUID(), initiatedAt: later.startedAt };
-  await second.$transaction(tx => reserveProviderSpend(secondRequest, tx));
+  await second.$transaction(tx => recordProviderAttempt(secondRequest, tx));
   await second.$transaction(async tx => {
     await tx.modelUsage.create({ data: {
       id: secondRequest.id, assistantId, conversationId: chatId, model: "gpt-6-luna",
@@ -134,6 +137,21 @@ test("missing usage retains the original visit's hold and priced usage is charge
   assert.equal(estimated.rollingReservedUsd, 0);
   assert.ok(Math.abs(estimated.rollingUsd - 0.40) < 1e-9);
   assert.equal(estimated.sessionUsd, 0.10);
+
+  // An already admitted attempt can start above the cap; unknown terminal billing
+  // books its estimate exactly once, while a known-unsent attempt books zero.
+  await first.romanQuotaSettings.update({ where: { id: 1 }, data: { sessionSpendUsd: 0.01 } });
+  const uncertain = { ...secondRequest, kind: "image", id: randomUUID(), usd: 0.2 };
+  const unsent = { ...uncertain, id: randomUUID() };
+  await first.$transaction(tx => recordProviderAttempt(uncertain, tx));
+  await first.$transaction(tx => recordProviderAttempt(unsent, tx));
+  await releaseUnsentProviderSpend(unsent.id, first);
+  await settleUnconfirmedProviderSpend(uncertain.id, first);
+  await settleUnconfirmedProviderSpend(uncertain.id, second);
+  await settleUnconfirmedProviderSpend(unsent.id, second);
+  const closed = await readQuotaSpend(first, { now: new Date(), sessionId: later.id });
+  assert.equal(closed.sessionUsd, 0.30);
+  assert.equal(closed.sessionUnpriced, 0);
 });
 
 test("text charges belong to the originating visit and replay without creating a hold", async () => {
@@ -189,12 +207,12 @@ test("text charges belong to the originating visit and replay without creating a
   assert.equal(spent.sessionReservedUsd, 0);
   assert.equal((await readQuotaSpend(second, { now: new Date(), sessionId: later.id })).sessionUsd, 0);
 
-  const image = { id: randomUUID(), kind: "image", conversationId, initiatedAt: new Date(now - 2_000),
+  const voice = { id: randomUUID(), kind: "voice", conversationId, initiatedAt: new Date(now - 2_000),
     usd: 1.75, maxDurationMs: 90_000 };
-  await assert.rejects(reserveProviderSpend({ ...image, usd: 1.750000001 }), { reason: "session_spend" });
-  await reserveProviderSpend(image);
+  await assert.rejects(reserveProviderSpend({ ...voice, usd: 1.750000001 }), { reason: "session_spend" });
+  await reserveProviderSpend(voice);
   assert.equal((await readQuotaSpend(first, { now: new Date(), sessionId: originating.id })).sessionReservedUsd, 1.75);
-  await releaseUnsentProviderSpend(image.id, first);
+  await releaseUnsentProviderSpend(voice.id, first);
 
   // An advisor attempt delegated by voice can finish after its reply is marked failed.
   const lateContext = await first.conversationMessage.create({ data: {

@@ -49,6 +49,35 @@ function applyMeasurements(turn, result = { status: "applied", productPath }) {
   complete(turn, "apply_measurements", { productPath }, result);
 }
 
+test("a pending product task only restores after a confirmed sample on its own detour", () => {
+  const first = "/products/first";
+  const second = "/products/second";
+  const navigate = (turn, path) => complete(turn, "navigate", { path }, { status: "navigated", path });
+  const sample = (turn, path, status = "added") => complete(turn, "add_sample_to_cart",
+    { productPath: path }, { status, message: "Native sample result.",
+      ...(status === "added" && { addedSample: { productPath: path, title: "Sample" } }) });
+  const multiple = new StorefrontTurn(undefined, productPath);
+  navigate(multiple, first);
+  sample(multiple, first);
+  navigate(multiple, second);
+  sample(multiple, second, "already_in_cart");
+  assert.deepEqual(multiple.takeSampleReturn(),
+    { path: productPath, returnFromSample: second });
+  assert.equal(multiple.takeSampleReturn(), undefined);
+  assert.throws(() => parseStorefrontCall("navigate", { path: productPath, returnFromSample: first }),
+    /current-storefront path/);
+  for (const exercise of [
+    (turn) => sample(turn, productPath),
+    (turn) => { navigate(turn, first); sample(turn, first, "handed_off"); },
+    (turn) => { navigate(turn, first); sample(turn, first); navigate(turn, productPath); },
+    (turn) => { navigate(turn, first); navigate(turn, second); sample(turn, second); },
+  ]) {
+    const turn = new StorefrontTurn(undefined, productPath);
+    exercise(turn);
+    assert.equal(turn.takeSampleReturn(), undefined);
+  }
+});
+
 test("measurement display binds separate order axes to complete current native bounds", () => {
   const num = (min, max) => ({ kind: "number", min, max, step: 1, stepBase: 0 });
   const current = configuration({ measurements: {

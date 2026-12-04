@@ -2,10 +2,13 @@ import { Prisma } from "@prisma/client";
 
 export const rollingSpendMs = 24 * 60 * 60_000;
 
+// Model and image rows record dispatch/accounting, not a hold against future work.
+const heldSpend = Prisma.sql`[chargedUsd] IS NULL AND [kind] IN (N'voice', N'probe')`;
+
 function sessionSpendSql(now: Date | Prisma.Sql, sessionWhere: Prisma.Sql) {
   return Prisma.sql`
     SELECT N'session' AS quotaScope, SUM([chargedUsd]) AS chargedUsd,
-      SUM(CASE WHEN [chargedUsd] IS NULL THEN [reservedUsd] END) AS reservedUsd,
+      SUM(CASE WHEN ${heldSpend} THEN [reservedUsd] END) AS reservedUsd,
       COUNT_BIG(CASE WHEN [chargedUsd] IS NULL THEN 1 END) AS unpriced
     FROM [dbo].[ProviderSpendReservation] WHERE ${sessionWhere} AND [createdAt] <= ${now}
       AND ([chargedUsd] IS NOT NULL OR [windowEndsAt] > ${now})`;
@@ -14,11 +17,18 @@ function sessionSpendSql(now: Date | Prisma.Sql, sessionWhere: Prisma.Sql) {
 export function quotaSpendSql(now: Date | Prisma.Sql, sessionWhere: Prisma.Sql) {
   return Prisma.sql`
     SELECT N'rolling' AS quotaScope, SUM([chargedUsd]) AS chargedUsd,
-      SUM(CASE WHEN [chargedUsd] IS NULL THEN [reservedUsd] END) AS reservedUsd,
+      SUM(CASE WHEN ${heldSpend} THEN [reservedUsd] END) AS reservedUsd,
       COUNT_BIG(CASE WHEN [chargedUsd] IS NULL THEN 1 END) AS unpriced
     FROM [dbo].[ProviderSpendReservation] WHERE [windowEndsAt] > ${now} AND [createdAt] <= ${now}
     UNION ALL
     ${sessionSpendSql(now, sessionWhere)}`;
+}
+
+export function rollingRecordedSpendSql(now: Date | Prisma.Sql) {
+  return Prisma.sql`
+    SELECT SUM([chargedUsd]) AS chargedUsd
+    FROM [dbo].[ProviderSpendReservation]
+    WHERE [windowEndsAt] > ${now} AND [createdAt] <= ${now} AND [chargedUsd] IS NOT NULL`;
 }
 
 type SpendTotals = {
@@ -29,11 +39,13 @@ type SpendTotals = {
 };
 
 /** Advisor admission only reads this shopper's indexed spend, not the global window. */
-export async function readSessionExposureUsd(
+export async function readSessionRecordedSpendUsd(
   tx: Pick<Prisma.TransactionClient, "$queryRaw">, sessionId: string, now: Date | Prisma.Sql,
 ) {
-  const [spend] = await tx.$queryRaw<SpendTotals[]>(sessionSpendSql(now, Prisma.sql`[sessionId] = ${sessionId}`));
-  return Number(spend?.chargedUsd ?? 0) + Number(spend?.reservedUsd ?? 0);
+  const [spend] = await tx.$queryRaw<Pick<SpendTotals, "chargedUsd">[]>`
+    SELECT SUM([chargedUsd]) AS chargedUsd FROM [dbo].[ProviderSpendReservation]
+    WHERE [sessionId] = ${sessionId} AND [createdAt] <= ${now} AND [chargedUsd] IS NOT NULL`;
+  return Number(spend?.chargedUsd ?? 0);
 }
 
 /** Only the priced quota ledger is read on admission. Physical receipts are

@@ -120,7 +120,7 @@ test("deletion discards observations even when the already dispatched request fi
   const deleted = await database.windowPhoto.findUniqueOrThrow({ where: { id: photo.id } }); assert.equal(deleted.analysisJson, null);
   await assert.rejects(api.readWindowAnalysis(f.owner.id, photo.id), error => error.status === 404);
 });
-test("deleting a photo after budget admission releases unsent analysis spend", { timeout: 10_000 }, async () => {
+test("deleting a photo before dispatch closes its billing attempt as unsent", { timeout: 10_000 }, async () => {
   const f = await fixture();
   const locked = gate(), release = gate();
   const blocker = database.$transaction(async (tx) => {
@@ -182,24 +182,31 @@ test("two workers share two paid analysis slots including a deleted photo with a
   assert.equal(calls.length, 4);
   assert.equal(new Set(calls.map(([, options]) => options.usageId)).size, 4);
 });
-test("an accepted photo stays readable when queued analysis reaches the session limit before dispatch", async () => {
+test("an accepted photo finishes queued analysis after the session threshold blocks a new upload", async () => {
   const f = await fixture();
-  const photo = await api.saveWindow(f.owner, f.conversation.id, f.upload);
-  await settled(photo.id);
+  const release = gate();
+  const normal = provider;
+  provider = async (...args) => { await release.promise; return normal(...args); };
   const where = { id: 1 };
   const settings = await database.romanQuotaSettings.findUniqueOrThrow({ where });
+  const upload = () => api.saveWindow(f.owner, f.conversation.id, { ...f.upload, requestId: randomUUID() });
+  const running = [];
   try {
+    running.push(await upload(), await upload());
+    await until(() => calls.length === 2);
+    const photo = await upload();
+    assert.equal((await api.readWindowAnalysis(f.owner.id, photo.id)).status, "queued");
     await database.romanQuotaSettings.update({ where, data: { sessionSpendUsd: 0 } });
-    await database.windowPhoto.update({ where: { id: photo.id }, data: {
-      analysisStatus: "queued", analysisJson: null, analysisAttempts: 0, analysisUsageId: null, analysisCompletedAt: null,
-    } });
-    api.kickRoomAnalysis();
-    const denied = await settled(photo.id);
-    assert.equal(denied.uploadStatus, "ready");
-    assert.equal(denied.analysisStatus, "failed");
-    assert.equal(calls.length, 1);
-    assert.equal(await database.modelUsage.count(), 1);
+    await assert.rejects(upload(), { status: 429 });
+    release.resolve();
+    const done = await settled(photo.id);
+    assert.equal(done.uploadStatus, "ready");
+    assert.equal(done.analysisStatus, "completed");
+    assert.equal(calls.length, 3);
+    assert.equal(await database.modelUsage.count({ where: { status: "completed" } }), 3);
   } finally {
+    release.resolve();
+    for (const photo of running) await settled(photo.id);
     await database.romanQuotaSettings.update({ where, data: { sessionSpendUsd: settings.sessionSpendUsd } });
   }
 });
@@ -208,6 +215,9 @@ test("old photos remain without analysis and failed analysis does not fail the u
   const f = await fixture(); provider = async () => { throw new Error("Provider details must remain private."); };
   const photo = await api.saveWindow(f.owner, f.conversation.id, f.upload); const failed = await settled(photo.id);
   assert.equal(failed.uploadStatus, "ready"); assert.equal(failed.analysisStatus, "failed");
+  const unconfirmed = await database.providerSpendReservation.findUniqueOrThrow({ where: { id: failed.analysisUsageId } });
+  assert.ok(Number(unconfirmed.chargedUsd) > 0);
+  assert.equal(Number(unconfirmed.chargedUsd), Number(unconfirmed.reservedUsd));
   await database.windowPhoto.update({ where: { id: photo.id }, data: { analysisStatus: null, analysisVersion: null, analysisQueuedAt: null, consentVersion: "roman-window-photo-v1" } });
   api.kickRoomAnalysis(); await pause(30); assert.equal(calls.length, 1); assert.equal(await api.readWindowAnalysis(f.owner.id, photo.id), null);
 });

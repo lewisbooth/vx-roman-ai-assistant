@@ -3,7 +3,7 @@ import {
   type CartAddedProduct,
   type CartSnapshot,
 } from "../../../shared/cart-tools";
-import { cartVariantQuantity, summarizeCart, validateStoreCart } from "./cart";
+import { cartVariantQuantity, getStoreCart, StoreCartHttpError, summarizeCart, validateStoreCart, type StoreCart } from "./cart";
 
 type PricingElement = HTMLElement & { variantId?: unknown; cart?: unknown };
 type ProductActionResult = {
@@ -165,6 +165,106 @@ function addedLineKey(
     return increases[0].lineKey;
 }
 
+function submittedConfiguration(
+  form: HTMLFormElement,
+  fields: FormData,
+  measurements: CartAddedProduct["measurements"],
+) {
+  if (!measurements) return;
+  const selected = [...form.querySelectorAll<HTMLInputElement | HTMLOptionElement>(
+    "input[data-feature-option]:checked, option[data-feature-option]:checked",
+  )].filter((choice) => {
+    const control = choice instanceof HTMLInputElement ? choice : choice.closest("select");
+    return control?.form === form &&
+      fields.getAll(control.name).includes(choice.value);
+  });
+  const features = selected.map((choice) => choice.getAttribute("data-feature-option") ?? "");
+  if (!features.length || features.some((feature) => !/^\d+##\d+$/.test(feature)) ||
+      new Set(features).size !== features.length) return;
+  const cover = fields.getAll("properties[ProductLevelInsurance]");
+  if (cover.length > 1 || cover.some((value) => value !== "true" && value !== "false")) return;
+  const pricing = form.parentElement as PricingElement & { productLevelInsuranceVariantId?: unknown };
+  const coverVariant = cover[0] === "true" ? String(pricing.productLevelInsuranceVariantId ?? "") : null;
+  if (coverVariant !== null && !/^\d+$/.test(coverVariant)) return;
+  return { measurements, features: features.sort().join(","), coverVariant };
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === "object" && !Array.isArray(value))
+    return value as Record<string, unknown>;
+}
+
+function matchesConfiguration(
+  item: StoreCart["items"][number],
+  configuration: NonNullable<ReturnType<typeof submittedConfiguration>>,
+) {
+  const properties = record(item.properties);
+  if (!properties || item.product_type !== "Product" || item.parent_relationship != null ||
+      item.selling_plan_allocation != null || properties._unit !== "mm") return false;
+  const { width, height, unit } = configuration.measurements;
+  const factor = unit === "cm" ? 10 : unit === "in" ? 25.4 : 1;
+  const matches = (value: unknown, expected: number) =>
+    (typeof value === "number" || typeof value === "string") &&
+    /^\d+(?:\.\d+)?$/.test(String(value)) &&
+    Math.abs(Number(value) - expected * factor) < 0.00001;
+  if (!matches(properties._width, width) || !matches(properties._drop, height) ||
+      typeof properties._selected_features_data !== "string" ||
+      properties._selected_features_data.length > 50_000) return false;
+  try {
+    const features: unknown = JSON.parse(properties._selected_features_data);
+    if (!Array.isArray(features) || features.length > 50) return false;
+    return features.filter((entry) => record(entry)?.feature_label !== "Measurement Placeholder")
+      .map((entry) => {
+        const feature = record(entry);
+        const id = String(feature?.feature_id ?? "");
+        const option = String(feature?.feature_option_id ?? "");
+        // A custom value is not captured by the option ID alone.
+        return feature?.selected_value != null || !/^\d+$/.test(id) || !/^\d+$/.test(option)
+          ? "" : `${id}##${option}`;
+      }).sort().join(",") === configuration.features;
+  } catch {
+    return false;
+  }
+}
+
+function reconciledLineKey(
+  before: CartSnapshot,
+  after: StoreCart,
+  variantId: string,
+  quantity: number,
+  configuration: NonNullable<ReturnType<typeof submittedConfiguration>>,
+) {
+  const previous = new Map(before.items.map((item) => [item.lineKey, item]));
+  const current = new Map(after.items.map((item) => [item.key, item]));
+  if (previous.size !== before.items.length || current.size !== after.items.length) return;
+  for (const [key, prior] of previous) {
+    const line = current.get(key);
+    if (!line || line.variant_id !== prior.variantId || line.quantity < prior.quantity) return;
+  }
+  const delta = (line: StoreCart["items"][number]) =>
+    line.quantity - (previous.get(line.key)?.quantity ?? 0);
+  const changed = after.items.filter((line) => delta(line) !== 0);
+  const candidates = changed.filter((line) => String(line.variant_id) === variantId);
+  if (candidates.length !== 1) return;
+  const [blind] = candidates;
+  if (delta(blind) !== quantity || !matchesConfiguration(blind, configuration)) return;
+  const extras = changed.filter((line) => line !== blind);
+  if (configuration.coverVariant === null) return extras.length === 0 ? blind.key : undefined;
+  if (extras.length !== 1) return;
+  const [cover] = extras;
+  const blindProperties = record(blind.properties);
+  const coverProperties = record(cover.properties);
+  const shared = (key: string) => typeof blindProperties?.[key] === "string" &&
+    !!blindProperties[key].trim() && blindProperties[key] === coverProperties?.[key];
+  if (String(cover.variant_id) === configuration.coverVariant &&
+      cover.product_type === "Insurance" && delta(cover) === quantity &&
+      cover.quantity === blind.quantity && coverProperties?._insurance_type === "product" &&
+      String(coverProperties._associated_product_id) === variantId &&
+      record(cover.parent_relationship)?.parent_key === blind.key &&
+      shared("_group_id") && shared("_insurance_group"))
+    return blind.key;
+}
+
 function nativeQuantityControl(form: HTMLFormElement, quantity: number) {
   const controls = Array.from(form.elements).filter(
     (element) => element.getAttribute("name") === "quantity",
@@ -256,12 +356,18 @@ export async function addConfiguredProduct(
     let variantId = "";
     let previousQuantity: number | null = null;
     let previousCart: CartSnapshot | undefined;
+    let configuration: ReturnType<typeof submittedConfiguration>;
+    const verification = new AbortController();
+    let verificationTimer: number | undefined;
+    let reconciling = false;
     const handedOff: ProductActionResult = {
       status: "handed_off",
       message:
         "The request was handed to the storefront, but completion was not confirmed. Check the cart before trying again.",
     };
     const cleanup = () => {
+      verification.abort();
+      window.clearTimeout(verificationTimer);
       window.clearTimeout(timer);
       signal.removeEventListener("abort", onLeave);
       window.removeEventListener("pagehide", onLeave);
@@ -282,7 +388,8 @@ export async function addConfiguredProduct(
     const captureSubmission = (event: SubmitEvent) => {
       if (event.target !== form || captured) return;
       const control = nativeQuantityControl(form, quantity);
-      const values = new FormData(form).getAll("quantity");
+      const fields = new FormData(form);
+      const values = fields.getAll("quantity");
       if (
         !control ||
         control.value !== String(quantity) ||
@@ -300,6 +407,7 @@ export async function addConfiguredProduct(
       // Snapshot the fields before the theme's slot handler submits them.
       // Later edits or pricing updates must not rewrite the recorded add.
       addedProduct = submittedProduct(form);
+      configuration = submittedConfiguration(form, fields, addedProduct?.measurements);
       variantId = String(product.variantId ?? "");
       previousQuantity = /^\d+$/.test(variantId)
         ? cartVariantQuantity(product.cart, variantId)
@@ -323,6 +431,7 @@ export async function addConfiguredProduct(
     const onCartUpdated = (event: Event) => {
       if (
         event.target !== product ||
+        reconciling ||
         !captured ||
         !product.isConnected ||
         previousQuantity === null
@@ -351,17 +460,56 @@ export async function addConfiguredProduct(
         });
       }
     };
-    const onCartError = (event: Event) => {
-      if (event.target !== product || settled) return;
-      settled = true;
-      cleanup();
-      reject(
-        new Error(
-          "The storefront could not add the product. Check its error message and cart before trying again.",
-        ),
-      );
+    const reconcile = async (reason: "theme-error" | "confirmation-timeout") => {
+      if (reconciling || settled) return;
+      reconciling = true;
+      // A synchronous theme error can arrive before the submit bubbles to us.
+      await Promise.resolve();
+      if (settled) return;
+      let outcome = "no-exact-baseline-or-submission";
+      let httpStatus: number | undefined;
+      if (submitted && captured && product.isConnected && addedProduct && configuration &&
+          previousCart && /^\d+$/.test(variantId)) {
+        verificationTimer = window.setTimeout(() => verification.abort(), 2500);
+        try {
+          const result = await getStoreCart(verification.signal);
+          if (settled) return;
+          if (!product.isConnected || window.location.pathname.replace(/\/$/, "") !== addedProduct.productPath) {
+            finish(handedOff);
+            return;
+          }
+          const lineKey = reconciledLineKey(previousCart, result, variantId, quantity, configuration);
+          if (lineKey) {
+            console.warn("[Roman] Native cart add verification recovered.", { reason });
+            finish({
+              status: "added",
+              quantityAdded: quantity,
+              addedProduct: { ...addedProduct, lineKey },
+              message: "A fresh storefront cart confirmed the configured product was added.",
+            });
+            return;
+          }
+          outcome = "no-exact-delta";
+        } catch (error) {
+          if (settled) return;
+          outcome = "cart-read-unavailable";
+          if (error instanceof StoreCartHttpError) httpStatus = error.status;
+        }
+      }
+      console.warn("[Roman] Native cart add verification unavailable.", { reason, outcome, httpStatus });
+      if (reason === "confirmation-timeout") finish(handedOff);
+      else {
+        settled = true;
+        cleanup();
+        reject(new Error(
+          "The storefront could not add the product or confirm its outcome. Check the cart before trying again.",
+        ));
+      }
     };
-    const timer = window.setTimeout(onLeave, 15000);
+    const onCartError = (event: Event) => {
+      if (event.target === product && captured) void reconcile("theme-error");
+    };
+    const timer = window.setTimeout(() => void reconcile("confirmation-timeout"), 15000);
     signal.addEventListener("abort", onLeave, { once: true });
     window.addEventListener("pagehide", onLeave, { once: true });
     document.addEventListener("roman:navigation", onLeave, { once: true });

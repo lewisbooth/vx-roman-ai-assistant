@@ -31,6 +31,8 @@ type ModelNavigation = {
   source: "model";
   currentProduct?: true;
   cartHandoffProduct?: string;
+  /** Only the executor's exact, locally captured sample visit can return. */
+  sampleReturnFrom?: string;
 };
 
 export type StorefrontNavigation = {
@@ -177,11 +179,13 @@ export function createStorefrontNavigation(
     signal?: AbortSignal,
     options?: ModelNavigation,
   ): Promise<NavigationOutcome> {
-    const { source, currentProduct, cartHandoffProduct } = options ?? {};
+    const { source, currentProduct, cartHandoffProduct, sampleReturnFrom } = options ?? {};
     if (disposed || signal?.aborted) return "cancelled";
     if (handingOff) return "handed_off";
     if (currentProduct && (snapshot.pending || window.location.pathname !== path))
       throw new Error("The storefront page changed before the product could be selected.");
+    if (sampleReturnFrom && (snapshot.pending || window.location.href !== sampleReturnFrom))
+      throw new Error("The storefront changed before the sample return.");
     controller?.abort();
     const request = new AbortController();
     controller = request;
@@ -209,8 +213,10 @@ export function createStorefrontNavigation(
           "Roman navigation is not configured for this storefront.",
         );
       }
-      if (source === "model") path = parseNavigationCall({ path }).path;
+      if (source === "model" && !sampleReturnFrom) path = parseNavigationCall({ path }).path;
       const url = storefrontUrl(path);
+      if (sampleReturnFrom && (!productPagePath(url.pathname) || url.searchParams.has("line")))
+        throw new Error("A sample return must open the original non-edit product page.");
       const previewTheme = new URL(currentUrl).searchParams.get(
         "preview_theme_id",
       );
@@ -297,6 +303,9 @@ export function createStorefrontNavigation(
       await loadPageAssets(page, request.signal);
       request.signal.throwIfAborted();
       if (controller !== request || disposed) return "cancelled";
+      if (sampleReturnFrom && (window.location.href !== sampleReturnFrom ||
+          document.querySelector("app-provider > main#main") !== oldMain))
+        throw new Error("The storefront changed while returning from the sample.");
 
       // Set the destination once, just before components connect. Temporary URL
       // changes also reach theme analytics and can produce duplicate pageviews.

@@ -247,16 +247,23 @@ test("a pending receipt blocks a new claim even when the head no longer owns it"
   assert.equal(await database.conversationMessage.count({ where: { conversationId: id } }), 2);
 });
 
-test("a spent session can replay its turn and read history while a refused claim rolls back", async () => {
+test("recorded spend allows the crossing turn, then refuses new work without blocking replay or history", async () => {
   const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const message = input();
   const { assistantId, spend } = await repository.beginTurn(id, message);
   await database.$transaction(tx => repository.recordTextSpend(tx, {
-    id: assistantId, conversationId: id, sessionId: spend.sessionId, usd: 10,
+    id: assistantId, conversationId: id, sessionId: spend.sessionId, usd: 9.98,
   }));
   await repository.finishTurn(id, assistantId, { text: "Synthetic response.", status: "complete" });
+  const crossingMessage = input();
+  const crossing = await repository.beginTurn(id, crossingMessage);
+  assert.equal(crossing.spend.sessionId, spend.sessionId);
+  await database.$transaction(tx => repository.recordTextSpend(tx, {
+    id: crossing.assistantId, conversationId: id, sessionId: spend.sessionId, usd: 0.06,
+  }));
+  await repository.finishTurn(id, crossing.assistantId, { text: "Crossing reply completed.", status: "complete" });
   const before = await repository.getSnapshot(id);
-  assert.equal((await repository.beginTurn(id, message)).assistantId, null);
+  assert.equal((await repository.beginTurn(id, crossingMessage)).assistantId, null);
   await assert.rejects(repository.beginTurn(id, input()), {
     status: 429, message: "Please come back later to continue using Roman.",
   });

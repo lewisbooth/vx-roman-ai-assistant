@@ -23,11 +23,10 @@ export interface ModelUsageReceipt {
 
 export interface ModelRequestBudget {
   maxInputTokens: number;
-  estimatedInputTokens?: number;
   maxOutputTokens: number;
 }
 
-/** A pending call needs enough spend allowance. "no_charge" means it was not billed. */
+/** A pending call records bounds for ambiguous billing. "no_charge" means it was not billed. */
 export type ModelUsageRecorder = (
   usage: ModelUsageUpdate,
   dispatch?: ModelRequestBudget | "no_charge",

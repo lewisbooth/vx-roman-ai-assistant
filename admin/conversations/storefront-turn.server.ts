@@ -21,6 +21,7 @@ import { parseCatalogCall } from "../../shared/catalog-tools";
 import type { BrowserToolOutcome } from "./browser-tools.server";
 import type { MeasurementToolResult } from "../../shared/measurements";
 import { hasCompleteQuotedConfiguration, sameQuotedConfiguration } from "./quoted-configuration";
+import { productPagePath } from "../../shared/product-path";
 
 const lineKeySchema = { type: "string", pattern: lineKeyPattern.source };
 const definitions = [
@@ -130,6 +131,9 @@ export class StorefrontTurn {
   private cartAttempted = false;
   private readonly samplePaths = new Set<string>();
   private sampleConfirmed = false;
+  private samplePage?: string;
+  private lastNavigation?: string;
+  private sampleJourney = false;
   private formProductPath?: string;
   private formBlocked = false;
   private priceReviewRequired = false;
@@ -143,7 +147,23 @@ export class StorefrontTurn {
   checkoutAttempted = false;
   checkoutHandoff = false;
 
-  constructor(private measurementObservation?: ProductConfiguration) {}
+  constructor(
+    private measurementObservation?: ProductConfiguration,
+    private readonly sampleReturnProduct?: string,
+  ) {
+    this.lastNavigation = sampleReturnProduct;
+  }
+
+  get pendingSampleReturn() {
+    if (this.samplePage && this.sampleReturnProduct && this.samplePage === this.lastNavigation)
+      return { path: this.sampleReturnProduct, returnFromSample: this.samplePage };
+  }
+
+  takeSampleReturn() {
+    const command = this.pendingSampleReturn;
+    this.samplePage = undefined;
+    return command;
+  }
 
   get sampleAttempted() {
     return this.samplePaths.size > 0;
@@ -353,6 +373,15 @@ export class StorefrontTurn {
     outcome: BrowserToolOutcome | MeasurementToolResult,
     previouslyDisclosed = false,
   ) {
+    if (this.sampleReturnProduct && call.name === "navigate" && !("error" in outcome)) {
+      const { path } = parseNavigationResult(outcome);
+      const destination = productPagePath(path.split(/[?#]/, 1)[0]);
+      if (destination !== this.lastNavigation) {
+        this.sampleJourney = this.lastNavigation === this.sampleReturnProduct ||
+          (this.sampleJourney && this.lastNavigation === this.samplePage);
+        this.lastNavigation = destination;
+      }
+    }
     if (this.isSampleContinuation(call.name)) {
       if ("error" in outcome ||
           ((call.name === "get_product" || call.name === "lookup_catalog") &&
@@ -372,6 +401,10 @@ export class StorefrontTurn {
         (result.status === "already_in_cart" ||
           (result.status === "added" &&
             result.addedSample?.productPath === call.arguments.productPath));
+      const sample = call.arguments.productPath as string;
+      if (this.sampleJourney && this.sampleReturnProduct && this.sampleConfirmed &&
+          sample !== this.sampleReturnProduct && this.lastNavigation === sample)
+        this.samplePage = sample;
     }
     if (call.name === "get_product_configuration") {
       const configuration = parseProductConfigurationResult(call.name, outcome);

@@ -19,8 +19,8 @@ import type { ReplyDraftContent } from "../../shared/reply-stream";
 import { QuestionDraftDecoder } from "./question-draft.server";
 import type { CatalogProduct } from "../../shared/catalog";
 import type { DisplayedProductReference } from "../../shared/product-choice";
-import { parseProductPath } from "../../shared/product-path";
-import { navigationToolDefinition } from "../../shared/navigation-tool";
+import { parseProductPath, productPagePath } from "../../shared/product-path";
+import { navigationToolDefinition, parseNavigationResult } from "../../shared/navigation-tool";
 import type { BrowserToolOutcome } from "./browser-tools.server";
 import { isCartMutation } from "../../shared/cart-tools";
 import {
@@ -394,8 +394,16 @@ export async function generateReply({
   };
   let browserCalls = 0;
   const applicationState = [...history].reverse().find(({ source }) => source === "application_state");
-  const actions = new StorefrontTurn(applicationState?.measurementObservation);
   const backgroundPath = applicationState?.backgroundPath;
+  const backgroundProduct = productPagePath(backgroundPath ?? "");
+  const pendingProduct = applicationState?.pendingQuestion?.measurement?.productPath ??
+    applicationState?.activeProductPath ?? applicationState?.measurementObservation?.productPath;
+  const actions = new StorefrontTurn(
+    applicationState?.measurementObservation,
+    mode === "text" && !chosenProductPath && !resumeQuestion && applicationState?.pendingQuestion &&
+      pendingProduct === backgroundProduct ? backgroundProduct : undefined,
+  );
+  let sampleReturnGuidanceSent = false;
   const withinToolBudget = (name: string) =>
     browserCalls < 4 ||
     (actions.isSampleContinuation(name) && browserCalls < MAX_SAMPLE_TOOL_CALLS && browserCalls < MAX_TURN_TOOL_CALLS) ||
@@ -588,12 +596,12 @@ export async function generateReply({
       let incompleteReason: ReturnType<typeof classifyIncompleteReason> | undefined;
       let recovery: "none" | "initial_request_retry" | "output_budget_retry" | "terminal_repair" = "none";
       let terminalReceived = false;
-      let reserved = false;
+      let usageRegistered = false;
       let dispatchStarted = false;
       let streamOpened = false;
       let rejectedBeforeStream = false;
       text = "";
-      streamedQuestion = draftEligible && !sourceRecovery && !actions.checkoutHandoff
+      streamedQuestion = draftEligible && !sourceRecovery && !actions.checkoutHandoff && !actions.pendingSampleReturn
         ? new QuestionDraftDecoder(verifiedProductIds) : undefined;
       try {
         signal.throwIfAborted();
@@ -673,12 +681,12 @@ export async function generateReply({
           store: false,
           stream: true,
         };
-        // Add this request to the reply's projected spend before dispatch.
+        // Register this physical attempt before dispatch for usage accounting.
         await onUsage?.(attempt, {
           ...responseInputTokenBudget(request),
           maxOutputTokens: attemptOutputBudget,
         });
-        reserved = true;
+        usageRegistered = true;
         requestOrdinal = ordinal;
         signal.throwIfAborted();
         dispatchStarted = true;
@@ -839,7 +847,7 @@ export async function generateReply({
             priorToolResults: input.filter((item) => item.type === "function_call_output").length,
           });
         }
-        if (reserved && !terminalReceived)
+        if (usageRegistered && !terminalReceived)
           await onUsage?.({ ...attempt, status: "unavailable" },
             !dispatchStarted || rejectedBeforeStream ? "no_charge" : undefined);
       }
@@ -925,6 +933,24 @@ export async function generateReply({
       )
         throw new Error("Only read-only question resume tools are allowed.");
       if (isTerminalTool(call.name)) {
+        const sampleReturn = actions.takeSampleReturn();
+        if (sampleReturn && execute) {
+          discardDraft();
+          guides.invalidateForNavigation();
+          try {
+            const outcome = await trackTool("navigate", () =>
+              execute(randomUUID(), "navigate", sampleReturn),
+            );
+            signal.throwIfAborted();
+            if (parseNavigationResult(outcome).path !== sampleReturn.path)
+              throw new Error("Sample return was not confirmed.");
+          } catch {
+            signal.throwIfAborted();
+            const text = "The storefront confirmed your sample, but I couldn't confirm a return to the fitting page. Open the fitting product again to continue.";
+            onText(text);
+            return { text, model: completed.model, serviceTier: completed.service_tier ?? undefined };
+          }
+        }
         try {
           const argumentsValue: unknown = JSON.parse(call.arguments);
           if (
@@ -1350,6 +1376,13 @@ export async function generateReply({
         call_id: call.call_id,
         output,
       });
+      if (!sampleReturnGuidanceSent && call.name === "add_sample_to_cart" && actions.pendingSampleReturn) {
+        sampleReturnGuidanceSent = true;
+        appendInput({
+          role: "developer",
+          content: "For this sample detour, Roman will verify any required return to the pending product page before displaying your answer. Do not claim its native measurements or options were retained or reapplied. Keep the recorded fitting intent and readings separate from the sample.",
+        });
+      }
     }
   }
   return failAnswer("tool_round_limit", "Roman reached the tool limit for this reply.");
