@@ -1,6 +1,6 @@
 # Roman admin and backend
 
-This React Router app serves the embedded Shopify admin, customer APIs, assistant tools and background processing. Shopify serves the customer extension separately. All commands start at the repository root with Node 22 and the shared npm install. See the [root setup](../README.md) for prerequisites.
+This React Router app serves the embedded Shopify admin, customer APIs, assistant tools and background processing. Shopify serves the customer extension separately. All commands use the Node 24 installation described in the [root setup](../README.md).
 
 ## Local Docker backend
 

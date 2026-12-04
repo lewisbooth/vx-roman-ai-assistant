@@ -9,6 +9,16 @@ image=${1:?Missing test image}
 test "$(docker image inspect "$image" --format '{{.Config.User}}')" = node
 test "$(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$GITHUB_SHA"
 
+# Exercise Sharp's native musl binding in the pruned serving image.
+docker run --rm --network none "$image" node --input-type=module -e '
+  import assert from "node:assert/strict";
+  import sharp from "sharp";
+  const jpeg = await sharp({ create: { width: 2, height: 1, channels: 3, background: "white" } }).jpeg().toBuffer();
+  const { info } = await sharp(jpeg).raw().toBuffer({ resolveWithObject: true });
+  assert.equal(info.width, 2);
+  assert.equal(info.height, 1);
+'
+
 docker run --rm --network "$SERVICE_NETWORK" -e ROMAN_LOCAL_SQL=1 -e 'MSSQL_SA_PASSWORD=RomanCi2026Local!' \
   "$image" node dev/docker-start.mjs migrate
 

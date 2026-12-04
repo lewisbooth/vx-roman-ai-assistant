@@ -15,7 +15,7 @@ The customer app runs Preact in a Shadow DOM. Shopify serves its extension asset
 
 ## Setup and development
 
-Use Node.js 22 and npm from the repository root. Install Shopify CLI and Docker Desktop with Linux containers. In PowerShell, use `npm.cmd` if execution policy blocks the npm shim.
+Use Node.js 24 LTS and its bundled npm 11 from the repository root. Install Shopify CLI and Docker Desktop with Linux containers. In PowerShell, use `npm.cmd` if execution policy blocks the npm shim.
 
 On first setup:
 

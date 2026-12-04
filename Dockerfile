@@ -1,10 +1,10 @@
-FROM node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a AS base
+FROM node:24.23.0-alpine@sha256:da569d43a16b0fb87cfd57abdbf55e8bf7175a19683ebca4328bbddb68061a4c AS base
 RUN apk add --no-cache --upgrade 'openssl>=3.5.10-r0' 'busybox>=1.37.0-r32' 'zlib>=1.4-r0'
 WORKDIR /app
 
 FROM base AS build
 ENV DATABASE_URL=sqlserver://sql:1433;database=Roman
-COPY package.json package-lock.json ./
+COPY package.json package-lock.json .npmrc ./
 RUN npm ci
 COPY . .
 RUN npm run build:admin && npm prune --omit=dev

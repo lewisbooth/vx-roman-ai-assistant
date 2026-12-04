@@ -6,7 +6,7 @@ Use the released extension and backend together on an isolated development store
 
 The focused G01 check submits one text message that can incur advisor charges. It opens Roman on the development storefront, checks the reply and navigation, closes and reopens the chat, and ends the test conversation. It reports observations as JSON to stdout. A pass covers these checkpoints only. Human operators grade the additional G01 observations and the remaining goals below.
 
-Use Node 22.12 or newer and a matching Chrome and ChromeDriver installation. Run ChromeDriver on loopback in a separate terminal (`chromedriver --port=9515`). CI can start it as a job service and stop it at job teardown. The runner opens and closes its own temporary browser session.
+Use the [project's Node version](../../README.md#setup-and-development) and a matching Chrome and ChromeDriver installation. Run ChromeDriver on loopback in a separate terminal (`chromedriver --port=9515`). CI can start it as a job service and stop it at job teardown. The runner opens and closes its own temporary browser session.
 
 ```powershell
 node dev/sit-journey.mjs

@@ -1,6 +1,6 @@
 {
   "name": "vx-roman-ai-assistant",
-  "packageManager": "npm@10.9.2",
+  "packageManager": "npm@11.21.3",
   "private": true,
   "scripts": {
     "build": "npm run build:frontend && npm run build:admin",
@@ -29,7 +29,8 @@
   },
   "type": "module",
   "engines": {
-    "node": ">=22.12"
+    "node": "24.x",
+    "npm": "11.x"
   },
   "dependencies": {
     "@azure/identity": "4.14.1",
@@ -61,7 +62,7 @@
     "@shopify/polaris-types": "^1.0.1",
     "@tailwindcss/vite": "^4.3.3",
     "@types/eslint": "^9.6.1",
-    "@types/node": "^22.18.8",
+    "@types/node": "^24.19.4",
     "@types/react": "^18.3.25",
     "@types/react-dom": "^18.3.7",
     "@types/ws": "^8.18.1",
