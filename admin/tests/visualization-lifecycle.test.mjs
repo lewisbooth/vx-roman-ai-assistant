@@ -42,6 +42,7 @@ const bundle = await build({
         builder.onLoad({ filter: /public-https\.server\.ts$/ }, () => ({
           contents: `
             export function isPublicAddress() { return false; }
+            export class PublicHttpsResponseError extends Error {}
             export function raceAbort(promise) { return promise; }
             export function requestPinnedHttps() { throw new Error("Unexpected network request."); }
             export async function readPublicHttpsBody(url) {

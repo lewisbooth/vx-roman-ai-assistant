@@ -72,7 +72,7 @@ Keep each workflow in its owning knowledge module. The channel prompts share the
 
 Voice admission allows 50 simultaneous calls across replicas and one per shopper profile. When several storefronts are installed, admission holds up to five available slots per other shop until that shop uses its share. A single installed shop can use all 50. A camera or photo interaction can add 30 seconds to each quiet period once. The text advisor and live voice have independent failure handling. A temporary text-provider throttle can use the fallback for that reply while healthy voice stays connected.
 
-Roman verifies product guides and preview references against the authenticated shop's published product or guide-library page. A publicly hosted asset needs an independent association to the expected product before Roman uses it for advice or submits it to a provider. Exercise each supported production theme and market during SIT. A password-protected or session-only catalog needs an approved public or server-owned source.
+Roman verifies product guides and preview references against the authenticated shop's published catalogue. If storefront HTML or product JSON returns HTTP 403, Shopify's Storefront API can supply the published guide library or verify product images. A preview can omit theme-only images in that case if a selected installation image is independently verified. Product-specific guide links still require the exact published PDP. A password-protected or session-only catalogue needs an approved public or server-owned source for content unavailable through the API.
 
 ## Conversation inspection and usage
 

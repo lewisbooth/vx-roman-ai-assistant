@@ -1,33 +1,62 @@
 import { parse, type DefaultTreeAdapterTypes } from "parse5";
+import { STOREFRONT_GRAPHQL_PATH } from "../shared/catalog";
 import { GUIDE_LIBRARY_PATHS } from "../shared/guide-library";
 import { parseProductPath } from "../shared/product-path";
 import { isConversationStorefront } from "../shared/storefronts";
-import { readPublicHttpsBody, raceAbort } from "./public-https.server";
+import {
+  PublicHttpsResponseError,
+  readPublicHttpsBody,
+  raceAbort,
+} from "./public-https.server";
 
 const maxCacheBytes = 16 * 1024 * 1024;
 const maxInFlight = 8;
 const maxInFlightPerOrigin = 4;
 const maxPageBytes = 2 * 1024 * 1024;
 const cacheMs = 60_000;
-type Entry = { bytes: Buffer; expiresAt: number };
+type Entry = { expiresAt: number } & (
+  | { bytes: Buffer }
+  | { error: PublicHttpsResponseError }
+);
 const cache = new Map<string, Entry>();
 const pending = new Map<string, { origin: string; read: Promise<Buffer> }>();
 let cacheBytes = 0;
 
 function drop(key: string, entry: Entry) {
-  if (cache.delete(key)) cacheBytes -= entry.bytes.length;
+  if (cache.delete(key) && "bytes" in entry) cacheBytes -= entry.bytes.length;
+}
+
+function remember(key: string, entry: Entry) {
+  const size = "bytes" in entry ? entry.bytes.length : 0;
+  for (const [oldKey, cached] of cache) {
+    if (cache.size < 128 && cacheBytes + size <= maxCacheBytes) break;
+    drop(oldKey, cached);
+  }
+  cache.set(key, entry);
+  cacheBytes += size;
+}
+
+function queryData(bytes: Buffer): unknown {
+  const response = JSON.parse(bytes.toString("utf8"));
+  if (!response?.data || response.errors !== undefined)
+    throw new Error("The Storefront API could not verify the source.");
+  return response.data;
 }
 
 async function readCatalog(
   url: URL,
   contentType: string,
   signal?: AbortSignal,
+  json?: string,
 ) {
   signal?.throwIfAborted();
-  const key = url.href;
+  const key = json === undefined ? url.href : url.href + "\n" + json;
   const now = Date.now();
   const hit = cache.get(key);
-  if (hit && hit.expiresAt > now) return hit.bytes;
+  if (hit && hit.expiresAt > now) {
+    if ("error" in hit) throw hit.error;
+    return hit.bytes;
+  }
   if (hit) drop(key, hit);
   let load = pending.get(key);
   if (!load) {
@@ -41,16 +70,18 @@ async function readCatalog(
       signal: AbortSignal.timeout(5_000),
       contentType,
       byteLimit: maxPageBytes,
+      json,
     })
       .then((bytes) => {
-        for (const [key, entry] of cache) {
-          if (cache.size < 128 && cacheBytes + bytes.length <= maxCacheBytes)
-            break;
-          drop(key, entry);
-        }
-        cache.set(key, { bytes, expiresAt: Date.now() + cacheMs });
-        cacheBytes += bytes.length;
+        // A GraphQL error may arrive with HTTP 200. Keep it out of the cache.
+        if (json !== undefined) queryData(bytes);
+        remember(key, { bytes, expiresAt: Date.now() + cacheMs });
         return bytes;
+      })
+      .catch((error: unknown) => {
+        if (error instanceof PublicHttpsResponseError && error.status === 403)
+          remember(key, { error, expiresAt: Date.now() + 10_000 });
+        throw error;
       })
       .finally(() => pending.delete(key));
     load = { origin: url.origin, read };
@@ -97,6 +128,25 @@ export async function readCatalogProduct({
   const url = new URL(parseProductPath(path) + ".js", origin);
   const body = await readCatalog(url, "application/json", signal);
   return JSON.parse(body.toString("utf8"));
+}
+
+/** Reads a fixed Shopify Storefront operation on the authenticated shop's origin. */
+export async function readStorefrontQuery(
+  origin: string,
+  query: string,
+  variables: Record<string, string>,
+  signal: AbortSignal,
+): Promise<unknown> {
+  if (!isConversationStorefront(origin))
+    throw new Error("Storefront API origin is not configured.");
+  const url = new URL(STOREFRONT_GRAPHQL_PATH, origin);
+  const body = await readCatalog(
+    url,
+    "application/json",
+    signal,
+    JSON.stringify({ query, variables }),
+  );
+  return queryData(body);
 }
 
 export type CatalogElement = DefaultTreeAdapterTypes.Element;

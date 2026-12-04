@@ -24,7 +24,11 @@ import {
 } from "../../shared/navigation-tool";
 import { productPagePath } from "../../shared/product-path";
 import type { ToolClaim } from "../../shared/conversation";
-import { readStorefrontGuideLibrary, verifyProductGuideDiscovery } from "../guides/storefront-source.server";
+import {
+  readStorefrontGuideLibrary,
+  verifyProductGuideDiscovery,
+  type VerifiedProductGuideDiscovery,
+} from "../guides/storefront-source.server";
 import {
   isCartTool,
   parseCartCall,
@@ -77,7 +81,7 @@ export type BrowserToolOutcome =
   | CheckoutResult
   | CartToolResult
   | ApplyMeasurementsResult
-  | ProductGuidesResult
+  | VerifiedProductGuideDiscovery
   | GuideLibraryResult
   | StoreSupportResult
   | ProductConfigurationResult
@@ -208,6 +212,7 @@ export async function submitBrowserToolResult(
   signal?: AbortSignal,
 ): Promise<void> {
   let outcome: BrowserToolOutcome;
+  let verifiedGuideDelivery: VerifiedProductGuideDiscovery | undefined;
   const context = await getBrowserToolContext(conversationId, invocationId, claim);
   if (
     (catalogError !== undefined &&
@@ -271,7 +276,13 @@ export async function submitBrowserToolResult(
         const guides = parseProductGuidesResult(result, context.origin);
         if (guides.productPath !== context.arguments.productPath)
           throw new Error("Guide links belong to another product.");
-        outcome = await verifyProductGuideDiscovery(guides, context.origin, signal ?? AbortSignal.timeout(10_000));
+        verifiedGuideDelivery = await verifyProductGuideDiscovery(
+          guides, context.origin, signal ?? AbortSignal.timeout(10_000),
+        );
+        // The marker belongs only to this turn's delivery. The persisted guide
+        // evidence retains its existing schema and the browser cannot set it.
+        const { guideSourceUnavailable: sourceDenied, ...verifiedGuides } = verifiedGuideDelivery;
+        outcome = sourceDenied ? verifiedGuides : verifiedGuideDelivery;
       } else if (context.name === "navigate") {
         outcome = parseNavigationResult(result);
         if (
@@ -344,7 +355,7 @@ export async function submitBrowserToolResult(
               }
             : {}),
         },
-    outcome,
+    verifiedGuideDelivery ?? outcome,
   );
   const pending = waiting.get(conversationId);
   if (pending?.invocationId === invocationId) pending.wake?.();

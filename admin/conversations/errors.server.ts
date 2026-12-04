@@ -1,3 +1,5 @@
+import { GALLERY_UPLOAD_BUSY_CODE } from "../../shared/visualizations";
+
 export function prismaRequestErrorCode(error: unknown): string | undefined {
   if (
     error && typeof error === "object" &&
@@ -48,6 +50,15 @@ export class ClosedGalleryError extends ConversationError {
   constructor() {
     super(410, "This Gallery was closed.");
     this.name = "ClosedGalleryError";
+  }
+}
+
+export class GalleryUploadBusyError extends ConversationError {
+  readonly code = GALLERY_UPLOAD_BUSY_CODE;
+
+  constructor() {
+    super(429, "The gallery is busy. Please try again in a moment.");
+    this.name = "GalleryUploadBusyError";
   }
 }
 

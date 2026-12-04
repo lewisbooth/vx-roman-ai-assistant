@@ -1,4 +1,4 @@
-import { GALLERY_STORAGE_KEY, GALLERY_UPLOAD_CHAT_HEADER, MAX_GALLERY_PHOTOS, isMediaId, isWindowPhotoDto as photo, isVisualizationJobDto as job, type GalleryCredential, type GallerySnapshot, type MediaPart, type VisualizationJobDto, type WindowPhotoDto } from "../../../shared/visualizations";
+import { GALLERY_STORAGE_KEY, GALLERY_UPLOAD_BUSY_CODE, GALLERY_UPLOAD_CHAT_HEADER, MAX_GALLERY_PHOTOS, isMediaId, isWindowPhotoDto as photo, isVisualizationJobDto as job, type GalleryCredential, type GallerySnapshot, type MediaPart, type VisualizationJobDto, type WindowPhotoDto } from "../../../shared/visualizations";
 import type { ConversationClient } from "../session/types";
 import { SessionRequestError } from "../session/request-error";
 import type { ImageLease } from "../../../shared/visualizations/ImageComparison";
@@ -627,7 +627,20 @@ export function createGalleryClient(session: ConversationClient) {
           const abort = () => xhr.abort();
           uploadSignal.addEventListener("abort", abort, { once: true });
           xhr.onloadend = () => uploadSignal.removeEventListener("abort", abort);
-          xhr.onload = () => { try { const body: unknown = JSON.parse(xhr.responseText); if (xhr.status < 200 || xhr.status >= 300) throw new Error(record(body) && record(body.error) && typeof body.error.message === "string" ? body.error.message : "Your photo could not be saved."); resolve(body); } catch (error) { reject(error); } };
+          xhr.onload = () => {
+            try {
+              const body: unknown = JSON.parse(xhr.responseText);
+              if (xhr.status < 200 || xhr.status >= 300) {
+                const error = record(body) && record(body.error) ? body.error : null;
+                throw new SessionRequestError(
+                  typeof error?.message === "string" ? error.message : "Your photo could not be saved.",
+                  xhr.status,
+                  typeof error?.code === "string" ? error.code : undefined,
+                );
+              }
+              resolve(body);
+            } catch (error) { reject(error); }
+          };
           xhr.onerror = xhr.ontimeout = xhr.onabort = () => reject(new Error("Your photo upload was interrupted."));
           onProgress(0);
           xhr.send(form);
@@ -636,6 +649,9 @@ export function createGalleryClient(session: ConversationClient) {
         saved = acceptUpload(result);
       } catch (error) {
         uploadSignal.throwIfAborted();
+        scope.throwIfAborted();
+        if (error instanceof SessionRequestError && error.status === 429 && error.code === GALLERY_UPLOAD_BUSY_CODE)
+          return { status: "not_found", error: error.message };
         onChecking();
         const status = await recoverUpload(input.requestId, scope);
         uploadSignal.throwIfAborted();

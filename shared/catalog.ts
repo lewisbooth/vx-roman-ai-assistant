@@ -1,3 +1,5 @@
+export const STOREFRONT_GRAPHQL_PATH = "/api/2026-07/graphql.json";
+
 export interface CatalogProduct {
   id: string;
   title: string;

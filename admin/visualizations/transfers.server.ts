@@ -1,4 +1,4 @@
-import { ConversationError } from "../conversations/errors.server";
+import { ConversationError, GalleryUploadBusyError } from "../conversations/errors.server";
 import type { GalleryIdentity } from "./auth.server";
 import { MAX_MEDIA_BYTES } from "./blob-client.server.mjs";
 
@@ -49,9 +49,8 @@ function startWindow(window: number) {
   }
 }
 
-function full(count: Totals, limit: Totals, bytes: number) {
-  return count.active >= limit.active || count.requests >= limit.requests
-    || count.bytes + bytes > limit.bytes;
+function wouldExceedAllowance(count: Totals, limit: Totals, bytes: number) {
+  return count.requests >= limit.requests || count.bytes + bytes > limit.bytes;
 }
 
 /** Reserve worst-case bytes before storage I/O. Failed attempts charge their
@@ -65,10 +64,15 @@ export function beginGalleryTransfer(owner: GalleryIdentity, kind: Kind) {
   const charged = [ownerCount, shopCount, state.process];
   if (
     (!state.owners.has(owner.id) && state.owners.size >= MAX_TRACKED_OWNERS) ||
-    full(ownerCount, limit.owner, limit.reserveBytes) ||
-    full(shopCount, limit.shop, limit.reserveBytes) ||
-    full(state.process, limit.process, limit.reserveBytes)
+    wouldExceedAllowance(ownerCount, limit.owner, limit.reserveBytes) ||
+    wouldExceedAllowance(shopCount, limit.shop, limit.reserveBytes) ||
+    wouldExceedAllowance(state.process, limit.process, limit.reserveBytes)
   ) throw new ConversationError(429, "The gallery is busy. Please try again in a moment.");
+  if (ownerCount.active >= limit.owner.active || shopCount.active >= limit.shop.active || state.process.active >= limit.process.active) {
+    // This branch runs before upload intake. The client can offer a safe retry.
+    if (kind === "upload") throw new GalleryUploadBusyError();
+    throw new ConversationError(429, "The gallery is busy. Please try again in a moment.");
+  }
 
   state.owners.set(owner.id, ownerCount);
   state.shops.set(owner.shop, shopCount);

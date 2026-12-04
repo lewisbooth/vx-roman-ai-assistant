@@ -284,7 +284,10 @@ export function useVisualizations({ session, conversation, galleryEnabled, view,
     const previous = attempts.find((attempt) => !!input.file && attempt.draft.file === input.file || !!input.window && attempt.draft.window?.id === input.window.id);
     if (previous) {
       if (previous.draft.title !== input.title) { setDraftError("Check the status of your previous image request before changing its details."); return; }
-      setModal(false); void execute(previous, "check"); return;
+      setModal(false);
+      showChat();
+      void execute(previous, previous.stage === "retry-upload" ? "retry-upload" : "check");
+      return;
     }
     if (modalProduct && (activeProduct(session.getSnapshot().conversation)?.path !== modalProduct.path || !isCurrentProduct(modalProduct.path))) {
       setDraftError("Return to the blind selected for this photo request before visualizing, or close this upload to choose another blind."); return;

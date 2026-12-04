@@ -186,6 +186,23 @@ test("authorized upload still forwards the validated consent, metadata, and imag
   assert.deepEqual(calls, ["gallery", "enabled", "chat", "admission", "save"]);
 });
 
+test("a fourth concurrent upload from the same shop gets a retryable busy receipt before photo intake", async () => {
+  const { api, calls, owner, uploadArgs } = fixture();
+  const held = Array.from({ length: 3 }, () => api.beginGalleryTransfer({ ...owner, id: randomUUID() }, "upload"));
+  let reads = 0;
+  try {
+    const body = new ReadableStream({ pull(controller) { reads++; controller.close(); } }, { highWaterMark: 0 });
+    const response = await api.upload(uploadArgs({ body }));
+    assert.equal(response.status, 429);
+    assert.equal((await response.json()).error.code, "gallery_upload_busy");
+    assert.equal(reads, 0);
+    assert.deepEqual(calls, ["gallery", "enabled", "chat"]);
+  } finally {
+    for (const transfer of held) transfer.release();
+  }
+  assert.equal((await api.upload(uploadArgs())).status, 200);
+});
+
 test("aborting admitted upload intake cancels its reader and releases the active slot", async () => {
   const { api, calls, uploadArgs } = fixture();
   const pulled = Promise.withResolvers();

@@ -112,6 +112,8 @@ export type ModelTurnDiagnostic =
       priorToolResults: number;
     }
   | { type: "repair"; reason: "missing_source" | "invalid_json" | "terminal_validation" | "missing_terminal" | "incomplete_terminal" | "tool_round_limit" | "stale_post_measurement_choice" | "restored_quote_quantity" }
+  | { type: "terminal_failure"; reason: "empty_output" | "invalid_answer" | "concurrent_terminal_tools" | "storefront_tool_limit" | "tool_round_limit" }
+  | { type: "guide_unavailable_reply" }
   | { type: "memo_capacity"; attemptedBytes: number }
   | { type: "recall_history"; call: number; beforeSequence: number | null; returnedEntries: number; sourceSequences: number[]; nextBeforeSequence: number | null; outcome: "complete" | "failed" | "cancelled" }
   | { type: "checkpoint"; status: "valid" | "rejected"; bytes: number; throughSequence: number };
@@ -439,6 +441,16 @@ export async function generateReply({
       return true;
     },
   });
+  const failAnswer = (reason: Extract<ModelTurnDiagnostic, { type: "terminal_failure" }>["reason"], message: string): never => {
+    onDiagnostic?.({ type: "terminal_failure", reason });
+    throw new Error(message);
+  };
+  const guideUnavailableReply = (response: Response): ModelReply => {
+    onDiagnostic?.({ type: "guide_unavailable_reply" });
+    const text = "I couldn’t verify the measuring guide for this blind. Please hold off on measuring until we can confirm the right method.";
+    onText(text);
+    return { text, model: response.model, serviceTier: response.service_tier ?? undefined };
+  };
   const resumePresentation = resumeQuestion?.measurement
     ? "ask_measurement"
     : "ask_question";
@@ -530,6 +542,7 @@ export async function generateReply({
         return false;
       if (isTerminalTool(name)) return true;
       if (answerRepair) return false;
+      if (isGuideTool(name) && !guides.allows(name)) return false;
       if (sourceRecovery)
         return isGuideTool(name) && sourceRecoveryReads < 2 && browserCalls < MAX_TURN_TOOL_CALLS;
       // A priced apply already verified the form. A guide refresh can still
@@ -860,7 +873,7 @@ export async function generateReply({
           isTerminalTool(call.name),
       )
     )
-      throw new Error(
+      failAnswer("concurrent_terminal_tools",
         "Roman returned concurrent tool calls despite sequential execution being required.",
       );
     if (!toolCalls.length) {
@@ -881,9 +894,11 @@ export async function generateReply({
             : {}),
         };
       }
-      if (!text.trim()) throw new Error("The model returned an empty reply.");
-      if (answerRepair)
-        throw new Error("Roman did not finish with a valid answer request.");
+      if (!text.trim() || answerRepair) {
+        if (guides.measurementSourceUnavailable()) return guideUnavailableReply(completed);
+        if (!text.trim()) failAnswer("empty_output", "The model returned an empty reply.");
+        failAnswer("invalid_answer", "Roman did not finish with a valid answer request.");
+      }
       answerRepair = true;
       onDiagnostic?.({ type: "repair", reason: "missing_terminal" });
       appendInput({
@@ -1103,8 +1118,10 @@ export async function generateReply({
         } catch (error) {
           discardDraft();
           signal.throwIfAborted();
+          if (error instanceof MissingMeasuringSourceError && guides.measurementSourceUnavailable(error.productPath))
+            return guideUnavailableReply(completed);
           if (answerRepair)
-            throw new Error(
+            failAnswer("invalid_answer",
               "Roman did not finish with a valid answer request.",
             );
           const recoverSource = error instanceof MissingMeasuringSourceError && !sourceRecovery;
@@ -1134,11 +1151,15 @@ export async function generateReply({
       // server-authored replacement. Wait for the durable reply in those turns.
       const previouslyEligible = draftEligible;
       draftEligible = false;
+      const guideCall = isGuideTool(call.name);
+      if (guideCall && guides.measurementSourceUnavailable() &&
+        (answerRepair || !guides.allows(call.name) || (sourceRecovery && sourceRecoveryReads >= 2)))
+        return guideUnavailableReply(completed);
       if (answerRepair)
         throw new Error(
           "Only an answer request can repair the completed work's reply.",
         );
-      if (sourceRecovery && (!isGuideTool(call.name) || sourceRecoveryReads >= 2))
+      if (sourceRecovery && (!guideCall || sourceRecoveryReads >= 2))
         throw new Error("Only bounded missing-source reads can recover this answer.");
       if (call.name === "recall_history") {
         if (!recallHistory || ++recallCalls > MAX_HISTORY_LOOKUPS)
@@ -1208,12 +1229,12 @@ export async function generateReply({
         });
         continue;
       }
-      if (!execute || !(withinToolBudget(call.name) || (sourceRecovery && isGuideTool(call.name) && sourceRecoveryReads < 2 && browserCalls < MAX_TURN_TOOL_CALLS)))
-        throw new Error(
-          "Roman reached the storefront tool limit for this reply.",
-        );
+      if (!execute || !(withinToolBudget(call.name) || (sourceRecovery && guideCall && sourceRecoveryReads < 2 && browserCalls < MAX_TURN_TOOL_CALLS))) {
+        if (guideCall && guides.measurementSourceUnavailable()) return guideUnavailableReply(completed);
+        return failAnswer("storefront_tool_limit", "Roman reached the storefront tool limit for this reply.");
+      }
       browserCalls++;
-      if (isGuideTool(call.name)) {
+      if (guideCall) {
         if (sourceRecovery) sourceRecoveryReads++;
         const result = await guides.read(call);
         if (result.resumeFailure)
@@ -1329,5 +1350,5 @@ export async function generateReply({
       });
     }
   }
-  throw new Error("Roman reached the tool limit for this reply.");
+  return failAnswer("tool_round_limit", "Roman reached the tool limit for this reply.");
 }

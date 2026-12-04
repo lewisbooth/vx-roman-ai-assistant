@@ -13,6 +13,7 @@ import { allowedOrigin, UUID_PATTERN } from "./auth.server";
 import {
   ClosedGalleryError,
   ConversationError,
+  GalleryUploadBusyError,
   QuotaError,
   prismaRequestErrorCode,
   ServiceUnavailableError,
@@ -136,7 +137,9 @@ async function handleRequest(
             error instanceof ServiceUnavailableError
               ? "SERVICE_UNAVAILABLE"
               : known
-                ? error instanceof QuotaError || error instanceof ClosedGalleryError ? error.code : errorCodes[error.status]
+                ? error instanceof QuotaError || error instanceof ClosedGalleryError || error instanceof GalleryUploadBusyError
+                  ? error.code
+                  : errorCodes[error.status]
                 : "server_error",
           message: known
             ? error.message

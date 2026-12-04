@@ -4,7 +4,9 @@ import {
   catalogElements,
   readCatalogPage,
   readCatalogProduct,
+  readStorefrontQuery,
 } from "../catalog-provenance.server";
+import { PublicHttpsResponseError } from "../public-https.server";
 import { productPagePath } from "../../shared/product-path";
 import {
   classifyShopifyImage,
@@ -73,6 +75,58 @@ function variantId(input: unknown) {
   if (typeof value === "string" && /^[1-9]\d{0,19}$/.test(value)) return value;
 }
 
+const previewProductQuery = `
+  query RomanPreviewProduct($handle: String!) {
+    product(handle: $handle) {
+      handle
+      title
+      images(first: 100) { nodes { url altText } }
+      variants(first: 250) { nodes { id title image { url altText } } }
+    }
+  }
+`;
+
+async function readPublishedProduct(origin: string, path: string, signal: AbortSignal) {
+  try {
+    return { product: record(await readCatalogProduct({ origin, path, signal })), api: false };
+  } catch (error) {
+    if (!(error instanceof PublicHttpsResponseError) || error.status !== 403)
+      throw error;
+  }
+
+  const data = record(await readStorefrontQuery(origin, previewProductQuery, {
+    handle: path.slice("/products/".length),
+  }, signal));
+  const product = record(data?.product);
+  const images = record(product?.images)?.nodes;
+  const variants = record(product?.variants)?.nodes;
+  if (!product || !Array.isArray(images) || !Array.isArray(variants))
+    throw new Error("The Storefront API returned no published product.");
+  return {
+    api: true,
+    product: {
+      handle: product.handle,
+      title: product.title,
+      images: [],
+      media: images.map((value) => {
+        const image = record(value);
+        return { media_type: "image", src: image?.url, alt: image?.altText };
+      }),
+      variants: variants.map((value) => {
+        const variant = record(value);
+        const image = record(variant?.image);
+        return {
+          id: typeof variant?.id === "string"
+            ? /^gid:\/\/shopify\/ProductVariant\/([1-9]\d{0,19})$/.exec(variant.id)?.[1]
+            : undefined,
+          title: variant?.title,
+          featured_image: image && { src: image.url, alt: image.altText },
+        };
+      }),
+    },
+  };
+}
+
 type EvidenceInput = {
   origin: string;
   path: string;
@@ -86,7 +140,7 @@ type EvidenceInput = {
 export async function verifyVisualizationProduct(input: EvidenceInput) {
   const { origin, path, signal, requestedTitle, requestedVariant } = input;
   try {
-    const product = record(await readCatalogProduct({ origin, path, signal }));
+    const { product, api } = await readPublishedProduct(origin, path, signal);
     const productTitle = title(product?.title, 500);
     if (
       !product ||
@@ -113,6 +167,7 @@ export async function verifyVisualizationProduct(input: EvidenceInput) {
           title: combined,
           featured:
             record(variant?.featured_image)?.src ?? variant?.featured_image,
+          featuredAlt: record(variant?.featured_image)?.alt,
         },
       ];
     });
@@ -145,7 +200,7 @@ export async function verifyVisualizationProduct(input: EvidenceInput) {
       if (!published.has(key) || role === "installation")
         published.set(key, { url: url.href, role });
     };
-    add(matched?.featured);
+    add(matched?.featured, matched?.featuredAlt);
     if (Array.isArray(product.images))
       for (const raw of product.images) add(raw);
     if (Array.isArray(product.media))
@@ -155,7 +210,7 @@ export async function verifyVisualizationProduct(input: EvidenceInput) {
       }
 
     const keys = selected.map((url) => identity(url!));
-    if (keys.some((key) => !published.has(key))) {
+    if (!api && keys.some((key) => !published.has(key))) {
       // Some installations render variant imagery directly in the primary
       // theme gallery rather than returning it in the Ajax product media.
       const page = await readCatalogPage({
@@ -205,13 +260,18 @@ export async function verifyVisualizationProduct(input: EvidenceInput) {
       }
     }
     const references = [...new Set(keys)].map((key) => published.get(key));
-    if (!references.length || references.some((item) => !item))
+    const verified = references.filter((item) => item !== undefined);
+    // Theme-generated derivatives absent from Shopify cannot be identified
+    // by filename or origin alone. An independently verified installation
+    // photo can still render the exact product without those derivatives.
+    if (!verified.length || (verified.length !== references.length &&
+      (!api || !verified.some(({ role }) => role === "installation"))))
       throw new Error(
         "A selected image does not belong to the published product.",
       );
     return {
       productTitle: generationTitle,
-      references: references as ProductReference[],
+      references: verified,
     };
   } catch {
     signal.throwIfAborted();

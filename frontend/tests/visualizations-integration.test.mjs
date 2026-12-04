@@ -93,7 +93,7 @@ async function setup(t, options = {}) {
     setRequestHeader(name, value) { this.headers.set(name, value); }
     send(body) { this.body = body; }
     abort() { this.onabort?.(); this.onloadend?.(); }
-    complete(value) { this.status = 200; this.responseText = JSON.stringify(value); this.onload?.(); this.onloadend?.(); }
+    complete(value, status = 200) { this.status = status; this.responseText = JSON.stringify(value); this.onload?.(); this.onloadend?.(); }
     fail() { this.onerror?.(); this.onloadend?.(); }
   };
   const errors = [], calls = [], sent = [], sentRequestIds = [], voiceAnswers = [], activity = [], listeners = new Set();
@@ -1044,6 +1044,33 @@ test("Check status only reads an absent upload until an explicit retry reuses th
   assert.equal(ctx.session.getSnapshot().conversation.messages.flatMap((message) => message.parts).filter((part) => part.type === "media" && part.kind === "window").length, 1);
   assert.equal(ctx.xhrs.length, 2);
   assert.deepEqual(ctx.sent, ["My image is saved."]);
+});
+
+test("a busy upload can be retried from its retained picker with one save and no initial status polling", async (t) => {
+  const ctx = await setup(t);
+  await uploadRoom(ctx);
+  const request = ctx.xhrs[0].body;
+  const statusReads = () => ctx.calls.filter((call) => call.path.endsWith("/upload-status"));
+  ctx.xhrs[0].complete({error: {code: "gallery_upload_busy", message: "The gallery is busy. Please try again in a moment."}}, 429);
+  await until(() => buttonWithText(ctx.container, "Retry upload"), "The rejected transfer did not become retryable");
+  assert.equal(statusReads().length, 0, "The server declined this transfer before it could save");
+  assert.equal(ctx.xhrs.length, 1, "Roman should wait for the shopper's retry");
+  assert.deepEqual(ctx.sent, []);
+
+  await ctx.selectTab("Gallery");
+  ctx.camera().click();
+  await until(ctx.dialog, "The picker did not retain the rejected upload");
+  await ctx.loaded();
+  assert.equal(ctx.dialog().querySelector('[type="checkbox"]').checked, true);
+  ctx.dialog().querySelector('button[type="submit"]').click();
+  await until(() => ctx.xhrs.length === 2 && ctx.xhrs[1].body, "The reopened picker did not retry the upload", 500);
+  for (const key of ["requestId", "consent", "photo", "title"]) assert.equal(ctx.xhrs[1].body.get(key), request.get(key));
+  assert.equal(statusReads().length, 3, "The manual retry still verifies that the request ID is absent");
+  ctx.completeUpload();
+  await until(() => ctx.sent.length === 1 && !ctx.container.querySelector(".roman-local-media"), "Retried upload did not resume the original chat");
+  assert.deepEqual(ctx.sent, ["My image is saved."]);
+  assert.equal(ctx.xhrs.length, 2);
+  assert.equal(ctx.session.getSnapshot().conversation.messages.flatMap((message) => message.parts).filter((part) => part.type === "media" && part.kind === "window").length, 1);
 });
 
 test("an explicit retry observes a late saved upload before sending any bytes again", async (t) => {

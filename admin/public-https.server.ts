@@ -91,13 +91,14 @@ export function requestPinnedHttps(
   signal: AbortSignal,
   headers: OutgoingHttpHeaders,
   onResponse: (response: IncomingMessage) => void,
+  method: "GET" | "POST" = "GET",
 ) {
   const pinnedLookup: LookupFunction = (_host, _options, done) =>
     done(null, address.address, address.family);
   return request(
     url,
     {
-      method: "GET",
+      method,
       agent: false,
       lookup: pinnedLookup,
       family: address.family,
@@ -111,13 +112,25 @@ export function requestPinnedHttps(
   );
 }
 
+export class PublicHttpsResponseError extends Error {
+  constructor(readonly status: number) {
+    super("Unexpected public HTTPS status.");
+  }
+}
+
 export async function readPublicHttpsBody(
   url: URL,
   {
     signal,
     contentType,
     byteLimit,
-  }: { signal: AbortSignal; contentType: string; byteLimit: number },
+    json,
+  }: {
+    signal: AbortSignal;
+    contentType: string;
+    byteLimit: number;
+    json?: string;
+  },
 ): Promise<Buffer> {
   signal.throwIfAborted();
   if (
@@ -145,13 +158,20 @@ export async function readPublicHttpsBody(
     throw new Error("Public HTTPS address unavailable.");
 
   return new Promise((resolve, reject) => {
+    const headers: OutgoingHttpHeaders = { Accept: contentType };
+    if (json !== undefined) {
+      headers["Content-Type"] = "application/json";
+      headers["Content-Length"] = Buffer.byteLength(json);
+    }
     const req = requestPinnedHttps(
       url,
       addresses[0],
       signal,
-      { Accept: contentType },
+      headers,
       (response) => {
         void (async () => {
+          if (response.statusCode !== 200)
+            throw new PublicHttpsResponseError(response.statusCode ?? 0);
           const type = response.headers["content-type"]
             ?.split(";", 1)[0]
             ?.trim()
@@ -159,7 +179,6 @@ export async function readPublicHttpsBody(
           const encoding = response.headers["content-encoding"];
           const declared = response.headers["content-length"];
           if (
-            response.statusCode !== 200 ||
             type !== contentType ||
             (encoding && encoding.toLowerCase() !== "identity") ||
             (declared !== undefined &&
@@ -184,8 +203,9 @@ export async function readPublicHttpsBody(
           req.destroy();
         });
       },
+      json === undefined ? "GET" : "POST",
     );
     req.on("error", reject);
-    req.end();
+    req.end(json);
   });
 }

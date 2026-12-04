@@ -1,12 +1,14 @@
 import { createHash } from "node:crypto";
-import type { DefaultTreeAdapterTypes } from "parse5";
+import { parseFragment, type DefaultTreeAdapterTypes } from "parse5";
 import {
   catalogAncestor,
   catalogAttribute as attr,
   catalogElements,
   readCatalogPage,
+  readStorefrontQuery,
   type CatalogElement,
 } from "../catalog-provenance.server";
+import { PublicHttpsResponseError } from "../public-https.server";
 import {
   GUIDE_LIBRARY_DIAGRAM_NOTICE,
   GUIDE_LIBRARY_PATHS,
@@ -35,6 +37,15 @@ const hiddenTags = new Set([
 ]);
 const blockTags = /^(?:p|div|ul|ol|li|table|tbody|thead|tfoot|tr|td|th|br|section|article|main|blockquote)$/;
 const normalize = (value: string) => value.replace(/\s+/g, " ").trim();
+const libraryPageQuery = `
+  query RomanGuideLibraryPage($handle: String!) {
+    page(handle: $handle) {
+      handle
+      title
+      body
+    }
+  }
+`;
 
 function descendants(node: Parent, predicate: (element: CatalogElement) => boolean) {
   return [...catalogElements(node)].filter((element) => element !== node && predicate(element));
@@ -128,18 +139,27 @@ export function bindProductGuideSources(
   return guides.length ? { ...output, status: "found" } : output;
 }
 
+export type VerifiedProductGuideDiscovery = ProductGuidesResult & { guideSourceUnavailable?: true };
+
 export async function verifyProductGuideDiscovery(
   result: ProductGuidesResult,
   origin: string,
   signal: AbortSignal,
-): Promise<ProductGuidesResult> {
+): Promise<VerifiedProductGuideDiscovery> {
   if (!result.guides.length) return result;
   try {
     const { document } = await readCatalogPage({ origin, path: result.productPath, signal });
     return bindProductGuideSources(document, origin, result);
-  } catch {
+  } catch (error) {
     signal.throwIfAborted();
-    return { ...result, status: "unavailable", guides: [] };
+    return {
+      ...result,
+      status: "unavailable",
+      guides: [],
+      ...(error instanceof PublicHttpsResponseError && error.status === 403
+        ? { guideSourceUnavailable: true as const }
+        : {}),
+    };
   }
 }
 
@@ -188,7 +208,15 @@ export function parseStorefrontGuideLibrary(
   if (titles.length !== 1 || contents.length !== 1)
     throw new Error("The storefront guide library content is unavailable or ambiguous.");
 
-  const title = elementText(titles[0]);
+  return parseGuideLibraryContents(contents[0], elementText(titles[0]), origin, library);
+}
+
+function parseGuideLibraryContents(
+  contents: Parent,
+  title: string,
+  origin: string,
+  library: GuideLibrary,
+): GuideLibraryResult {
   const sections: Section[] = [];
   let current = section(title);
   let line = "";
@@ -202,7 +230,7 @@ export function parseStorefrontGuideLibrary(
     if (current.paragraphs.length || current.links.length) sections.push(current);
   };
   // Iterative traversal avoids using the server stack for nesting in storefront HTML.
-  const pending: (Node | "flush")[] = [...contents[0].childNodes].reverse();
+  const pending: (Node | "flush")[] = [...contents.childNodes].reverse();
   while (pending.length) {
     const node = pending.pop()!;
     if (node === "flush") {
@@ -269,6 +297,21 @@ export async function readStorefrontGuideLibrary(
   origin: string,
   signal: AbortSignal,
 ): Promise<GuideLibraryResult> {
-  const { document } = await readCatalogPage({ origin, path: GUIDE_LIBRARY_PATHS[library], signal });
-  return parseStorefrontGuideLibrary(document, origin, library);
+  const path = GUIDE_LIBRARY_PATHS[library];
+  const source = await readCatalogPage({ origin, path, signal }).catch((error: unknown) => {
+    signal.throwIfAborted();
+    if (!(error instanceof PublicHttpsResponseError) || error.status !== 403) throw error;
+    return undefined;
+  });
+  if (source) return parseStorefrontGuideLibrary(source.document, origin, library);
+
+  // The published page's own API body provides the same library without theme chrome.
+  const handle = path.slice("/pages/".length);
+  const data = await readStorefrontQuery(origin, libraryPageQuery, { handle }, signal);
+  const page = data && typeof data === "object" && "page" in data ? data.page : undefined;
+  if (!page || typeof page !== "object" || !("handle" in page) || page.handle !== handle ||
+    !("title" in page) || typeof page.title !== "string" ||
+    !("body" in page) || typeof page.body !== "string" || !page.body.trim())
+    throw new Error("The storefront guide library page could not be verified.");
+  return parseGuideLibraryContents(parseFragment(page.body), normalize(page.title), origin, library);
 }

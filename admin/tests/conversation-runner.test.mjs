@@ -3401,6 +3401,7 @@ const guideResult = (kinds = ["measuring", "fitting"]) => ({
     url: `${guideOrigin}/cdn/shop/files/${kind}.pdf?v=123`,
   })),
 });
+const deniedGuideSource = () => ({ ...guideResult([]), guideSourceUnavailable: true });
 const guideLookup = (
   callId = "guides-lookup",
   kinds = ["measuring", "fitting"],
@@ -5571,6 +5572,113 @@ test("unavailable PDP documents discard preliminary advice and queued actions be
       });
     }
   }
+});
+
+test("unavailable PDP and library guide sources stop the loop and complete a safe reply", async (t) => {
+  const unavailableReply = /couldn’t verify the measuring guide.*hold off on measuring/;
+  for (const [caseName, output] of [
+    ["empty provider result", []],
+    ["unsupported numeric step", [measurementCall()]],
+    ["unsolicited duplicate lookup", [guideLookup("duplicate", ["fitting"])]],
+  ]) {
+    await t.test(caseName, async () => {
+      const env = setup(), executed = [], visible = [], phases = [];
+      const library = libraryContext();
+      env.streams.push(
+        events(completed("", { output: [catalogCall("combined", "get_product_guides", {
+          productPath: guidePath, kinds: ["measuring"], documentMode: "available",
+          library: "blinds", refresh: false,
+        })] })),
+        events(completed("", { output })),
+      );
+      const reply = await env.api.generateReply({
+        history: [],
+        signal: new AbortController().signal,
+        onText: (text) => visible.push(text),
+        storefrontOrigin: guideOrigin,
+        libraryReuse: library.reuse,
+        onDiagnostic: (event) => phases.push(event),
+        execute: async (_id, name) => {
+          executed.push(name);
+          return name === "get_product_guides" ? deniedGuideSource() : { error: "The store's guide library could not be verified." };
+        },
+      });
+      assert.deepEqual(executed, ["get_product_guides", "discover_guides"]);
+      const afterAttempt = allowedToolNames(env.calls.requests[1].input);
+      for (const name of ["get_product_guides", "discover_guides", "read_library_guides"])
+        assert.ok(!afterAttempt.includes(name), name);
+      assert.ok(afterAttempt.includes("get_store_support"), "a verified support alternative remains available");
+      assert.equal(env.calls.requests.length, 2);
+      assert.equal(reply.questionPresentation, undefined);
+      assert.match(reply.text, unavailableReply);
+      assert.deepEqual(visible, [reply.text]);
+      assert.ok(phases.some(({ type }) => type === "guide_unavailable_reply"));
+    });
+  }
+});
+
+test("PDP discovery failure still permits a separate verified guide library and applicable original", async () => {
+  const env = setup(), library = libraryContext(), executed = [];
+  env.streams.push(
+    events(completed("", { output: [guideLookup("pdp", ["measuring"])] })),
+    events(completed("", { output: [catalogCall("library", "discover_guides", { library: "blinds" })] })),
+    events(completed("", { output: [catalogCall("original", "read_library_guides", {
+      discoveryId: library.inventory.discoveryId, guideIds: [library.result.guides[0].id], refresh: false,
+    })] })),
+    events(completed("", { output: [measurementCall()] })),
+  );
+  const reply = await env.api.generateReply({
+    history: [],
+    signal: new AbortController().signal,
+    onText: () => {},
+    storefrontOrigin: guideOrigin,
+    libraryReuse: library.reuse,
+    execute: async (_id, name) => {
+      executed.push(name);
+      return name === "get_product_guides" ? deniedGuideSource() : library.result;
+    },
+  });
+  assert.deepEqual(executed, ["get_product_guides", "discover_guides"]);
+  const afterPdp = allowedToolNames(env.calls.requests[1].input);
+  assert.ok(!afterPdp.includes("get_product_guides"));
+  assert.ok(afterPdp.includes("discover_guides"));
+  const afterLibrary = allowedToolNames(env.calls.requests[2].input);
+  assert.ok(!afterLibrary.includes("discover_guides"));
+  assert.ok(afterLibrary.includes("read_library_guides"));
+  assert.equal(library.reads.length, 1);
+  assert.equal(reply.questionPresentation.measurement.label, "Width");
+  assert.equal(reply.questionPresentation.sourceCallId, "library");
+});
+
+test("navigating to a different blind after unavailable guidance allows its own guide lookup", async () => {
+  const env = setup(), executed = [];
+  const destination = "/products/another-blind";
+  env.streams.push(
+    events(completed("", { output: [guideLookup("missing-guide", ["measuring"])] })),
+    events(completed("", { output: [catalogCall("next-blind", "navigate", { path: destination })] })),
+    events(completed("", { output: [catalogCall("next-guide", "get_product_guides", {
+      productPath: destination, kinds: ["measuring"],
+    })] })),
+    events(completed("", { output: [measurementCall({ ...measurementSelection, productPath: destination })] })),
+  );
+  const reply = await env.api.generateReply({
+    history: [],
+    signal: new AbortController().signal,
+    onText: () => {},
+    storefrontOrigin: guideOrigin,
+    execute: async (_id, name, { path, productPath }) => {
+      executed.push(name);
+      if (name === "navigate") return { status: "navigated", path, title: "Another blind" };
+      return productPath === guidePath ? deniedGuideSource() : {
+        ...guideResult(["measuring"]), productPath: destination,
+      };
+    },
+  });
+  assert.deepEqual(executed, ["get_product_guides", "navigate", "get_product_guides"]);
+  assert.ok(!allowedToolNames(env.calls.requests[1].input).includes("get_product_guides"));
+  assert.ok(allowedToolNames(env.calls.requests[2].input).includes("get_product_guides"));
+  assert.equal(reply.questionPresentation.measurement.productPath, destination);
+  assert.equal(reply.questionPresentation.sourceCallId, "next-guide");
 });
 
 test("failed guide reading permits a contextual terminal question with its safe outcome", async () => {

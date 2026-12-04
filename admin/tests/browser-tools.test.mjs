@@ -22,6 +22,7 @@ const bundle = await build({
         build.onLoad(
           { filter: /.*/, namespace: "storefront-stub" },
           () => ({ contents: `
+        export class PublicHttpsResponseError extends Error {}
         export const readPublicHttpsBody=(...args)=>mock.catalogRead(...args);
         export const raceAbort=(work)=>work;
       ` }),

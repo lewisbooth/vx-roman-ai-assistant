@@ -8,6 +8,7 @@ import {
   parseProductGuidesResult,
   type ProductGuideKind,
   type ProductGuide,
+  type ProductGuidesResult,
 } from "../../shared/product-guides";
 import {
   parseGuideLibraryCall,
@@ -159,6 +160,10 @@ export function createGuideTurn({
     guides: ProductGuide[];
   } | undefined;
   let completedProductRead: { key: string; expiresAt: number } | undefined;
+  const unavailableProducts = new Set<string>();
+  const unavailableLibraries = new Set<GuideLibrary>();
+  let latestProductLookup: string | undefined;
+  let libraryLookedUp = false;
   let guideResponsePending = false;
   let writtenGuidanceReturned = false;
   const finishGuideReading = () => {
@@ -349,6 +354,23 @@ export function createGuideTurn({
     documents.clear();
     documentProductPath = undefined;
     writtenGuidanceReturned = false;
+    unavailableProducts.clear();
+    latestProductLookup = undefined;
+    libraryLookedUp = false;
+  };
+  const hasLibraryInventory = () => libraryInventory.some(({ guides, source }) =>
+    guides.length > 0 && source.expiresAt > Date.now());
+  const isProductUnavailable = (productPath = latestProductLookup) =>
+    productPath !== undefined && unavailableProducts.has(productPath);
+  const measurementSourceUnavailable = (productPath = latestProductLookup) =>
+    isProductUnavailable(productPath) &&
+    (!libraryReuse || (libraryLookedUp && !hasLibraryInventory())) &&
+    libraryBound?.productPath !== productPath;
+  const allows = (name: string) => {
+    if (!isProductUnavailable()) return true;
+    if (name === "get_product_guides") return false;
+    if (name === "discover_guides") return !libraryLookedUp;
+    return name !== "read_library_guides" || !libraryLookedUp || hasLibraryInventory();
   };
   const clearReading = () => {
     guideResponsePending = false;
@@ -492,6 +514,7 @@ export function createGuideTurn({
       };
     }
     let outcome: GuideToolOutcome;
+    let requestedLibrary: GuideLibrary | undefined;
     let cachedRead: GuideSession | undefined;
     let reusedDiscovery: typeof productDiscovery;
     let recalledLibrary: ReturnType<LibraryReuse["recall"]>;
@@ -503,6 +526,17 @@ export function createGuideTurn({
     try {
       let argumentsValue: unknown;
       if (requestedGuides) {
+        latestProductLookup = requestedGuides.productPath;
+        if (unavailableProducts.has(requestedGuides.productPath)) return {
+          output: {
+            documentStatus: "unavailable",
+            reason: "already_unavailable",
+            instruction: libraryReuse && !libraryLookedUp
+              ? "The product guide could not be verified. Check the matching store library once; use only applicable evidence."
+              : "The product guide is unavailable for this reply. Use applicable evidence already returned or explain the limitation without retrying.",
+          },
+          stopBatch: true,
+        };
         argumentsValue = { productPath: requestedGuides.productPath };
         if (requestedGuides.refresh || requestedGuides.documentMode !== "available")
           availableGuides.delete(requestedGuides.productPath);
@@ -510,6 +544,13 @@ export function createGuideTurn({
         if (requestedGuides.refresh) productSummaries = [];
       } else if (call.name === "discover_guides") {
         const selection = parseGuideLibraryCall(JSON.parse(call.arguments));
+        requestedLibrary = selection.library;
+        libraryLookedUp = true;
+        if (unavailableLibraries.has(requestedLibrary)) return {
+          output: {
+            error: "This guide library could not be verified earlier in this reply. Use applicable evidence already returned or explain the limitation without retrying.",
+          },
+        };
         argumentsValue = selection;
         if (refreshLibrary) {
           libraryReuse?.recall(selection.library, true);
@@ -583,6 +624,7 @@ export function createGuideTurn({
             : "The store lookup could not be completed. Do not claim product availability or invent the missing details.",
       };
     }
+    if (requestedLibrary && "error" in outcome) unavailableLibraries.add(requestedLibrary);
     if (
       call.name === "discover_guides" &&
       !("error" in outcome) &&
@@ -630,14 +672,17 @@ export function createGuideTurn({
     }
 
     if (call.name === "get_product_guides") {
-      let guides;
+      let guides: ProductGuidesResult | undefined;
       try {
-        guides =
-          storefrontOrigin && requestedGuides && "guides" in outcome
-            ? parseProductGuidesResult(outcome, storefrontOrigin)
-            : undefined;
-        if (guides?.productPath !== requestedGuides?.productPath)
-          guides = undefined;
+        if (storefrontOrigin && requestedGuides && "productPath" in outcome && "guides" in outcome) {
+          const { guideSourceUnavailable, ...delivery } = outcome;
+          const parsed = parseProductGuidesResult(delivery, storefrontOrigin);
+          if (parsed.productPath === requestedGuides.productPath) {
+            guides = parsed;
+            if (guideSourceUnavailable === true && parsed.status === "unavailable")
+              unavailableProducts.add(requestedGuides.productPath);
+          }
+        }
       } catch {
         guides = undefined;
       }
@@ -945,6 +990,8 @@ export function createGuideTurn({
     return result;
   };
   return {
+    allows,
+    measurementSourceUnavailable,
     context,
     hasOriginals,
     read,

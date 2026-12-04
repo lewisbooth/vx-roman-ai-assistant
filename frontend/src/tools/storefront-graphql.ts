@@ -1,5 +1,6 @@
 import {
   isCatalogRetryAfterSeconds,
+  STOREFRONT_GRAPHQL_PATH,
   type CatalogQueryError,
 } from "../../../shared/catalog";
 
@@ -8,7 +9,6 @@ export interface StorefrontCatalogContext {
   language?: string;
 }
 
-const endpoint = "/api/2026-07/graphql.json";
 const maxResponseBytes = 1024 * 1024;
 
 const productFields = `
@@ -192,7 +192,7 @@ export async function requestStorefrontGraphQL(
   signal.throwIfAborted();
   let response: Response;
   try {
-    response = await fetch(new URL(endpoint, window.location.origin), {
+    response = await fetch(new URL(STOREFRONT_GRAPHQL_PATH, window.location.origin), {
       method: "POST",
       mode: "same-origin",
       credentials: "same-origin",

@@ -4,6 +4,7 @@ export const GALLERY_STORAGE_KEY = "roman-gallery-v1";
 export const DEFAULT_UPLOAD_TITLE = "Uploaded image";
 export const MAX_GALLERY_PHOTOS = 100;
 export const GALLERY_UPLOAD_CHAT_HEADER = "X-Roman-Upload-Chat";
+export const GALLERY_UPLOAD_BUSY_CODE = "gallery_upload_busy";
 
 /** Private Gallery DTOs contain metadata only, never credentials or image bytes. */
 export interface WindowPhotoDto {
