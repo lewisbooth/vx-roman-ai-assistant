@@ -99,7 +99,7 @@ function setup(
     replyEvents = false,
   } = {},
 ) {
-  const dom = new JSDOM("<!doctype html>", { url, runScripts: "outside-only" });
+  const dom = new JSDOM("<!doctype html>", { url, runScripts: "outside-only", pretendToBeVisual: true });
   const { window } = dom;
   if (sharedLocalStorage) Object.defineProperty(window, "localStorage", { value: sharedLocalStorage });
   if (locks) Object.defineProperty(window.navigator, "locks", { value: locks });
@@ -283,6 +283,68 @@ test("a suspended text provider pauses submissions and refreshes the chat after 
   ctx.respond(2, complete);
   assert.equal(ctx.client.getSnapshot().conversation.messages.length, 2);
   assert.equal(ctx.window.sessionStorage.getItem("roman:conversation") !== null, true);
+});
+
+function setTabHidden(window, hidden) {
+  Object.defineProperty(window.document, "hidden", { configurable: true, value: hidden });
+  window.document.dispatchEvent(new window.Event("visibilitychange"));
+}
+
+test("availability polls only for an open panel in a visible tab and refreshes on return", async (t) => {
+  const ctx = setup(t);
+  setTabHidden(ctx.window, true);
+  ctx.client.setOpen(true);
+  await ctx.client.retryAvailability();
+  assert.equal(ctx.availabilityCalls.length, 0);
+  assert.equal(ctx.timers.size, 0);
+
+  setTabHidden(ctx.window, false);
+  assert.equal(ctx.availabilityCalls.length, 1);
+  ctx.respondAvailability(0, { status: "suspended" });
+  await until(() => ctx.timers.size === 1, "Suspended availability poll was not scheduled");
+  setTabHidden(ctx.window, true);
+  assert.equal(ctx.timers.size, 0);
+  assert.equal(ctx.client.getSnapshot().availability, "suspended");
+
+  setTabHidden(ctx.window, false);
+  assert.equal(ctx.availabilityCalls.length, 2);
+  ctx.respondAvailability(1, { status: "available" });
+  await until(() => ctx.client.getSnapshot().availability === "available", "Visible panel did not recover");
+  ctx.client.setOpen(false);
+  setTabHidden(ctx.window, true);
+  setTabHidden(ctx.window, false);
+  assert.equal(ctx.availabilityCalls.length, 2);
+  assert.equal(ctx.timers.size, 0);
+});
+
+test("an abandoned availability read cannot replace or reschedule the visible tab's newer read", async (t) => {
+  const ctx = setup(t);
+  ctx.client.setOpen(true);
+  const oldRequest = ctx.client.retryAvailability();
+  setTabHidden(ctx.window, true);
+  assert.equal(ctx.availabilityCalls[0].init.signal.aborted, true);
+  setTabHidden(ctx.window, false);
+  const current = ctx.client.retryAvailability();
+  assert.equal(ctx.availabilityCalls.length, 2);
+  ctx.respondAvailability(0, { status: "suspended" });
+  await oldRequest;
+  assert.equal(ctx.client.getSnapshot().availabilityChecked, false);
+  assert.equal(ctx.timers.size, 0);
+  assert.equal(ctx.client.retryAvailability(), current);
+  ctx.respondAvailability(1, { status: "available" });
+  await current;
+  assert.equal(ctx.timers.size, 1);
+
+  ctx.tick();
+  const lastRequest = ctx.client.retryAvailability();
+  ctx.client.dispose();
+  assert.equal(ctx.availabilityCalls[2].init.signal.aborted, true);
+  ctx.respondAvailability(2, { status: "suspended" });
+  await lastRequest;
+  setTabHidden(ctx.window, true);
+  setTabHidden(ctx.window, false);
+  assert.equal(ctx.availabilityCalls.length, 3);
+  assert.equal(ctx.timers.size, 0);
 });
 
 test("manual availability retry shares its request, retains suspension on failure and never sends customer input", async (t) => {

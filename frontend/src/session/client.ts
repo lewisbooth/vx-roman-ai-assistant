@@ -192,7 +192,7 @@ export function createConversationClient(
   let disposed = false;
   let pollTimer: number | undefined;
   let availabilityTimer: number | undefined;
-  let checkingAvailability: Promise<void> | undefined;
+  let checkingAvailability: { controller: AbortController; promise: Promise<void> } | undefined;
   let availabilityFailureVersion = 0;
   let pollFailures = 0;
   let polling = false;
@@ -369,9 +369,25 @@ export function createConversationClient(
     }
   }
 
+  function shouldCheckAvailability() {
+    return !disposed && state.open && !pageHidden && !document.hidden;
+  }
+
+  function syncAvailabilityPolling() {
+    if (shouldCheckAvailability()) {
+      if (availabilityTimer === undefined) void checkAvailability();
+    } else {
+      window.clearTimeout(availabilityTimer);
+      availabilityTimer = undefined;
+      checkingAvailability?.controller.abort();
+      checkingAvailability = undefined;
+    }
+  }
+
   function scheduleAvailability() {
     window.clearTimeout(availabilityTimer);
-    if (disposed || !state.open) return;
+    availabilityTimer = undefined;
+    if (!shouldCheckAvailability() || checkingAvailability) return;
     availabilityTimer = window.setTimeout(
       () => void checkAvailability(),
       state.availability === "suspended" ? 3_000 : 10_000,
@@ -379,18 +395,20 @@ export function createConversationClient(
   }
 
   function checkAvailability(): Promise<void> {
-    if (disposed || !state.open) return Promise.resolve();
-    if (checkingAvailability) return checkingAvailability;
+    if (!shouldCheckAvailability()) return Promise.resolve();
+    if (checkingAvailability) return checkingAvailability.promise;
     window.clearTimeout(availabilityTimer);
+    availabilityTimer = undefined;
     const failureVersion = availabilityFailureVersion;
-    checkingAvailability = (async () => {
+    const controller = new AbortController();
+    const promise = (async () => {
       try {
         const result = await request(
           new URL("/apps/roman/availability", window.location.origin).href,
-          { method: "GET", mode: "same-origin", credentials: "same-origin" },
+          { method: "GET", mode: "same-origin", credentials: "same-origin", signal: controller.signal },
         );
         if (
-          failureVersion === availabilityFailureVersion &&
+          !controller.signal.aborted && failureVersion === availabilityFailureVersion &&
           isRecord(result) &&
           (result.status === "available" ||
             result.status === "degraded" ||
@@ -401,11 +419,14 @@ export function createConversationClient(
         // Keep the last confirmed status. A browser or proxy error cannot prove
         // that the text provider is suspended or recovered.
       } finally {
-        checkingAvailability = undefined;
-        scheduleAvailability();
+        if (!controller.signal.aborted) {
+          checkingAvailability = undefined;
+          scheduleAvailability();
+        }
       }
     })();
-    return checkingAvailability;
+    checkingAvailability = { controller, promise };
+    return promise;
   }
 
   function persist() {
@@ -1885,6 +1906,7 @@ export function createConversationClient(
 
   function onPageHide() {
     pageHidden = true;
+    syncAvailabilityPolling();
     stopReplyStream();
     window.clearTimeout(pollTimer);
     cancelVoiceRecovery();
@@ -1991,6 +2013,7 @@ export function createConversationClient(
   restore();
   function onPageShow(event: PageTransitionEvent) {
     pageHidden = false;
+    syncAvailabilityPolling();
     if (event.persisted) {
       restoreVoiceChoice();
       restore();
@@ -1998,6 +2021,7 @@ export function createConversationClient(
   }
   window.addEventListener("pageshow", onPageShow);
   window.addEventListener("pagehide", onPageHide);
+  document.addEventListener("visibilitychange", syncAvailabilityPolling);
 
   return {
     noteMediaActivity() {
@@ -2042,10 +2066,7 @@ export function createConversationClient(
       if (disposed || !isConversationStorefront(window.location.origin)) return;
       if (!open) cancelVoiceRecovery();
       if (state.open !== open) update({ open });
-      if (open) {
-        window.clearTimeout(availabilityTimer);
-        void checkAvailability();
-      } else window.clearTimeout(availabilityTimer);
+      syncAvailabilityPolling();
     },
     async sendMessage(value, selectedProduct, requestId) {
       const choice = selectedProduct
@@ -2399,8 +2420,8 @@ export function createConversationClient(
       lifetime.abort();
       window.removeEventListener("pageshow", onPageShow);
       window.removeEventListener("pagehide", onPageHide);
+      document.removeEventListener("visibilitychange", syncAvailabilityPolling);
       window.clearTimeout(pollTimer);
-      window.clearTimeout(availabilityTimer);
       listeners.clear();
     },
   };
