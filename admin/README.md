@@ -61,7 +61,7 @@ For an eligible Shopify CLI preview, set the same host database connection befor
 | [quota/](quota/) | Shopper sessions, global admission and spend limits |
 | [voice/](voice/) | Live connection ownership, transcripts and delegated controls |
 | [visualizations/](visualizations/) | Private uploads, analysis, image jobs and Gallery |
-| [retention/](retention/) | [90-day content erasure](runbooks/customer-data.md#verify-the-90-day-retention-sweep) with metadata and accounting preserved |
+| [retention/](retention/) | [Configurable content retention](runbooks/customer-data.md#verify-the-retention-sweep) with metadata and accounting preserved |
 | [insights/](insights/) and [usage/](usage/) | Merchant read models, usage and costs |
 | [../prisma/](../prisma/) | Azure SQL schema and migrations |
 | [../shared/](../shared/) | Browser-safe wire contracts shared with the storefront |

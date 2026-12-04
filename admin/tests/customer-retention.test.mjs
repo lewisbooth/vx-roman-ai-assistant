@@ -11,7 +11,8 @@ import { createTestMedia } from "./helpers/blob.mjs";
 const require = createRequire(import.meta.url);
 const shop = "hd-dev-single.myshopify.com";
 const origin = `https://${shop}`;
-const old = new Date(Date.now() - 91 * 24 * 60 * 60 * 1000);
+const retentionDays = 7;
+const old = new Date(Date.now() - (retentionDays + 1) * 24 * 60 * 60 * 1000);
 const fresh = new Date();
 let database, databaseFixture, mediaFixture, retention;
 const privateText = "synthetic sensitive content";
@@ -37,7 +38,14 @@ before(async () => {
     external: ["@prisma/client", "@azure/storage-blob", "sharp", "openai"],
   });
   const module = { exports: {} };
-  new Function("require", "module", "exports", bundle.outputFiles[0].text)(require, module, module.exports);
+  const setting = process.env.ROMAN_CUSTOMER_CONTENT_RETENTION_DAYS;
+  process.env.ROMAN_CUSTOMER_CONTENT_RETENTION_DAYS = String(retentionDays);
+  try {
+    new Function("require", "module", "exports", bundle.outputFiles[0].text)(require, module, module.exports);
+  } finally {
+    if (setting === undefined) delete process.env.ROMAN_CUSTOMER_CONTENT_RETENTION_DAYS;
+    else process.env.ROMAN_CUSTOMER_CONTENT_RETENTION_DAYS = setting;
+  }
   retention = module.exports;
 });
 

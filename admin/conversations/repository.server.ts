@@ -1,7 +1,7 @@
 import { parseCheckoutResult, type CheckoutResult } from "../../shared/checkout";
 import type { BrowserToolOutcome } from "./browser-tools.server";
 import { photoDto, photoAnalysisFacts } from "../visualizations/photo-metadata.server";
-import { CUSTOMER_CONTENT_RETENTION_MS, customerContentCutoff, unexpiredMedia, unexpiredPreview } from "../retention/cutoff.server";
+import { customerContentCutoff, customerContentExpiresAt, unexpiredMedia, unexpiredPreview } from "../retention/cutoff.server";
 import {
   parseGuideLibraryCall,
   parseGuideLibraryResult,
@@ -680,7 +680,7 @@ async function checkCredential(id: string, token: string, renew: boolean): Promi
   )
     unauthorized();
   if (!hasStorefrontAccess(conversation.hasAccessToken, conversation.scope)) unauthorized();
-  const absoluteExpiry = conversation.createdAt.getTime() + CUSTOMER_CONTENT_RETENTION_MS;
+  const absoluteExpiry = customerContentExpiresAt(conversation.createdAt).getTime();
   let expiresAt = new Date(Math.min(conversation.credentialExpiresAt.getTime(), absoluteExpiry));
   if (renew && conversation.status === "active" && expiresAt.getTime() < now.getTime() + 86_400_000) {
     const renewedExpiry = new Date(Math.min(now.getTime() + credentialLifetimeMs, absoluteExpiry));

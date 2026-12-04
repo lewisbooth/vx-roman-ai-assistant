@@ -224,7 +224,7 @@ export default function ConversationDetail() {
       <s-section id="transcript" heading="Transcript">
         {inspection.contentExpired ? (
           <s-paragraph>
-            Conversation content has reached its 90-day retention limit.
+            Conversation content has expired under the retention policy.
           </s-paragraph>
         ) : (
           <s-stack gap="base">
