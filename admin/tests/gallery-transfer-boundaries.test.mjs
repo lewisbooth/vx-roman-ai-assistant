@@ -186,9 +186,9 @@ test("authorized upload still forwards the validated consent, metadata, and imag
   assert.deepEqual(calls, ["gallery", "enabled", "chat", "admission", "save"]);
 });
 
-test("a fourth concurrent upload from the same shop gets a retryable busy receipt before photo intake", async () => {
+test("an eleventh concurrent upload from the same shop gets a retryable busy receipt before photo intake", async () => {
   const { api, calls, owner, uploadArgs } = fixture();
-  const held = Array.from({ length: 3 }, () => api.beginGalleryTransfer({ ...owner, id: randomUUID() }, "upload"));
+  const held = Array.from({ length: 10 }, () => api.beginGalleryTransfer({ ...owner, id: randomUUID() }, "upload"));
   let reads = 0;
   try {
     const body = new ReadableStream({ pull(controller) { reads++; controller.close(); } }, { highWaterMark: 0 });
@@ -201,6 +201,22 @@ test("a fourth concurrent upload from the same shop gets a retryable busy receip
     for (const transfer of held) transfer.release();
   }
   assert.equal((await api.upload(uploadArgs())).status, 200);
+});
+
+test("the ten upload slots per process are shared across shops", () => {
+  const { api, owner } = fixture();
+  const held = [];
+  const take = (shop) => held.push(api.beginGalleryTransfer({ ...owner, shop, id: randomUUID() }, "upload"));
+  try {
+    for (let i = 0; i < 5; i++) {
+      take(owner.shop);
+      take("dev-two.example");
+    }
+    assert.throws(() => take("dev-three.example"), limited);
+  } finally {
+    for (const transfer of held) transfer.release();
+  }
+  api.beginGalleryTransfer(owner, "upload").release();
 });
 
 test("aborting admitted upload intake cancels its reader and releases the active slot", async () => {

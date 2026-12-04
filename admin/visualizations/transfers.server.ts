@@ -4,6 +4,7 @@ import { MAX_MEDIA_BYTES } from "./blob-client.server.mjs";
 
 const MIB = 1024 * 1024;
 export const MAX_UPLOAD_BODY_BYTES = 26 * MIB;
+const MAX_ACTIVE_UPLOADS = 10;
 const WINDOW_MS = 60_000;
 const MAX_TRACKED_OWNERS = 4096;
 
@@ -11,8 +12,8 @@ type Totals = { active: number; requests: number; bytes: number };
 const limits = {
   upload: {
     reserveBytes: MAX_UPLOAD_BODY_BYTES,
-    process: { active: 4, requests: 96, bytes: 96 * MAX_UPLOAD_BODY_BYTES },
-    shop: { active: 3, requests: 64, bytes: 64 * MAX_UPLOAD_BODY_BYTES },
+    process: { active: MAX_ACTIVE_UPLOADS, requests: 96, bytes: 96 * MAX_UPLOAD_BODY_BYTES },
+    shop: { active: MAX_ACTIVE_UPLOADS, requests: 64, bytes: 64 * MAX_UPLOAD_BODY_BYTES },
     owner: { active: 1, requests: 6, bytes: 6 * MAX_UPLOAD_BODY_BYTES },
   },
   download: {
