@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Prisma, RomanQuotaSettings } from "@prisma/client";
-import { ConversationError, QuotaError } from "../conversations/errors.server";
+import { ConversationError, QuotaError, UnlinkedShopperError } from "../conversations/errors.server";
 import prisma from "../db.server";
 import { lockSqlResource } from "../sql-lock.server";
 import { readQuotaSpend } from "./spend.server";
@@ -67,13 +67,7 @@ export async function updateQuotaSettings(input: QuotaSettings): Promise<QuotaSe
   return { sessionsPerHour, softSpendUsd, hardSpendUsd, sessionSpendUsd, revision: revision + 1 };
 }
 
-// Independently domain-separate the fallback from the authenticated Gallery or
-// chat bearer. Used only for pre-profile clients and previously stored chats.
-export function legacyRomanProfileToken(credentialHash: string) {
-  return createHash("sha256").update(`roman-profile-v1:${credentialHash}`).digest("base64url");
-}
-
-export async function resolveRomanProfile(
+async function resolveRomanProfile(
   tx: Prisma.TransactionClient, shop: string, origin: string, sessionToken: string,
 ): Promise<string> {
   if (typeof sessionToken !== "string" || sessionToken.length !== 43 || !tokenPattern.test(sessionToken))
@@ -170,24 +164,8 @@ export async function assertTurnQuota(tx: Prisma.TransactionClient, conversation
     where: { id: conversationId },
     select: { romanProfileId: true },
   });
-  let profileId = chat.romanProfileId;
-  if (!profileId) {
-    // A still-authorized pre-rollout chat can send directly without a new bootstrap.
-    // Recheck under its row lock before binding to a legacy profile permanently.
-    await tx.$queryRaw`SELECT [id] FROM [dbo].[Conversation] WITH (UPDLOCK, ROWLOCK) WHERE [id] = ${conversationId}`;
-    const legacy = await tx.conversation.findUniqueOrThrow({
-      where: { id: conversationId },
-      select: { shop: true, origin: true, romanProfileId: true, credentialHash: true, galleryOwner: { select: { tokenHash: true } } },
-    });
-    profileId = legacy.romanProfileId;
-    if (!profileId) {
-      const token = legacyRomanProfileToken(legacy.galleryOwner?.tokenHash ?? legacy.credentialHash);
-      profileId = await resolveRomanProfile(tx, legacy.shop, legacy.origin, token);
-      // Budget bookkeeping must not update the transcript timestamp or revision.
-      await tx.$executeRaw`UPDATE [dbo].[Conversation] SET [romanProfileId] = ${profileId} WHERE [id] = ${conversationId}`;
-    }
-  }
-  const { admittedAt } = await admitProfile(tx, profileId, now);
+  if (!chat.romanProfileId) throw new UnlinkedShopperError();
+  const { admittedAt } = await admitProfile(tx, chat.romanProfileId, now);
   return admittedAt;
 }
 

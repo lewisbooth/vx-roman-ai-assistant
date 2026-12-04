@@ -1,14 +1,20 @@
-import type { HeadersFunction, LoaderFunctionArgs } from "react-router";
+import type { ActionFunctionArgs, HeadersFunction, LoaderFunctionArgs } from "react-router";
 import {
   data,
   Link,
+  useFetcher,
   useLoaderData,
   useRevalidator,
   useSearchParams,
 } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { authenticateMerchantAdmin } from "../auth.server";
+import prisma from "../db.server";
 import { getConversationInspection } from "../insights/repository.server";
+import {
+  eraseGalleryMedia,
+  inspectGalleryMediaErasure,
+} from "../visualizations/repository.server";
 import {
   ConversationTimeline,
   ModelActivity,
@@ -25,6 +31,8 @@ import {
   type InspectionPages,
   type InspectionSection,
 } from "../insights/contracts";
+
+const noStore = { "Cache-Control": "no-store" };
 
 export const loader = async ({ request, params }: LoaderFunctionArgs) => {
   const { session } = await authenticateMerchantAdmin(request);
@@ -55,6 +63,90 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
   }
   return data({ inspection }, { headers: { "Cache-Control": "no-store" } });
 };
+
+export async function action({ request, params }: ActionFunctionArgs) {
+  const { session } = await authenticateMerchantAdmin(request);
+  if (request.method !== "POST") {
+    throw new Response("Method not allowed.", {
+      status: 405,
+      headers: { ...noStore, Allow: "POST" },
+    });
+  }
+  const form = await request.formData().catch((error: unknown) => {
+    if (!(error instanceof TypeError)) throw error;
+    throw new Response("Invalid Gallery media request.", { status: 400, headers: noStore });
+  });
+  const intents = form.getAll("intent");
+  const intent = intents[0];
+  if (
+    intents.length !== 1 ||
+    (intent !== "review-gallery-media" && intent !== "delete-gallery-media") ||
+    (intent === "delete-gallery-media" &&
+      (form.getAll("confirmation").length !== 1 || form.get("confirmation") !== "delete-all"))
+  ) {
+    throw new Response("Confirm Gallery media removal before deleting.", {
+      status: 400,
+      headers: noStore,
+    });
+  }
+  const conversation = params.id
+    ? await prisma.conversation.findFirst({
+        where: { id: params.id, shop: session.shop, galleryOwner: { shop: session.shop } },
+        select: { galleryOwnerId: true },
+      })
+    : null;
+  if (!conversation?.galleryOwnerId) {
+    throw new Response("Gallery not found.", { status: 404, headers: noStore });
+  }
+  const reviewing = intent === "review-gallery-media";
+  const counts = reviewing
+    ? await inspectGalleryMediaErasure(conversation.galleryOwnerId)
+    : await eraseGalleryMedia(conversation.galleryOwnerId);
+  return data({ reviewing, ...counts }, { headers: noStore });
+}
+
+function GalleryMediaRemoval() {
+  const form = useFetcher<typeof action>();
+  const busy = form.state !== "idle";
+  const result = form.data;
+  const reviewing = result?.reviewing;
+  const pending = result && (result.uploads > 0 || result.previews > 0);
+  return (
+    <s-section heading="Gallery media removal">
+      <s-stack gap="base">
+        <s-paragraph>
+          This permanently removes originals and previews across all conversations
+          in this Gallery and closes shopper access to it. The shopper can start a
+          fresh Gallery. Roman keeps conversation metadata and cost records.
+        </s-paragraph>
+        {result && (
+          <s-banner tone={reviewing && pending ? "warning" : "info"}>
+            {pending
+              ? `${result.uploads} uploads and ${result.previews} previews remain to be removed.`
+              : "No Gallery media remains to be removed."}
+            {!reviewing && pending && " Review again to check the pending deletion."}
+          </s-banner>
+        )}
+        {reviewing ? (
+          <form.Form method="post">
+            <input type="hidden" name="intent" value="delete-gallery-media" />
+            <input type="hidden" name="confirmation" value="delete-all" />
+            <s-button type="submit" tone="critical" loading={busy || undefined}>
+              Delete all Gallery media
+            </s-button>
+          </form.Form>
+        ) : (
+          <form.Form method="post">
+            <input type="hidden" name="intent" value="review-gallery-media" />
+            <s-button type="submit" loading={busy || undefined}>
+              Review Gallery media
+            </s-button>
+          </form.Form>
+        )}
+      </s-stack>
+    </s-section>
+  );
+}
 
 function PageLinks({
   section,
@@ -122,6 +214,7 @@ export default function ConversationDetail() {
           <s-paragraph color="subdued">{conversation.origin}</s-paragraph>
         </s-stack>
       </s-section>
+      {inspection.galleryLinked && <GalleryMediaRemoval key={conversation.id} />}
       <s-section heading="Recorded usage">
         <RecordedUsage usage={inspection.usage} />
       </s-section>

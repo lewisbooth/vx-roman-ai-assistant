@@ -36,7 +36,14 @@ const bundle = await build({
         );
         build.onLoad({ filter: /.*/, namespace: "gallery-auth" }, () => ({
           contents:
-            "export const authorizeGallery=(...args)=>mock.galleryAuthorize(...args); export const galleryTokenHash=()=> 'verified-gallery-hash'; export const linkAuthorizedGalleryConversation=(...args)=>mock.galleryLink(...args);",
+            "export const authorizeGallery=(...args)=>mock.galleryAuthorize(...args); export const linkAuthorizedGalleryConversation=(...args)=>mock.galleryLink(...args);",
+        }));
+        build.onResolve(
+          { filter: /transcript\.server$/ },
+          () => ({ path: "transcript", namespace: "transcript" }),
+        );
+        build.onLoad({ filter: /.*/, namespace: "transcript" }, () => ({
+          contents: "export const getHistoryPage=(...args)=>mock.history(...args);",
         }));
         build.onResolve(
           {
@@ -57,10 +64,7 @@ const bundle = await build({
                 : args.path.endsWith("repository.server")
                   ? `export const authorizeCredential=(...args)=>mock.authorize(...args);
               export const createConversation=(...args)=>mock.create(...args);
-              export const bindRestoredShopperProfile=(...args)=>mock.bindShopper(...args);
-              export const legacyRomanProfileToken=()=> 'legacy-shopper-profile';
               export const getSnapshot=(...args)=>mock.snapshot(...args);
-              export const getHistoryPage=(...args)=>mock.history(...args);
               export const appendJourney=(...args)=>mock.journey(...args);
               export const claimToolInvocation=(...args)=>mock.claim(...args);
               export const conversationApiBaseUrl=()=>mock.apiBaseUrl;`
@@ -81,6 +85,7 @@ const bundle = await build({
 const ID = "8e251a70-d0d7-456b-bc61-cfa7678bfc13";
 const REQUEST_ID = "68055cf5-a781-4c1d-a792-42861808b2c7";
 const TOKEN = "A".repeat(43);
+const SHOPPER_TOKEN = "S".repeat(43);
 const SHOP = "hd-dev-single.myshopify.com";
 const ORIGIN = `https://${SHOP}`;
 const SNAPSHOT = {
@@ -158,13 +163,15 @@ function setup() {
         expiresAt: new Date("2026-10-01T00:00:00Z"),
         status: "active",
         galleryOwnerId: null,
+        romanProfileId: REQUEST_ID,
       };
     },
-    create: async (shop, origin, galleryOwnerId) => {
+    create: async (shop, origin, sessionToken, galleryOwnerId) => {
       calls.create++;
       calls.createdWithGallery.push(galleryOwnerId);
       assert.equal(shop, SHOP);
       assert.equal(origin, ORIGIN);
+      assert.equal(sessionToken, SHOPPER_TOKEN);
       return {
         conversationId: ID,
         token: TOKEN,
@@ -262,7 +269,7 @@ function request(
 const bootstrapRequest = (options = {}) =>
   request(`/api/storefront/bootstrap?shop=${SHOP}&signature=fixture`, {
     method: "POST",
-    body: "{}",
+    body: json({ sessionToken: SHOPPER_TOKEN }),
     authorization: false,
     ...options,
   });
@@ -531,7 +538,7 @@ test("the custom storefront bootstraps through signed shop identity even when Or
       request(path, {
         method: "POST",
         origin: suppliedOrigin,
-        body: "{}",
+        body: json({ sessionToken: SHOPPER_TOKEN }),
         authorization: false,
       }),
     );
@@ -542,6 +549,7 @@ test("the custom storefront bootstraps through signed shop identity even when Or
     shop: SHOP,
     origin,
     expiresAt: new Date(),
+    romanProfileId: REQUEST_ID,
   });
   assert.equal(
     (
@@ -643,7 +651,7 @@ test("bootstrap links a saved gallery before returning fresh or resumed conversa
       env.api.bootstrap,
       bootstrapRequest({
         body: json({
-          ...(saved ? { conversationId: ID, token: TOKEN } : {}),
+          ...(saved ? { conversationId: ID, token: TOKEN } : { sessionToken: SHOPPER_TOKEN }),
           gallery: { ownerId: REQUEST_ID, token: TOKEN },
         }),
       }),
@@ -678,7 +686,7 @@ test("a rejected saved gallery cannot create a new chat or start a customer turn
   const response = await run(
     env.api.bootstrap,
     bootstrapRequest({
-      body: json({ gallery: { ownerId: REQUEST_ID, token: TOKEN } }),
+      body: json({ sessionToken: SHOPPER_TOKEN, gallery: { ownerId: REQUEST_ID, token: TOKEN } }),
     }),
   );
   assert.equal(response.status, 401);
@@ -705,29 +713,30 @@ test("bootstrap cannot resume another shop's conversation", async () => {
 
 test("the signed new-chat route forwards shopper identity and surfaces quota refusal while authenticated restore stays available", async () => {
   const env = setup();
-  const sessionToken = "S".repeat(43);
+  const sessionToken = SHOPPER_TOKEN;
   const admissions = [];
   env.mock.create = async (...args) => {
     admissions.push(args);
     throw new env.api.ConversationError(429, "Roman is busy. Please try again later.");
   };
   const post = (body) => run(env.api.bootstrap, bootstrapRequest({ body: json(body) }));
+  assert.equal((await post({})).status, 400);
+  assert.equal((await post({ gallery: { ownerId: REQUEST_ID, token: TOKEN } })).status, 400);
+  assert.equal(env.calls.galleryAuthorizations.length, 0);
   for (const invalid of [null, 42, "short", "/".repeat(43)])
     assert.equal((await post({ sessionToken: invalid })).status, 400);
   assert.equal(admissions.length, 0);
   const rejected = await post({ sessionToken });
   assert.equal(rejected.status, 429);
   assert.equal((await rejected.json()).error.message, "Roman is busy. Please try again later.");
-  assert.deepEqual(admissions, [[SHOP, ORIGIN, undefined, sessionToken]]);
-  const binds = [];
+  assert.deepEqual(admissions, [[SHOP, ORIGIN, sessionToken, undefined]]);
+  assert.equal((await post({ conversationId: ID, token: TOKEN })).status, 200);
   const original = env.mock.authorize;
-  env.mock.authorize = async (...args) => ({ ...await original(...args), status: "active", romanProfileId: null });
-  env.mock.bindShopper = async (credential, value) => binds.push([credential.id, value]);
-  assert.equal((await post({ conversationId: ID, token: TOKEN, sessionToken })).status, 200);
-  assert.deepEqual(binds, [[ID, sessionToken]]);
-  env.mock.authorize = async (...args) => ({ ...await original(...args), status: "active", romanProfileId: REQUEST_ID });
-  assert.equal((await post({ conversationId: ID, token: TOKEN, sessionToken: "T".repeat(43) })).status, 200);
-  assert.equal(binds.length, 1);
+  env.mock.authorize = async (...args) => ({ ...await original(...args), romanProfileId: null });
+  const historic = await post({ conversationId: ID, token: TOKEN });
+  assert.equal(historic.status, 410);
+  assert.equal((await historic.json()).error.code, "conversation_expired");
+  assert.equal(env.calls.snapshot, 1);
   assert.equal(admissions.length, 1);
 });
 
@@ -901,6 +910,7 @@ test("bootstrap rejects mixed, partial and oversized credential bodies", async (
     { token: TOKEN },
     { conversationId: ID },
     { conversationId: ID, token: TOKEN, shop: SHOP },
+    { conversationId: ID, token: TOKEN, sessionToken: SHOPPER_TOKEN },
     { conversationId: ID, token: "x".repeat(44) },
     { gallery: null },
     { gallery: { ownerId: REQUEST_ID } },

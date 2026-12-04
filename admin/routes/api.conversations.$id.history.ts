@@ -1,7 +1,7 @@
 import type { LoaderFunctionArgs } from "react-router";
 import { authenticateConversation } from "../conversations/auth.server";
 import { handleJsonRequest } from "../conversations/http.server";
-import { getHistoryPage } from "../conversations/repository.server";
+import { getHistoryPage } from "../conversations/transcript.server";
 import { ConversationError } from "../conversations/errors.server";
 
 function handle({ request, params }: LoaderFunctionArgs) {

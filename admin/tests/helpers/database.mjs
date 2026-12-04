@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -9,6 +9,18 @@ import { PrismaClient } from "@prisma/client";
 const run = promisify(execFile);
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const prisma = createRequire(import.meta.url).resolve("prisma/build/index.js");
+
+export function createTestConversation(repository, shop, origin, galleryOwnerId) {
+  return repository.createConversation(shop, origin, randomBytes(32).toString("base64url"), galleryOwnerId);
+}
+
+export async function createTestShopperProfile(database, shop, origin) {
+  const { id } = await database.romanProfile.create({
+    data: { id: randomUUID(), tokenHash: randomBytes(32).toString("hex"), shop, origin },
+    select: { id: true },
+  });
+  return id;
+}
 
 function testServerUrl(name) {
   const url = process.env.ROMAN_TEST_DATABASE_URL?.trim();

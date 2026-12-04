@@ -8,7 +8,7 @@ import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
 import sharp from "sharp";
 import { createTestMedia } from "./helpers/blob.mjs";
-import { createTestDatabase } from "./helpers/database.mjs";
+import { createTestDatabase, createTestShopperProfile } from "./helpers/database.mjs";
 
 const require = createRequire(import.meta.url);
 const observation = {
@@ -42,8 +42,9 @@ async function settled(id) {
 }
 async function fixture() {
   const owner = await database.galleryOwner.create({ data: { id: randomUUID(), shop: "test.myshopify.com", origin: "https://test.example", tokenHash: randomUUID() } });
-  const conversation = await database.conversation.create({ data: { id: randomUUID(), shop: owner.shop, origin: owner.origin, galleryOwnerId: owner.id, credentialHash: randomUUID(), credentialExpiresAt: new Date(Date.now() + 60000) } });
-  const upload = { requestId: randomUUID(), title: "Living room", cleanup: true, consent: true, bytes, contentType: "image/jpeg" };
+  const romanProfileId = await createTestShopperProfile(database, owner.shop, owner.origin);
+  const conversation = await database.conversation.create({ data: { id: randomUUID(), shop: owner.shop, origin: owner.origin, galleryOwnerId: owner.id, romanProfileId, credentialHash: randomUUID(), credentialExpiresAt: new Date(Date.now() + 60000) } });
+  const upload = { requestId: randomUUID(), title: "Living room", consent: true, bytes, contentType: "image/jpeg" };
   return { owner, conversation, upload };
 }
 before(async () => {

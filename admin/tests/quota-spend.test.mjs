@@ -82,7 +82,7 @@ test("hourly rolling spend includes all shops and legacy receipts while each vis
   const job = await db.visualizationJob.create({ data: {
     id: randomUUID(), ownerId, windowId: photo.id, conversationId: galleryChat.id, requestId: randomUUID(),
     requestHash: "image", windowRevision: 1, windowTitle: photo.title, sourceAssetKey: photo.assetKey,
-    productPath: "/products/blind", productTitle: "Blind", cleanup: true, promptVersion: "v37",
+    productPath: "/products/blind", productTitle: "Blind", promptVersion: "v37",
     width: 1024, height: 1024, deadlineAt: now, status: "completed", createdAt: current.startedAt,
   } });
   for (const [index, usd] of [1.25, 2].entries()) {

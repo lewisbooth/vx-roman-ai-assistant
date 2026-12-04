@@ -1,67 +1,32 @@
-import { parseCheckoutCall } from "../../../shared/checkout";
-import { GALLERY_STORAGE_KEY, isMediaId, isMediaPart, isWindowPhotoDto } from "../../../shared/visualizations";
+import { GALLERY_STORAGE_KEY, isMediaId } from "../../../shared/visualizations";
 import {
   MAX_MESSAGE_LENGTH,
   requiresDurableReceipt,
-  CONVERSATION_HISTORY_PAGE_SIZE,
-  MAX_HISTORY_UPDATES,
   CONVERSATION_STORAGE_KEY,
   type ConversationBootstrap,
-  type ConversationHistoryEntry,
-  type ConversationHistoryPage,
   type ConversationCredential,
-  type ConversationSnapshot,
   type ConversationMessage,
   type ConversationReadVersion,
-  type ConversationTurnAccepted,
-  type ConversationTurnFinished,
   type BrowserToolInvocation,
   type ToolClaim,
 } from "../../../shared/conversation";
-import { isCatalogTool, parseCatalogCall } from "../../../shared/catalog-tools";
+import { isCatalogTool } from "../../../shared/catalog-tools";
 import type { CatalogQueryError } from "../../../shared/catalog";
 import { CatalogRequestError } from "../tools/catalog";
-import { parseViewCall } from "../../../shared/assistant-view";
-import { parseGuideLibraryCall } from "../../../shared/guide-library";
-import { parseStoreSupportCall } from "../../../shared/store-support";
 import {
-  isProductConfigurationTool,
-  parseProductConfigurationCall,
-} from "../../../shared/product-configuration";
-import {
-  parseGuidePart,
-  parseProductGuidesCall,
-} from "../../../shared/product-guides";
-import {
-  isCartTool,
-  parseCartAddedProduct,
-  parseCartAddedSample,
-  parseCartCall,
-} from "../../../shared/cart-tools";
-import {
-  parseApplyMeasurementsCommand,
   parseMeasurementCall,
   parseMeasurementToolResult,
 } from "../../../shared/measurements";
-import {
-  parseNavigationCommand,
-  parseNavigationPart,
-} from "../../../shared/navigation-tool";
+import { parseNavigationCommand } from "../../../shared/navigation-tool";
 import { productPagePath } from "../../../shared/product-path";
 import {
   currentQuestion,
   isQuestionAnswer,
-  parseMeasurementRange,
-  parseQuestionAnswerReference,
-  parseVoiceInputReference,
-  parseQuestionPart,
   type QuestionAnswerReference,
   type VoiceSelectionInput,
 } from "../../../shared/questions";
 import {
-  isProductListPart,
   parseProductChoice,
-  parseProductChoiceReference,
   productChoiceText,
   type ProductChoiceReference,
   type ProductChoice,
@@ -73,22 +38,25 @@ import type {
 import { isConversationStorefront } from "../../../shared/storefronts";
 import type { ConversationClient, ConversationClientState } from "./types";
 import { createConversationHistory } from "./history";
+import {
+  decodeTurnPatch,
+  isConversationCredential,
+  isConversationHistoryPage,
+  isConversationSnapshot,
+  isRecord,
+  type ReplyIdentity,
+} from "./response-decoders";
 import { shopperToken } from "./shopper-token";
 import { followReplyEvents } from "./reply-events";
+import { SessionRequestError } from "./request-error";
+import { createVoiceLifecycle } from "./voice-lifecycle";
 import { markReply, replyPerformance } from "../reply-performance";
 import { persistWelcomeState } from "../welcome-state";
-import {
-  createVoiceConnection,
-  MicrophonePermissionError,
-} from "./voice-connection";
+import { MicrophonePermissionError } from "./voice-connection";
 import {
   DEFAULT_LIVE_VOICE,
   canRecoverVoice,
   isLiveVoice,
-  parseVoiceEventPart,
-  parseVoiceTurnPart,
-  isVoiceCloseReason,
-  VOICE_IDLE_WARNING_MS,
   type LiveVoice,
   type VoiceClientState,
   type VoiceCloseReason,
@@ -128,9 +96,9 @@ function readCartHandoff(conversationId: string): CartHandoff | undefined {
     if (!stored) return;
     const value: unknown = JSON.parse(stored);
     if (
-      record(value) && value.conversationId === conversationId &&
+      isRecord(value) && value.conversationId === conversationId &&
       typeof value.toolId === "string" && UUID.test(value.toolId) &&
-      record(value.claim) && typeof value.claim.clientId === "string" && UUID.test(value.claim.clientId) &&
+      isRecord(value.claim) && typeof value.claim.clientId === "string" && UUID.test(value.claim.clientId) &&
       typeof value.claim.claimToken === "string" && /^[A-Za-z0-9_-]{43}$/.test(value.claim.claimToken) &&
       typeof value.productPath === "string" && typeof value.url === "string" &&
       typeof value.expiresAt === "number" && Number.isSafeInteger(value.expiresAt) && value.expiresAt > Date.now()
@@ -152,12 +120,6 @@ const idleVoice: VoiceClientState = {
   error: null,
 };
 
-function voiceIdleWarningAt(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0
-    ? performance.now() + value - VOICE_IDLE_WARNING_MS
-    : null;
-}
-
 function latestVoiceCaption(
   messages: readonly ConversationMessage[],
 ): string | null {
@@ -176,399 +138,8 @@ function latestVoiceCaption(
   return null;
 }
 
-function voiceSnapshot(value: unknown) {
-  return (
-    value == null ||
-    (record(value) &&
-      typeof value.id === "string" &&
-      UUID.test(value.id) &&
-      typeof value.clientId === "string" &&
-      UUID.test(value.clientId) &&
-      ["starting", "active", "closed", "failed"].includes(
-        String(value.status),
-      ) &&
-      (value.error === undefined || typeof value.error === "string") &&
-      (value.closeReason === undefined || isVoiceCloseReason(value.closeReason)))
-  );
-}
-
-function record(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
-
-function validGuidePart(value: unknown) {
-  try {
-    parseGuidePart(value, window.location.origin);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function validQuestionPart(value: unknown) {
-  try {
-    parseQuestionPart(value);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function validMeasurementRange(value: unknown) {
-  if (!record(value) || typeof value.questionId !== "string" || !UUID.test(value.questionId)) return false;
-  try {
-    parseMeasurementRange(value.range);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function validProductChoice(value: unknown) {
-  try {
-    parseProductChoiceReference(value);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function validQuestionAnswer(value: unknown) {
-  try {
-    parseQuestionAnswerReference(value);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function validVoiceInput(value: unknown) {
-  try {
-    parseVoiceInputReference(value);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function validVoiceEvent(value: unknown) {
-  try {
-    parseVoiceEventPart(value);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function validVoiceTurn(value: unknown) {
-  try { parseVoiceTurnPart(value); return true; }
-  catch { return false; }
-}
-
-function validNavigationPart(value: unknown) {
-  try {
-    parseNavigationPart(value);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function validCartAddedPart(value: Record<string, unknown>) {
-  if (
-    value.version !== 1 ||
-    typeof value.invocationId !== "string" ||
-    !UUID.test(value.invocationId) ||
-    Object.keys(value).some(
-      (key) => !["type", "version", "invocationId", "product"].includes(key),
-    )
-  )
-    return false;
-  try {
-    parseCartAddedProduct(value.product);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function validCartSampleAddedPart(value: Record<string, unknown>) {
-  if (
-    value.version !== 1 ||
-    typeof value.invocationId !== "string" ||
-    !UUID.test(value.invocationId) ||
-    Object.keys(value).some(
-      (key) => !["type", "version", "invocationId", "sample"].includes(key),
-    )
-  )
-    return false;
-  try {
-    parseCartAddedSample(value.sample);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function credential(value: unknown): value is ConversationCredential {
-  if (
-    !record(value) ||
-    typeof value.conversationId !== "string" ||
-    !UUID.test(value.conversationId) ||
-    typeof value.token !== "string" ||
-    !/^[A-Za-z0-9_-]{43}$/.test(value.token) ||
-    typeof value.expiresAt !== "string" ||
-    !Number.isFinite(Date.parse(value.expiresAt)) ||
-    typeof value.apiBaseUrl !== "string"
-  )
-    return false;
-  try {
-    const url = new URL(value.apiBaseUrl);
-    return (
-      url.protocol === "https:" &&
-      !url.username &&
-      !url.password &&
-      !url.search &&
-      !url.hash &&
-      url.pathname === "/api/conversations"
-    );
-  } catch {
-    return false;
-  }
-}
-
-function snapshot(value: unknown): value is ConversationSnapshot {
-  if (!record(value) || !validHistoryPage(value.history)) return false;
-  const historyStart = value.history.start;
-  return (
-    typeof value.id === "string" &&
-    UUID.test(value.id) &&
-    typeof value.busy === "boolean" &&
-    (value.status === "active" || value.status === "ended") &&
-    Number.isSafeInteger(value.revision) &&
-    Number(value.revision) >= 0 &&
-    (value.readingGuides === undefined ||
-      (value.status === "active" &&
-        value.busy &&
-        Array.isArray(value.readingGuides) &&
-        value.readingGuides.length >= 1 &&
-        value.readingGuides.length <= 2 &&
-        new Set(value.readingGuides).size === value.readingGuides.length &&
-        value.readingGuides.every(
-          (kind) => kind === "measuring" || kind === "fitting",
-        ))) &&
-    voiceSnapshot(value.voice) &&
-    Array.isArray(value.tools) &&
-    value.tools.length <= 12 &&
-    value.tools.every((tool) => {
-      if (
-        !record(tool) ||
-        typeof tool.id !== "string" ||
-        !UUID.test(tool.id) ||
-        (tool.status !== "pending" && tool.status !== "running")
-      )
-        return false;
-      try {
-        const name = String(tool.name);
-        if (tool.name === "navigate") {
-          const path = parseNavigationCommand(tool.arguments);
-          if (tool.allowCartHandoff !== undefined &&
-              (tool.allowCartHandoff !== true || path.currentProduct || productPagePath(path.path) !== path.path))
-            return false;
-        } else if (tool.name === "show_view") parseViewCall(tool.arguments);
-        else if (tool.name === "open_checkout") parseCheckoutCall(tool.arguments);
-        else if (isCartTool(String(tool.name)))
-          parseCartCall(String(tool.name), tool.arguments);
-        else if (tool.name === "apply_measurements")
-          parseApplyMeasurementsCommand(tool.arguments);
-        else if (tool.name === "get_product_guides")
-          parseProductGuidesCall(tool.arguments);
-        else if (tool.name === "discover_guides")
-          parseGuideLibraryCall(tool.arguments);
-        else if (tool.name === "get_store_support")
-          parseStoreSupportCall(tool.arguments);
-        else if (isProductConfigurationTool(name))
-          parseProductConfigurationCall(name, tool.arguments);
-        else parseCatalogCall(String(tool.name), tool.arguments);
-        return true;
-      } catch {
-        return false;
-      }
-    }) &&
-    Array.isArray(value.messages) &&
-    value.messages.length <= CONVERSATION_HISTORY_PAGE_SIZE + MAX_HISTORY_UPDATES &&
-    value.messages.every(validMessage) &&
-    Array.isArray(value.historyUpdates) && value.historyUpdates.length <= MAX_HISTORY_UPDATES &&
-    value.historyUpdates.every(entry => validHistoryEntry(entry) && "message" in entry && entry.sequence < historyStart) &&
-    new Set(value.historyUpdates.map(entry => entry.sequence)).size === value.historyUpdates.length &&
-    record(value.current) &&
-    typeof value.current.hasCustomerReply === "boolean" &&
-    (value.current.galleryEnabled === undefined || typeof value.current.galleryEnabled === "boolean") &&
-    (value.current.selectedWindow === undefined || value.current.selectedWindow === null || isWindowPhotoDto(value.current.selectedWindow)) &&
-    (value.current.pendingQuestion === null || validQuestionPart(value.current.pendingQuestion)) &&
-    (value.current.measurementRange === undefined || validMeasurementRange(value.current.measurementRange)) &&
-    (value.current.catalogueRetry === undefined || (
-      record(value.current.catalogueRetry) &&
-      typeof value.current.catalogueRetry.at === "number" &&
-      Number.isSafeInteger(value.current.catalogueRetry.at) &&
-      value.current.catalogueRetry.at > 0 &&
-      value.current.catalogueRetry.at <= 8.64e15 &&
-      typeof value.current.catalogueRetry.automatic === "boolean"
-    )) &&
-    (value.current.activeProduct === null || (record(value.current.activeProduct) &&
-      typeof value.current.activeProduct.path === "string" && /^\/products\/[a-z0-9][a-z0-9-]*$/i.test(value.current.activeProduct.path) &&
-      typeof value.current.activeProduct.title === "string"))
-  );
-}
-
-function validMessage(message: unknown): message is ConversationMessage {
-  return record(message) &&
-        typeof message.id === "string" &&
-        (message.role === "user" ||
-          message.role === "assistant" ||
-          message.role === "context") &&
-        ["pending", "complete", "failed"].includes(String(message.status)) &&
-        typeof message.createdAt === "string" &&
-        (message.requestId === undefined ||
-          (message.role === "user" &&
-            typeof message.requestId === "string" &&
-            UUID.test(message.requestId))) &&
-        (message.error === undefined || typeof message.error === "string") &&
-        Array.isArray(message.parts) &&
-        message.parts.every(
-          (part) =>
-            record(part) &&
-            ((part.type === "text" &&
-              typeof part.text === "string" &&
-              (part.questionAnswer === undefined ||
-                (message.role === "user" &&
-                  validQuestionAnswer(part.questionAnswer))) &&
-              (part.productChoice === undefined ||
-                (message.role === "user" &&
-                  part.questionAnswer === undefined &&
-                  validProductChoice(part.productChoice))) &&
-              (part.voiceInput === undefined ||
-                (message.role === "user" &&
-                  part.questionAnswer === undefined &&
-                  part.productChoice === undefined &&
-                  validVoiceInput(part.voiceInput)))) ||
-              (part.type === "guides" && validGuidePart(part)) ||
-              (part.type === "media" && isMediaPart(part)) ||
-              (part.type === "question" && validQuestionPart(part)) ||
-              (part.type === "voice_event" &&
-                message.role === "context" &&
-                validVoiceEvent(part)) ||
-              (part.type === "voice_turn" &&
-                message.role === "context" && validVoiceTurn(part)) ||
-              (part.type === "navigation" && validNavigationPart(part)) ||
-              (part.type === "cart_added" && validCartAddedPart(part)) ||
-              (part.type === "cart_sample_added" &&
-                validCartSampleAddedPart(part)) ||
-              (part.type === "voice" &&
-                part.version === 1 &&
-                typeof part.voiceId === "string" &&
-                UUID.test(part.voiceId) &&
-                typeof part.text === "string" &&
-                part.text.length <= 2000 * CONVERSATION_HISTORY_PAGE_SIZE &&
-                typeof part.startMs === "number" &&
-                Number.isFinite(part.startMs) &&
-                Number(part.startMs) >= 0 &&
-                typeof part.endMs === "number" &&
-                Number.isFinite(part.endMs) &&
-                Number(part.endMs) >= Number(part.startMs)) ||
-              isProductListPart(part) ||
-              (part.type === "page_view" &&
-                part.version === 1 &&
-                typeof part.title === "string" &&
-                typeof part.path === "string" &&
-                /^\/(?!\/)[^?#]*$/.test(part.path) &&
-                typeof part.occurredAt === "string")),
-        );
-}
-
-function validHistoryEntry(entry: unknown): entry is ConversationHistoryEntry {
-  if (!record(entry) || !Number.isSafeInteger(entry.sequence) || Number(entry.sequence) < 0) return false;
-  if ("message" in entry) return validMessage(entry.message);
-  if (!record(entry.caption)) return false;
-  const caption = entry.caption;
-  return typeof caption.id === "string" && typeof caption.voiceId === "string" && UUID.test(caption.voiceId) &&
-    caption.sequence === entry.sequence && (caption.role === "user" || caption.role === "assistant") &&
-    typeof caption.text === "string" && caption.text.length <= 2000 && typeof caption.createdAt === "string" &&
-    typeof caption.startMs === "number" && Number.isFinite(caption.startMs) && caption.startMs >= 0 &&
-    typeof caption.endMs === "number" && Number.isFinite(caption.endMs) && caption.endMs >= caption.startMs;
-}
-
-function validHistoryPage(value: unknown): value is ConversationHistoryPage {
-  return record(value) && Number.isSafeInteger(value.start) && Number(value.start) >= 0 &&
-    Number.isSafeInteger(value.end) && Number(value.end) >= Number(value.start) &&
-    Number(value.end) - Number(value.start) <= CONVERSATION_HISTORY_PAGE_SIZE &&
-    value.before === (value.start || null) && Array.isArray(value.entries) &&
-    value.entries.length <= CONVERSATION_HISTORY_PAGE_SIZE &&
-    value.entries.every(entry => validHistoryEntry(entry) && entry.sequence >= Number(value.start) && entry.sequence < Number(value.end)) &&
-    new Set(value.entries.map(entry => entry.sequence)).size === value.entries.length;
-}
-
-type ReplyIdentity = Pick<ConversationTurnAccepted, "assistantId" | "requestId" | "revision">;
-
 function supportsReplyEvents() {
   return typeof ReadableStream !== "undefined" && typeof TextDecoder !== "undefined";
-}
-
-function turnPatch(
-  value: Record<string, unknown>,
-  base: ConversationSnapshot,
-  identity: Omit<ReplyIdentity, "revision">,
-  kind: ConversationTurnAccepted["kind"] | ConversationTurnFinished["kind"],
-): ConversationSnapshot | undefined {
-  const accepted = kind === "turnAccepted";
-  const size = accepted ? 2 : 1;
-  const end = base.history.end + (accepted ? size : 0);
-  const page = value.history;
-  if (
-    value.kind !== kind || value.id !== base.id ||
-    value.requestId !== identity.requestId || value.assistantId !== identity.assistantId ||
-    value.streamRevision !== 0 || value.fromRevision !== base.revision ||
-    value.revision !== base.revision + 1 ||
-    !validHistoryPage(page) || page.start !== end - size || page.end !== end ||
-    page.entries.length !== size
-  )
-    return;
-  const messages = page.entries.flatMap((entry) => "message" in entry ? [entry.message] : []);
-  const assistant = page.entries.at(-1);
-  if (
-    messages.length !== size || !assistant || !("message" in assistant) ||
-    assistant.sequence !== end - 1 || assistant.message.role !== "assistant" ||
-    assistant.message.id !== identity.assistantId ||
-    assistant.message.status !== (accepted ? "pending" : "complete") ||
-    (accepted
-      ? messages[0].role !== "user" || messages[0].status !== "complete" ||
-        messages[0].requestId !== identity.requestId
-      : !base.messages.some((message) =>
-        message.id === identity.assistantId && message.role === "assistant" && message.status === "pending"))
-  )
-    return;
-  const patched = {
-    ...base,
-    revision: value.revision,
-    streamRevision: 0,
-    history: page,
-    historyUpdates: [],
-    messages,
-    busy: accepted,
-    current: accepted
-      ? { ...base.current, pendingQuestion: null, measurementRange: undefined, catalogueRetry: undefined, hasCustomerReply: true }
-      : value.current,
-  };
-  return snapshot(patched) ? patched : undefined;
-}
-
-class SessionRequestError extends Error {
-  constructor(
-    message: string,
-    readonly status = 0,
-  ) {
-    super(message);
-  }
 }
 
 function pendingUserMessage(
@@ -646,14 +217,9 @@ export function createConversationClient(
   let epoch = 0;
   let ending = false;
   let voiceEpoch = 0;
-  let voiceActivityVersion = 0;
   let voiceId: string | undefined;
-  let voiceConnection: ReturnType<typeof createVoiceConnection> | undefined;
   // Customer capture preference survives only this voice session's reconnects.
   let microphoneMuted = false;
-  let heartbeatTimer: number | undefined;
-  let heartbeatTimeoutTimer: number | undefined;
-  let heartbeatController: AbortController | undefined;
   let voiceRecoveryEnabled = false;
   let voiceRecoveryAttempts = 0;
   let voiceRecoveryEpoch = 0;
@@ -705,6 +271,11 @@ export function createConversationClient(
   let uncertainMeasurement: { requestId: string; key: string } | null = null;
   const listeners = new Set<() => void>();
   const lifetime = new AbortController();
+  const voiceLifecycle = createVoiceLifecycle({
+    heartbeat: (id, signal) => rawApi("/voice/" + id + "/heartbeat", { clientId }, signal),
+    setIdleWarning: (at) => update({ voiceIdleWarningAt: at }),
+    onFailure: failVoice,
+  });
 
   function update(change: Partial<ConversationClientState>) {
     if (state.availability === "suspended" && "error" in change)
@@ -820,7 +391,7 @@ export function createConversationClient(
         );
         if (
           failureVersion === availabilityFailureVersion &&
-          record(result) &&
+          isRecord(result) &&
           (result.status === "available" ||
             result.status === "degraded" ||
             result.status === "suspended")
@@ -919,8 +490,8 @@ export function createConversationClient(
       if (!response.ok) {
         if (
           response.status === 503 &&
-          record(body) &&
-          record(body.error) &&
+          isRecord(body) &&
+          isRecord(body.error) &&
           body.error.code === "SERVICE_UNAVAILABLE"
         ) {
           availabilityFailureVersion++;
@@ -932,8 +503,8 @@ export function createConversationClient(
           response.status === 403 ||
           response.status >= 500
             ? CONNECTION_ERROR
-            : record(body) &&
-                record(body.error) &&
+            : isRecord(body) &&
+                isRecord(body.error) &&
                 typeof body.error.message === "string"
               ? body.error.message
               : "Roman could not complete the request. Please try again.";
@@ -966,10 +537,15 @@ export function createConversationClient(
     let gallery: { ownerId: string; token: string } | undefined;
     try {
       const stored: unknown = JSON.parse(window.localStorage.getItem(GALLERY_STORAGE_KEY) ?? "null");
-      if (record(stored) && isMediaId(stored.ownerId) && typeof stored.token === "string" && /^[A-Za-z0-9_-]{43}$/.test(stored.token)) gallery = { ownerId: stored.ownerId, token: stored.token };
+      if (isRecord(stored) && isMediaId(stored.ownerId) && typeof stored.token === "string" && /^[A-Za-z0-9_-]{43}$/.test(stored.token)) gallery = { ownerId: stored.ownerId, token: stored.token };
     } catch { /* Gallery persistence is optional; its owner reports storage availability. */ }
-    const token = shopperToken(gallery?.token ?? resume?.token);
-    const sessionToken = typeof token === "string" ? token : await token;
+    let identity: { conversationId: string; token: string } | { sessionToken: string };
+    if (resume) {
+      identity = { conversationId: resume.conversationId, token: resume.token };
+    } else {
+      const token = shopperToken();
+      identity = { sessionToken: typeof token === "string" ? token : await token };
+    }
     if (requestedEpoch !== epoch || disposed)
       throw new SessionRequestError("The conversation has changed.");
     const url = new URL("/apps/roman/bootstrap", window.location.origin);
@@ -979,7 +555,7 @@ export function createConversationClient(
       mode: "same-origin",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sessionToken, ...(resume ? { conversationId: resume.conversationId, token: resume.token } : {}), ...(includeGallery && gallery ? { gallery } : {}) }),
+      body: JSON.stringify({ ...identity, ...(includeGallery && gallery ? { gallery } : {}) }),
     });
     let result: unknown;
     try { result = await sendBootstrap(true); }
@@ -994,9 +570,9 @@ export function createConversationClient(
     if (requestedEpoch !== epoch || disposed)
       throw new SessionRequestError("The conversation has changed.");
     if (
-      !credential(result) ||
-      !record(result) ||
-      !snapshot(result.conversation) ||
+      !isConversationCredential(result) ||
+      !isRecord(result) ||
+      !isConversationSnapshot(result.conversation, window.location.origin) ||
       result.conversation.id !== result.conversationId
     ) {
       throw new SessionRequestError(
@@ -1060,7 +636,7 @@ export function createConversationClient(
     const sequence = ++apiSequence;
     const isRead = path === "" && body === undefined;
     const requestedVersion = isRead && !forceSnapshot ? readVersion : undefined;
-    const postedRequest = path === "/messages" && record(body) ? body : undefined;
+    const postedRequest = path === "/messages" && isRecord(body) ? body : undefined;
     const postedRequestId = typeof postedRequest?.requestId === "string"
       ? postedRequest.requestId : undefined;
     const previous = state.conversation;
@@ -1085,7 +661,7 @@ export function createConversationClient(
     const requestedAt = timing ? timing.now() : undefined;
     let result = await rawApi(`${path}${query}`, body);
     const version =
-      record(result) &&
+      isRecord(result) &&
       Number.isSafeInteger(result.revision) &&
       Number(result.revision) >= 0 &&
       Number.isSafeInteger(result.streamRevision) &&
@@ -1096,7 +672,7 @@ export function createConversationClient(
           }
         : undefined;
     let acceptedReply: ReplyIdentity | undefined;
-    if (record(result) && (result.kind === "turnAccepted" || result.kind === "turnFinished")) {
+    if (isRecord(result) && (result.kind === "turnAccepted" || result.kind === "turnFinished")) {
       const base = state.conversation;
       const accepted = result.kind === "turnAccepted";
       const identity = accepted
@@ -1106,7 +682,7 @@ export function createConversationClient(
         : expectedReply === compactReply && requestedStream === replyStream ? expectedReply : undefined;
       const patched = identity && base && base.id === access?.conversationId &&
         base.revision === (accepted ? admissionBase : expectedReply?.revision)
-        ? turnPatch(result, base, identity, result.kind)
+        ? decodeTurnPatch(result, base, identity, result.kind, window.location.origin)
         : undefined;
       if (!patched) {
         if (forceSnapshot)
@@ -1121,7 +697,7 @@ export function createConversationClient(
       if (accepted && identity) acceptedReply = { ...identity, revision: patched.revision };
       result = patched;
     }
-    if (record(result) && result.unchanged === true) {
+    if (isRecord(result) && result.unchanged === true) {
       if (
         !isRead ||
         !requestedVersion ||
@@ -1142,7 +718,7 @@ export function createConversationClient(
       throw new SessionRequestError(
         "Roman received an invalid conversation version.",
       );
-    if (!snapshot(result) || result.id !== access?.conversationId)
+    if (!isConversationSnapshot(result, window.location.origin) || result.id !== access?.conversationId)
       throw new SessionRequestError(
         "Roman received an invalid conversation response.",
       );
@@ -1175,7 +751,7 @@ export function createConversationClient(
         (latestVoiceCaption(result.messages) !==
           latestVoiceCaption(state.conversation?.messages ?? []) ||
           result.busy !== state.conversation?.busy);
-      if (voiceActivity) voiceActivityVersion++;
+      if (voiceActivity) voiceLifecycle.noteActivity();
       history.merge(result.history, version ?? { revision: result.revision, streamRevision: 0 }, result.historyUpdates);
       const messages = history.messages();
       if (timing && requestedStream && replyStream === requestedStream && result.status === "active" &&
@@ -1224,9 +800,9 @@ export function createConversationClient(
     try {
       const result = await rawApi(`/history?before=${before}`, undefined, lifetime.signal);
       if (requestedEpoch !== epoch || disposed) return;
-      if (!record(result) || result.id !== access?.conversationId ||
+      if (!isRecord(result) || result.id !== access?.conversationId ||
         !Number.isSafeInteger(result.revision) || Number(result.revision) < 0 ||
-        !validHistoryPage(result.history) || result.history.end !== before)
+        !isConversationHistoryPage(result.history, window.location.origin) || result.history.end !== before)
         throw new SessionRequestError("Roman received an invalid history page.");
       history.merge(result.history, { revision: Number(result.revision), streamRevision: 0 });
       if (state.conversation)
@@ -1298,7 +874,7 @@ export function createConversationClient(
     }
     if (leavingForCartHandoff || toolAttempts.has(tool.id)) return;
     const command = parseNavigationCommand(tool.arguments);
-    if (tool.status !== "running" || !tool.allowCartHandoff || command.path !== receipt.productPath) {
+    if (tool.status !== "running" || !command.allowCartHandoff || command.path !== receipt.productPath) {
       clearCartHandoff();
       return;
     }
@@ -1442,8 +1018,8 @@ export function createConversationClient(
     if (attempt.attempts++ >= 5) return;
     if (!attempt.outcome) {
       const claimed = await rawApi(`/tools/${tool.id}/claim`, attempt.claim);
-      if (!record(claimed) || claimed.claimed !== true) {
-        if (record(claimed) && claimed.claimed === false) {
+      if (!isRecord(claimed) || claimed.claimed !== true) {
+        if (isRecord(claimed) && claimed.claimed === false) {
           toolAttempts.delete(tool.id);
           return false;
         }
@@ -1468,14 +1044,10 @@ export function createConversationClient(
           );
         if (tool.name === "navigate") {
           const command = parseNavigationCommand(tool.arguments);
-          const result = await executor!.execute(
-            "navigate",
-            tool.allowCartHandoff ? { path: command.path, allowCartHandoff: true } : command,
-            signal,
-          );
+          const result = await executor!.execute("navigate", command, signal);
           if (result.status === "cart_handoff") {
             signal.throwIfAborted();
-            if (!tool.allowCartHandoff || !access ||
+            if (!command.allowCartHandoff || !access ||
                 disposed || ending || endingRequested || pageHidden || isSuspended() ||
                 startedEpoch !== epoch || voiceId ||
                 state.conversation?.voice?.status === "starting" ||
@@ -1729,16 +1301,9 @@ export function createConversationClient(
 
   function closeVoiceLocally(abortTool = true) {
     voiceEpoch++;
-    voiceActivityVersion++;
-    update({ voiceIdleWarningAt: null });
+    voiceLifecycle.close();
     queuedVoiceInput?.cancel?.();
     queuedVoiceInput = undefined;
-    voiceConnection?.close();
-    voiceConnection = undefined;
-    window.clearTimeout(heartbeatTimer);
-    window.clearTimeout(heartbeatTimeoutTimer);
-    heartbeatController?.abort();
-    heartbeatController = undefined;
     window.clearTimeout(voiceStableTimer);
     if (abortTool && !(isSuspended() && activeToolClaimed))
       toolController?.abort();
@@ -1938,7 +1503,7 @@ export function createConversationClient(
       ),
       voiceIdleWarningAt: null,
     });
-    voiceActivityVersion++;
+    voiceLifecycle.noteActivity();
     try {
       if (starting) {
         await Promise.race([starting, cancelled!]);
@@ -2188,60 +1753,6 @@ export function createConversationClient(
       .catch(() => { if (recover) scheduleVoiceRecovery(); });
   }
 
-  function scheduleHeartbeat(id: string, startedVoiceEpoch: number, retry = false) {
-    window.clearTimeout(heartbeatTimer);
-    const current = () => !disposed && !ending && !isSuspended() &&
-      voiceId === id && startedVoiceEpoch === voiceEpoch;
-    if (!current()) return;
-    heartbeatTimer = window.setTimeout(() => {
-      heartbeatTimer = undefined;
-      if (!current()) return;
-      const activityVersion = voiceActivityVersion;
-      const controller = new AbortController();
-      heartbeatController = controller;
-      // 20s interval + two 5s attempts + 1s retry stays within the 45s lease.
-      const timeout = window.setTimeout(() => controller.abort(), 5_000);
-      heartbeatTimeoutTimer = timeout;
-      void rawApi(`/voice/${id}/heartbeat`, { clientId }, controller.signal)
-        .then((result) => {
-          if (!current() || controller.signal.aborted) return;
-          if (!record(result) || result.ok !== true)
-            throw new Error("Voice heartbeat failed.");
-          if (
-            voiceId === id &&
-            startedVoiceEpoch === voiceEpoch &&
-            activityVersion === voiceActivityVersion
-          )
-            update({
-              voiceIdleWarningAt: voiceIdleWarningAt(result.idleRemainingMs),
-            });
-          scheduleHeartbeat(id, startedVoiceEpoch);
-        })
-        .catch((error: unknown) => {
-          if (!current()) return;
-          if (error instanceof SessionRequestError && error.status === 429) {
-            failVoice(error.message, "policy");
-            return;
-          }
-          if (!retry && error instanceof SessionRequestError &&
-              (error.status === 0 || error.status >= 500)) {
-            scheduleHeartbeat(id, startedVoiceEpoch, true);
-            return;
-          }
-          const message =
-            "Voice lost its connection. Your microphone has stopped; start voice again to reconnect.";
-          failVoice(message, "transport_lost");
-        })
-        .finally(() => {
-          window.clearTimeout(timeout);
-          if (heartbeatController === controller) {
-            heartbeatController = undefined;
-            heartbeatTimeoutTimer = undefined;
-          }
-        });
-    }, retry ? 1_000 : 20_000);
-  }
-
   function startVoice(recovery = false) {
     if (voiceStart)
       return Promise.reject(new Error("Voice is already connecting."));
@@ -2289,12 +1800,11 @@ export function createConversationClient(
       voice: { status: "starting", muted: microphoneMuted, error: null },
       error: null,
     });
-    const connection = createVoiceConnection((message, reason) => {
+    const connection = voiceLifecycle.open((message, reason) => {
       if (!current()) return;
       failVoice(message, reason);
     });
     connection.setMicrophoneMuted(microphoneMuted);
-    voiceConnection = connection;
     try {
       // Permission precedes bootstrap, so denying the microphone creates no chat.
       const sdp = await connection.prepare(async () => {
@@ -2319,14 +1829,14 @@ export function createConversationClient(
         return;
       }
       if (
-        !record(result) ||
+        !isRecord(result) ||
         result.voiceId !== id ||
         typeof result.sdp !== "string" ||
         !result.sdp ||
         result.sdp.length > 65_536
       )
         throw new Error("Roman received an invalid voice connection response.");
-      scheduleHeartbeat(id, startedVoiceEpoch);
+      voiceLifecycle.startHeartbeat(id, () => current() && !isSuspended() && voiceId === id);
       schedulePoll();
       await connection.connect(result.sdp, async () => {
         if (!current()) throw new Error("Voice was stopped.");
@@ -2335,7 +1845,7 @@ export function createConversationClient(
           input.claimed = true;
           input.voiceId = id;
         }
-        const activityVersion = voiceActivityVersion;
+        const updateIdleWarning = voiceLifecycle.idleWarningUpdate();
         const ready = await rawApi(`/voice/${id}/ready`, {
           clientId,
           ...(input
@@ -2343,12 +1853,9 @@ export function createConversationClient(
             : {}),
         });
         if (!current()) return;
-        if (!record(ready) || ready.ok !== true)
+        if (!isRecord(ready) || ready.ok !== true)
           throw new Error("Roman could not begin voice. Please try again.");
-        if (activityVersion === voiceActivityVersion)
-          update({
-            voiceIdleWarningAt: voiceIdleWarningAt(ready.idleRemainingMs),
-          });
+        updateIdleWarning(ready.idleRemainingMs);
       });
       if (!current()) return;
       update({ voice: { status: "active", muted: microphoneMuted, error: null } });
@@ -2455,7 +1962,7 @@ export function createConversationClient(
     } catch {
       saved = access ?? resumeAccess;
     }
-    if (!credential(saved)) {
+    if (!isConversationCredential(saved)) {
       if (access || resumeAccess || state.restoring || saved != null) reset();
       return;
     }
@@ -2508,10 +2015,11 @@ export function createConversationClient(
   return {
     noteMediaActivity() {
       if (!voiceId || disposed || ending || state.voice.status !== "active") return;
-      const version = ++voiceActivityVersion;
+      voiceLifecycle.noteActivity();
+      const updateIdleWarning = voiceLifecycle.idleWarningUpdate();
       update({ voiceIdleWarningAt: null });
       void rawApi(`/voice/${voiceId}/media-activity`, { clientId }).then((result) => {
-        if (version === voiceActivityVersion && record(result)) update({ voiceIdleWarningAt: voiceIdleWarningAt(result.idleRemainingMs) });
+        if (isRecord(result)) updateIdleWarning(result.idleRemainingMs);
       }).catch(() => {
         // The next ordinary heartbeat reconciles the deadline; no photo/job
         // failure can suspend chat or restart a voice connection.
@@ -2756,7 +2264,7 @@ export function createConversationClient(
         );
         if (disposed || ending || epoch !== startedEpoch)
           throw new Error("The conversation changed.");
-        if (!record(response))
+        if (!isRecord(response))
           throw new Error("Roman received an invalid measurement response.");
         const result = parseMeasurementToolResult(response.result);
         const path =
@@ -2834,14 +2342,14 @@ export function createConversationClient(
       if (state.availability === "suspended")
         return Promise.reject(new Error(UNAVAILABLE_MESSAGE));
       // A refused duplicate start must not unmute the existing microphone.
-      if (!voiceConnection && state.voice.status !== "active")
+      if (!voiceLifecycle.hasConnection() && state.voice.status !== "active")
         microphoneMuted = false;
       return startVoice();
     },
     setMicrophoneMuted(muted) {
       if (disposed || ending || isSuspended() ||
-          state.voice.status !== "active" || !voiceConnection) return;
-      voiceConnection.setMicrophoneMuted(muted);
+          state.voice.status !== "active" || !voiceLifecycle.hasConnection()) return;
+      voiceLifecycle.setMicrophoneMuted(muted);
       microphoneMuted = muted;
       if (state.voice.muted !== muted)
         update({ voice: { ...state.voice, muted } });

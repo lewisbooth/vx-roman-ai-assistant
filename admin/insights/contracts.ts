@@ -90,6 +90,7 @@ export const maxInspectionPage =
   Math.floor(2_147_483_647 / inspectionPageSize) + 1;
 
 export interface ConversationInspection {
+  galleryLinked: boolean;
   pages: Record<InspectionSection, { page: number; next: number | null }>;
   conversation: ConversationListItem & { origin: string };
   messages: ConversationMessage[];

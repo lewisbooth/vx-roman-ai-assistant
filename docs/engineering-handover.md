@@ -25,7 +25,7 @@ A Roman session begins with shopper engagement and covers all chats in the same 
 
 Spend uses estimated USD against Roman’s provider usage. The daily window advances by UTC hour and includes the current partial hour and the preceding 23 hourly buckets. Settings apply service-wide. Any authenticated admin of either authorized shop may manage them in **Quota**. Treat permission to access this dashboard on those shops as permission to change the common budget.
 
-These are admission controls. Calls accepted before a threshold can still finish and incur charges. A provider can report usage after dispatch. Review pending and unpriced usage when reconciling estimates with the provider invoice. During the first rollout, previous billable records in the daily window still contribute to service spend. Historical chats do not retroactively become distinct shopper sessions.
+These are admission controls. Calls accepted before a threshold can still finish and incur charges. A provider can report usage after dispatch. Review pending and unpriced usage when reconciling estimates with the provider invoice.
 
 ## Trace a shopper issue
 
@@ -34,11 +34,11 @@ These are admission controls. Calls accepted before a threshold can still finish
 3. For a private image, check the upload owner, retained source, preview state and Blob key. A completed comparison can still require its original after a shopper deletes the upload. Do not place photos, private notes, credentials or raw customer dialogue in incident tickets.
 4. For a partial outage, check app readiness, worker lease age, SQL and Blob health and provider availability. Use a synthetic storefront session for diagnosis. Give on-call staff the environment, issue time, request identifier, error category and whether any irreversible action already completed.
 
-One shopper-facing discrepancy needs separate approval for a prompt change. Deleting an upload preserves its completed previews and their Before/After source. The Gallery confirmation describes that behaviour, but the advisor's existing visualization guidance still says source deletion removes previews. Include that question in the SIT script and use the [customer-data runbook](../admin/runbooks/customer-data.md) for the actual retention rules.
+An individual upload deletion preserves the original needed by its surviving previews. A verified Gallery media erasure removes the original uploads and generated previews across that Gallery while retaining metadata and cost records. Follow the [customer-data runbook](../admin/runbooks/customer-data.md) for the operator steps and verification.
 
 ## Release and recovery decisions
 
-Build and record the source revision, OCI digest, extension asset hashes, schema version and environment-specific Shopify release ID. Apply additive schema changes with a release identity before application rollout. A first migration from a backend that sweeps all pending work on startup requires draining the old revision before allowing a new worker to overlap. For subsequent revisions, verify the old and new worker contracts in SIT. Protect migration, deployment and Shopify release credentials separately.
+Build and record the source revision, OCI digest, extension asset hashes, schema version and environment-specific Shopify release ID. Apply additive schema changes with a release identity before application rollout. Verify that overlapping worker revisions coordinate safely in SIT. Protect migration, deployment and Shopify release credentials separately.
 
 Release a backward-compatible backend before releasing the extension. Test stale open browser tabs and an earlier extension against it. Roll back by routing traffic to a known compatible image and releasing the corresponding Shopify version. Restoring an older database belongs to a data-loss incident and needs a separate business decision.
 

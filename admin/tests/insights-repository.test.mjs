@@ -255,7 +255,6 @@ async function imageJob(conversationId, jobShop, at = pricedAt) {
       sourceAssetKey: "PRIVATE-SOURCE",
       productPath: "/products/blackout",
       productTitle: "Blackout",
-      cleanup: true,
       promptVersion: "test",
       width: 1024,
       height: 1024,

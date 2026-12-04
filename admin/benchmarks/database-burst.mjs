@@ -238,6 +238,7 @@ async function seed(database, count, historyTurns) {
     const shop = shops[index % shops.length];
     return {
       id: randomUUID(), requestId: randomUUID(), token: randomBytes(32).toString("base64url"),
+      profileId: randomUUID(), sessionToken: randomBytes(32).toString("base64url"),
       shop, origin: `https://${shop}`, ownerId: randomUUID(), galleryToken: randomBytes(32).toString("base64url"),
       previousRevision: 2 * historyTurns, nextSequence: 2 * historyTurns,
     };
@@ -248,8 +249,15 @@ async function seed(database, count, historyTurns) {
     })) });
   }
   if (options.mode !== "turn") return lanes;
-  await database.conversation.createMany({ data: lanes.map(({ id, token, shop, origin, nextSequence, previousRevision, ownerId }) => ({
-    id, shop, origin, credentialHash: sha256(token), credentialExpiresAt: future,
+  await database.romanProfile.createMany({ data: lanes.map(({ profileId, sessionToken, shop, origin }) => ({
+    id: profileId, tokenHash: sha256(sessionToken), shop, origin,
+  })) });
+  const admittedAt = new Date();
+  await database.romanSession.createMany({ data: lanes.map(({ profileId }) => ({
+    id: randomUUID(), profileId, startedAt: admittedAt, lastActivityAt: admittedAt,
+  })) });
+  await database.conversation.createMany({ data: lanes.map(({ id, token, shop, origin, nextSequence, previousRevision, ownerId, profileId }) => ({
+    id, shop, origin, romanProfileId: profileId, credentialHash: sha256(token), credentialExpiresAt: future,
     turnCount: historyTurns, nextSequence, revision: previousRevision,
     memoThroughSequence: 2 * historyTurns - 1,
     ...(options.linkedGallery && { galleryOwnerId: ownerId }),
@@ -283,7 +291,9 @@ async function bootstrap(baseUrl, lane, signal, result, resume = false) {
   const response = await fetch(baseUrl + signedPath("bootstrap", lane), {
     method: "POST", signal, headers: { Origin: lane.origin, "Content-Type": "application/json" },
     body: JSON.stringify({
-      ...(resume && { conversationId: lane.id, token: lane.token }),
+      ...(resume
+        ? { conversationId: lane.id, token: lane.token }
+        : { sessionToken: lane.sessionToken }),
       ...(options.mode === "bootstrap-gallery" && { gallery: { ownerId: lane.ownerId, token: lane.galleryToken } }),
     }),
   });

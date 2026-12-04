@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { after, before, beforeEach, test } from "node:test";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
-import { createTestDatabase } from "./helpers/database.mjs";
+import { createTestDatabase, createTestShopperProfile } from "./helpers/database.mjs";
 
 const require = createRequire(import.meta.url);
 const bundle = await build({
@@ -67,11 +67,15 @@ beforeEach(async () => {
   clock = Date.now();
   repository = load();
   conversationId = randomUUID();
+  const shop = "hd-dev-single.myshopify.com";
+  const origin = `https://${shop}`;
+  const romanProfileId = await createTestShopperProfile(database, shop, origin);
   await database.conversation.create({
     data: {
       id: conversationId,
-      shop: "hd-dev-single.myshopify.com",
-      origin: "https://hd-dev-single.myshopify.com",
+      shop,
+      origin,
+      romanProfileId,
       credentialHash: randomUUID(),
       credentialExpiresAt: new Date(clock + 86400000),
     },
@@ -186,11 +190,15 @@ test("the database prevents a second active session even outside the repository"
 test("two servers racing for the fiftieth fleet slot admit exactly one caller", async () => {
   const peer = load();
   const chats = Array.from({ length: 50 }, () => randomUUID());
+  const shop = "hd-dev-single.myshopify.com";
+  const origin = `https://${shop}`;
+  const romanProfileId = await createTestShopperProfile(database, shop, origin);
   await database.conversation.createMany({
     data: chats.map((id) => ({
       id,
-      shop: "hd-dev-single.myshopify.com",
-      origin: "https://hd-dev-single.myshopify.com",
+      shop,
+      origin,
+      ...(id === chats[0] && { romanProfileId }),
       credentialHash: randomUUID(),
       credentialExpiresAt: new Date(clock + 86_400_000),
     })),

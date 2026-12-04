@@ -5,12 +5,13 @@ import process from "node:process";
 import { after, before, beforeEach, test } from "node:test";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
-import { createTestDatabase } from "./helpers/database.mjs";
+import { createTestConversation, createTestDatabase } from "./helpers/database.mjs";
 
 const require = createRequire(import.meta.url);
 const bundle = await build({
   stdin: {
     contents: `export * from "./admin/conversations/repository.server.ts";
+      export { getHistoryPage } from "./admin/conversations/transcript.server.ts";
       export {saveLibraryDiscovery, bindLibrarySource, clearLibrarySession, readLibraryGuides} from "./admin/guides/library.server.ts";
       export {latestProductPage} from "./admin/guides/product-page.server.ts";`,
     resolveDir: process.cwd(),
@@ -79,7 +80,7 @@ after(async () => {
 });
 
 test("a quiet conversation snapshot does not acquire an interactive transaction", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const queries = [];
   recordedQueries = queries;
   try {
@@ -94,7 +95,7 @@ test("a quiet conversation snapshot does not acquire an interactive transaction"
 });
 
 test("a snapshot read interleaved with a committed timeline write returns one coherent revision", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const requestId = randomUUID();
   let windowReads = 0;
   const observed = database.$extends({
@@ -130,7 +131,7 @@ test("a snapshot read interleaved with a committed timeline write returns one co
 });
 
 test("a Gallery snapshot keeps the selected public photo without querying model-only previews or counts", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const ownerId = randomUUID();
   const photoId = randomUUID();
   await database.galleryOwner.create({ data: { id: ownerId, shop, origin, tokenHash: randomUUID() } });
@@ -158,7 +159,8 @@ test("a Gallery snapshot keeps the selected public photo without querying model-
 });
 
 test("bounded snapshot and stable history pages preserve a transcript beyond the former lifetime ceiling", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -228,7 +230,8 @@ test("bounded snapshot and stable history pages preserve a transcript beyond the
 });
 
 test("current product and pending question survive a caption-only recent page", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );

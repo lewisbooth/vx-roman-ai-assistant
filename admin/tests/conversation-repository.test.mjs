@@ -7,12 +7,13 @@ import { after, before, beforeEach, test } from "node:test";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
 import { metadataOnlyMediaEnv } from "./helpers/blob.mjs";
-import { createTestDatabase } from "./helpers/database.mjs";
+import { createTestConversation, createTestDatabase } from "./helpers/database.mjs";
 
 const require = createRequire(import.meta.url);
 const bundle = await build({
   stdin: {
     contents: `export * from "./admin/conversations/repository.server.ts";
+      export { getHistoryPage } from "./admin/conversations/transcript.server.ts";
       export {executeManualMeasurementTool, executeMeasurementTool, getMeasurementDraft} from "./admin/measurements/service.server.ts";
       export {saveLibraryDiscovery, bindLibrarySource, clearLibrarySession, readLibraryGuides} from "./admin/guides/library.server.ts";
       export {latestProductPage} from "./admin/guides/product-page.server.ts";
@@ -133,50 +134,43 @@ after(async () => {
   else process.env.SHOPIFY_APP_URL = previousAppUrl;
 });
 
-test("simultaneous chat starts share one shopper session and a restored legacy chat can join it", async () => {
+test("simultaneous chat starts share one admission scoped to the shop and origin", async () => {
   const sessionToken = randomBytes(32).toString("base64url");
   const [first, second] = await Promise.all(Array.from({ length: 2 }, () =>
-    repository.createConversation(shop, origin, undefined, sessionToken)));
+    repository.createConversation(shop, origin, sessionToken)));
   assert.notEqual(first.conversationId, second.conversationId);
   const authorized = await repository.authorizeCredential(first.conversationId, first.token);
   const other = await repository.authorizeCredential(second.conversationId, second.token);
   assert.ok(authorized.romanProfileId);
   assert.equal(other.romanProfileId, authorized.romanProfileId);
+  const otherShop = "hd-dev-single.myshopify.com";
+  await assert.rejects(repository.createConversation(otherShop, `https://${otherShop}`, sessionToken), { status: 401 });
+  await assert.rejects(repository.createConversation(shop, "https://another.example", sessionToken), { status: 401 });
+  await assert.rejects(repository.createConversation(shop, origin), { status: 401 });
+  assert.equal(await database.conversation.count(), 2);
+  assert.equal(await database.romanSession.count({ where: { profileId: authorized.romanProfileId } }), 1);
+});
+
+test("historic chats without a shopper profile remain readable and cannot admit a new turn", async () => {
   const legacy = await database.conversation.create({ data: {
     id: randomUUID(), shop, origin, credentialHash: randomBytes(32).toString("hex"),
     credentialExpiresAt: new Date(Date.now() + 86_400_000),
   } });
-  await repository.bindRestoredShopperProfile(legacy, sessionToken);
-  await repository.bindRestoredShopperProfile(legacy, randomBytes(32).toString("base64url"));
-  const restored = await database.conversation.findUniqueOrThrow({ where: { id: legacy.id } });
-  assert.equal(restored.romanProfileId, authorized.romanProfileId);
-  assert.equal(await database.romanSession.count({ where: { profileId: authorized.romanProfileId } }), 1);
-});
-
-test("a legacy gallery-backed turn and a fresh chat from the upgraded browser use the same allowance", async () => {
-  const { createHash } = await import("node:crypto");
-  const bearer = randomBytes(32).toString("base64url");
-  const tokenHash = createHash("sha256").update(bearer).digest("hex");
-  const gallery = await database.galleryOwner.create({ data: { id: randomUUID(), shop, origin, tokenHash } });
-  const legacy = await database.conversation.create({ data: {
-    id: randomUUID(), shop, origin, galleryOwnerId: gallery.id, credentialHash: randomBytes(32).toString("hex"),
-    credentialExpiresAt: new Date(Date.now() + 86_400_000),
-  } });
-  await repository.beginTurn(legacy.id, { requestId: randomUUID(), text: "A fixture turn." });
-  const admitted = await database.conversation.findUniqueOrThrow({ where: { id: legacy.id } });
-  const migratedToken = createHash("sha256").update("roman-profile-v1:" + tokenHash).digest("base64url");
-  const next = await repository.createConversation(shop, origin, gallery.id, migratedToken);
-  const authorized = await repository.authorizeCredential(next.conversationId, next.token);
-  assert.ok(admitted.romanProfileId);
-  assert.equal(authorized.romanProfileId, admitted.romanProfileId);
-  assert.equal(await database.romanSession.count({ where: { profileId: admitted.romanProfileId } }), 1);
+  const admissions = await database.romanSession.count();
+  const profiles = await database.romanProfile.count();
+  assert.equal((await repository.getSnapshot(legacy.id)).id, legacy.id);
+  await assert.rejects(repository.beginTurn(legacy.id, { requestId: randomUUID(), text: "A fixture turn." }), { status: 410 });
+  assert.equal(await database.romanSession.count(), admissions);
+  assert.equal(await database.romanProfile.count(), profiles);
+  assert.equal(await database.conversationMessage.count({ where: { conversationId: legacy.id } }), 0);
+  assert.equal((await database.conversation.findUniqueOrThrow({ where: { id: legacy.id } })).romanProfileId, null);
 });
 
 test("healthy version probes do not write or read transcript contents at the caption bound", async () => {
   let id;
   const probeQueries = await captureProbeQueries(async (probeRepository) => {
     // Create the live-session fixture after this repository instance starts.
-    ({ conversationId: id } = await repository.createConversation(shop, origin));
+    ({ conversationId: id } = await createTestConversation(repository, shop, origin));
     const voiceId = randomUUID();
     await database.voiceSession.create({
       data: {
@@ -236,7 +230,8 @@ test("healthy version probes do not write or read transcript contents at the cap
 });
 
 test("version probes recover stale replies and voices once, then remain read-only", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -283,7 +278,7 @@ test("version probes recover stale replies and voices once, then remain read-onl
 });
 
 test("accepted visualization outcomes retain historical order and storage without becoming another customer request", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const jobId = randomUUID(), windowId = randomUUID();
   const accepted = {type: "media", version: 1, kind: "visualization", jobId, customerIntent: true};
   const window = {type: "media", version: 1, kind: "window", windowId, title: "Study window", customerIntent: true};
@@ -330,7 +325,7 @@ test("saved photos stay current outside loaded history and terminal photo widget
   process.env.ROMAN_VISUALIZATIONS_SHOPS = shop;
   process.env.OPENAI_API_KEY = "synthetic-unused";
   Object.assign(process.env, metadataOnlyMediaEnv);
-  const id = (await repository.createConversation(shop, origin)).conversationId;
+  const id = (await createTestConversation(repository, shop, origin)).conversationId;
   const ownerId = randomUUID(),
     photoId = randomUUID();
   try {
@@ -552,7 +547,8 @@ test("saved photos stay current outside loaded history and terminal photo widget
 });
 
 test("recovery advances the version without clearing a different current request", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -597,7 +593,8 @@ const cartFixture = {
 };
 
 async function cartInvocation(name = "clear_cart", args = {}, voice = false) {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -966,7 +963,8 @@ test("confirmed sample additions persist as distinct notifications and bind the 
 });
 
 test("configuration hierarchy, guarantee terms and prices survive claimed results, persistence and model history", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -1180,7 +1178,7 @@ test("timeout, End and restart preserve claimed cart uncertainty and unclaimed c
 });
 
 async function measurementTurn(text = "Enter these dimensions for my blind.") {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const { assistantId } = await repository.beginTurn(id, {
     requestId: randomUUID(), text,
   });
@@ -1544,8 +1542,8 @@ test("interrupted measurement applications retain claim uncertainty without cart
 });
 
 test("credentials are hashed, scoped to their conversation, and expire", async () => {
-  const first = await repository.createConversation(shop, origin);
-  const second = await repository.createConversation(shop, origin);
+  const first = await createTestConversation(repository, shop, origin);
+  const second = await createTestConversation(repository, shop, origin);
   assert.match(first.token, /^[A-Za-z0-9_-]{43}$/);
   assert.equal(
     first.apiBaseUrl,
@@ -1587,7 +1585,7 @@ test("credentials are hashed, scoped to their conversation, and expire", async (
 });
 
 test("valid activity renews a near-expiry credential without reviving expired or invalid tokens", async () => {
-  const first = await repository.createConversation(shop, origin);
+  const first = await createTestConversation(repository, shop, origin);
   const nearExpiry = new Date(Date.now() + 60_000);
   await database.conversation.update({where:{id:first.conversationId},data:{credentialExpiresAt:nearExpiry}});
   await assert.rejects(repository.authorizeCredential(first.conversationId, "invalid"), {status:401});
@@ -1597,7 +1595,7 @@ test("valid activity renews a near-expiry credential without reviving expired or
 });
 
 test("private window and layer notes and a model-owned checkpoint commit with the reply and survive reload", async () => {
-  const {conversationId:id}=await repository.createConversation(shop,origin);
+  const {conversationId:id}=await createTestConversation(repository, shop,origin);
   const turn=await repository.beginTurn(id,{requestId:randomUUID(),text:"A blind and curtains for the kitchen, then the bedroom"});
   const contextCheckpoint={model:"gpt-6-luna",throughSequence:turn.memory.throughSequence,input:[
     {type:"compaction",encrypted_content:"opaque-fixture"},
@@ -1631,7 +1629,7 @@ test("private window and layer notes and a model-owned checkpoint commit with th
 });
 
 test("reviewed memo checkpoints commit atomically and retire legacy provider state without covering later captions", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const turn = await repository.beginTurn(id, { requestId: randomUUID(), text: "Kitchen blind first, then curtains" });
   await database.conversationContext.create({ data: {
     conversationId: id, model: repository.PRIMARY_TEXT_MODEL, throughSequence: 0,
@@ -1662,7 +1660,7 @@ test("reviewed memo checkpoints commit atomically and retire legacy provider sta
 });
 
 test("invalid or unsuccessful completions cannot advance the reviewed memo frontier", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const turn = await repository.beginTurn(id, { requestId: randomUUID(), text: "Measure the kitchen" });
   await assert.rejects(repository.finishTurn(id, turn.assistantId, {
     status: "complete", text: "Wrong cursor", memoCheckpoint: turn.memory.throughSequence + 1,
@@ -1687,7 +1685,7 @@ test("invalid or unsuccessful completions cannot advance the reviewed memo front
 });
 
 test("all confirmed native receipts after the memo checkpoint survive unsuccessful replies", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const stamp = new Date().toISOString();
   const owners = Array.from({ length: 10 }, (_, index) => ({
     id: randomUUID(), conversationId: id, requestId: randomUUID(), sequence: index + 2,
@@ -1711,7 +1709,7 @@ test("all confirmed native receipts after the memo checkpoint survive unsuccessf
 });
 
 test("long reviewed conversations retain bounded complete exchanges and retrieve original history on demand", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const messages = Array.from({ length: 40 }, (_, sequence) => ({
     id: randomUUID(), conversationId: id, requestId: `history-${sequence}`,
     sequence, role: sequence % 2 ? "assistant" : "user", status: "complete",
@@ -1738,7 +1736,7 @@ test("long reviewed conversations retain bounded complete exchanges and retrieve
 });
 
 test("invalid, failed and late replies cannot partially change memory or context", async () => {
-  const {conversationId:id}=await repository.createConversation(shop,origin);
+  const {conversationId:id}=await createTestConversation(repository, shop,origin);
   const turn=await repository.beginTurn(id,{requestId:randomUUID(),text:"Measure the kitchen"});
   const patch={set:[{key:"kitchen",text:"Unfinished measuring task"}],forget:[]};
   await assert.rejects(repository.finishTurn(id,turn.assistantId,{
@@ -1760,8 +1758,8 @@ test("invalid, failed and late replies cannot partially change memory or context
 });
 
 test("older evidence recall is conversation-scoped, bounded and cancellable", async () => {
-  const first=await repository.createConversation(shop,origin);
-  const second=await repository.createConversation(shop,origin);
+  const first=await createTestConversation(repository, shop,origin);
+  const second=await createTestConversation(repository, shop,origin);
   for (const [id,text] of [[first.conversationId,"Kitchen curtain must be blue"],[second.conversationId,"Kitchen curtain secret from another customer"]]) {
     const turn=await repository.beginTurn(id,{requestId:randomUUID(),text});
     await repository.finishTurn(id,turn.assistantId,{status:"complete",text:"Noted"});
@@ -1779,7 +1777,7 @@ test("older evidence recall is conversation-scoped, bounded and cancellable", as
 });
 
 test("scope revocation and uninstall deny credentials while retaining the conversation", async () => {
-  const credential = await repository.createConversation(shop, origin);
+  const credential = await createTestConversation(repository, shop, origin);
   await database.session.update({
     where: { id: `offline_${shop}` },
     data: { scope: "" },
@@ -1807,7 +1805,7 @@ test("scope revocation and uninstall deny credentials while retaining the conver
 });
 
 test("authorization reads the bearer and fresh offline installation in one query", async () => {
-  const { conversationId, token } = await repository.createConversation(shop, origin);
+  const { conversationId, token } = await createTestConversation(repository, shop, origin);
   const offlineId = `offline_${shop}`;
   await database.session.update({
     where: { id: offlineId },
@@ -1840,8 +1838,8 @@ test("authorization reads the bearer and fresh offline installation in one query
   await assert.rejects(repository.authorizeCredential(conversationId, token), { status: 401 });
 });
 
-test("authorization preserves the selected offline installation when duplicate rows exist", async () => {
-  const { conversationId, token } = await repository.createConversation(shop, origin);
+test("authorization uses the canonical offline installation when duplicate rows exist", async () => {
+  const { conversationId, token } = await createTestConversation(repository, shop, origin);
   await database.session.create({
     data: {
       id: `legacy_${shop}`,
@@ -1852,22 +1850,22 @@ test("authorization preserves the selected offline installation when duplicate r
       scope: "read_products",
     },
   });
-  const selected = await database.session.findFirst({
-    where: { shop, isOnline: false },
-    select: { accessToken: true, scope: true },
-  });
   const probes = await captureProbeQueries(async (repo) => {
-    if (selected.scope === "write_app_proxy") {
-      assert.equal((await repo.authorizeCredential(conversationId, token)).id, conversationId);
-    } else {
-      await assert.rejects(repo.authorizeCredential(conversationId, token), { status: 401 });
-    }
+    assert.equal((await repo.authorizeCredential(conversationId, token)).id, conversationId);
   });
-  assert.equal(probes.length, 2);
+  assert.equal(probes.length, 1);
+
+  await database.session.update({
+    where: { id: `legacy_${shop}` },
+    data: { scope: "write_app_proxy" },
+  });
+  await database.session.delete({ where: { id: `offline_${shop}` } });
+  await assert.rejects(repository.authorizeCredential(conversationId, token), { status: 401 });
 });
 
 test("turns persist ordered public messages and deduplicate the exact request", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -1936,7 +1934,7 @@ test("turns persist ordered public messages and deduplicate the exact request", 
 });
 
 test("a finished reply delta projects the exact terminal row and retains authoritative current state", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const oldProduct = { path: "/products/earlier-blind", title: "Earlier blind" };
   const history = [
     { role: "context", parts: [{ type: "navigation", version: 1, invocationId: randomUUID(), ...oldProduct }] },
@@ -1978,7 +1976,7 @@ test("a finished reply delta projects the exact terminal row and retains authori
   assert.equal(await repository.getFinishedTurn(id, { ...expected, revision: expected.revision - 1 }), undefined);
   assert.equal(await repository.getFinishedTurn(id, { ...expected, assistantId: randomUUID() }), undefined);
   assert.equal(await repository.getFinishedTurn(id, { ...expected, requestId: randomUUID() }), undefined);
-  const { conversationId: other } = await repository.createConversation(shop, origin);
+  const { conversationId: other } = await createTestConversation(repository, shop, origin);
   assert.equal(await repository.getFinishedTurn(other, expected), undefined);
   await repository.appendJourney(id, pageView({ path: "/products/other" }));
   assert.equal(await repository.getFinishedTurn(id, expected), undefined, "new durable rows require a snapshot");
@@ -1988,7 +1986,7 @@ test("a finished reply delta follows linked Gallery state without a selected pho
   const owner = await database.galleryOwner.create({
     data: { id: randomUUID(), shop, origin, tokenHash: randomUUID() },
   });
-  const { conversationId: id } = await repository.createConversation(shop, origin, owner.id);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin, owner.id);
   const requestId = randomUUID();
   const { snapshot: admitted, assistantId } = await repository.beginTurn(id, { requestId, text: "A plain question." });
   await repository.finishTurn(id, assistantId, { status: "complete", text: "An ordinary answer." });
@@ -2008,7 +2006,7 @@ test("a finished reply delta follows linked Gallery state without a selected pho
 
 test("a finished reply delta declines selected photos, voice, tools and failed replies", async () => {
   for (const scenario of ["selected photo", "voice", "tool", "navigation", "failed"]) {
-    const { conversationId: id } = await repository.createConversation(shop, origin);
+    const { conversationId: id } = await createTestConversation(repository, shop, origin);
     const requestId = randomUUID();
     const { snapshot: admitted, assistantId } = await repository.beginTurn(id, { requestId, text: "A plain question." });
     await repository.finishTurn(id, assistantId, {
@@ -2047,7 +2045,7 @@ test("a finished reply delta declines selected photos, voice, tools and failed r
 });
 
 test("plain text claims commit before constructing the model and public snapshots", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const queries = await captureProbeQueries(async (probeRepository) => {
     const started = await probeRepository.beginTurn(id, { requestId: randomUUID(), text: "Help me measure." });
     assert.equal(started.snapshot.busy, true);
@@ -2059,7 +2057,7 @@ test("plain text claims commit before constructing the model and public snapshot
 });
 
 test("post-claim preparation rechecks the revision if the storefront page changes", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const phases = [];
   const path = "/products/boundary-check";
   const started = await repository.beginTurn(
@@ -2080,7 +2078,7 @@ test("post-claim preparation rechecks the revision if the storefront page change
 });
 
 test("failed preparation closes the exact accepted reply without replaying the input", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   await database.conversation.update({ where: { id }, data: { memoJson: "unreadable" } });
   const requestId = randomUUID();
   await assert.rejects(repository.beginTurn(id, { requestId, text: "Help me measure." }), SyntaxError);
@@ -2095,7 +2093,7 @@ test("failed preparation closes the exact accepted reply without replaying the i
 });
 
 test("simultaneous retries of one message keep one durable pending owner", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const input = { requestId: randomUUID(), text: "Help me measure." };
   const results = await Promise.all([
     repository.beginTurn(id, input),
@@ -2118,7 +2116,8 @@ test("simultaneous retries of one message keep one durable pending owner", async
 });
 
 test("simultaneous turns cannot create two pending replies", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -2145,7 +2144,8 @@ test("simultaneous turns cannot create two pending replies", async () => {
 });
 
 test("a second server respects a live turn, recovers its expired lease and fences the old publisher", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -2186,7 +2186,8 @@ test("a second server respects a live turn, recovers its expired lease and fence
 });
 
 test("failed replies release the conversation and long chats retain idempotency without a turn cutoff", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -2214,7 +2215,7 @@ test("failed replies release the conversation and long chats retain idempotency 
 });
 
 test("conversation creation permits a shop with 100 recent chats", async () => {
-  const first = await repository.createConversation(shop, origin);
+  const first = await createTestConversation(repository, shop, origin);
   const row = await database.conversation.findUniqueOrThrow({
     where: { id: first.conversationId },
   });
@@ -2225,7 +2226,7 @@ test("conversation creation permits a shop with 100 recent chats", async () => {
       credentialHash: randomUUID(),
     })),
   });
-  const next = await repository.createConversation(shop, origin);
+  const next = await createTestConversation(repository, shop, origin);
   assert.notEqual(next.conversationId, first.conversationId);
   assert.equal(await database.conversation.count({ where: { shop } }), 101);
 });
@@ -2266,7 +2267,8 @@ async function pendingLookup(id) {
 }
 
 test("journey and turns share one durable order with idempotent revisions and untrusted model context", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -2315,7 +2317,8 @@ test("journey and turns share one durable order with idempotent revisions and un
 });
 
 test("journey rejects sensitive URLs and unbounded timestamps but continues beyond 200 page views", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -2377,7 +2380,7 @@ test("journey rejects sensitive URLs and unbounded timestamps but continues beyo
 });
 
 test("a cart handoff adds invocation metadata without changing installed-client navigation arguments", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const turn = await repository.beginTurn(id, {
     requestId: randomUUID(), text: "The white TotalShade blind.",
   });
@@ -2387,7 +2390,7 @@ test("a cart handoff adds invocation metadata without changing installed-client 
   };
   const tool = await repository.createToolInvocation(id, turn.assistantId, input);
   assert.deepEqual(tool, {
-    id: tool.id, status: "pending", name: "navigate", arguments: { path }, allowCartHandoff: true,
+    id: tool.id, status: "pending", name: "navigate", arguments: { path, allowCartHandoff: true },
   });
   assert.deepEqual(await repository.createToolInvocation(id, turn.assistantId, input), tool);
   assert.deepEqual((await repository.getSnapshot(id)).tools, [tool]);
@@ -2400,7 +2403,8 @@ test("a cart handoff adds invocation metadata without changing installed-client 
 });
 
 test("competing catalog executors receive one durable claim and cannot complete another claim or conversation", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -2438,7 +2442,8 @@ test("competing catalog executors receive one durable claim and cannot complete 
     repository.completeToolInvocation(id, tool.id, loser, { productIds: [] }),
     { status: 401 },
   );
-  const { conversationId: otherId } = await repository.createConversation(
+  const { conversationId: otherId } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -2455,7 +2460,8 @@ test("competing catalog executors receive one durable claim and cannot complete 
 });
 
 test("catalog completion persists IDs idempotently without adding a recommendation widget", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -2500,7 +2506,8 @@ test("catalog completion persists IDs idempotently without adding a recommendati
 });
 
 test("navigation persists a claimed storefront action without product evidence or automatic cards", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -2759,7 +2766,8 @@ test("navigation event persistence is atomic with the completed outcome", async 
 });
 
 test("navigation rejects external and malformed arguments before creating an invocation", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -2819,7 +2827,8 @@ const productRefs = (productIds) =>
   productIds.map((id) => ({ id, title: `Shade ${id.split("/").at(-1)}` }));
 
 test("a completed reply atomically presents one ordered subset of current-turn catalog matches", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -2895,7 +2904,8 @@ test("a completed reply atomically presents one ordered subset of current-turn c
 });
 
 test("ten selected products persist and restore as one ordered carousel", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -2923,7 +2933,8 @@ test("ten selected products persist and restore as one ordered carousel", async 
 });
 
 test("a displayed carousel keeps exact paths for later choices, and legacy cards still load", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -3024,7 +3035,8 @@ test("a displayed carousel keeps exact paths for later choices, and legacy cards
 });
 
 test("questions persist after product widgets, survive reload and keep short answers meaningful", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -3093,7 +3105,8 @@ test("questions persist after product widgets, survive reload and keep short ans
 });
 
 test("question-only replies persist without fabricated text, and invalid questions roll back every presentation", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -3159,7 +3172,8 @@ test("question-only replies persist without fabricated text, and invalid questio
 
 test("failed, cancelled and ended replies never persist questions", async () => {
   for (const mode of ["failed", "cancelled", "ended"]) {
-    const { conversationId: id } = await repository.createConversation(
+    const { conversationId: id } = await createTestConversation(
+      repository,
       shop,
       origin,
     );
@@ -3198,7 +3212,8 @@ test("failed, cancelled and ended replies never persist questions", async () => 
 });
 
 test("invalid or ungrounded presentations cannot partially complete a reply", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -3253,7 +3268,8 @@ test("invalid or ungrounded presentations cannot partially complete a reply", as
 });
 
 test("presentation grounding excludes previous turns, other conversations and unsuccessful lookups", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -3269,7 +3285,8 @@ test("presentation grounding excludes previous turns, other conversations and un
     status: "complete",
   });
   const current = await pendingLookup(id);
-  const { conversationId: otherId } = await repository.createConversation(
+  const { conversationId: otherId } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -3311,7 +3328,8 @@ test("presentation grounding excludes previous turns, other conversations and un
 
 test("failed and ended replies do not publish a selected carousel", async () => {
   for (const ended of [false, true]) {
-    const { conversationId: id } = await repository.createConversation(
+    const { conversationId: id } = await createTestConversation(
+      repository,
       shop,
       origin,
     );
@@ -3371,7 +3389,7 @@ async function guideLookup(id, assistantId, outcome = guideOutcome()) {
 }
 
 test("only the current observed page's verified native limits carry to the next measuring turn", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const firstPage = await repository.appendJourney(id, pageView({ path: guidePath }));
   // Separate the observation timestamp from the synthetic browser completion.
   await database.conversationMessage.update({ where: { id: firstPage.messages[0].id },
@@ -3424,7 +3442,7 @@ test("only the current observed page's verified native limits carry to the next 
 });
 
 test("measurement questions with unknown units persist without inventing units or dimensions for free-text replies", async () => {
-  const {conversationId:id}=await repository.createConversation(shop,origin);
+  const {conversationId:id}=await createTestConversation(repository, shop,origin);
   const turn=await repository.beginTurn(id,{requestId:randomUUID(),text:"I have some measurements"});
   const source=await guideLookup(id,turn.assistantId);
   await repository.finishTurn(id,turn.assistantId,{
@@ -3446,7 +3464,8 @@ test("measurement questions with unknown units persist without inventing units o
 });
 
 test("measurement questions persist verified product context and resume through the canonical text and voice history", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -3518,7 +3537,8 @@ test("measurement questions persist verified product context and resume through 
 });
 
 test("measurement presentations reject missing, mismatched or historical guide provenance atomically", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -3593,7 +3613,8 @@ test("measurement presentations reject missing, mismatched or historical guide p
 });
 
 async function cachedGuideTurn() {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -3753,7 +3774,8 @@ test("historical original-guide receipts reject expired, foreign, changed-page a
 });
 
 test("guide results persist as evidence without creating display widgets", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -3791,7 +3813,8 @@ test("guide results persist as evidence without creating display widgets", async
 });
 
 test("guide completion and saved widgets both revalidate exact product and storefront origin", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -3842,7 +3865,8 @@ test("guide completion and saved widgets both revalidate exact product and store
 });
 
 test("invalid tool arguments and results cannot persist and lookups have a per-reply bound", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -3894,7 +3918,8 @@ test("invalid tool arguments and results cannot persist and lookups have a per-r
 });
 
 test("ending a chat and server recovery prevent late catalog writes without losing its transcript", async () => {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -3924,7 +3949,8 @@ test("ending a chat and server recovery prevent late catalog writes without losi
     status: "complete",
   });
   assert.deepEqual(await repository.getSnapshot(id), ended);
-  const { conversationId: nextId } = await repository.createConversation(
+  const { conversationId: nextId } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -4038,7 +4064,8 @@ const libraryResult = () => ({
     "Diagrams and videos were not interpreted; do not infer instructions that depend on them.",
 });
 async function libraryTurn(voice = false) {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -4315,7 +4342,8 @@ test("Roman view switches persist independently of background navigation and rej
 });
 
 async function savedProductChoice(canonicalPath) {
-  const { conversationId: id } = await repository.createConversation(
+  const { conversationId: id } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -4470,7 +4498,8 @@ test("text product choices reject unoffered products and forged metadata before 
   await assert.rejects(repository.beginTurn(id, input, randomUUID()), {
     status: 400,
   });
-  const { conversationId: otherId } = await repository.createConversation(
+  const { conversationId: otherId } = await createTestConversation(
+    repository,
     shop,
     origin,
   );
@@ -4505,7 +4534,7 @@ function terminalResponse(result) {
 }
 
 test("thirty catalog candidates ground a ten-card terminal response without sharing provider record IDs", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const turn = await repository.beginTurn(id, {
     requestId: randomUUID(), text: "Show a range of blind categories.",
   });
@@ -4533,7 +4562,7 @@ test("thirty catalog candidates ground a ten-card terminal response without shar
 });
 
 test("simultaneous reservation and publication replays keep one browser action and one widget", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const { assistantId } = await repository.beginTurn(id, {
     requestId: randomUUID(), text: "What is in my cart?",
   });
@@ -4565,7 +4594,7 @@ test("simultaneous reservation and publication replays keep one browser action a
 });
 
 test("terminal widgets reject separate ownership and roll back a provider-call collision", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const turn = await repository.beginTurn(id, { requestId: randomUUID(), text: "Show styles." });
   const productIds = ["gid://shopify/Product/1"];
   const source = await completedCatalog(id, turn.assistantId, productIds);
@@ -4589,7 +4618,7 @@ test("terminal widgets reject separate ownership and roll back a provider-call c
 });
 
 test("a combined carousel and measurement rejects unverified guidance before writing any part", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const turn = await repository.beginTurn(id, { requestId: randomUUID(), text: "Show and measure this blind." });
   const productIds = ["gid://shopify/Product/1"];
   await completedCatalog(id, turn.assistantId, productIds);
@@ -4614,7 +4643,7 @@ test("a combined carousel and measurement rejects unverified guidance before wri
 });
 
 test("search receipts retain partial outcomes and reject missing, mismatched or forged query provenance", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const turn = await repository.beginTurn(id, { requestId: randomUUID(), text: "Compare styles." });
   const tool = await repository.createToolInvocation(id, turn.assistantId, {
     providerCallId: randomUUID(), name: "search_products", arguments: { queries: ["roller", "roman"] },
@@ -4661,7 +4690,7 @@ test("search receipts retain partial outcomes and reject missing, mismatched or 
 });
 
 test("a failed exact catalog lookup persists its rate limit without publishing products", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const turn = await repository.beginTurn(id, { requestId: randomUUID(), text: "Try again" });
   const tool = await repository.createToolInvocation(id, turn.assistantId, {
     providerCallId: randomUUID(), name: "get_product", arguments: { id: "gid://shopify/Product/1" },
@@ -4702,7 +4731,7 @@ test("a failed exact catalog lookup persists its rate limit without publishing p
 });
 
 test("history supplies application facts once while preserving corrections, earlier questions and page transitions", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   await repository.appendJourney(id, pageView({ path: "/products/original", title: "Original blind" }));
   await repository.appendJourney(id, pageView({ path: "/products/original", title: "Original blind" }));
   const first = await repository.beginTurn(id, { requestId: randomUUID(), text: "Find a blind for my bedroom." });
@@ -4732,7 +4761,7 @@ test("history supplies application facts once while preserving corrections, earl
 });
 
 async function longCaptionHistory({ memo = false } = {}) {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const voiceId = randomUUID();
   await database.voiceSession.create({ data: {
     id: voiceId, conversationId: id, clientId: randomUUID(), status: "closed",
@@ -4814,7 +4843,7 @@ test("legacy notes cannot omit unreviewed history for another model; voice start
 });
 
 test("rolling history projects a complete delayed voice utterance across the SQL turn boundary", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const voiceId = randomUUID();
   await database.voiceSession.create({ data: {
     id: voiceId, conversationId: id, clientId: randomUUID(), status: "closed",

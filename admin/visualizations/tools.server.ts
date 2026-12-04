@@ -239,7 +239,6 @@ export async function createVisualizationTurn(
               requestId: receipt.id,
               windowId: id,
               productPath: raw.productPath,
-              cleanup: true,
             }, assertOwner);
           }
         }

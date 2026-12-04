@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import prisma from "../db.server";
+import { hasStorefrontAccess, OFFLINE_SESSION_ID_PREFIX } from "../storefront-installation.server";
 import { allowedOrigin, authorizeStorefrontCredential } from "../conversations/auth.server";
 import { ConversationError } from "../conversations/errors.server";
 import { isMediaId } from "../../shared/visualizations";
@@ -9,6 +10,12 @@ import { mediaSqlNow } from "./clock.server";
 
 export const galleryTokenHash = (token: string) => createHash("sha256").update(token).digest("hex");
 export type GalleryIdentity = { id: string; shop: string; origin: string };
+export class RevokedGalleryError extends ConversationError {
+  constructor() {
+    super(401, "Gallery authorization failed.");
+  }
+}
+
 const MAX_NEW_GALLERIES_PER_WINDOW = 100;
 const NEW_GALLERY_WINDOW_MS = 10 * 60 * 1000;
 export async function createGalleryOwner(shop: string, origin: string) {
@@ -37,11 +44,15 @@ export async function authorizeGallery(id: string, token: string, origin: string
     select: { shop: true, origin: true, revokedAt: true, tokenHash: true, lastSeenAt: true },
   });
   const valid = timingSafeEqual(Buffer.from(galleryTokenHash(token), "hex"), Buffer.from(owner?.tokenHash ?? "0".repeat(64), "hex"));
-  if (!valid || !owner || owner.revokedAt || owner.origin !== origin || (shop && owner.shop !== shop) || !isConversationStorefrontForShop(owner.shop, origin))
+  if (!valid || !owner || owner.origin !== origin || (shop && owner.shop !== shop) || !isConversationStorefrontForShop(owner.shop, origin))
     throw new ConversationError(401, "Gallery authorization failed.");
-  const installation = await prisma.session.findFirst({ where: { shop: owner.shop, isOnline: false }, select: { accessToken: true, scope: true } });
-  if (!installation?.accessToken || !installation.scope?.split(",").includes("write_app_proxy"))
+  const installation = await prisma.session.findUnique({
+    where: { id: OFFLINE_SESSION_ID_PREFIX + owner.shop, shop: owner.shop, isOnline: false },
+    select: { accessToken: true, scope: true },
+  });
+  if (!hasStorefrontAccess(Boolean(installation?.accessToken), installation?.scope))
     throw new ConversationError(401, "Gallery authorization failed.");
+  if (owner.revokedAt) throw new RevokedGalleryError();
   if (owner.lastSeenAt.getTime() < Date.now() - 86_400_000) await prisma.galleryOwner.update({ where: { id }, data: { lastSeenAt: new Date() } });
   return { id, shop: owner.shop, origin };
 }

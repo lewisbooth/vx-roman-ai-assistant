@@ -112,7 +112,6 @@ export async function startVisualization(
     requestId: string;
     windowId: string;
     productPath: string;
-    cleanup: boolean;
     targetDescription?: string;
   },
   assertOwner?: (tx: Prisma.TransactionClient) => Promise<void>,
@@ -127,7 +126,6 @@ export async function startVisualization(
     !isMediaId(input.requestId) ||
     (retry ? !isMediaId(input.retryJobId) : (
       !isMediaId(input.windowId) ||
-      typeof input.cleanup !== "boolean" ||
       (input.targetDescription !== undefined &&
         (typeof input.targetDescription !== "string" ||
           input.targetDescription.length > 300 ||
@@ -139,22 +137,27 @@ export async function startVisualization(
       "Send a valid window and visualization request.",
     );
   const productPath = retry ? null : parseProductPath(input.productPath);
-  const hashForCleanup = (cleanup: boolean) => requestHash(retry ? { retryJobId: input.retryJobId } : {
+  const hash = requestHash(retry ? { retryJobId: input.retryJobId } : {
+    windowId: input.windowId,
+    productPath,
+    targetDescription: input.targetDescription ?? null,
+  });
+  // Already accepted request IDs retain their original fingerprint.
+  const previousHash = (cleanup: boolean) => retry ? hash : requestHash({
     windowId: input.windowId,
     productPath,
     cleanup,
     targetDescription: input.targetDescription ?? null,
   });
-  const hash = hashForCleanup(true);
+  const matchesRequest = (stored: string) =>
+    stored === hash || stored === previousHash(true) || stored === previousHash(false);
   const existing = await prisma.visualizationJob.findUnique({
     where: {
       ownerId_requestId: { ownerId: owner.id, requestId: input.requestId },
     },
   });
   if (existing) {
-    // Replaying a historical request keeps its recorded cleanup policy; only
-    // newly created jobs adopt the current always-on policy.
-    if (existing.requestHash !== hashForCleanup(existing.cleanup) || existing.deletedAt || (retry && existing.conversationId !== conversationId))
+    if (!matchesRequest(existing.requestHash) || existing.deletedAt || (retry && existing.conversationId !== conversationId))
       throw new ConversationError(
         409,
         "This request was already used for a different visualization.",
@@ -175,7 +178,7 @@ export async function startVisualization(
       },
     });
     if (duplicate) {
-      if (duplicate.requestHash !== hashForCleanup(duplicate.cleanup) || duplicate.deletedAt || (retry && duplicate.conversationId !== conversationId))
+      if (!matchesRequest(duplicate.requestHash) || duplicate.deletedAt || (retry && duplicate.conversationId !== conversationId))
         throw new ConversationError(
           409,
           "This request was already used for a different visualization.",
@@ -248,7 +251,6 @@ export async function startVisualization(
         productPath: product.path,
         productTitle: product.title,
         productJson: previous?.productJson ?? JSON.stringify(product),
-        cleanup: true,
         targetDescription: retry ? previous!.targetDescription : input.targetDescription?.trim() || null,
         promptVersion: VISUALIZATION_PROMPT_VERSION,
         width: photo.width,

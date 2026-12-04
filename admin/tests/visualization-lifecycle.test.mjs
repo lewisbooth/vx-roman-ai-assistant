@@ -7,7 +7,7 @@ import { setTimeout as pause } from "node:timers/promises";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
 import { createTestMedia } from "./helpers/blob.mjs";
-import { createTestDatabase } from "./helpers/database.mjs";
+import { createTestConversation, createTestDatabase, createTestShopperProfile } from "./helpers/database.mjs";
 import sharp from "sharp";
 
 // Real SQL transactions and private Blob I/O; only remote image dependencies are
@@ -193,6 +193,7 @@ async function fixture(pageKind = "navigation") {
       tokenHash: randomBytes(32).toString("hex"),
     },
   });
+  const romanProfileId = await createTestShopperProfile(database, shop, origin);
   const conversation = await database.conversation.create({
     data: {
       id: randomUUID(),
@@ -201,6 +202,7 @@ async function fixture(pageKind = "navigation") {
       credentialHash: randomBytes(32).toString("hex"),
       credentialExpiresAt: new Date(Date.now() + 3_600_000),
       galleryOwnerId: owner.id,
+      romanProfileId,
       nextSequence: 1,
     },
   });
@@ -228,7 +230,6 @@ async function fixture(pageKind = "navigation") {
   const upload = {
     requestId: randomUUID(),
     title: "Kitchen",
-    cleanup: true,
     consent: true,
     bytes: rawPhoto,
     contentType: "image/jpeg",
@@ -238,7 +239,6 @@ async function fixture(pageKind = "navigation") {
     requestId: randomUUID(),
     windowId: photo.id,
     productPath,
-    cleanup: true,
   };
   return { owner, conversation, photo, upload, input };
 }
@@ -603,9 +603,6 @@ test("generation needs an actively selected blind, admission is idempotent, and 
     (await api.startVisualization(f.owner, f.conversation.id, f.input)).id,
     job.id,
   );
-  assert.equal((await api.startVisualization(f.owner, f.conversation.id, {
-    ...f.input, cleanup: false,
-  })).id, job.id, "the retired cleanup choice cannot change an existing request");
   await assert.rejects(api.startVisualization(f.owner, f.conversation.id, {
     ...f.input, targetDescription: "A different opening",
   }), errorStatus(409));
@@ -726,6 +723,7 @@ test("retry requires the original active chat, a failed job, and its live consen
     api.startVisualization(owner, conversationId, { requestId: randomUUID(), retryJobId: failed.id });
   const sameOwnerChat = await database.conversation.create({ data: {
     id: randomUUID(), shop, origin, galleryOwnerId: f.owner.id,
+    romanProfileId: f.conversation.romanProfileId,
     credentialHash: randomBytes(32).toString("hex"), credentialExpiresAt: f.conversation.credentialExpiresAt,
   } });
   await assert.rejects(retry(f.owner, sameOwnerChat.id), errorStatus(409));
@@ -749,32 +747,31 @@ test("retry requires the original active chat, a failed job, and its live consen
   assert.equal(calls.length, 0);
 });
 
-test("new uploads and previews include cleanup while historical false records replay unchanged", async () => {
+test("uploads and previews replay requests recorded with the retired cleanup choice", async () => {
   const f = await fixture();
-  const upload = {...f.upload, requestId: randomUUID(), cleanup: false};
+  const upload = {...f.upload, requestId: randomUUID()};
   const photo = await api.saveWindow(f.owner, f.conversation.id, upload);
   const saved = await database.windowPhoto.findUniqueOrThrow({where: {id: photo.id}});
-  assert.equal(saved.cleanup, true);
-  assert.equal((await api.saveWindow(f.owner, f.conversation.id, {...upload, cleanup: true})).id, photo.id);
-
-  const historicalUploadHash = api.requestHash({
-    title: upload.title, cleanup: false,
-    sha256: createHash("sha256").update(upload.bytes).digest("hex"),
-    consent: saved.consentVersion,
-  });
-  await database.windowPhoto.update({where: {id: photo.id}, data: {cleanup: false, requestHash: historicalUploadHash}});
-  assert.equal((await api.saveWindow(f.owner, f.conversation.id, upload)).cleanup, false);
-  assert.equal((await database.windowPhoto.findUniqueOrThrow({where: {id: photo.id}})).cleanup, false);
-
-  const input = {...f.input, windowId: photo.id, cleanup: false};
+  const input = {...f.input, windowId: photo.id};
   const job = await api.startVisualization(f.owner, f.conversation.id, input);
-  assert.equal((await database.visualizationJob.findUniqueOrThrow({where: {id: job.id}})).cleanup, true);
-  const historicalJobHash = api.requestHash({
-    windowId: photo.id, productPath: input.productPath, cleanup: false, targetDescription: null,
-  });
-  await database.visualizationJob.update({where: {id: job.id}, data: {cleanup: false, requestHash: historicalJobHash}});
-  assert.equal((await api.startVisualization(f.owner, f.conversation.id, input)).id, job.id);
-  assert.equal((await database.visualizationJob.findUniqueOrThrow({where: {id: job.id}})).cleanup, false);
+
+  for (const cleanup of [false, true]) {
+    const historicalUploadHash = api.requestHash({
+      title: upload.title, cleanup,
+      sha256: createHash("sha256").update(upload.bytes).digest("hex"),
+      consent: saved.consentVersion,
+    });
+    await database.windowPhoto.update({where: {id: photo.id}, data: {requestHash: historicalUploadHash}});
+    assert.equal((await api.saveWindow(f.owner, f.conversation.id, upload)).id, photo.id);
+
+    const historicalJobHash = api.requestHash({
+      windowId: photo.id, productPath: input.productPath, cleanup, targetDescription: null,
+    });
+    await database.visualizationJob.update({where: {id: job.id}, data: {requestHash: historicalJobHash}});
+    assert.equal((await api.startVisualization(f.owner, f.conversation.id, input)).id, job.id);
+  }
+  await assert.rejects(api.saveWindow(f.owner, f.conversation.id, {...upload, title: "Different room"}), errorStatus(409));
+  await assert.rejects(api.startVisualization(f.owner, f.conversation.id, {...input, targetDescription: "Different window"}), errorStatus(409));
   assert.equal(await database.visualizationJob.count(), 1);
   assert.equal(calls.length, 0, "a replay never dispatches another image request");
 });
@@ -1222,7 +1219,6 @@ test("overdue work is reclaimed once across replicas, retaining receipts without
       width: 32,
       height: 24,
       bytes: rawPhoto.length,
-      cleanup: true,
       consentVersion: "roman-window-photo-v1",
       consentAt: new Date(),
     },
@@ -1360,6 +1356,12 @@ test("failed physical cleanup keeps bytes charged until a bounded retry removes 
     await lease.releaseLease();
   }
   await api.cleanupDeletedMedia();
+  assert.equal(await blob.exists(), true, "a failed deletion is deferred even after the cause clears");
+  await database.windowPhoto.update({
+    where: { id: f.photo.id },
+    data: { mediaCleanupAfter: new Date(0) },
+  });
+  await api.cleanupDeletedMedia();
   assert.equal(await blob.exists(), false);
   assert.equal(
     (
@@ -1370,6 +1372,146 @@ test("failed physical cleanup keeps bytes charged until a bounded retry removes 
     0,
   );
   await database.$transaction((tx) => api.galleryCapacity(tx, f.owner, 1));
+});
+
+test("twenty undeletable originals cannot starve later deletion across workers", async () => {
+  const f = await fixture();
+  const original = await database.windowPhoto.findUniqueOrThrow({ where: { id: f.photo.id } });
+  const bytes = await mediaFixture.container.getBlockBlobClient(original.assetKey).downloadToBuffer();
+  const leases = [];
+  try {
+    const blocked = [];
+    for (let index = 0; index < 20; index++) {
+      const id = randomUUID();
+      const assetKey = id + ".jpg";
+      const blob = mediaFixture.container.getBlockBlobClient(assetKey);
+      await blob.upload(bytes, bytes.length, { blobHTTPHeaders: { blobContentType: "image/jpeg" } });
+      const lease = blob.getBlobLeaseClient();
+      await lease.acquireLease(-1);
+      leases.push(lease);
+      blocked.push({ ...original, id, assetKey, requestId: id, deletedAt: new Date(0) });
+    }
+    await database.windowPhoto.createMany({ data: blocked });
+    await database.windowPhoto.update({ where: { id: original.id }, data: { deletedAt: new Date() } });
+    const peer = load();
+    await Promise.all([api.cleanupDeletedMedia(), peer.cleanupDeletedMedia()]);
+    assert.equal(await database.windowPhoto.count({
+      where: { id: { in: blocked.map(({ id }) => id) }, mediaCleanupAfter: { not: null }, bytes: original.bytes },
+    }), 20);
+    await peer.cleanupDeletedMedia();
+    assert.equal(await mediaFixture.container.getBlockBlobClient(original.assetKey).exists(), false);
+    assert.equal((await database.windowPhoto.findUniqueOrThrow({ where: { id: original.id } })).bytes, 0);
+  } finally {
+    await Promise.all(leases.map((lease) => lease.releaseLease()));
+  }
+});
+
+test("erasing one Gallery removes all its media while keeping metadata and cost receipts", async () => {
+  const f = await fixture();
+  const other = await fixture();
+  const stored = await database.windowPhoto.findUniqueOrThrow({ where: { id: f.photo.id } });
+  const retainedOriginal = (await api.readGalleryAsset(f.owner.id, "window", f.photo.id)).bytes;
+  const anotherChat = await database.conversation.create({ data: {
+    id: randomUUID(), shop, origin, galleryOwnerId: f.owner.id,
+    credentialHash: randomBytes(32).toString("hex"),
+    credentialExpiresAt: new Date(Date.now() + 3_600_000),
+    romanProfileId: f.conversation.romanProfileId,
+  } });
+  const separateUpload = await api.saveWindow(f.owner, anotherChat.id, {
+    ...f.upload, requestId: randomUUID(), title: "Second upload",
+  });
+  const completed = await settled((await prepare(f)).id);
+  const attempts = await database.imageGenerationAttempt.findMany({ where: { jobId: completed.id } });
+  await api.deleteWindow(f.owner.id, f.photo.id);
+  assert.deepEqual((await api.readGalleryAsset(f.owner.id, "before", completed.id)).bytes, retainedOriginal);
+  const awaiting = await api.startVisualization(f.owner, f.conversation.id, {
+    ...f.input, requestId: randomUUID(), windowId: separateUpload.id,
+  });
+  await database.windowPhoto.update({
+    where: { id: separateUpload.id }, data: { analysisStatus: "completed", analysisJson: "{}" },
+  });
+
+  assert.deepEqual(await api.inspectGalleryMediaErasure(f.owner.id), { uploads: 2, previews: 2 });
+  assert.deepEqual(await api.eraseGalleryMedia(f.owner.id), { uploads: 0, previews: 0 });
+  assert.deepEqual(await api.eraseGalleryMedia(f.owner.id), { uploads: 0, previews: 0 });
+  await assert.rejects(api.eraseGalleryMedia(randomUUID()), errorStatus(404));
+  assert.ok((await database.galleryOwner.findUniqueOrThrow({ where: { id: f.owner.id } })).revokedAt);
+  await assert.rejects(
+    api.saveWindow(f.owner, f.conversation.id, { ...f.upload, requestId: randomUUID() }),
+    errorStatus(409),
+    "a request that already authenticated cannot save into the revoked Gallery",
+  );
+  const snapshots = await api.gallerySnapshot(f.owner.id);
+  assert.deepEqual([snapshots.liveWindowIds, snapshots.liveVisualizationIds], [[], []]);
+  await assert.rejects(api.readGalleryAsset(f.owner.id, "before", completed.id), errorStatus(404));
+  await assert.rejects(api.readGalleryAsset(f.owner.id, "result", completed.id), errorStatus(404));
+  assert.equal(await mediaFixture.container.getBlockBlobClient(stored.assetKey).exists(), false);
+  assert.equal(await mediaFixture.container.getBlockBlobClient(completed.resultKey).exists(), false);
+  const erasedPhoto = await database.windowPhoto.findUniqueOrThrow({ where: { id: separateUpload.id } });
+  assert.equal(erasedPhoto.title, "Second upload");
+  assert.equal(erasedPhoto.analysisJson, null);
+  assert.equal(erasedPhoto.bytes, 0);
+  assert.ok(erasedPhoto.deletedAt);
+  assert.equal((await database.conversation.findUniqueOrThrow({ where: { id: anotherChat.id } })).selectedWindowPhotoId, null);
+  const erasedJob = await database.visualizationJob.findUniqueOrThrow({ where: { id: completed.id } });
+  assert.equal(erasedJob.status, "completed");
+  assert.equal(erasedJob.resultKey, null);
+  assert.ok(erasedJob.deletedAt);
+  assert.equal((await database.visualizationJob.findUniqueOrThrow({ where: { id: awaiting.id } })).status, "cancelled");
+  assert.deepEqual(await database.imageGenerationAttempt.findMany({ where: { jobId: completed.id } }), attempts);
+  assert.ok((await api.readGalleryAsset(other.owner.id, "window", other.photo.id)).bytes.length);
+});
+
+test("Gallery erasure fences an in-flight preview but keeps the paid attempt receipt", async () => {
+  const f = await fixture();
+  const dispatched = gate(), release = gate();
+  global.__romanImageTest.provider = async (input, options) => {
+    dispatched.resolve();
+    await release.promise;
+    return success(input, options);
+  };
+  const job = await prepare(f);
+  try {
+    await dispatched.promise;
+    assert.deepEqual(await api.eraseGalleryMedia(f.owner.id), { uploads: 0, previews: 1 });
+    await assert.rejects(api.readGalleryAsset(f.owner.id, "before", job.id), errorStatus(404));
+    release.resolve();
+    assert.equal((await settled(job.id)).status, "cancelled");
+    assert.equal(await mediaFixture.container.getBlobClient(job.id + ".jpg").exists(), false);
+    assert.ok((await database.imageGenerationAttempt.findFirstOrThrow()).costUsd > 0);
+    assert.deepEqual(await api.inspectGalleryMediaErasure(f.owner.id), { uploads: 0, previews: 0 });
+  } finally {
+    release.resolve();
+    await settled(job.id);
+  }
+});
+
+test("Gallery erasure waits for an in-flight upload key and never publishes it", async (t) => {
+  const f = await fixture();
+  const upload = { ...f.upload, requestId: randomUUID() };
+  const entered = gate(), release = gate();
+  const prototype = require("@azure/storage-blob").BlockBlobClient.prototype;
+  const write = prototype.upload;
+  t.mock.method(prototype, "upload", async function (...args) {
+    entered.resolve();
+    await release.promise;
+    return write.apply(this, args);
+  });
+  const saving = api.saveWindow(f.owner, f.conversation.id, upload);
+  try {
+    await Promise.race([entered.promise, saving.then(() => assert.fail("Expected a pending upload"))]);
+    const where = { ownerId_requestId: { ownerId: f.owner.id, requestId: upload.requestId } };
+    const pending = await database.windowPhoto.findUniqueOrThrow({ where });
+    assert.deepEqual(await api.eraseGalleryMedia(f.owner.id), { uploads: 1, previews: 0 });
+    assert.equal((await api.uploadStatus(f.owner.id, upload.requestId)).status, "failed");
+    release.resolve();
+    await assert.rejects(saving, errorStatus(404));
+    assert.equal(await mediaFixture.container.getBlobClient(pending.assetKey).exists(), false);
+    assert.deepEqual(await api.inspectGalleryMediaErasure(f.owner.id), { uploads: 0, previews: 0 });
+  } finally {
+    release.resolve();
+    await saving.catch(() => {});
+  }
 });
 
 test("recoverable preparation adopts the current prompt and filters detail references before download", async () => {
@@ -1495,7 +1637,7 @@ test("gallery bearer is scoped to installed shop, exact origin and revocation", 
       shop,
       state: "test",
       accessToken: "test-install-token",
-      scope: "write_app_proxy",
+      scope: "read_products, write_app_proxy ",
     },
   });
   const credential = await api.createGalleryOwner(shop, origin);
@@ -1549,6 +1691,12 @@ test("gallery bearer is scoped to installed shop, exact origin and revocation", 
     ),
     errorStatus(401),
   );
+  await database.session.create({
+    data: { id: `legacy_${shop}`, shop, state: "test", accessToken: "old-token", scope: "write_app_proxy" },
+  });
+  await database.session.update({ where: { id: `offline_${shop}` }, data: { scope: "read_products" } });
+  await assert.rejects(api.authorizeGallery(credential.ownerId, credential.token, origin, shop), errorStatus(401));
+  await database.session.update({ where: { id: `offline_${shop}` }, data: { scope: "write_app_proxy" } });
   await database.galleryOwner.update({
     where: { id: credential.ownerId },
     data: { revokedAt: new Date() },
@@ -1561,7 +1709,7 @@ test("gallery bearer is scoped to installed shop, exact origin and revocation", 
 
 test("bootstrap creates a linked chat and its empty snapshot from the same write", async () => {
   const { ownerId } = await api.createGalleryOwner(shop, origin);
-  const created = await api.createConversation(shop, origin, ownerId);
+  const created = await createTestConversation(api, shop, origin, ownerId);
   const stored = await database.conversation.findUniqueOrThrow({
     where: { id: created.conversationId },
   });
@@ -1586,7 +1734,7 @@ test("first gallery links publish exactly one revision, including racing and rep
   const b = await api.createGalleryOwner(shop, origin);
   const ownerA = await api.authorizeGallery(a.ownerId, a.token, origin, shop);
   const ownerB = await api.authorizeGallery(b.ownerId, b.token, origin, shop);
-  const created = await api.createConversation(shop, origin);
+  const created = await createTestConversation(api, shop, origin);
   const stale = await api.authorizeCredential(created.conversationId, created.token);
   const id = created.conversationId;
 
@@ -1632,7 +1780,7 @@ test("gallery bootstrap shares the last of 100 slots across two clients and allo
   assert.equal(refused[0].reason.message, "Too many new galleries. Please try again later.");
   assert.equal(await database.galleryOwner.count({ where: { shop: limitedShop } }), 100);
   await secondDb.session.create({ data: {
-    id: "test-gallery-resume", shop: limitedShop, state: "test", accessToken: "test", scope: "write_app_proxy",
+    id: `offline_${limitedShop}`, shop: limitedShop, state: "test", accessToken: "test", scope: "write_app_proxy",
   } });
   const credential = accepted[0].value;
   assert.equal((await second.authorizeGallery(credential.ownerId, credential.token, limitedOrigin, limitedShop)).id, credential.ownerId);

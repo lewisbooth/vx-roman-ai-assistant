@@ -39,12 +39,12 @@ export function action({ request, params }: ActionFunctionArgs) {
       uploadOwners.add(owner.id);
       try {
         const form = await readPhotoForm(request);
-        const fields = ["conversationId", "conversationToken", "requestId", "title", "cleanup", "consent", "photo"];
+        const fields = ["conversationId", "conversationToken", "requestId", "title", "consent", "photo"];
         if ([...form.keys()].length !== fields.length || fields.some((key) => form.getAll(key).length !== 1) || [...form.keys()].some((key) => !fields.includes(key))) throw new ConversationError(400, "Send one photo and its window details.");
         const conversationId = await linkGalleryConversation(owner, String(form.get("conversationId") ?? ""), String(form.get("conversationToken") ?? ""));
         const photo = form.get("photo");
         if (!(photo instanceof File)) throw new ConversationError(400, "Choose a room photo.");
-        return await saveWindow(owner, conversationId, { requestId: String(form.get("requestId") ?? ""), title: String(form.get("title") ?? ""), cleanup: true, consent: form.get("consent") === "true", bytes: Buffer.from(await photo.arrayBuffer()), contentType: photo.type });
+        return await saveWindow(owner, conversationId, { requestId: String(form.get("requestId") ?? ""), title: String(form.get("title") ?? ""), consent: form.get("consent") === "true", bytes: Buffer.from(await photo.arrayBuffer()), contentType: photo.type });
       } finally { uploadOwners.delete(owner.id); }
     }
     const body = await readJsonObject(request);
@@ -77,7 +77,7 @@ export function action({ request, params }: ActionFunctionArgs) {
         const requestId = string(body, "requestId");
         return measureAdmission("preview", owner.shop, () => startVisualization(owner, conversationId, params.operation === "retry"
           ? { requestId, retryJobId: string(body, "jobId") }
-          : { requestId, windowId: string(body, "windowId"), productPath: string(body, "productPath"), cleanup: true, targetDescription: body.targetDescription as string | undefined }));
+          : { requestId, windowId: string(body, "windowId"), productPath: string(body, "productPath"), targetDescription: body.targetDescription as string | undefined }));
       }
       case "claim": return claimPreparation(owner.id, string(body, "jobId"), string(body, "clientId"));
       case "prepare": return completePreparation(owner, string(body, "jobId"), string(body, "claimToken"), body.preparation as VisualizationPreparation | undefined, body.error as string | undefined);

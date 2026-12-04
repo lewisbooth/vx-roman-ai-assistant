@@ -29,15 +29,7 @@ function persist(bytes: Uint8Array) {
   return pageToken;
 }
 
-async function migrateLegacyBearer(bearer: string) {
-  // Both inputs contain ASCII only. Match the server's legacyRomanProfileToken.
-  const ascii = (text: string) => Uint8Array.from(text, (character) => character.charCodeAt(0));
-  const hash = new Uint8Array(await window.crypto.subtle.digest("SHA-256", ascii(bearer)));
-  const hex = Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join("");
-  return persist(new Uint8Array(await window.crypto.subtle.digest("SHA-256", ascii(`roman-profile-v1:${hex}`))));
-}
-
-async function tokenUnderLock(create: () => string | Promise<string>): Promise<string> {
+async function tokenUnderLock(create: () => string): Promise<string> {
   try {
     return await window.navigator.locks.request(STORAGE_KEY, create);
   } catch (error) {
@@ -47,13 +39,12 @@ async function tokenUnderLock(create: () => string | Promise<string>): Promise<s
 }
 
 /** The signed proxy binds this opaque browser credential to its authenticated shop. */
-export function shopperToken(legacyBearer?: string): string | Promise<string> {
+export function shopperToken(): string | Promise<string> {
   const existing = savedToken();
   if (existing) return existing;
   const saveOrReuseToken = () => {
     const saved = savedToken();
     if (saved) return saved;
-    if (legacyBearer && window.crypto.subtle) return migrateLegacyBearer(legacyBearer);
     return persist(window.crypto.getRandomValues(new Uint8Array(32)));
   };
   // Concurrent first use in different tabs must share the first persisted token.

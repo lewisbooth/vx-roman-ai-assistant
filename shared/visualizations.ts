@@ -11,7 +11,6 @@ export interface WindowPhotoDto {
   revision: number;
   width: number;
   height: number;
-  cleanup: boolean;
   createdAt: string;
   analysis?: PhotoAnalysisStatusDto;
 }
@@ -41,7 +40,7 @@ export interface GallerySnapshot {
   liveWindowIds: string[];
   liveVisualizationIds: string[];
   /** False when older historical attempts require an exact owner-scoped lookup. */
-  visualizationInventoryComplete?: boolean;
+  visualizationInventoryComplete: boolean;
   windows: WindowPhotoDto[];
   visualizations: VisualizationJobDto[];
   nextWindowsCursor: string | null;
@@ -83,7 +82,7 @@ const object = (value: unknown): value is Record<string, unknown> => !!value && 
 const date = (value: unknown) => typeof value === "string" && value.length <= 40 && Number.isFinite(Date.parse(value));
 const titleValid = (value: unknown, limit = 100) => typeof value === "string" && !!value.trim() && value.length <= limit && !/\p{Cc}/u.test(value);
 export function isWindowPhotoDto(value: unknown): value is WindowPhotoDto {
-  return object(value) && isMediaId(value.id) && titleValid(value.title) && Number.isSafeInteger(value.revision) && Number(value.revision) > 0 && Number.isSafeInteger(value.width) && Number.isSafeInteger(value.height) && Number(value.width) > 0 && Number(value.height) > 0 && Number(value.width) < 2048 && Number(value.height) < 2048 && typeof value.cleanup === "boolean" && date(value.createdAt) && (value.analysis === undefined || isPhotoAnalysisStatusDto(value.analysis));
+  return object(value) && isMediaId(value.id) && titleValid(value.title) && Number.isSafeInteger(value.revision) && Number(value.revision) > 0 && Number.isSafeInteger(value.width) && Number.isSafeInteger(value.height) && Number(value.width) > 0 && Number(value.height) > 0 && Number(value.width) < 2048 && Number(value.height) < 2048 && date(value.createdAt) && (value.analysis === undefined || isPhotoAnalysisStatusDto(value.analysis));
 }
 export function isVisualizationJobDto(value: unknown): value is VisualizationJobDto {
   return object(value) && isMediaId(value.id) && isMediaId(value.windowId) && titleValid(value.windowTitle) && titleValid(value.productTitle, 200) && typeof value.productPath === "string" && /^\/products\/[a-z0-9][a-z0-9-]*$/i.test(value.productPath) && typeof value.status === "string" && (VISUALIZATION_STATUSES as readonly string[]).includes(value.status) && typeof value.resultAvailable === "boolean" && Number.isSafeInteger(value.width) && Number.isSafeInteger(value.height) && Number(value.width) > 0 && Number(value.height) > 0 && Number(value.width) < 2048 && Number(value.height) < 2048 && date(value.createdAt) && (value.startedAt === null || date(value.startedAt)) && (value.completedAt === null || date(value.completedAt)) && (value.error === null || typeof value.error === "string" && value.error.length <= 500);

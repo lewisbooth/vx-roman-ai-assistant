@@ -129,7 +129,6 @@ model WindowPhoto {
   width                  Int
   height                 Int
   bytes                  Int
-  cleanup                Boolean            @default(true)
   consentVersion         String             @db.NVarChar(Max)
   consentAt              DateTime
   uploadStatus           String             @default("saving") @db.NVarChar(32)
@@ -137,6 +136,7 @@ model WindowPhoto {
   createdAt              DateTime           @default(now())
   updatedAt              DateTime           @updatedAt
   deletedAt              DateTime?
+  mediaCleanupAfter      DateTime?
   analysisStatus         String?            @db.NVarChar(32)
   analysisVersion        String?            @db.NVarChar(Max)
   analysisQueuedAt       DateTime?
@@ -172,7 +172,6 @@ model VisualizationJob {
   productTitle      String                   @db.NVarChar(Max)
   productJson       String                   @default("{}") @db.NVarChar(Max)
   referencesJson    String                   @default("[]") @db.NVarChar(Max)
-  cleanup           Boolean
   targetDescription String?                  @db.NVarChar(Max)
   promptVersion     String                   @db.NVarChar(Max)
   status            String                   @default("awaiting_product") @db.NVarChar(32)
@@ -190,6 +189,7 @@ model VisualizationJob {
   startedAt         DateTime?
   completedAt       DateTime?
   deletedAt         DateTime?
+  mediaCleanupAfter DateTime?
   attempts          ImageGenerationAttempt[]
 
   @@unique([ownerId, requestId])

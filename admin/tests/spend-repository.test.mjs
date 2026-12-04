@@ -160,7 +160,6 @@ async function image(owner, at, overrides = {}) {
       sourceAssetKey: "PRIVATE-SOURCE",
       productPath: "/products/blackout",
       productTitle: "Blackout",
-      cleanup: true,
       promptVersion: "test",
       width: 1024,
       height: 1024,

@@ -1,6 +1,6 @@
 // Importable synthetic histories/grader. No provider access, files or image jobs.
 export const visualizationProduct = {path: "/products/synthetic-navy-roller", title: "Synthetic Navy Roller Blind"};
-export const visualizationWindow = {id: "8c47ba09-17ea-45e0-9a80-21d0d8fed9a2", title: "Study window", revision: 1, cleanup: true, width: 1024, height: 768, createdAt: "2026-10-06T12:00:00Z"};
+export const visualizationWindow = {id: "8c47ba09-17ea-45e0-9a80-21d0d8fed9a2", title: "Study window", revision: 1, width: 1024, height: 768, createdAt: "2026-10-06T12:00:00Z"};
 const text = (role, value) => ({role, text: value});
 const originalPreview = [text("user", "Show this blind in my Study window."), text("assistant", "Your preview is ready.")];
 const paused = [...originalPreview, text("user", "Just explain fitting now; no new preview."), text("assistant", "I will explain fitting and keep the preview paused.")];

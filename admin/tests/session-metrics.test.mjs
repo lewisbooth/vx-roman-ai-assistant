@@ -201,7 +201,6 @@ function jobData(room, overrides = {}) {
     sourceAssetKey: room.assetKey,
     productPath: "/products/synthetic",
     productTitle: "Synthetic blind",
-    cleanup: true,
     promptVersion: "synthetic",
     width: 100,
     height: 100,

@@ -19,11 +19,12 @@ const bundle = await build({
   define: { "process.env.NODE_ENV": '"development"' },
 });
 const ownerId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const previousGallery = {ownerId: "ffffffff-ffff-4fff-8fff-ffffffffffff", token: "f".repeat(43), apiBaseUrl: "https://roman.example/api/gallery"};
 const windowId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const jobId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 const retryJobId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
 const questionId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
-const photo = () => ({id: windowId, title: "Kitchen window", revision: 1, cleanup: true, width: 864, height: 1152, createdAt: "2026-10-06T12:00:00Z"});
+const photo = () => ({id: windowId, title: "Kitchen window", revision: 1, width: 864, height: 1152, createdAt: "2026-10-06T12:00:00Z"});
 const job = (window = photo()) => ({id: jobId, windowId: window.id, windowTitle: window.title, productPath: "/products/linen", productTitle: "Linen blind", status: "generating", width: window.width, height: window.height, createdAt: new Date().toISOString(), startedAt: new Date().toISOString(), completedAt: null, error: null, resultAvailable: false});
 const row = (id, role, parts) => ({id, role, parts, status: "complete", createdAt: "2026-10-06T12:00:00Z"});
 function conversation({active = false, parts = []} = {}) {
@@ -69,6 +70,7 @@ async function setup(t, options = {}) {
   const nativeMarkup = nativeProduct ? `<app-provider><main id="main"><main-product update-url="true" product-url="${nativeProduct.path}"><h1>${nativeProduct.title}</h1><dynamic-pricing><form data-dynamic-pricing-form></form></dynamic-pricing></main-product></main></app-provider>` : "";
   const dom = new JSDOM(`<!doctype html>${nativeMarkup}<roman-ai-assistant></roman-ai-assistant>`, {url: "https://shop.example" + (nativeProduct?.path ?? "/products/background"), runScripts: "outside-only", pretendToBeVisual: true});
   const {window} = dom;
+  if (options.galleryRestoreStatus) window.localStorage.setItem("roman-gallery-v1", JSON.stringify(previousGallery));
   Object.assign(window, {Request, Response, Headers});
   if (nativeProduct) window.document.body.classList.add("template-product");
   window.document.documentElement.setAttribute("data-roman-open", "");
@@ -99,13 +101,21 @@ async function setup(t, options = {}) {
   let loseStart = !!options.loseStart, loseStatus = !!options.loseStart, loseUploadStatus = !!options.loseUpload;
   let retryRequestId;
   const update = (patch) => { state = {...state, ...patch}; listeners.forEach((listener) => listener()); };
-  const snapshot = () => ({enabled: options.enabled ?? true, liveWindowIds: windows.map((item) => item.id), liveVisualizationIds: [...new Set([...visualizations, ...historicalJobs].map((item) => item.id))], windows: options.firstPageWindowIds ? windows.filter((item) => options.firstPageWindowIds.includes(item.id)) : windows, visualizations, nextWindowsCursor: options.firstPageWindowIds ? "older-uploads" : null, nextVisualizationsCursor: historicalJobs.length ? "older-page" : null});
+  const snapshot = () => ({enabled: options.enabled ?? true, liveWindowIds: windows.map((item) => item.id), liveVisualizationIds: [...new Set([...visualizations, ...historicalJobs].map((item) => item.id))], visualizationInventoryComplete: true, windows: options.firstPageWindowIds ? windows.filter((item) => options.firstPageWindowIds.includes(item.id)) : windows, visualizations, nextWindowsCursor: options.firstPageWindowIds ? "older-uploads" : null, nextVisualizationsCursor: historicalJobs.length ? "older-page" : null});
   const respond = (value) => new Response(JSON.stringify(value), {headers: {"Content-Type": "application/json"}});
   window.fetch = async (url, init = {}) => {
     const parsed = new URL(String(url)), path = parsed.pathname, body = init.body ? JSON.parse(init.body) : null;
     calls.push({path, query: parsed.searchParams, body});
     if (path === "/cart.js") return respond({currency: "GBP", item_count: 0, total_price: 0, items: []});
-    if (path === "/apps/roman/gallery") return respond({credential: {ownerId, token: "a".repeat(43), apiBaseUrl: "https://roman.example/api/gallery"}, gallery: snapshot()});
+    if (path === "/apps/roman/gallery") {
+      if (body.ownerId && options.galleryRestoreStatus) {
+        if (options.galleryRestoreStatus === "network") throw new Error("Gallery is unreachable");
+        return new Response(JSON.stringify({error: {message: "Gallery could not be restored"}}), {
+          status: options.galleryRestoreStatus, headers: {"Content-Type": "application/json"},
+        });
+      }
+      return respond({credential: {ownerId, token: "a".repeat(43), apiBaseUrl: "https://roman.example/api/gallery"}, gallery: snapshot()});
+    }
     const operation = path.split("/").at(-1);
     if (operation === "link") return respond({});
     if (operation === "list") { await options.onListRead?.(); return respond(snapshot()); }
@@ -193,7 +203,9 @@ async function setup(t, options = {}) {
   const dispose = window.MediaIntegration.mount(container, {logoUrl: "/logo.svg", session,
     navigation: {getSnapshot: () => page, subscribe: () => () => {}, navigate: async () => {}}, onReady() {}, onError: (error) => errors.push(error)});
   t.after(async () => { dispose(); await delay(0); window.close(); assert.deepEqual(errors, []); });
-  if (options.enabled === false) await until(() => calls.some((call) => call.path.endsWith("/product-visualizations")), "Read-only Gallery did not load product metadata");
+  if (options.galleryRestoreStatus && options.galleryRestoreStatus !== 410)
+    await until(() => calls.some((call) => call.path === "/apps/roman/gallery"), "Saved Gallery was not requested");
+  else if (options.enabled === false) await until(() => calls.some((call) => call.path.endsWith("/product-visualizations")), "Read-only Gallery did not load product metadata");
   else await until(() => container.querySelector("[data-roman-upload]"), "Independent Gallery bootstrap did not enable the camera");
   const camera = () => container.querySelector("[data-roman-upload]");
   const dialog = () => container.querySelector(".roman-visualization-dialog");
@@ -217,6 +229,22 @@ async function setup(t, options = {}) {
     setCompletedJob() { visualizations = [{...job(), status: "completed", resultAvailable: true, completedAt: new Date().toISOString()}]; },
   };
 }
+
+test("a verified erased Gallery can be replaced once on restore", async (t) => {
+  const ctx = await setup(t, {galleryRestoreStatus: 410});
+  assert.deepEqual(ctx.calls.filter((call) => call.path === "/apps/roman/gallery").map((call) => call.body), [
+    {ownerId: previousGallery.ownerId, token: previousGallery.token}, {},
+  ]);
+  assert.equal(JSON.parse(ctx.window.localStorage.getItem("roman-gallery-v1")).ownerId, ownerId);
+});
+
+test("authorization and transport failures leave a saved Gallery credential intact", async (t) => {
+  for (const galleryRestoreStatus of [401, 503, "network"]) await t.test(String(galleryRestoreStatus), async (t) => {
+    const ctx = await setup(t, {galleryRestoreStatus});
+    assert.deepEqual(JSON.parse(ctx.window.localStorage.getItem("roman-gallery-v1")), previousGallery);
+    assert.ok(ctx.calls.filter((call) => call.path === "/apps/roman/gallery").every((call) => call.body.ownerId === previousGallery.ownerId));
+  });
+});
 
 test("restored product previews include previous Gallery pages and remain readable with generation disabled", async (t) => {
   const completed = {...job(), status: "completed", completedAt: "2026-10-06T12:00:01Z", resultAvailable: true};
@@ -638,7 +666,7 @@ test("new photo saves before product selection, publishes immediate normalized p
   ctx.dialog().querySelector("form").dispatchEvent(new ctx.window.Event("submit", {bubbles: true, cancelable: true}));
   await until(() => ctx.xhrs.length === 1, "Upload did not start");
   assert.equal(ctx.xhrs[0].body.get("title"), "Uploaded image", "The transport uses a provisional name until Roman knows the context");
-  assert.equal(ctx.xhrs[0].body.get("cleanup"), "true");
+  assert.equal(ctx.xhrs[0].body.has("cleanup"), false);
   assert.equal(ctx.dialog(), null);
   assert.equal(ctx.container.querySelector("textarea"), textarea);
   assert.equal(ctx.container.querySelector(".roman-chat").getAttribute("data-welcome-theme"), null);
@@ -769,7 +797,7 @@ test("a camera upload stays neutral even when a blind is selected", async (t) =>
   assert.equal(ctx.container.querySelector(".roman-local-media"), null);
 });
 
-test("an explicit PDP upload starts one preview with cleanup enabled and reports the accepted job without requesting it again", async (t) => {
+test("an explicit PDP upload starts one preview and reports the accepted job without requesting it again", async (t) => {
   const ctx = await setup(t, {active: true});
   await ctx.launchProduct("/products/linen"); await until(ctx.dialog, "Explicit PDP launch did not open upload");
   await submitRoomFile(ctx);
@@ -778,7 +806,7 @@ test("an explicit PDP upload starts one preview with cleanup enabled and reports
   assert.equal(ctx.sent[0], 'My image “Uploaded image” is saved and its preview with Linen blind has already started.');
   assert.equal(ctx.calls.filter((call) => call.path.endsWith("/start")).length, 1);
   assert.equal(ctx.sentRequestIds[0], ctx.calls.find((call) => call.path.endsWith("/start")).body.requestId, "The saved continuation and accepted preview share durable provenance");
-  assert.equal(ctx.calls.find((call) => call.path.endsWith("/start")).body.cleanup, true);
+  assert.equal("cleanup" in ctx.calls.find((call) => call.path.endsWith("/start")).body, false);
   assert.equal(ctx.calls.filter((call) => call.path.endsWith("/select")).length, 0);
   assert.equal(ctx.container.querySelector(".roman-local-media"), null);
 });

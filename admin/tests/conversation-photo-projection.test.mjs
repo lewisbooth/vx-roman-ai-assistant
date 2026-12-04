@@ -6,11 +6,12 @@ import {after, before, test} from "node:test";
 import {PrismaClient} from "@prisma/client";
 import {build} from "esbuild";
 import { metadataOnlyMediaEnv } from "./helpers/blob.mjs";
-import { createTestDatabase } from "./helpers/database.mjs";
+import { createTestConversation, createTestDatabase } from "./helpers/database.mjs";
 
 const require = createRequire(import.meta.url);
 const bundle = await build({
   stdin: {contents: `export * from './admin/conversations/repository.server.ts';
+  export { conversationTimeline, getHistoryPage } from './admin/conversations/transcript.server.ts';
     export {latestQuestion} from './shared/questions.ts';
     export {isMediaPart, parsePhotoPresentation, MAX_GALLERY_PHOTOS} from './shared/visualizations.ts';`, resolveDir: process.cwd()},
   bundle: true, write: false, format: "cjs", platform: "node", external: ["@prisma/client"],
@@ -178,7 +179,7 @@ test("upload pickers persist their complete owner-scoped Gallery snapshot once, 
   const ownerId = randomUUID(), otherOwnerId = randomUUID();
   let id;
   try {
-    id = (await repository.createConversation(shop, origin)).conversationId;
+    id = (await createTestConversation(repository, shop, origin)).conversationId;
     await database.galleryOwner.createMany({data: [ownerId, otherOwnerId].map((owner) => ({id: owner, shop, origin, tokenHash: randomUUID()}))});
     await database.conversation.update({where: {id}, data: {galleryOwnerId: ownerId}});
     const finishPicker = async (callId) => {

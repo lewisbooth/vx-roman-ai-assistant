@@ -14,7 +14,7 @@ Make the smallest complete change at the correct owner. Prefer a coherent implem
 
 ## Ownership
 
-- `frontend/` owns the customer React Router app and Tailwind styles. Keep it browser-only, mounted inside the extension's Shadow DOM. Its memory router must not take over the storefront URL or history.
+- `frontend/` owns the customer Preact app and Tailwind styles. Keep it browser-only, mounted inside the extension's Shadow DOM. Its React Router memory router must not take over the storefront URL or history.
 - `admin/` owns the separate React Router admin console, Shopify authentication, webhooks, and server endpoints. Keep credentials, database access, and privileged API calls in server-only modules.
 - `extensions/vx-roman-ai-assistant/` owns the Shopify theme embed, translations, and small asset loader. Keep its installed UID and block handle stable unless a deliberate migration is required.
 - `shared/` contains only browser-safe code genuinely shared by both apps. Neither shared code nor customer code imports admin modules.
@@ -25,7 +25,7 @@ Keep business logic separate from transport, persistence, and framework concerns
 
 Every protected admin loader/action must authenticate its own request; layout authentication does not protect parallel route handlers. Verify webhooks with Shopify's SDK. Use the authenticated shop identity to scope data access.
 
-The admin/backend runs locally through Docker Compose for now; the same image can run on one Azure VM later. Preserve the named database volume across container replacements. Customer API routes belong outside the merchant-only `/app` layout and require their own authorization. Keep Shopify's `Session` model separate from future customer conversations. Scope customer records and files to their shop and customer/session identity; keep AI credentials server-only. Add AI clients, storage configuration, and dashboard models with working features, not unused scaffolding.
+The admin/backend runs locally through Docker Compose. Hosted replicas on Azure App Service share the environment's Azure SQL database and private Blob container. Preserve the paired development volumes across container replacements. Customer API routes belong outside the merchant-only `/app` layout and require their own authorization. Keep Shopify's `Session` model separate from customer conversations. Scope customer records and files to their shop and customer/session identity. Keep AI credentials server-only.
 
 ## Shopify platform work
 

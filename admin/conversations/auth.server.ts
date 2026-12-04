@@ -1,4 +1,5 @@
 ﻿import { authenticate } from "../shopify.server";
+import { hasStorefrontAccess } from "../storefront-installation.server";
 import { authorizeCredential } from "./repository.server";
 import { ConversationError } from "./errors.server";
 import {
@@ -32,13 +33,9 @@ export async function authenticateBootstrap(request: Request) {
   if (
     !session ||
     session.isOnline ||
-    !session.accessToken ||
     session.shop !== signedShop ||
     !developmentShops.has(session.shop) ||
-    !session.scope
-      ?.split(",")
-      .map((scope) => scope.trim())
-      .includes("write_app_proxy")
+    !hasStorefrontAccess(Boolean(session.accessToken), session.scope)
   )
     throw new ConversationError(
       401,

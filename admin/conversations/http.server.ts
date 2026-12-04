@@ -23,6 +23,7 @@ const errorCodes: Record<number, string> = {
   401: "unauthorized",
   404: "not_found",
   409: "busy",
+  410: "conversation_expired",
   429: "limit",
   503: "unavailable",
 };
@@ -195,9 +196,6 @@ export async function readJsonObject(
 
 export function bootstrapInput(value: Record<string, unknown>) {
   const sessionToken = value.sessionToken;
-  if (sessionToken !== undefined && (typeof sessionToken !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(sessionToken)))
-    throw new ConversationError(400, "Send a valid shopper session credential.");
-  const shopper = sessionToken === undefined ? {} : { sessionToken };
   let gallery: { ownerId: string; token: string } | undefined;
   if (value.gallery !== undefined) {
     const input = value.gallery;
@@ -217,8 +215,13 @@ export function bootstrapInput(value: Record<string, unknown>) {
     gallery = { ownerId: input.ownerId, token: input.token };
   }
   const keys = Object.keys(value).filter((key) => key !== "gallery" && key !== "sessionToken");
-  if (keys.length === 0) return { ...shopper, ...(gallery ? { gallery } : {}), conversationId: undefined, token: undefined };
+  if (keys.length === 0) {
+    if (typeof sessionToken !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(sessionToken))
+      throw new ConversationError(400, "Send a valid shopper session credential.");
+    return { sessionToken, gallery, conversationId: undefined, token: undefined };
+  }
   if (
+    sessionToken !== undefined ||
     keys.length !== 2 ||
     !keys.includes("conversationId") ||
     !keys.includes("token") ||
@@ -229,13 +232,12 @@ export function bootstrapInput(value: Record<string, unknown>) {
   )
     throw new ConversationError(
       400,
-      "Send an empty object or the saved conversationId and token.",
+      "Send the saved conversationId and token to restore a chat.",
     );
   return {
-    ...shopper,
     conversationId: value.conversationId,
     token: value.token,
-    ...(gallery ? { gallery } : {}),
+    gallery,
   };
 }
 

@@ -7,7 +7,7 @@ import process from "node:process";
 import { after, before, test } from "node:test";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
-import { createTestDatabase } from "./helpers/database.mjs";
+import { createTestConversation, createTestDatabase } from "./helpers/database.mjs";
 
 const bundle = await build({
   stdin: {
@@ -56,7 +56,7 @@ const input = () => ({ requestId: randomUUID(), text: "A synthetic chat message.
 const executor = () => ({ clientId: randomUUID(), claimToken: randomBytes(32).toString("base64url") });
 
 test("a different Node process streams drafted, retracted and terminal replies within the shared reader limit", async (t) => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const message = input();
   const { assistantId } = await repository.beginTurn(id, message);
   const owner = new repository.ReplyEventChannel(assistantId);
@@ -128,7 +128,7 @@ test("a different Node process streams drafted, retracted and terminal replies w
 });
 
 test("concurrent replay claims persist one reply and one browser executor", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const message = input();
   const starts = await Promise.all([
     repository.beginTurn(id, message), repository.beginTurn(id, message),
@@ -151,8 +151,8 @@ test("concurrent replay claims persist one reply and one browser executor", asyn
 });
 
 test("holding one chat's SQL write lock does not block another chat", async () => {
-  const held = await repository.createConversation(shop, origin);
-  const unrelated = await repository.createConversation(shop, origin);
+  const held = await createTestConversation(repository, shop, origin);
+  const unrelated = await createTestConversation(repository, shop, origin);
   const acquired = Promise.withResolvers();
   const release = Promise.withResolvers();
   const lock = database.$transaction(async (transaction) => {
@@ -171,7 +171,7 @@ test("holding one chat's SQL write lock does not block another chat", async () =
 });
 
 test("text admission and a voice reservation cannot both win for one chat", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const outcomes = await Promise.allSettled([
     repository.beginTurn(id, input()),
     repository.reserveVoiceSession(id, { voiceId: randomUUID(), clientId: randomUUID() }),
@@ -187,7 +187,7 @@ test("ordinary text with a Gallery owner still reserves one contiguous durable t
   const owner = await database.galleryOwner.create({
     data: { id: randomUUID(), shop, origin, tokenHash: randomBytes(32).toString("hex") },
   });
-  const { conversationId: id } = await repository.createConversation(shop, origin, owner.id);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin, owner.id);
   const message = input();
   const started = await repository.beginTurn(id, message, undefined, undefined, undefined, (work) => work(), 0);
   const chat = await database.conversation.findUniqueOrThrow({
@@ -214,7 +214,7 @@ test("ordinary text with a Gallery owner still reserves one contiguous durable t
 });
 
 test("a text claim waits for active voice but preserves expiry recovery", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const { session: voice } = await repository.reserveVoiceSession(id, { voiceId: randomUUID(), clientId: randomUUID() });
   const message = input();
   await assert.rejects(repository.beginTurn(id, message), {
@@ -235,7 +235,7 @@ test("a text claim waits for active voice but preserves expiry recovery", async 
 });
 
 test("a pending receipt blocks a new claim even when the head no longer owns it", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   await repository.beginTurn(id, input());
   await database.conversation.update({ where: { id }, data: { pendingRequestId: null } });
 
@@ -247,7 +247,7 @@ test("a pending receipt blocks a new claim even when the head no longer owns it"
 });
 
 test("a spent session can replay its turn and read history while a refused claim rolls back", async () => {
-  const { conversationId: id } = await repository.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const message = input();
   const { assistantId } = await repository.beginTurn(id, message);
   await repository.finishTurn(id, assistantId, { text: "Synthetic response.", status: "complete" });

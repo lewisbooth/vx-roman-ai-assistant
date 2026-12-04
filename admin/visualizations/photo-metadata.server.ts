@@ -6,7 +6,7 @@ export function photoDto(photo: WindowPhoto): WindowPhotoDto {
   const analysis = photoAnalysisStatus(photo);
   return {
     id: photo.id, title: photo.title, revision: photo.revision,
-    width: photo.width, height: photo.height, cleanup: photo.cleanup,
+    width: photo.width, height: photo.height,
     createdAt: photo.createdAt.toISOString(),
     ...(analysis ? { analysis } : {}),
   };

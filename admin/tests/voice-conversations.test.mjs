@@ -6,12 +6,14 @@ import { after, before, beforeEach, test } from "node:test";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
 import { metadataOnlyMediaEnv } from "./helpers/blob.mjs";
-import { createTestDatabase } from "./helpers/database.mjs";
+import { createTestConversation, createTestDatabase } from "./helpers/database.mjs";
 
 const require = createRequire(import.meta.url);
 const bundle = await build({
   stdin: {
-    contents: `export * as conversation from './admin/conversations/repository.server';
+    contents: `import * as repository from './admin/conversations/repository.server';
+    import { conversationTimeline, getHistoryPage } from './admin/conversations/transcript.server';
+    export const conversation = { ...repository, conversationTimeline, getHistoryPage };
     export * as voice from './admin/voice/repository.server';
     export { latestQuestion } from './shared/questions';
     export { parseVoiceEventPart } from './shared/voice';`,
@@ -64,7 +66,8 @@ beforeEach(async () => {
   await database.conversation.deleteMany();
   clock = Date.now();
   ({ conversation, voice } = load());
-  ({ conversationId: id } = await conversation.createConversation(
+  ({ conversationId: id } = await createTestConversation(
+    conversation,
     "hd-dev-single.myshopify.com",
     "https://hd-dev-single.myshopify.com",
   ));
@@ -2475,7 +2478,8 @@ test("selected-answer retries reject altered content, question, voice owner and 
     }),
     { status: 400 },
   );
-  const { conversationId: otherId } = await conversation.createConversation(
+  const { conversationId: otherId } = await createTestConversation(
+    conversation,
     "hd-dev-single.myshopify.com",
     "https://hd-dev-single.myshopify.com",
   );

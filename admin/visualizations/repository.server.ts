@@ -86,6 +86,7 @@ export async function activeGalleryConversation(
   const [conversation] = await tx.$queryRaw<{ id: string; selectedWindowPhotoId: string | null }[]>`
     SELECT [id], [selectedWindowPhotoId] FROM [dbo].[Conversation] WITH (UPDLOCK, ROWLOCK)
     WHERE [id] = ${id} AND [galleryOwnerId] = ${ownerId} AND [status] = N'active'
+      AND EXISTS (SELECT 1 FROM [dbo].[GalleryOwner] WHERE [id] = ${ownerId} AND [revokedAt] IS NULL)
       ${shop === undefined ? Prisma.empty : Prisma.sql`AND [shop] = ${shop}`}
   `;
   return conversation;
@@ -317,7 +318,6 @@ export async function saveWindow(
   input: {
     requestId: string;
     title: string;
-    cleanup: boolean;
     consent: boolean;
     bytes: Buffer;
     contentType: string;
@@ -330,8 +330,7 @@ export async function saveWindow(
     );
   if (
     !isMediaId(input.requestId) ||
-    input.consent !== true ||
-    typeof input.cleanup !== "boolean"
+    input.consent !== true
   )
     throw new ConversationError(
       400,
@@ -347,20 +346,27 @@ export async function saveWindow(
     );
   }
   const uploadedHash = createHash("sha256").update(input.bytes).digest("hex");
-  const hashForCleanup = (cleanup: boolean) => requestHash({
+  const hash = requestHash({
+    title,
+    sha256: uploadedHash,
+    consent: MEDIA_CONSENT_VERSION,
+  });
+  // Already accepted request IDs retain their original fingerprint.
+  const previousHash = (cleanup: boolean) => requestHash({
     title,
     cleanup,
     sha256: uploadedHash,
     consent: MEDIA_CONSENT_VERSION,
   });
-  const hash = hashForCleanup(true);
+  const matchesRequest = (stored: string) =>
+    stored === hash || stored === previousHash(true) || stored === previousHash(false);
   const existing = await prisma.windowPhoto.findUnique({
     where: {
       ownerId_requestId: { ownerId: owner.id, requestId: input.requestId },
     },
   });
   if (existing) {
-    if (existing.requestHash !== hashForCleanup(existing.cleanup))
+    if (!matchesRequest(existing.requestHash))
       throw new ConversationError(
         409,
         "This upload request was already used for another photo.",
@@ -391,7 +397,7 @@ export async function saveWindow(
       },
     });
     if (duplicate) {
-      if (duplicate.requestHash !== hashForCleanup(duplicate.cleanup))
+      if (!matchesRequest(duplicate.requestHash))
         throw new ConversationError(
           409,
           "This upload request was already used for another photo.",
@@ -431,7 +437,6 @@ export async function saveWindow(
         width: image.width,
         height: image.height,
         bytes: image.bytes.length,
-        cleanup: true,
         consentVersion: MEDIA_CONSENT_VERSION,
         consentAt: new Date(),
       },
@@ -630,6 +635,72 @@ export async function deleteVisualization(ownerId: string, id: string) {
   });
   await cleanupDeletedMedia();
 }
+
+export async function inspectGalleryMediaErasure(ownerId: string) {
+  const [uploads, previews] = await Promise.all([
+    prisma.windowPhoto.count({ where: { ownerId, bytes: { gt: 0 } } }),
+    prisma.visualizationJob.count({
+      where: {
+        ownerId,
+        OR: [
+          { resultKey: { not: null } },
+          { status: { in: ACTIVE_JOB_STATUSES } },
+        ],
+      },
+    }),
+  ]);
+  return { uploads, previews };
+}
+
+export async function eraseGalleryMedia(ownerId: string) {
+  await withGalleryWrite(async (tx) => {
+    if (!await tx.galleryOwner.findUnique({ where: { id: ownerId }, select: { id: true } })) throw notFound();
+    const now = await mediaSqlNow(tx);
+    // New uploads and previews recheck this under the same Gallery lock.
+    await tx.galleryOwner.updateMany({
+      where: { id: ownerId, revokedAt: null },
+      data: { revokedAt: now },
+    });
+    const uploads = await tx.windowPhoto.updateMany({
+      where: { ownerId, deletedAt: null },
+      data: {
+        deletedAt: now,
+        analysisJson: null,
+        analysisStatus: "failed",
+        analysisCompletedAt: now,
+        analysisLeaseExpiresAt: null,
+      },
+    });
+    // An already-deleted upload may still be retained by a comparison. Clear
+    // any observations without changing the earlier deletion timestamp.
+    await tx.windowPhoto.updateMany({
+      where: { ownerId, deletedAt: { not: null }, analysisJson: { not: null } },
+      data: { analysisJson: null },
+    });
+    // Work without a provider dispatch has no result writer to wait for.
+    await tx.visualizationJob.updateMany({
+      where: { ownerId, status: { in: PREPARATION_JOB_STATUSES } },
+      data: {
+        status: "cancelled", completedAt: now, reservedBytes: 0,
+        claimClientId: null, claimTokenHash: null, claimExpiresAt: null,
+      },
+    });
+    // Keep the original terminal status and usage receipts. In-flight writers
+    // observe the tombstone before publishing and retain their reserved bytes
+    // until they finish or expire.
+    await tx.visualizationJob.updateMany({
+      where: { ownerId, deletedAt: null },
+      data: { deletedAt: now },
+    });
+    if (uploads.count) await tx.conversation.updateMany({
+      where: { galleryOwnerId: ownerId, selectedWindowPhotoId: { not: null } },
+      data: { selectedWindowPhotoId: null, revision: { increment: 1 } },
+    });
+  });
+  await cleanDeletedMediaBatch(ownerId);
+  return inspectGalleryMediaErasure(ownerId);
+}
+
 export async function readGalleryAsset(
   ownerId: string,
   assetType: string,
@@ -747,66 +818,90 @@ export async function expirePreparations(transaction: Prisma.TransactionClient |
   });
 }
 let deletedMediaCleanup: Promise<void> | undefined;
+const CLEANUP_BATCH_SIZE = 20;
+const CLEANUP_PARALLELISM = 4;
+const CLEANUP_RETRY_MS = 2 * 60_000;
 
 export function cleanupDeletedMedia() {
   deletedMediaCleanup ??= cleanDeletedMediaBatch().finally(() => { deletedMediaCleanup = undefined; });
   return deletedMediaCleanup;
 }
 
-async function cleanDeletedMediaBatch() {
+async function cleanDeletedMediaBatch(ownerId?: string) {
+  const now = await mediaSqlNow();
+  const due = { OR: [{ mediaCleanupAfter: null }, { mediaCleanupAfter: { lte: now } }] };
+  const photoWhere: Prisma.WindowPhotoWhereInput = {
+    ...due,
+    ownerId,
+    deletedAt: { not: null },
+    bytes: { gt: 0 },
+    uploadStatus: { not: "saving" },
+    jobs: { none: retainedPreviewWhere },
+  };
+  const jobWhere: Prisma.VisualizationJobWhereInput = {
+    ownerId,
+    resultKey: { not: null },
+    status: { notIn: ACTIVE_JOB_STATUSES },
+    AND: [due, { OR: [
+      { deletedAt: { not: null } },
+      { status: { in: ["failed", "unknown", "cancelled"] } },
+    ] }],
+  };
   const [photos, jobs] = await Promise.all([
     prisma.windowPhoto.findMany({
-      where: {
-        deletedAt: { not: null },
-        bytes: { gt: 0 },
-        jobs: { none: retainedPreviewWhere },
-      },
-      orderBy: { deletedAt: "asc" },
-      take: 20,
+      where: photoWhere,
+      select: { id: true, assetKey: true },
+      orderBy: [{ mediaCleanupAfter: "asc" }, { deletedAt: "asc" }, { id: "asc" }],
+      take: CLEANUP_BATCH_SIZE,
     }),
     prisma.visualizationJob.findMany({
-      where: {
-        resultKey: { not: null },
-        OR: [
-          { deletedAt: { not: null } },
-          { status: { in: ["failed", "unknown", "cancelled"] } },
-        ],
-      },
-      orderBy: { createdAt: "asc" },
-      take: 20,
+      where: jobWhere,
+      select: { id: true, resultKey: true },
+      orderBy: [{ mediaCleanupAfter: "asc" }, { createdAt: "asc" }, { id: "asc" }],
+      take: CLEANUP_BATCH_SIZE,
     }),
   ]);
-  for (const photo of photos) {
+  // SQL records the next eligible time before I/O. A competing replica cannot
+  // delete these same keys. A stopped worker's claim expires like a failed
+  // deletion, and never-attempted keys come before eligible retries.
+  const tasks = [...photos.map((photo) => async (retryAt: Date) => {
+    const claim = await prisma.windowPhoto.updateMany({
+      where: { ...photoWhere, id: photo.id },
+      data: { mediaCleanupAfter: retryAt },
+    });
+    if (!claim.count) return;
     try {
       await removeAsset(photo.assetKey);
       await prisma.windowPhoto.updateMany({
-        where: { id: photo.id, deletedAt: { not: null } },
-        data: { bytes: 0 },
+        where: { id: photo.id, mediaCleanupAfter: retryAt },
+        data: { bytes: 0, mediaCleanupAfter: null },
       });
     } catch {
       console.error("[Roman] Deleted window photo cleanup will be retried.", {
         windowId: photo.id,
       });
     }
-  }
-  for (const job of jobs) {
+  }), ...jobs.map((job) => async (retryAt: Date) => {
+    const claim = await prisma.visualizationJob.updateMany({
+      where: { ...jobWhere, id: job.id, resultKey: job.resultKey },
+      data: { mediaCleanupAfter: retryAt },
+    });
+    if (!claim.count) return;
     try {
       await removeAsset(job.resultKey!);
       await prisma.visualizationJob.updateMany({
-        // A cancelled writer may still finish its already-started file I/O.
-        // Retain the durable key until it settles so recovery can reclaim it.
-        where: {
-          id: job.id,
-          resultKey: job.resultKey,
-          status: { notIn: ["preparing_assets", "generating", "saving"] },
-        },
-        data: { resultKey: null, resultBytes: 0 },
+        where: { id: job.id, mediaCleanupAfter: retryAt, resultKey: job.resultKey },
+        data: { resultKey: null, resultBytes: 0, mediaCleanupAfter: null },
       });
     } catch {
       console.error("[Roman] Deleted visualization cleanup will be retried.", {
         jobId: job.id,
       });
     }
+  })];
+  for (let index = 0; index < tasks.length; index += CLEANUP_PARALLELISM) {
+    const retryAt = new Date((await mediaSqlNow()).getTime() + CLEANUP_RETRY_MS);
+    await Promise.all(tasks.slice(index, index + CLEANUP_PARALLELISM).map((task) => task(retryAt)));
   }
 }
 export { ACTIVE_JOB_STATUSES };

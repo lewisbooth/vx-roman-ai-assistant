@@ -211,20 +211,31 @@ function setup(
   };
 }
 
-test("a modern shopper's first new chat reuses the profile admitted by an older tab with the same gallery", async (t) => {
-  const { createHash, webcrypto } = await import("node:crypto");
+test("a new chat has an independent shopper token even when a Gallery is saved", async (t) => {
   const gallery = { ownerId: conversationId, token: "G".repeat(43) };
   const ctx = setup(t, { gallery });
-  Object.defineProperty(ctx.window.crypto, "subtle", { value: webcrypto.subtle });
-  const credentialHash = createHash("sha256").update(gallery.token).digest("hex");
-  const legacyProfileToken = createHash("sha256").update("roman-profile-v1:" + credentialHash).digest("base64url");
   const starting = ctx.client.ensureMediaConversation();
-  await until(() => ctx.calls.length === 1, "Shopper profile migration did not complete");
-  assert.equal(ctx.calls[0].body.sessionToken, legacyProfileToken);
-  assert.notEqual(legacyProfileToken, gallery.token);
+  const { sessionToken } = ctx.calls[0].body;
+  assert.match(sessionToken, /^[A-Za-z0-9_-]{43}$/);
+  assert.notEqual(sessionToken, gallery.token);
+  assert.deepEqual(ctx.calls[0].body, { sessionToken, gallery });
   ctx.respond(0, { ...access, conversation: empty });
   await starting;
-  assert.equal(ctx.window.localStorage.getItem("roman:shopper"), legacyProfileToken);
+  assert.equal(ctx.window.localStorage.getItem("roman:shopper"), sessionToken);
+});
+
+test("a historic chat needing a new shopper profile is cleared without clearing the Gallery", async (t) => {
+  const gallery = { ownerId: conversationId, token: "G".repeat(43) };
+  const ctx = setup(t, { saved: access, gallery });
+  assert.deepEqual(ctx.calls[0].body, { conversationId, token: access.token, gallery });
+  ctx.respond(0, { error: { message: "Please start a new chat to continue with Roman." } }, 410);
+  await until(() => !ctx.client.getSnapshot().restoring, "Historic chat recovery did not settle");
+  const starting = ctx.client.ensureMediaConversation();
+  const { sessionToken } = ctx.calls[1].body;
+  assert.match(sessionToken, /^[A-Za-z0-9_-]{43}$/);
+  assert.deepEqual(ctx.calls[1].body, { sessionToken, gallery });
+  ctx.respond(1, { ...access, conversation: empty });
+  await starting;
 });
 
 test("a suspended service pauses a restored chat and resumes it after availability recovers", async (t) => {
@@ -427,11 +438,9 @@ test("a conflicting Gallery capability preserves the existing chat during restor
   const gallery = { ownerId: "22222222-2222-4222-8222-222222222222", token: "g".repeat(43), apiBaseUrl: "https://roman.example/api/gallery" };
   const ctx = setup(t, { saved: access, gallery });
   assert.deepEqual(ctx.calls[0].body.gallery, { ownerId: gallery.ownerId, token: gallery.token });
-  const sessionToken = ctx.calls[0].body.sessionToken;
-  assert.match(sessionToken, /^[A-Za-z0-9_-]{43}$/);
   ctx.respond(0, { error: { message: "This chat is linked to a different gallery or has ended." } }, 409);
   await until(() => ctx.calls.length === 2, "Conflicting Gallery blocked chat restoration");
-  assert.deepEqual(ctx.calls[1].body, { conversationId, token: access.token, sessionToken });
+  assert.deepEqual(ctx.calls[1].body, { conversationId, token: access.token });
   ctx.respond(1, { ...access, conversation: complete });
   await until(() => ctx.calls.length === 3, "Restored chat was not refreshed");
   ctx.respond(2, complete);
@@ -532,7 +541,7 @@ test("concurrent first photo and chat requests share the shopper credential acro
   const saved = JSON.parse(photoTab.window.sessionStorage.getItem("roman:conversation"));
   const reloaded = setup(t, { locks, sharedLocalStorage, saved });
   await until(() => reloaded.calls.length === 1, "Reload did not verify its saved conversation");
-  assert.deepEqual(reloaded.calls[0].body, { sessionToken, conversationId: photoConversationId, token: photoAccess.token });
+  assert.deepEqual(reloaded.calls[0].body, { conversationId: photoConversationId, token: photoAccess.token });
   reloaded.respond(0, { ...photoAccess, conversation: { ...empty, id: photoConversationId } });
   await until(() => reloaded.calls.length === 2, "Restored gallery conversation did not load");
   reloaded.respond(1, { ...empty, id: photoConversationId });
@@ -570,9 +579,7 @@ test("resumption verifies through the signed proxy and adopts its current backen
     ctx.calls[0].url,
     "https://hd-dev-single.myshopify.com/apps/roman/bootstrap?storefront_origin=https%3A%2F%2Fhd-dev-single.myshopify.com",
   );
-  const sessionToken = ctx.calls[0].body.sessionToken;
-  assert.match(sessionToken, /^[A-Za-z0-9_-]{43}$/);
-  assert.deepEqual(ctx.calls[0].body, { conversationId, token: access.token, sessionToken });
+  assert.deepEqual(ctx.calls[0].body, { conversationId, token: access.token });
   ctx.respond(0, { ...access, conversation: complete });
   await until(
     () => ctx.calls.length === 2,
@@ -1330,8 +1337,7 @@ const handoffPending = {
   tools: [{
     id: invocationId,
     name: "navigate",
-    arguments: { path: handoffProduct },
-    allowCartHandoff: true,
+    arguments: { path: handoffProduct, allowCartHandoff: true },
     status: "pending",
   }],
 };

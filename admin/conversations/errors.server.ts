@@ -36,6 +36,12 @@ export class ServiceUnavailableError extends ConversationError {
   }
 }
 
+export class UnlinkedShopperError extends ConversationError {
+  constructor() {
+    super(410, "Please start a new chat to continue with Roman.");
+  }
+}
+
 type QuotaReason = "hourly_sessions" | "soft_spend" | "hard_spend" | "session_spend";
 
 export class QuotaError extends ConversationError {

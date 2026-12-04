@@ -30,12 +30,15 @@ function Get-ImageLabel($Labels, [string]$Name) {
 }
 
 function Test-CompatibleImage([string]$ImageId) {
-    return $ImageId -and (Get-ImageLabel (Get-ImageLabels $ImageId) 'org.vx.roman.persistence') -ceq 'sqlserver-blob'
+    if (!$ImageId) { return $false }
+    $labels = Get-ImageLabels $ImageId
+    return (Get-ImageLabel $labels 'org.vx.roman.persistence') -ceq 'sqlserver-blob' -and
+        (Get-ImageLabel $labels 'org.vx.roman.readiness') -ceq '/health/ready'
 }
 
 function Assert-CompatibleImage([string]$ImageId) {
     if (!(Test-CompatibleImage $ImageId)) {
-        throw 'The image does not match the deployment configuration for SQL Server and Blob Storage.'
+        throw 'The image does not match the deployment configuration for SQL Server, Blob Storage and /health/ready.'
     }
 }
 
@@ -69,27 +72,14 @@ function Find-TaggableImage($Container) {
     }
 }
 
-function Test-AdminReady($Container, [string]$ImageId) {
+function Test-AdminReady($Container) {
     if ($null -eq $Container -or $Container.Status -ne 'running') { return $false }
 
-    # Older local SQL/Blob images predate the dedicated readiness route.
-    $readinessPath = Get-ImageLabel (Get-ImageLabels $ImageId) 'org.vx.roman.readiness'
-    if ($readinessPath -ceq '/health/ready') {
-        $probe = @'
+    $probe = @'
 fetch('http://127.0.0.1:3000/health/ready', { redirect: 'error', signal: AbortSignal.timeout(6000) })
   .then(response => { if (response.status === 200) process.stdout.write('ready'); })
   .catch(() => { process.exitCode = 1; });
 '@
-    } elseif (!$readinessPath) {
-        $probe = @'
-fetch('http://127.0.0.1:3000/', { redirect: 'error', signal: AbortSignal.timeout(2000) })
-  .then(async response => {
-    if (response.status === 200 && (await response.text()).includes('Roman AI Assistant')) {
-      process.stdout.write('ready');
-    }
-  }).catch(() => { process.exitCode = 1; });
-'@
-    } else { throw 'Unknown Roman image readiness path.' }
     try {
         $response = Invoke-Docker container exec $Container.Id node -e $probe
     } catch {
@@ -105,7 +95,7 @@ fetch('http://127.0.0.1:3000/', { redirect: 'error', signal: AbortSignal.timeout
 function Wait-AdminReady([string]$ImageId) {
     for ($attempt = 1; $attempt -le 30; $attempt++) {
         $admin = Get-AdminContainer
-        if ($admin -and ($ImageId -in @($admin.Image, $admin.ComposeImage)) -and (Test-AdminReady $admin $ImageId)) { return }
+        if ($admin -and ($ImageId -in @($admin.Image, $admin.ComposeImage)) -and (Test-AdminReady $admin)) { return }
         if ($attempt -lt 30) { Start-Sleep -Seconds 1 }
     }
     throw 'Roman admin did not become ready. See docker compose logs --tail 100 admin.'
@@ -150,7 +140,7 @@ try {
     $oldAdmin = Get-AdminContainer
     $oldAdminImage = Find-TaggableImage $oldAdmin
     $previous = if (Test-CompatibleImage $oldPrevious) { $oldPrevious }
-    if ((Test-CompatibleImage $oldAdminImage) -and (Test-AdminReady $oldAdmin $oldAdminImage)) { $previous = $oldAdminImage }
+    if ((Test-CompatibleImage $oldAdminImage) -and (Test-AdminReady $oldAdmin)) { $previous = $oldAdminImage }
     # Pin the serving image until readiness succeeds, including across an interrupted start.
     if ($previous -and $previous -ne $oldPrevious) { Invoke-Docker image tag $previous $previousTag | Out-Host }
 

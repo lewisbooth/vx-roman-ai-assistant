@@ -9,8 +9,8 @@ import { build } from "esbuild";
 const bundle = await build({ stdin: { contents: "export {createGalleryClient} from './frontend/src/visualizations/client'", resolveDir: cwd() }, bundle: true, write: false, format: "cjs", platform: "browser" });
 const ownerId = randomUUID();
 const photoId = randomUUID();
-const photo = { id: photoId, title: "Kitchen", revision: 1, cleanup: true, width: 1024, height: 1024, createdAt: "2026-10-06T12:00:00Z" };
-const gallery = { enabled: true, liveWindowIds: [photoId], liveVisualizationIds: [], windows: [photo], visualizations: [], nextWindowsCursor: null, nextVisualizationsCursor: null };
+const photo = { id: photoId, title: "Kitchen", revision: 1, width: 1024, height: 1024, createdAt: "2026-10-06T12:00:00Z" };
+const gallery = { enabled: true, liveWindowIds: [photoId], liveVisualizationIds: [], visualizationInventoryComplete: true, windows: [photo], visualizations: [], nextWindowsCursor: null, nextVisualizationsCursor: null };
 function setup(t, respond) {
   const calls = [];
   const storage = new Map();
@@ -68,11 +68,11 @@ test("A lost start acknowledgement recovers the exact request without another pa
   const job = { id, windowId: photoId, windowTitle: "Kitchen", productPath: "/products/blind", productTitle: "Blind", status: "generating", width: 1024, height: 1024, createdAt: photo.createdAt, startedAt: photo.createdAt, completedAt: null, error: null, resultAvailable: false };
   let starts = 0;
   const { client, contextRefreshes } = setup(t, async (url, init) => {
-    if (url.endsWith("/start")) { assert.equal(JSON.parse(init.body).cleanup, true); starts++; throw new TypeError("Lost acknowledgement"); }
+    if (url.endsWith("/start")) { starts++; throw new TypeError("Lost acknowledgement"); }
     assert.ok(url.endsWith(`/request-status?requestId=${requestId}`));
     return Response.json({ job });
   });
-  const result = await client.start({ ...photo, cleanup: false }, job.productPath, requestId);
+  const result = await client.start(photo, job.productPath, requestId);
   assert.equal(result.id, id);
   assert.equal(starts, 1);
   assert.equal((await client.recoverStart(requestId)).id, id);
@@ -121,6 +121,15 @@ test("an incomplete inventory cannot confirm a lost deletion acknowledgement", a
   stillPresent = false;
   await client.deleteVisualization(item);
   assert.equal(client.getSnapshot().visualizations.length, 0);
+});
+
+test("an omitted inventory-completeness indicator cannot confirm a lost deletion", async (t) => {
+  const job = { id: randomUUID(), windowId: photoId, windowTitle: "Kitchen", productPath: "/products/blind", productTitle: "Blind", status: "completed", width: 1024, height: 1024, createdAt: photo.createdAt, startedAt: photo.createdAt, completedAt: photo.createdAt, error: null, resultAvailable: true };
+  const { client } = setup(t, async (url) => {
+    if (url.endsWith("/delete-job")) throw new TypeError("Lost acknowledgement");
+    return Response.json({ ...gallery, visualizationInventoryComplete: undefined });
+  });
+  await assert.rejects(client.deleteVisualization(job), /Lost acknowledgement/);
 });
 
 test("failed chat history never pushes an older retained product preview out of the client cache", async (t) => {

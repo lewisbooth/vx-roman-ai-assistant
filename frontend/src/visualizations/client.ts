@@ -1,5 +1,6 @@
 import { GALLERY_STORAGE_KEY, MAX_GALLERY_PHOTOS, isMediaId, isWindowPhotoDto as photo, isVisualizationJobDto as job, type GalleryCredential, type GallerySnapshot, type MediaPart, type VisualizationJobDto, type WindowPhotoDto } from "../../../shared/visualizations";
 import type { ConversationClient } from "../session/types";
+import { SessionRequestError } from "../session/request-error";
 import type { ImageLease } from "../../../shared/visualizations/ImageComparison";
 import { parseProductPath } from "../../../shared/product-path";
 import { photoAnalysisProgress } from "./photo-analysis-progress";
@@ -40,16 +41,12 @@ function credential(value: unknown): value is GalleryCredential {
   try { const url = new URL(value.apiBaseUrl); return url.protocol === "https:" && url.pathname === "/api/gallery" && !url.search && !url.hash && !url.username && !url.password; } catch { return false; }
 }
 function snapshot(value: unknown): value is GallerySnapshot {
-  if (!record(value) || value.visualizationInventoryComplete !== undefined && typeof value.visualizationInventoryComplete !== "boolean") return false;
+  if (!record(value) || typeof value.visualizationInventoryComplete !== "boolean") return false;
   const ids = (value: unknown, max: number) => Array.isArray(value) && value.length <= max && value.every(isMediaId) && new Set(value).size === value.length;
-  return record(value) && typeof value.enabled === "boolean" && ids(value.liveWindowIds, 100) && ids(value.liveVisualizationIds, 500) && Array.isArray(value.windows) && value.windows.length <= 24 && value.windows.every(photo) && Array.isArray(value.visualizations) && value.visualizations.length <= 24 && value.visualizations.every(job) && [value.nextWindowsCursor, value.nextVisualizationsCursor].every((cursor) => cursor === null || typeof cursor === "string" && cursor.length <= 300);
-}
-function completeJobInventory(value: GallerySnapshot) {
-  // Older backends also capped their list but didn't publish a completeness flag.
-  return value.visualizationInventoryComplete ?? value.liveVisualizationIds.length < 500;
+  return typeof value.enabled === "boolean" && ids(value.liveWindowIds, 100) && ids(value.liveVisualizationIds, 500) && Array.isArray(value.windows) && value.windows.length <= 24 && value.windows.every(photo) && Array.isArray(value.visualizations) && value.visualizations.length <= 24 && value.visualizations.every(job) && [value.nextWindowsCursor, value.nextVisualizationsCursor].every((cursor) => cursor === null || typeof cursor === "string" && cursor.length <= 300);
 }
 export function createGalleryClient(session: ConversationClient) {
-  let state: State = { enabled: false, liveWindowIds: [], liveVisualizationIds: [], windows: [], visualizations: [], nextWindowsCursor: null, nextVisualizationsCursor: null, loading: false, error: null, persistent: true };
+  let state: State = { enabled: false, liveWindowIds: [], liveVisualizationIds: [], visualizationInventoryComplete: false, windows: [], visualizations: [], nextWindowsCursor: null, nextVisualizationsCursor: null, loading: false, error: null, persistent: true };
   let access: GalleryCredential | null = null;
   let boot: Promise<void> | undefined;
   let disposed = false;
@@ -76,14 +73,22 @@ export function createGalleryClient(session: ConversationClient) {
     const response = await fetch(url, { ...init, cache: "no-store", redirect: "error", signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(30_000), ...(init.signal ? [init.signal] : [])]) });
     if (disposed) throw new Error("Roman has been removed.");
     const value: unknown = await response.json();
-    if (!response.ok) throw new Error(record(value) && record(value.error) && typeof value.error.message === "string" ? value.error.message : "Your image request could not be completed.");
+    if (!response.ok) throw new SessionRequestError(record(value) && record(value.error) && typeof value.error.message === "string" ? value.error.message : "Your image request could not be completed.", response.status);
     return value;
   }
   async function bootstrap() {
     const restore = saved();
     const url = new URL("/apps/roman/gallery", location.origin);
     url.searchParams.set("storefront_origin", location.origin);
-    const value = await readJson(url.href, { method: "POST", mode: "same-origin", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(restore ? { ownerId: restore.ownerId, token: restore.token } : {}) });
+    const requestGallery = (body: { ownerId: string; token: string } | Record<string, never>) =>
+      readJson(url.href, { method: "POST", mode: "same-origin", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    let value: unknown;
+    try {
+      value = await requestGallery(restore ? { ownerId: restore.ownerId, token: restore.token } : {});
+    } catch (error) {
+      if (!restore || disposed || !(error instanceof SessionRequestError) || error.status !== 410) throw error;
+      value = await requestGallery({});
+    }
     if (disposed) throw new Error("Roman has been removed.");
     if (!record(value) || !credential(value.credential) || !snapshot(value.gallery)) throw new Error("Roman received an invalid gallery response.");
     access = value.credential;
@@ -234,7 +239,7 @@ export function createGalleryClient(session: ConversationClient) {
         const windowIds = new Set(value.liveWindowIds.filter((id) => !excluded.window.has(id)));
         const jobIds = new Set(value.liveVisualizationIds.filter((id) => !excluded.visualization.has(id)));
         const visibleJobIds = new Set(jobIds);
-        if (!completeJobInventory(value)) {
+        if (!value.visualizationInventoryComplete) {
           for (const {id} of value.visualizations) if (!excluded.visualization.has(id)) visibleJobIds.add(id);
           for (const {id} of state.visualizations) {
             if (jobsAtStart.has(id) && !visibleJobIds.has(id) && !excluded.visualization.has(id)) {
@@ -282,7 +287,7 @@ export function createGalleryClient(session: ConversationClient) {
       // An acknowledgement can be lost after the server commits the deletion.
       const status = await api("list").catch(() => null);
       if (!snapshot(status) || (isWindow ? status.liveWindowIds : status.liveVisualizationIds).includes(id)) throw error;
-      if (!isWindow && !completeJobInventory(status) && !(await readReferences([], [id])).has(id)) throw error;
+      if (!isWindow && !status.visualizationInventoryComplete && !(await readReferences([], [id])).has(id)) throw error;
     }
     invalidate(kind, [id]);
     if (isWindow) {
@@ -420,7 +425,7 @@ export function createGalleryClient(session: ConversationClient) {
     deleteVisualization: (item: VisualizationJobDto) => deleteMedia("visualization", item.id),
     async start(item: WindowPhotoDto, productPath: string, requestId: string = crypto.randomUUID(), onAccepted?: (job: VisualizationJobDto) => void) {
       const conversation = await link();
-      return requestGeneration("start", { ...conversation, requestId, windowId: item.id, productPath, cleanup: true }, onAccepted);
+      return requestGeneration("start", { ...conversation, requestId, windowId: item.id, productPath }, onAccepted);
     },
     async retry(item: VisualizationJobDto, conversationId: string, requestId: string) {
       const current = session.getSnapshot().conversation;
@@ -459,7 +464,7 @@ export function createGalleryClient(session: ConversationClient) {
       const linked = session.getSnapshot().conversation;
       if (conversation.conversationId !== input.conversationId || linked?.id !== input.conversationId || linked.status !== "active") throw new Error("This chat has ended.");
       const form = new FormData();
-      Object.entries({ ...conversation, requestId: input.requestId, title: input.title, cleanup: "true", consent: "true" }).forEach(([key, value]) => form.set(key, value));
+      Object.entries({ ...conversation, requestId: input.requestId, title: input.title, consent: "true" }).forEach(([key, value]) => form.set(key, value));
       form.set("photo", input.file);
       let saved: WindowPhotoDto;
       try {

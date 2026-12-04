@@ -1,4 +1,4 @@
-import { parseCheckoutCall, parseCheckoutResult, type CheckoutResult } from "../../shared/checkout";
+import { parseCheckoutResult, type CheckoutResult } from "../../shared/checkout";
 import type { BrowserToolOutcome } from "./browser-tools.server";
 import { photoDto, photoAnalysisFacts } from "../visualizations/photo-metadata.server";
 import {
@@ -7,7 +7,6 @@ import {
   type GuideLibraryResult,
 } from "../../shared/guide-library";
 import {
-  parseStoreSupportCall,
   parseStoreSupportResult,
   type StoreSupportResult,
 } from "../../shared/store-support";
@@ -27,16 +26,12 @@ import {
   type Conversation,
   type ConversationMessage as StoredMessage,
   type ToolInvocation as StoredTool,
-  type VoiceSession,
   type VoiceTranscript,
   Prisma,
 } from "@prisma/client";
 import type {
   ConversationBootstrap,
-  ConversationHistoryEntry,
-  ConversationHistoryPage,
   ConversationCurrentState,
-  ConversationMessage,
   ConversationTurnFinished,
   ConversationSnapshot,
   ConversationTurnAccepted,
@@ -64,20 +59,15 @@ import {
   isQuestionAnswer,
   MAX_QUESTION_ANSWER_LENGTH,
   latestQuestion,
-  parseQuestionAnswerReference,
-  parseVoiceInputReference,
   parseQuestionPart,
   parseQuestionSelection,
   type QuestionSelection,
-  type QuestionPart,
   type MeasurementQuestion,
   type VoiceSelectionInput,
 } from "../../shared/questions";
 import {
-  parseProductChoiceReference,
   parseProductChoice,
   productChoiceText,
-  isProductListPart,
   validProductIds,
   type ProductChoice,
 } from "../../shared/product-choice";
@@ -89,7 +79,6 @@ import {
   type ViewResult,
 } from "../../shared/assistant-view";
 import {
-  parseNavigationCommand,
   parseNavigationResult,
   parseNavigationPart,
   type NavigationResult,
@@ -98,8 +87,6 @@ import {
   isCartTool,
   isCartMutation,
   parseCartCall,
-  parseCartAddedProduct,
-  parseCartAddedSample,
   parseCartResult,
   interruptedCartResult,
   type CartToolResult,
@@ -119,20 +106,17 @@ import {
 } from "../../shared/measurements";
 import { readDraft, writeDraft } from "../measurements/service.server";
 import { isStorefrontPagePath } from "../../shared/journey";
-import { projectConversationTimeline } from "../../shared/conversation-timeline";
 import {
   MAX_GALLERY_PHOTOS,
-  isMediaPart,
   isCustomerMediaIntent,
   parsePhotoPresentation,
   type PhotoPresentation,
 } from "../../shared/visualizations";
 import { visualizationsEnabled } from "../visualizations/config.server";
-import { parseVoiceEventPart, parseVoiceTurnPart, isVoiceCloseReason, type VoiceTurnPart } from "../../shared/voice";
+import { parseVoiceTurnPart, type VoiceTurnPart } from "../../shared/voice";
 import {
   parseProductGuidesCall,
   parseProductGuidesResult,
-  parseGuidePart,
   type ProductGuidesResult,
 } from "../../shared/product-guides";
 import {
@@ -142,7 +126,8 @@ import {
   recoverVoiceSessions,
 } from "../voice/repository.server";
 import prisma from "../db.server";
-import { admitRomanSession, assertTurnQuota, legacyRomanProfileToken, resolveRomanProfile } from "../quota/repository.server";
+import { hasStorefrontAccess, OFFLINE_SESSION_ID_PREFIX } from "../storefront-installation.server";
+import { admitRomanSession, assertTurnQuota } from "../quota/repository.server";
 import { withConversationWrite } from "./transaction.server";
 import {
   latestProductPage,
@@ -166,139 +151,25 @@ import {
   type CachedGuideSource,
   type WindowPresentation,
 } from "./presentation.server";
+import { storedBrowserCall, toolSnapshot } from "./browser-tool-record.server";
+import {
+  conversationEntries,
+  conversationTimeline,
+  isPageObservation,
+  projectPublicEntry,
+  projectSnapshot,
+  readPhotoPickerOwners,
+  readStoredParts,
+  storedUuidPattern,
+  type StoredConversation,
+} from "./transcript.server";
 
 const credentialLifetimeMs = 7 * 24 * 60 * 60 * 1000;
 // Bound pool admission independently of database transaction execution.
 const conversationPoolWaitMs = 10_000;
-const uuidPattern =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-type StoredConversation = Conversation & {
-  messages: StoredMessage[];
-  toolInvocations: StoredTool[];
-  voiceSessions: VoiceSession[];
-  voiceTranscripts: VoiceTranscript[];
-};
-type PhotoPickerOwner = Pick<StoredTool, "id" | "assistantId" | "providerCallId" | "name" | "status">;
-
-function parts(message: StoredMessage, origin: string): ConversationPart[] {
-  const value: unknown = JSON.parse(message.partsJson);
-  if (!Array.isArray(value) || value.length > 32)
-    throw new Error("Invalid stored conversation parts.");
-  for (const part of value) {
-    if (!part || typeof part !== "object" || Array.isArray(part))
-      throw new Error("Invalid stored conversation part.");
-    if (isMediaPart(part)) continue;
-    if (part.type === "text" && typeof part.text === "string") {
-      if (Object.keys(part).length === 2) continue;
-      if (
-        message.role === "user" &&
-        Object.keys(part).length === 3 &&
-        part.questionAnswer !== undefined
-      ) {
-        parseQuestionAnswerReference(part.questionAnswer);
-        continue;
-      }
-      if (
-        message.role === "user" &&
-        Object.keys(part).length === 3 &&
-        part.productChoice !== undefined
-      ) {
-        parseProductChoiceReference(part.productChoice);
-        continue;
-      }
-      if (
-        message.role === "user" &&
-        Object.keys(part).length === 3 &&
-        part.voiceInput !== undefined
-      ) {
-        parseVoiceInputReference(part.voiceInput);
-        continue;
-      }
-    }
-    if (part.type === "guides") {
-      parseGuidePart(part, origin);
-      continue;
-    }
-    if (part.type === "question") {
-      parseQuestionPart(part);
-      continue;
-    }
-    if (part.type === "voice_event" && message.role === "context") {
-      parseVoiceEventPart(part);
-      continue;
-    }
-    if (part.type === "voice_turn" && message.role === "context") {
-      parseVoiceTurnPart(part);
-      continue;
-    }
-    if (part.type === "navigation") {
-      parseNavigationPart(part);
-      continue;
-    }
-    if (
-      part.type === "cart_added" &&
-      part.version === 1 &&
-      typeof part.invocationId === "string" &&
-      uuidPattern.test(part.invocationId) &&
-      Object.keys(part).length === 4
-    ) {
-      parseCartAddedProduct(part.product);
-      continue;
-    }
-    if (
-      part.type === "cart_sample_added" &&
-      part.version === 1 &&
-      typeof part.invocationId === "string" &&
-      uuidPattern.test(part.invocationId) &&
-      Object.keys(part).length === 4
-    ) {
-      parseCartAddedSample(part.sample);
-      continue;
-    }
-    if (isProductListPart(part)) continue;
-    if (
-      part.type === "page_view" &&
-      part.version === 1 &&
-      typeof part.title === "string" &&
-      part.title.length <= 200 &&
-      typeof part.path === "string" &&
-      isStorefrontPagePath(part.path, origin) &&
-      typeof part.occurredAt === "string" &&
-      Number.isFinite(Date.parse(part.occurredAt)) &&
-      Object.keys(part).length === 5
-    )
-      continue;
-    throw new Error("Invalid stored conversation part.");
-  }
-  return value as ConversationPart[];
-}
 
 type StoredActionResult =
   CartToolResult | ApplyMeasurementsResult | ProductConfigurationResult;
-
-function storedBrowserCall(
-  name: string,
-  input: unknown,
-): { name: BrowserToolName; arguments: Record<string, unknown> } {
-  if (name === "navigate")
-    return { name, arguments: parseNavigationCommand(input) };
-  if (name === "show_view") return { name, arguments: parseViewCall(input) };
-  if (name === "open_checkout") return { name, arguments: parseCheckoutCall(input) };
-  if (name === "get_product_guides")
-    return { name, arguments: parseProductGuidesCall(input) };
-  if (name === "discover_guides")
-    return { name, arguments: parseGuideLibraryCall(input) };
-  if (name === "get_store_support")
-    return { name, arguments: parseStoreSupportCall(input) };
-  if (name === "apply_measurements")
-    return { name, arguments: { ...parseApplyMeasurementsCommand(input) } };
-  if (isProductConfigurationTool(name))
-    return parseProductConfigurationCall(name, input);
-  return isCartTool(name)
-    ? parseCartCall(name, input)
-    : parseCatalogCall(name, input);
-}
 
 function storedActionResult(
   tool: StoredTool,
@@ -394,240 +265,6 @@ function interruptedActionResult(
         : "This product option change did not start.",
     } satisfies ConfigureProductResult;
   }
-}
-
-function toolSnapshot(tool: StoredTool): BrowserToolInvocation {
-  if (tool.status !== "pending" && tool.status !== "running")
-    throw new Error("Invalid pending tool status.");
-  const call = storedBrowserCall(tool.name, JSON.parse(tool.argumentsJson));
-  // Keep the strict navigation arguments readable by the installed frontend
-  // during a backend-first rollout; older clients ignore invocation metadata.
-  if (call.name === "navigate" && call.arguments.allowCartHandoff === true)
-    return {
-      id: tool.id,
-      name: call.name,
-      arguments: { path: call.arguments.path },
-      status: tool.status,
-      allowCartHandoff: true,
-    };
-  return { id: tool.id, ...call, status: tool.status };
-}
-
-export function conversationEntries(
-  conversation: Pick<StoredConversation, "origin" | "messages" | "voiceTranscripts"> &
-    { toolInvocations?: readonly PhotoPickerOwner[] },
-): ConversationHistoryEntry[] {
-  const tools = new Map(conversation.toolInvocations?.map((tool) => [tool.id, tool]));
-  const photoOwners = new Set(conversation.toolInvocations
-    ?.filter((tool) => tool.status === "complete" && (tool.name === "show_windows" || tool.name === "request_photo"))
-    .map((tool) => JSON.stringify([tool.assistantId, tool.providerCallId, tool.name])));
-  const entries: ConversationHistoryEntry[] = conversation.messages.map((message) => {
-    if (
-      !["user", "assistant", "context"].includes(message.role) ||
-      !["pending", "complete", "failed"].includes(message.status)
-    ) {
-      throw new Error("Invalid stored conversation message.");
-    }
-    const messageParts = parts(message, conversation.origin);
-    const retiredPhotoQuestions = new Set<ConversationPart>();
-    const photoReplies = new Map<ConversationPart, {voiceId: string; afterSequence: number}>();
-    for (const part of messageParts) {
-      if (part.type !== "question" || part.measurement) continue;
-      const owner = tools.get(part.invocationId);
-      if (owner?.name !== "ask_question" || owner.status !== "complete" || owner.assistantId !== message.id) continue;
-      const photoCallId = `roman:photos:${createHash("sha256")
-        .update(JSON.stringify([message.id, owner.providerCallId]))
-        .digest("hex")}`;
-      for (const photo of messageParts) {
-        if (photo.type !== "media" || (photo.kind !== "windows" && photo.kind !== "upload") ||
-          (photo.kind === "windows" && photo.purpose === "reference") ||
-          !photoOwners.has(JSON.stringify([message.id, photoCallId, photo.kind === "windows" ? "show_windows" : "request_photo"]))) continue;
-        retiredPhotoQuestions.add(part);
-        if (part.voiceReply) photoReplies.set(photo, part.voiceReply);
-      }
-    }
-    const displayParts = messageParts.flatMap((part): ConversationPart[] => {
-      // Old photo terminals owned a question and picker in the same call.
-      // The picker now owns selection; retain words without restoring controls.
-      if (part.type === "question" && retiredPhotoQuestions.has(part))
-        return part.voiceReply ? [] : [{type: "text", text: part.question}];
-      const reply = photoReplies.get(part);
-      if (reply && part.type === "media" && (part.kind === "windows" || part.kind === "upload")) return [{...part, voiceReply: reply}];
-      return [part];
-    });
-    return {
-      sequence: message.sequence,
-      message: {
-        id: message.id,
-        ...(message.role === "user" && uuidPattern.test(message.requestId)
-          ? { requestId: message.requestId }
-          : {}),
-        role: message.role as ConversationMessage["role"],
-        status: message.status as ConversationMessage["status"],
-        parts: displayParts,
-        createdAt: message.createdAt.toISOString(),
-        ...(message.error ? { error: message.error } : {}),
-      } as ConversationMessage,
-    };
-  });
-
-  for (const fragment of conversation.voiceTranscripts) {
-    if (fragment.role !== "user" && fragment.role !== "assistant") throw new Error("Invalid stored voice caption role.");
-    entries.push({ sequence: fragment.sequence, caption: { id: fragment.id, voiceId: fragment.voiceId, sequence: fragment.sequence, role: fragment.role, text: fragment.text, startMs: fragment.startMs, endMs: fragment.endMs, createdAt: fragment.createdAt.toISOString() } });
-  }
-  return entries.sort((left, right) => left.sequence - right.sequence);
-}
-
-export function conversationTimeline(
-  conversation: Pick<StoredConversation, "origin" | "messages" | "voiceTranscripts"> &
-    { toolInvocations?: readonly PhotoPickerOwner[] },
-): ConversationMessage[] {
-  return projectConversationTimeline(conversationEntries(conversation));
-}
-
-function publicQuestion(part: QuestionPart): QuestionPart {
-  if (!part.measurement?.range) return part;
-  const measurement = { ...part.measurement };
-  delete measurement.range;
-  return { ...part, measurement };
-}
-
-/** Historical question parts keep the exact installed storefront wire shape. */
-function publicEntry(entry: ConversationHistoryEntry): ConversationHistoryEntry {
-  if (!("message" in entry) || !entry.message.parts.some(
-    (part) => part.type === "question" && part.measurement?.range,
-  )) return entry;
-  return { ...entry, message: { ...entry.message,
-    parts: entry.message.parts.map((part) => part.type === "question" ? publicQuestion(part) : part),
-  } };
-}
-
-function currentMeasurementRange(
-  messages: readonly StoredMessage[],
-  question: QuestionPart | null,
-): ConversationCurrentState["measurementRange"] {
-  const range = question?.measurement?.range;
-  if (!range) return;
-  // A later observed page means we no longer know that the retained
-  // question's bounds apply, even if it has the same product handle.
-  const source = [...messages].reverse().find(({ partsJson }) =>
-    partsJson.includes('"invocationId":' + JSON.stringify(question.invocationId)));
-  const completedAt = source?.completedAt;
-  if (!completedAt || messages.some((row) =>
-    isPageObservation(row) && row.createdAt > completedAt)) return;
-  return { questionId: question.invocationId, range };
-}
-
-export async function readPhotoPickerOwners(
-  id: string,
-  transaction: Prisma.TransactionClient,
-  messages: readonly StoredMessage[],
-  origin: string,
-  known: readonly PhotoPickerOwner[] = [],
-): Promise<PhotoPickerOwner[]> {
-  const loaded = new Set(known.map((tool) => tool.assistantId));
-  const assistantIds = messages.filter((message) => {
-    if (loaded.has(message.id)) return false;
-    const content = parts(message, origin);
-    return content.some((part) => part.type === "question" && !part.measurement) &&
-      content.some((part) => part.type === "media" && (part.kind === "windows" || part.kind === "upload"));
-  }).map((message) => message.id);
-  if (!assistantIds.length) return [...known];
-  const owners = await transaction.toolInvocation.findMany({
-    where: { conversationId: id, assistantId: { in: assistantIds }, status: "complete", name: { in: ["ask_question", "show_windows", "request_photo"] } },
-    select: { id: true, assistantId: true, providerCallId: true, name: true, status: true },
-    take: assistantIds.length * 3,
-  });
-  return [...known, ...owners];
-}
-
-function snapshot(
-  conversation: StoredConversation,
-  current?: ConversationCurrentState,
-  photoPickerOwners: readonly PhotoPickerOwner[] = [],
-): ConversationSnapshot {
-  const source = {...conversation, toolInvocations: [...conversation.toolInvocations, ...photoPickerOwners]};
-  const internalEntries = conversationEntries(source);
-  const entries = internalEntries.map(publicEntry);
-  const end = Math.max(conversation.nextSequence, (entries.at(-1)?.sequence ?? -1) + 1);
-  const start = Math.max(0, end - CONVERSATION_HISTORY_PAGE_SIZE);
-  const history: ConversationHistoryPage = {
-    start,
-    end,
-    before: start || null,
-    entries: entries.filter((entry) => entry.sequence >= start),
-  };
-  const historyUpdates = conversationEntries({
-    ...source,
-    voiceTranscripts: [],
-    messages: [...conversation.messages]
-      .sort((left, right) =>
-        (right.completedAt ?? right.createdAt).getTime() -
-        (left.completedAt ?? left.createdAt).getTime())
-      .slice(0, 8)
-      .filter((message) => message.sequence < start),
-  }).map(publicEntry);
-  // Retain the source rows used by existing question and page-grounding checks,
-  // even when a long uninterrupted voice exchange has moved their page away.
-  for (const type of ["navigation", "page_view", "question", "voice_turn", "user", "pending"]) {
-    const entry = [...entries].reverse().find((entry) => "message" in entry &&
-      (type === "user" ? entry.message.role === "user" :
-        type === "pending" ? entry.message.status === "pending" :
-          entry.message.parts.some((part) => part.type === type)));
-    if (entry && entry.sequence < start && !historyUpdates.some((update) => update.sequence === entry.sequence))
-      historyUpdates.push(entry);
-  }
-  const voice =
-    conversation.voiceSessions.find((session) =>
-      ["starting", "active"].includes(session.status),
-    ) ?? conversation.voiceSessions[0];
-  if (
-    voice &&
-    !["starting", "active", "closed", "failed"].includes(voice.status)
-  )
-    throw new Error("Invalid stored voice status.");
-  if (conversation.status !== "active" && conversation.status !== "ended")
-    throw new Error("Invalid stored conversation status.");
-  const projectedCurrent = current ?? (() => {
-    const messages = projectConversationTimeline(internalEntries);
-    return {
-      activeProduct: activeProduct({ status: conversation.status, messages }) ?? null,
-      pendingQuestion: latestQuestion(messages) ?? null,
-      hasCustomerReply: messages.some((message) => message.role === "user"),
-    };
-  })();
-  const pendingQuestion = projectedCurrent.pendingQuestion;
-  const measurementRange = currentMeasurementRange(conversation.messages, pendingQuestion);
-  return {
-    id: conversation.id,
-    status: conversation.status,
-    revision: conversation.revision,
-    history,
-    historyUpdates,
-    current: {
-      ...projectedCurrent,
-      pendingQuestion: pendingQuestion ? publicQuestion(pendingQuestion) : null,
-      ...(measurementRange ? { measurementRange } : {}),
-    },
-    messages: projectConversationTimeline([...historyUpdates, ...history.entries]).filter(
-      (message) => message.parts.length > 0 || message.status === "failed",
-    ),
-    busy: internalEntries.some((entry) => "message" in entry && entry.message.status === "pending"),
-    tools: conversation.toolInvocations
-      .filter((tool) => tool.status === "pending" || tool.status === "running")
-      .map(toolSnapshot),
-    ...(voice
-      ? {
-          voice: {
-            id: voice.id,
-            clientId: voice.clientId,
-            status: voice.status as "starting" | "active" | "closed" | "failed",
-            ...(voice.error ? { error: voice.error } : {}),
-            ...(isVoiceCloseReason(voice.closeReason) ? { closeReason: voice.closeReason } : {}),
-          },
-        }
-      : {}),
-  };
 }
 
 const withMessages = {
@@ -908,15 +545,15 @@ export function conversationApiBaseUrl(): string {
 export async function createConversation(
   shop: string,
   origin: string,
+  sessionToken: string,
   galleryOwnerId?: string,
-  sessionToken?: string,
 ): Promise<ConversationBootstrap> {
   const apiBaseUrl = conversationApiBaseUrl();
   const token = randomBytes(32).toString("base64url");
   const now = new Date();
   const credentialHash = tokenHash(token);
   const conversation = await prisma.$transaction(async (tx) => {
-    const { profileId } = await admitRomanSession(tx, shop, origin, sessionToken ?? legacyRomanProfileToken(credentialHash));
+    const { profileId } = await admitRomanSession(tx, shop, origin, sessionToken);
     return tx.conversation.create({
       data: {
         id: randomUUID(),
@@ -934,7 +571,7 @@ export async function createConversation(
     token,
     expiresAt: conversation.credentialExpiresAt.toISOString(),
     apiBaseUrl,
-    conversation: snapshot({
+    conversation: projectSnapshot({
       ...conversation,
       messages: [],
       toolInvocations: [],
@@ -950,38 +587,23 @@ export async function createConversation(
   };
 }
 
-/** An authenticated pre-quota chat can acquire a browser profile without opening a session. */
-export async function bindRestoredShopperProfile(
-  conversation: { id: string; shop: string; origin: string },
-  sessionToken: string,
-) {
-  await prisma.$transaction(async (tx) => {
-    const profileId = await resolveRomanProfile(tx, conversation.shop, conversation.origin, sessionToken);
-    await tx.conversation.updateMany({
-      where: { id: conversation.id, shop: conversation.shop, origin: conversation.origin, romanProfileId: null },
-      data: { romanProfileId: profileId },
-    });
-  }, { isolationLevel: "ReadCommitted", maxWait: conversationPoolWaitMs });
-}
-
 type CredentialAuthorizationRow = Pick<
   Conversation,
   "id" | "shop" | "origin" | "status" | "galleryOwnerId" | "romanProfileId" | "credentialHash" | "credentialExpiresAt"
 > & { hasAccessToken: boolean | null; scope: string | null };
 
 export async function authorizeCredential(id: string, token: string) {
-  if (!uuidPattern.test(id) || !/^[A-Za-z0-9_-]{43}$/.test(token))
+  if (!storedUuidPattern.test(id) || !/^[A-Za-z0-9_-]{43}$/.test(token))
     unauthorized();
-  const [conversation, duplicateInstallation] = await prisma.$queryRaw<CredentialAuthorizationRow[]>`
+  const [conversation] = await prisma.$queryRaw<CredentialAuthorizationRow[]>`
     SELECT c.[id], c.[shop], c.[origin], c.[status], c.[galleryOwnerId], c.[romanProfileId],
-      c.[credentialHash], c.[credentialExpiresAt], installation.[hasAccessToken], installation.[scope]
+      c.[credentialHash], c.[credentialExpiresAt],
+      CAST(CASE WHEN DATALENGTH(installation.[accessToken]) > 0 THEN 1 ELSE 0 END AS bit) AS [hasAccessToken],
+      installation.[scope]
     FROM [dbo].[Conversation] AS c
-    OUTER APPLY (
-      SELECT TOP (2) CAST(CASE WHEN DATALENGTH(s.[accessToken]) > 0 THEN 1 ELSE 0 END AS bit) AS [hasAccessToken],
-        s.[scope]
-      FROM [dbo].[Session] AS s
-      WHERE s.[shop] = c.[shop] AND s.[isOnline] = 0
-    ) AS installation
+    LEFT JOIN [dbo].[Session] AS installation
+      ON installation.[id] = ${OFFLINE_SESSION_ID_PREFIX} + c.[shop]
+      AND installation.[shop] = c.[shop] AND installation.[isOnline] = 0
     WHERE c.[id] = ${id}
   `;
   const suppliedHash = Buffer.from(tokenHash(token), "hex");
@@ -996,24 +618,7 @@ export async function authorizeCredential(id: string, token: string) {
     conversation.credentialExpiresAt.getTime() <= Date.now()
   )
     unauthorized();
-  let { hasAccessToken, scope } = conversation;
-  if (duplicateInstallation) {
-    // Retain the existing installation selection if old or duplicate rows coexist.
-    const installation = await prisma.session.findFirst({
-      where: { shop: conversation.shop, isOnline: false },
-      select: { accessToken: true, scope: true },
-    });
-    hasAccessToken = Boolean(installation?.accessToken);
-    scope = installation?.scope ?? null;
-  }
-  if (
-    !hasAccessToken ||
-    !scope
-      ?.split(",")
-      .map((scope) => scope.trim())
-      .includes("write_app_proxy")
-  )
-    unauthorized();
+  if (!hasStorefrontAccess(conversation.hasAccessToken, conversation.scope)) unauthorized();
   // Active customers renew the existing bearer; expiry remains an idle-session
   // authorization boundary, not a lifetime conversation limit. Write at most daily.
   let expiresAt = conversation.credentialExpiresAt;
@@ -1053,7 +658,7 @@ async function readSnapshot(
   ]);
   const snapshotMessages = [...new Map([...messages, ...recentResults, ...pending, ...context.messages].map((message) => [message.id, message])).values()].sort((left, right) => left.sequence - right.sequence);
   const photoPickerOwners = await readPhotoPickerOwners(id, transaction, snapshotMessages, conversation.origin, context.photoPickerOwners);
-  return snapshot({
+  return projectSnapshot({
     ...conversation,
     messages: snapshotMessages,
     voiceTranscripts,
@@ -1138,7 +743,7 @@ export async function getFinishedTurn(
     `;
     if (!row || row.id !== expected.assistantId || row.requestId !== expected.requestId) return;
     const { origin, shop, galleryOwnerId, ...assistant } = row;
-    const entry = publicEntry(conversationEntries({
+    const entry = projectPublicEntry(conversationEntries({
       origin, messages: [assistant], voiceTranscripts: [],
     })[0]);
     if (!("message" in entry) || !entry.message.parts.length ||
@@ -1163,11 +768,6 @@ export async function getFinishedTurn(
   }, { isolationLevel: "Snapshot", maxWait: conversationPoolWaitMs });
 }
 
-function isPageObservation(row: StoredMessage): boolean {
-  return row.role === "context" && row.status === "complete" &&
-    (row.partsJson.includes('"type":"page_view"') || row.partsJson.includes('"type":"navigation"'));
-}
-
 // A guide belongs to the uninterrupted product visit, which may start before
 // the public history page. Only completed storefront page observations define it.
 function pageObservations(conversation: Pick<StoredConversation, "origin" | "messages">) {
@@ -1176,7 +776,7 @@ function pageObservations(conversation: Pick<StoredConversation, "origin" | "mes
     .map((row) => ({
       id: row.id, role: "context" as const, status: "complete" as const,
       createdAt: row.createdAt,
-      parts: parts(row, conversation.origin),
+      parts: readStoredParts(row, conversation.origin),
     }));
 }
 
@@ -1357,7 +957,7 @@ export async function getCurrentContext(
     }
     if (at) {
       // A single automatic retry per search keeps repeated throttles bounded.
-      const retryTurn = customer && parts(customer, conversation.origin)
+      const retryTurn = customer && readStoredParts(customer, conversation.origin)
         .some((part) => part.type === "text" && part.text === CATALOGUE_RETRY_ANSWER);
       catalogueRetry = { at, automatic: !retryTurn };
     }
@@ -1379,7 +979,7 @@ export async function getCurrentContext(
         !!caption ||
         !!(
           mediaIntent &&
-          parts(mediaIntent, conversation.origin).some(
+          readStoredParts(mediaIntent, conversation.origin).some(
             (part) => part.type === "media" && isCustomerMediaIntent(part),
           )
         ),
@@ -1396,30 +996,6 @@ export async function getCurrentContext(
         }
       : undefined,
   };
-}
-
-/** A stable exclusive sequence cursor never changes when new turns arrive. */
-export async function getHistoryPage(id: string, before: number) {
-  if (!Number.isSafeInteger(before) || before <= 0)
-    throw new ConversationError(400, "Send a valid history cursor.");
-  return prisma.$transaction(async (transaction) => {
-    const conversation = await transaction.conversation.findUnique({ where: { id } });
-    if (!conversation) throw new ConversationError(404, "This chat could not be found. Start a new chat.");
-    if (before > conversation.nextSequence) throw new ConversationError(400, "The history cursor is ahead of this conversation.");
-    const start = Math.max(0, before - CONVERSATION_HISTORY_PAGE_SIZE);
-    const range = { conversationId: id, sequence: { gte: start, lt: before } };
-    const [messages, voiceTranscripts] = await Promise.all([
-      transaction.conversationMessage.findMany({ where: range, orderBy: { sequence: "asc" }, take: CONVERSATION_HISTORY_PAGE_SIZE }),
-      transaction.voiceTranscript.findMany({ where: range, orderBy: { sequence: "asc" }, take: CONVERSATION_HISTORY_PAGE_SIZE }),
-    ]);
-    const photoPickerOwners = await readPhotoPickerOwners(id, transaction, messages, conversation.origin);
-    return { id, revision: conversation.revision, history: {
-      start,
-      end: before,
-      before: start || null,
-      entries: conversationEntries({ ...conversation, messages, voiceTranscripts, toolInvocations: photoPickerOwners }).map(publicEntry),
-    } satisfies ConversationHistoryPage };
-  }, { isolationLevel: "Snapshot" });
 }
 
 /** Probe only revision/recovery metadata before loading any transcript history. */
@@ -1595,16 +1171,16 @@ function validateVoiceQuestionAnswer(
 ) {
   if (
     typeof id !== "string" ||
-    !uuidPattern.test(id) ||
+    !storedUuidPattern.test(id) ||
     typeof voiceId !== "string" ||
-    !uuidPattern.test(voiceId) ||
+    !storedUuidPattern.test(voiceId) ||
     !input ||
     typeof input !== "object" ||
     Array.isArray(input) ||
     typeof input.clientId !== "string" ||
-    !uuidPattern.test(input.clientId) ||
+    !storedUuidPattern.test(input.clientId) ||
     typeof input.requestId !== "string" ||
-    !uuidPattern.test(input.requestId)
+    !storedUuidPattern.test(input.requestId)
   )
     throw new ConversationError(
       400,
@@ -1631,7 +1207,7 @@ function validateVoiceQuestionAnswer(
     } else if (
       Object.keys(input).length !== 4 ||
       typeof input.questionId !== "string" ||
-      !uuidPattern.test(input.questionId) ||
+      !storedUuidPattern.test(input.questionId) ||
       typeof input.answer !== "string" ||
       !input.answer.trim() ||
       input.answer.length > MAX_QUESTION_ANSWER_LENGTH
@@ -1653,7 +1229,7 @@ function selectedCarouselProduct(
   const { carouselId, productId, title, productPath } = input;
   for (const message of conversation.messages) {
     if (message.status !== "complete" || !["assistant", "context"].includes(message.role)) continue;
-    for (const part of parts(message, conversation.origin)) {
+    for (const part of readStoredParts(message, conversation.origin)) {
       if (part.type !== "products" || part.invocationId !== carouselId ||
           !part.productIds.includes(productId)) continue;
       const reference = part.productRefs?.find((ref) => ref.id === productId);
@@ -1696,7 +1272,7 @@ async function voiceQuestionAnswerReceipt(
     existing.role === "user" &&
     existing.status === "complete" &&
     existing.requestId === input.requestId
-      ? parts(existing, conversation.origin)
+      ? readStoredParts(existing, conversation.origin)
       : [];
   const part = saved[0];
   if ("text" in input) {
@@ -1755,7 +1331,7 @@ async function voiceQuestionAnswerReceipt(
       "This request ID was already used for a different answer.",
     );
   const question = conversation.messages
-    .flatMap((message) => parts(message, conversation.origin))
+    .flatMap((message) => readStoredParts(message, conversation.origin))
     .find(
       (part) =>
         part.type === "question" && part.invocationId === input.questionId,
@@ -2108,11 +1684,11 @@ export async function beginTurn(
   fromRevision?: number,
 ): Promise<StartedTurn | AcceptedTurn> {
   if (
-    !uuidPattern.test(input.requestId) ||
+    !storedUuidPattern.test(input.requestId) ||
     (!voiceId && !input.text.trim()) ||
-    (voiceId !== undefined && !uuidPattern.test(voiceId)) ||
+    (voiceId !== undefined && !storedUuidPattern.test(voiceId)) ||
     (resumeQuestionId !== undefined &&
-      (!voiceId || !uuidPattern.test(resumeQuestionId))) ||
+      (!voiceId || !storedUuidPattern.test(resumeQuestionId))) ||
     input.text.length > MAX_MESSAGE_LENGTH
   ) {
     throw new ConversationError(
@@ -2173,7 +1749,7 @@ export async function beginTurn(
           resumeQuestionId
       )
         return {
-          snapshot: snapshot(detailed),
+          snapshot: projectSnapshot(detailed),
           assistantId: null,
           history: [],
           origin: conversation.origin,
@@ -2184,10 +1760,10 @@ export async function beginTurn(
       });
       if (existing) {
         if (!voiceId) assertSameTextRequest(existing.partsJson, input.text, userPart.productChoice);
-        if (voiceId && JSON.stringify(parts(existing, conversation.origin).find((part) => part.type === "voice_turn")) !== JSON.stringify(voiceTurn))
+        if (voiceId && JSON.stringify(readStoredParts(existing, conversation.origin).find((part) => part.type === "voice_turn")) !== JSON.stringify(voiceTurn))
           throw new ConversationError(400, "This request ID was already used for a different voice turn.");
         return {
-          snapshot: detailed ? snapshot(detailed) : await readSnapshot(transaction, conversation),
+          snapshot: detailed ? projectSnapshot(detailed) : await readSnapshot(transaction, conversation),
           assistantId: null,
           history: [],
           origin: conversation.origin,
@@ -2226,7 +1802,7 @@ export async function beginTurn(
           message.role === "user" &&
           message.status === "complete",
         );
-        const part = accepted && parts(accepted, conversation.origin)[0];
+        const part = accepted && readStoredParts(accepted, conversation.origin)[0];
         if (part?.type === "text" && part.productChoice?.voiceId === voiceId)
           chosenProductPath = selectedCarouselProduct(detailed, part.productChoice).chosenProductPath;
       }
@@ -2234,7 +1810,7 @@ export async function beginTurn(
         const caption = await transaction.voiceTranscript.findFirst({
           where: { conversationId: id, voiceId, sequence: voiceTurn.throughSequence, role: "user" },
         });
-        const previous = detailed.messages.flatMap((message) => parts(message, conversation.origin))
+        const previous = detailed.messages.flatMap((message) => readStoredParts(message, conversation.origin))
           .filter((part): part is VoiceTurnPart => part.type === "voice_turn" && part.voiceId === voiceId).at(-1);
         if (!caption || !caption.text.trim() || caption.startMs > voiceTurn.offsetMs ||
           (previous && (voiceTurn.offsetMs <= previous.offsetMs || voiceTurn.throughSequence <= previous.throughSequence)))
@@ -2473,7 +2049,7 @@ function guideSourceResult(
           message.sequence > original.sequence &&
           message.role === "context" &&
           message.status === "complete" &&
-          parts(message, conversation.origin).some(
+          readStoredParts(message, conversation.origin).some(
             (part) =>
               (part.type === "page_view" || part.type === "navigation") &&
               productPagePath(part.path) !== productPath,
@@ -2602,7 +2178,7 @@ export async function finishTurn(
         : (result.error ?? null);
     const content: ConversationPart[] =
       message.role === "context"
-        ? parts(message, conversation.origin).filter((part) => part.type === "voice_turn")
+        ? readStoredParts(message, conversation.origin).filter((part) => part.type === "voice_turn")
         : !result.text ? []
         : [{ type: "text", text: result.text }];
     if (
@@ -3019,7 +2595,7 @@ export async function appendJourney(
 ): Promise<ConversationSnapshot> {
   const occurredAt = Date.parse(input.occurredAt);
   if (
-    !uuidPattern.test(input.requestId) ||
+    !storedUuidPattern.test(input.requestId) ||
     typeof input.title !== "string" ||
     !input.title.trim() ||
     input.title.length > 200 ||
@@ -3058,7 +2634,7 @@ export async function appendJourney(
           400,
           "This journey request ID already has different data.",
         );
-      return snapshot(conversation);
+      return projectSnapshot(conversation);
     }
     const claimed = await transaction.conversation.updateMany({
       where: { id, status: "active", nextSequence: conversation.nextSequence },
@@ -3081,7 +2657,7 @@ export async function appendJourney(
         completedAt: new Date(),
       },
     });
-    return snapshot(await loadConversation(transaction, id));
+    return projectSnapshot(await loadConversation(transaction, id));
   });
 }
 
@@ -3090,7 +2666,7 @@ export async function endConversation(
 ): Promise<ConversationSnapshot> {
   return withConversationWrite(id, async (transaction) => {
     const conversation = await loadConversation(transaction, id);
-    if (conversation.status === "ended") return snapshot(conversation);
+    if (conversation.status === "ended") return projectSnapshot(conversation);
     await transaction.conversation.update({
       where: { id },
       data: {
@@ -3115,7 +2691,7 @@ export async function endConversation(
       "The conversation ended before this storefront action completed.",
     );
     await closeConversationVoiceSessions(transaction, id);
-    return snapshot(await loadConversation(transaction, id));
+    return projectSnapshot(await loadConversation(transaction, id));
   });
 }
 
@@ -3158,7 +2734,7 @@ function invocation(
 function validateClaim(claim: ToolClaim) {
   if (
     Object.keys(claim).length !== 2 ||
-    !uuidPattern.test(claim.clientId) ||
+    !storedUuidPattern.test(claim.clientId) ||
     !/^[A-Za-z0-9_-]{43}$/.test(claim.claimToken)
   )
     throw new ConversationError(400, "Send a valid catalog executor claim.");

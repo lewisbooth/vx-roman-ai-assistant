@@ -47,7 +47,6 @@ function setup() {
     id: photoId,
     title: "Kitchen",
     revision: 3,
-    cleanup: true,
     width: 1000,
     height: 800,
     createdAt: new Date(),
@@ -288,9 +287,8 @@ test("rename requires a valid observed revision without guessing it from a newer
   }
 });
 
-test("generation includes cleanup even for historical photos and uses one durable request on replay", async () => {
+test("generation uses one durable request and no retired cleanup option on replay", async () => {
   const app = setup();
-  app.photo.cleanup = false;
   const turn = await app.create();
   const args = {
     windowId: app.photoId,
@@ -304,7 +302,7 @@ test("generation includes cleanup even for historical photos and uses one durabl
   const [owner, conversationId, request] = starts[0][1];
   assert.equal(owner.id, app.owner);
   assert.equal(conversationId, app.conversationId);
-  assert.equal(request.cleanup, true);
+  assert.equal(Object.hasOwn(request, "cleanup"), false);
   assert.equal(request.requestId, app.receipts.get("create").id);
   assert.equal(request.productPath, args.productPath);
 });

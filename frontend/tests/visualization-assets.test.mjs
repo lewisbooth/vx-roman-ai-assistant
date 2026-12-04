@@ -17,7 +17,7 @@ const bundle=await build({stdin:{contents:`
  }
 `,resolveDir:cwd(),loader:"tsx"},bundle:true,write:false,format:"iife",globalName:"AssetTest",platform:"browser",jsx:"automatic",define:{"process.env.NODE_ENV":'"production"'}});
 const id=(n)=>`a0000000-0000-4000-8000-${String(n).padStart(12,"0")}`;
-const photos=Array.from({length:20},(_,i)=>({id:id(i+1),title:`Window ${i+1}`,revision:1,width:1024,height:1024,cleanup:true,createdAt:"2026-10-06T12:00:00Z"}));
+const photos=Array.from({length:20},(_,i)=>({id:id(i+1),title:`Window ${i+1}`,revision:1,width:1024,height:1024,createdAt:"2026-10-06T12:00:00Z"}));
 async function until(condition,message){for(let i=0;i<100;i++){if(condition())return;await delay(5);}assert.fail(message);}
 function setup(t,{size=51697,blocked=false}={}){
  const dom=new JSDOM("<div id='mount'></div>",{url:"https://shop.example/",runScripts:"outside-only",pretendToBeVisual:true}),w=dom.window;
@@ -28,7 +28,7 @@ function setup(t,{size=51697,blocked=false}={}){
  w.IntersectionObserver=class{constructor(callback){this.callback=callback;observers.push(this);}observe(){}disconnect(){this.disconnected=true;}};
  w.HTMLImageElement.prototype.decode=async()=>{};
  Object.defineProperty(w.HTMLImageElement.prototype,"naturalWidth",{get:()=>1024});
- const gallery=()=>({enabled:true,liveWindowIds:livePhotos.map(p=>p.id),liveVisualizationIds:[],windows:livePhotos,visualizations:[],nextWindowsCursor:null,nextVisualizationsCursor:null});
+ const gallery=()=>({enabled:true,liveWindowIds:livePhotos.map(p=>p.id),liveVisualizationIds:[],visualizationInventoryComplete:true,windows:livePhotos,visualizations:[],nextWindowsCursor:null,nextVisualizationsCursor:null});
  const json=value=>new Response(JSON.stringify(value),{headers:{"content-type":"application/json"}});
  w.fetch=async url=>{
   if(String(url).includes("/apps/roman/gallery"))return json({credential:{ownerId:id(99),token:"a".repeat(43),apiBaseUrl:"https://roman.example/api/gallery"},gallery:gallery()});

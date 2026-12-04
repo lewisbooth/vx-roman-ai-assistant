@@ -32,6 +32,7 @@ function Reset-Fixture {
     BuildFails = $false
     DependenciesFail = $false
     IncompatibleImages = @()
+    ImagesWithoutReadiness = @()
     UseIndexId = $false
     ConcurrentTagImage = $null
   }
@@ -82,7 +83,7 @@ function docker {
     '^image inspect --format \{\{json \.Config\.Labels\}\} sha256:[a-f0-9]{64}$' {
       $labels = @{}
       if ($args[-1] -notin $fixture.IncompatibleImages) { $labels['org.vx.roman.persistence'] = 'sqlserver-blob' }
-      if ($args[-1] -eq $nextImage) { $labels['org.vx.roman.readiness'] = '/health/ready' }
+      if ($args[-1] -notin $fixture.ImagesWithoutReadiness) { $labels['org.vx.roman.readiness'] = '/health/ready' }
       $labels | ConvertTo-Json -Compress
       return
     }
@@ -108,7 +109,7 @@ function docker {
     }
     '^container exec [0-9]{64} node -e ' {
       if ($args[2] -ne $fixture.Container) { Reject-Mock "Probed unknown container: $command" }
-      if (($fixture.Image -eq $nextImage) -ne $command.Contains('/health/ready')) { Reject-Mock "Incorrect readiness probe for image $($fixture.Image)." }
+      if (!$command.Contains("'http://127.0.0.1:3000/health/ready'")) { Reject-Mock "Incorrect readiness probe for image $($fixture.Image)." }
       $fixture.Events.Add("probe $($fixture.Image)")
       if ($fixture.Image -in $fixture.ReadyImages) { 'ready' }
       else { $global:LASTEXITCODE = 1 }
@@ -317,16 +318,18 @@ try {
 Assert-Equal $runningImage $fixture.Image 'An incompatible candidate must leave the serving container unchanged.'
 Assert-Equal $runningImage $fixture.Tags[$latestTag] 'An incompatible candidate must restore the serving tag.'
 
-Reset-Fixture
-Set-ExistingDeployment
-$fixture.IncompatibleImages = @($oldRollback)
-try {
-  Invoke-Start -Option Rollback
-  throw 'Expected to reject an incompatible rollback image.'
-} catch {
-  if ($_.Exception.Message -notlike '*does not match the deployment configuration*') { throw }
+foreach ($incompatibility in @('IncompatibleImages', 'ImagesWithoutReadiness')) {
+  Reset-Fixture
+  Set-ExistingDeployment
+  $fixture[$incompatibility] = @($oldRollback)
+  try {
+    Invoke-Start -Option Rollback
+    throw 'Expected to reject an incompatible rollback image.'
+  } catch {
+    if ($_.Exception.Message -notlike '*does not match the deployment configuration*') { throw }
+  }
+  Assert-Equal $oldLatest $fixture.Tags[$latestTag] 'Rejecting rollback must not change the active tag.'
+  Assert-Equal $runningImage $fixture.Image 'Rejecting rollback must leave the serving container unchanged.'
 }
-Assert-Equal $oldLatest $fixture.Tags[$latestTag] 'Rejecting rollback must not change the active tag.'
-Assert-Equal $runningImage $fixture.Image 'Rejecting rollback must leave the serving container unchanged.'
 
-Write-Host 'Roman deployment tests passed (16 mocked scenarios).'
+Write-Host 'Roman deployment tests passed (17 mocked scenarios).'

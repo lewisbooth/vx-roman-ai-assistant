@@ -1,6 +1,6 @@
 import { Prisma } from "@prisma/client";
 import prisma from "../db.server";
-import { conversationTimeline, readPhotoPickerOwners } from "../conversations/repository.server";
+import { conversationTimeline, readPhotoPickerOwners } from "../conversations/transcript.server";
 import {
   emptyCostSummary,
   estimateModelUsage,
@@ -389,6 +389,7 @@ export async function getConversationInspection(
     });
   return {
     conversation: { ...listItem(row, cost), origin: row.origin },
+    galleryLinked: Boolean(row.galleryOwnerId),
     messages,
     tools: tools.slice(0, inspectionPageSize).map((tool) => ({
       id: tool.id,

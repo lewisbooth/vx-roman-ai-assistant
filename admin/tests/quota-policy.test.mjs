@@ -81,7 +81,7 @@ async function imageReceipt(conversationId, now, costUsd) {
   const job = await database.visualizationJob.create({ data: {
     id, ownerId: owner.id, windowId: photo.id, conversationId, requestId: id, requestHash: "0".repeat(64),
     windowRevision: 1, windowTitle: "Window", sourceAssetKey: id, productPath: "/products/blind",
-    productTitle: "Blind", promptVersion: "v37", cleanup: true, width: 1024, height: 1024,
+    productTitle: "Blind", promptVersion: "v37", width: 1024, height: 1024,
     deadlineAt: now, createdAt: now,
   } });
   await database.imageGenerationAttempt.create({ data: {

@@ -61,7 +61,7 @@ test("restored pair retains comparison originals and detects missing, corrupt an
   const makeJob = (window, status, key) => db.visualizationJob.create({ data: {
     id: randomUUID(), ownerId: owner.id, windowId: window.id, conversationId: chat.id, requestId: randomUUID(),
     requestHash: hash(randomUUID()), windowRevision: 1, windowTitle: window.title, sourceAssetKey: window.assetKey,
-    productPath: "/products/test", productTitle: "Fixture", cleanup: true, promptVersion: "test",
+    productPath: "/products/test", productTitle: "Fixture", promptVersion: "test",
     status, width: 1, height: 1, resultKey: key, resultBytes: key ? bytes.length : null, deadlineAt: new Date(),
   } });
   await makeJob(original, "completed", resultKey);

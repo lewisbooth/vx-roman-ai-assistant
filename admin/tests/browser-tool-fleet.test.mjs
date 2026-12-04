@@ -6,7 +6,7 @@ import process from "node:process";
 import { after, before, test } from "node:test";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
-import { createTestDatabase } from "./helpers/database.mjs";
+import { createTestConversation, createTestDatabase } from "./helpers/database.mjs";
 
 const shop = "hd-dev-multi.myshopify.com";
 const origin = `https://${shop}`;
@@ -70,7 +70,7 @@ function onReplica(action, ...args) {
 }
 
 test("the model owner receives a claimed catalog result submitted on a second Node process", async () => {
-  const { conversationId: id } = await api.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(api, shop, origin);
   const { assistantId } = await api.beginTurn(id, { requestId: randomUUID(), text: "Find blackout blinds" });
   const abort = new AbortController();
   const reserved = Promise.withResolvers();
@@ -98,7 +98,7 @@ test("the model owner receives a claimed catalog result submitted on a second No
 });
 
 test("a remote End preserves uncertainty for a claimed native action and releases its model waiter", async () => {
-  const { conversationId: id } = await api.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(api, shop, origin);
   const { assistantId } = await api.beginTurn(id, { requestId: randomUUID(), text: "Clear my cart" });
   const abort = new AbortController();
   const reserved = Promise.withResolvers();
@@ -127,7 +127,7 @@ test("a remote End preserves uncertainty for a claimed native action and release
 });
 
 test("ending the conversation discards undelivered catalog details and keeps the compact receipt", async () => {
-  const { conversationId: id } = await api.createConversation(shop, origin);
+  const { conversationId: id } = await createTestConversation(api, shop, origin);
   const { assistantId } = await api.beginTurn(id, { requestId: randomUUID(), text: "Find blackout blinds" });
   const tool = await api.createToolInvocation(id, assistantId, {
     providerCallId: randomUUID(), name: "search_products", arguments: { queries: [query] },

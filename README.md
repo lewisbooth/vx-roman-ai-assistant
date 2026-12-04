@@ -35,7 +35,7 @@ npm run dev:frontend
 
 The customer preview is at http://127.0.0.1:5173 and Compose defaults to host port 3000. The installed development stores use host port 3100 and the public HTTPS origin documented in the [local Docker workflow](admin/README.md#local-docker-backend). Roman's Compose project runs SQL Server and Azurite for local development. SQL stores records and image metadata. Blob Storage holds private JPEGs. Preserve `roman-ai-sql-data` and `roman-ai-blob-data` together. Use `docker compose logs -f admin` for logs and `docker compose down` to stop without removing volumes.
 
-For stores eligible for Shopify CLI previews, `npm run dev` manages the tunnel and builds the extension once; run `npm run watch:frontend` alongside it for subsequent changes. For the existing `hd-dev-multi` and `hd-dev-single` installations, use the local preview and publish an app version to test on the stores. Each store has its own [navigation profile](frontend/README.md#theme-integrations).
+For stores eligible for Shopify CLI previews, follow the [host database setup](admin/README.md#native-hot-reload) before running `npm run dev`. The CLI manages the tunnel and builds the extension once. Run `npm run watch:frontend` alongside it for later changes. For the existing `hd-dev-multi` and `hd-dev-single` installations, use the local preview and publish an app version when you need to test on those stores. Each store has its own [navigation profile](frontend/README.md#theme-integrations).
 
 ## Check and build
 

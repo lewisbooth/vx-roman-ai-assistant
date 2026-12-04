@@ -2,21 +2,19 @@ import type { LoaderFunctionArgs } from "react-router";
 import { measureAdmission } from "../conversations/admission-metrics.server";
 import {
   authorizeGallery,
-  galleryTokenHash,
   linkAuthorizedGalleryConversation,
 } from "../visualizations/auth.server";
 import {
   authenticateBootstrap,
   authorizeStorefrontCredential,
 } from "../conversations/auth.server";
-import { legacyRomanProfileToken } from "../quota/repository.server";
+import { UnlinkedShopperError } from "../conversations/errors.server";
 import {
   bootstrapInput,
   handleJsonRequest,
   readJsonObject,
 } from "../conversations/http.server";
 import {
-  bindRestoredShopperProfile,
   conversationApiBaseUrl,
   createConversation,
   getSnapshot,
@@ -35,21 +33,17 @@ function handle({ request }: LoaderFunctionArgs) {
             shop,
           )
         : undefined;
-      if (!input.conversationId) {
-        // Previous storefront bundles already share the authenticated gallery across tabs.
-        const sessionToken = input.sessionToken ?? (input.gallery && legacyRomanProfileToken(galleryTokenHash(input.gallery.token)));
-        return createConversation(shop, origin, gallery?.id, sessionToken);
-      }
+      if (input.conversationId === undefined)
+        return createConversation(shop, origin, input.sessionToken, gallery?.id);
       const credential = await authorizeStorefrontCredential(
         input.conversationId,
         input.token,
         origin,
         shop,
       );
+      if (!credential.romanProfileId) throw new UnlinkedShopperError();
       if (gallery)
         await linkAuthorizedGalleryConversation(gallery, credential);
-      if (input.sessionToken && !credential.romanProfileId && credential.status === "active")
-        await bindRestoredShopperProfile(credential, input.sessionToken);
       return {
         conversationId: credential.id,
         token: input.token,

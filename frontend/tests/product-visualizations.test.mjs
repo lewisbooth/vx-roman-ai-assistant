@@ -17,7 +17,7 @@ function setup(t, {visible = [], all = visible, enabled = false, blocked = false
   const calls = [], deferred = [], urls = new Set();
   w.URL.createObjectURL = () => { const url = `blob:https://shop.example/${++nextUrl}`; urls.add(url); return url; };
   w.URL.revokeObjectURL = (url) => urls.delete(url);
-  const gallery = () => ({enabled, liveWindowIds: [id(900)], liveVisualizationIds: live, windows: [], visualizations: rows, nextWindowsCursor: null, nextVisualizationsCursor: all.length > visible.length ? "older-page" : null});
+  const gallery = () => ({enabled, liveWindowIds: [id(900)], liveVisualizationIds: live, visualizationInventoryComplete: true, windows: [], visualizations: rows, nextWindowsCursor: null, nextVisualizationsCursor: all.length > visible.length ? "older-page" : null});
   w.fetch = async (url, init = {}) => {
     const parsed = new URL(String(url)), operation = parsed.pathname.split("/").at(-1);
     calls.push({operation, productPath: parsed.searchParams.get("productPath"), signal: init.signal});

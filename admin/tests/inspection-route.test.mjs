@@ -13,7 +13,12 @@ const bundle = await build({
   format: "cjs",
   write: false,
   packages: "external",
-  external: ["../auth.server", "../insights/repository.server"],
+  external: [
+    "../auth.server",
+    "../db.server",
+    "../insights/repository.server",
+    "../visualizations/repository.server",
+  ],
   loader: { ".css": "empty" },
 });
 const require = createRequire(import.meta.url);
@@ -26,13 +31,16 @@ const shop = "hd-dev-single.myshopify.com";
 const id = "78b1ba71-5a92-40ef-a9db-768a0c96a2e0";
 const url = "https://roman.example/app/conversations/" + id;
 
-function detailRoute(authenticateMerchantAdmin, getConversationInspection) {
+function detailRoute(authenticateMerchantAdmin, getConversationInspection, gallery = {}) {
   const module = { exports: {} };
   new Function("require", "module", "exports", bundle.outputFiles[0].text)(
     (path) => {
       if (path === "../auth.server") return { authenticateMerchantAdmin };
       if (path === "../insights/repository.server")
         return { getConversationInspection };
+      if (path === "../db.server")
+        return { conversation: { findFirst: gallery.findConversation } };
+      if (path === "../visualizations/repository.server") return gallery;
       return require(path);
     },
     module,
@@ -43,6 +51,7 @@ function detailRoute(authenticateMerchantAdmin, getConversationInspection) {
     path: "/app/conversations/:id",
     Component: module.exports.default,
     loader: module.exports.loader,
+    action: module.exports.action,
   };
 }
 
@@ -97,6 +106,7 @@ test("detail forwards merchant pages to the repository and renders links preserv
       assert.equal(conversationId, id);
       assert.deepEqual(requested, { tools: 2, model: 3, voice: 4, images: 5 });
       return {
+        galleryLinked: true,
         conversation: {
           id,
           origin: "https://" + shop,
@@ -157,6 +167,8 @@ test("detail forwards merchant pages to the repository and renders links preserv
     createElement(StaticRouterProvider, { router, context, hydrate: false }),
   );
   const document = JSDOM.fragment(html);
+  assert.equal(document.querySelector('input[value="review-gallery-media"]')?.name, "intent");
+  assert.equal(document.querySelector('input[value="delete-gallery-media"]'), null);
   for (const [section, page] of Object.entries(pages)) {
     const links = [...document.querySelectorAll("#" + section + " nav a")];
     assert.deepEqual(
@@ -175,4 +187,71 @@ test("detail forwards merchant pages to the repository and renders links preserv
       );
     }
   }
+});
+
+test("Gallery removal authenticates independently and requires an explicit confirmed POST", async () => {
+  function request(form, method = "POST") {
+    return {
+      request: new Request(url, {
+        method,
+        body: form ? new URLSearchParams(form) : undefined,
+      }),
+      params: { id },
+    };
+  }
+  const denied = new Response(null, { status: 401 });
+  const unauthorized = detailRoute(() => { throw denied; }, null);
+  await assert.rejects(
+    unauthorized.action(request({ intent: "delete-gallery-media", confirmation: "delete-all" })),
+    (error) => error === denied,
+  );
+  const authenticated = detailRoute(() => ({ session: { shop } }), null, {
+    findConversation: () => assert.fail("unexpected database lookup"),
+  });
+  await assert.rejects(
+    authenticated.action(request(null, "DELETE")),
+    (error) => error.status === 405 && error.headers.get("Allow") === "POST",
+  );
+  await assert.rejects(
+    authenticated.action(request({ intent: "delete-gallery-media" })),
+    (error) => error.status === 400,
+  );
+});
+
+test("Gallery removal derives its target from the inspected conversation and authenticated shop", async () => {
+  const ownerId = "owned-gallery";
+  let linked = null;
+  const calls = [];
+  const route = detailRoute(() => ({ session: { shop } }), null, {
+    findConversation(query) {
+      assert.deepEqual(query.where, { id, shop, galleryOwner: { shop } });
+      return linked;
+    },
+    inspectGalleryMediaErasure(owner) {
+      calls.push(["inspect", owner]);
+      return { uploads: 2, previews: 1 };
+    },
+    eraseGalleryMedia(owner) {
+      calls.push(["erase", owner]);
+      return { uploads: 0, previews: 1 };
+    },
+  });
+  const request = (intent) => ({
+    request: new Request(url, {
+      method: "POST",
+      body: new URLSearchParams({ intent, confirmation: "delete-all", ownerId: "other-gallery" }),
+    }),
+    params: { id },
+  });
+  await assert.rejects(
+    route.action(request("delete-gallery-media")),
+    (error) => error.status === 404,
+  );
+  assert.deepEqual(calls, []);
+  linked = { galleryOwnerId: ownerId };
+  const review = await route.action(request("review-gallery-media"));
+  assert.deepEqual(review.data, { reviewing: true, uploads: 2, previews: 1 });
+  const erase = await route.action(request("delete-gallery-media"));
+  assert.deepEqual(erase.data, { reviewing: false, uploads: 0, previews: 1 });
+  assert.deepEqual(calls, [["inspect", ownerId], ["erase", ownerId]]);
 });

@@ -62,7 +62,7 @@ const [viewBundle, routeBundle] = await Promise.all([
         name: "inspection-route-boundaries",
         setup(build) {
           build.onResolve(
-            { filter: /(?:shopify|repository|spend|session-metrics|chat-volume)\.server$/ },
+            { filter: /(?:shopify|db|repository|spend|session-metrics|chat-volume)\.server$/ },
             (args) => ({ path: args.path, namespace: "mock" }),
           );
           build.onResolve(
@@ -75,6 +75,12 @@ const [viewBundle, routeBundle] = await Promise.all([
           build.onLoad({ filter: /chat-volume\.server$/, namespace: "mock" }, () => ({
             contents: "export const getChatVolume = (...args) => mock.chatVolume(...args);",
           }));
+          build.onLoad({ filter: /visualizations\/repository\.server$/, namespace: "mock" }, () => ({
+            contents: "export const eraseGalleryMedia = () => {}; export const inspectGalleryMediaErasure = () => {};",
+          }));
+          build.onLoad({ filter: /db\.server$/, namespace: "mock" }, () => ({
+            contents: "export default {};",
+          }));
           build.onLoad({ filter: /.*/, namespace: "mock" }, (args) => ({
             contents: args.path.endsWith("shopify.server")
               ? "export const authenticate = { admin: (request) => mock.authenticate(request) };"
@@ -85,7 +91,7 @@ const [viewBundle, routeBundle] = await Promise.all([
                   : args.path.endsWith("repository.server")
                     ? "export const getConversationOverview = (...args) => mock.overview(...args); export const getConversationInspection = (...args) => mock.inspection(...args);"
                     : args.path === "react-router"
-                      ? "export const data = (value, init) => ({data:value, init}); export const useLoaderData=()=>{}; export const useRevalidator=()=>{}; export const Outlet=()=>null; export const useRouteError=()=>{}; export const Link=()=>null; export const useSearchParams=()=>[];"
+                      ? "export const data = (value, init) => ({data:value, init}); export const useFetcher=()=>{}; export const useLoaderData=()=>{}; export const useRevalidator=()=>{}; export const Outlet=()=>null; export const useRouteError=()=>{}; export const Link=()=>null; export const useSearchParams=()=>[];"
                       : args.path.endsWith("/react")
                         ? "export const AppProvider=()=>null;"
                         : "export const boundary={headers:()=>({})};",

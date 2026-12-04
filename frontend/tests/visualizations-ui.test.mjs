@@ -416,7 +416,7 @@ test("new uploads require consent and use the default name", async (t) => {
 
 test("saved-image review reuses consent, title and identity", async (t) => {
   const {window, mount, api} = setup(t, "upload");
-  const photo = {id: "window-1", title: "Kitchen", revision: 3, width: 600, height: 800, cleanup: true, createdAt: "2026-10-06"};
+  const photo = {id: "window-1", title: "Kitchen", revision: 3, width: 600, height: 800, createdAt: "2026-10-06"};
   const submitted = [];
   api.render({draft: {file: null, window: photo, preview: "/saved.jpg", title: photo.title, consent: true},
     onDraftChange() {}, onFile() {}, onSubmit: (draft) => submitted.push(draft), onClose() {}});
