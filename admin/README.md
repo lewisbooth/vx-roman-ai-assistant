@@ -84,6 +84,8 @@ The embedded admin shows shop-scoped transcripts, tool receipts, model attempts 
 
 For a customer incident, find the release, shop and affected conversation, then trace the saved request and terminal receipt. Check API Errors for provider availability and quota reasons before retrying. Use the [data runbook](runbooks/customer-data.md) for media erasure, access revocation and paired SQL/Blob recovery.
 
+For Gallery incidents, match upload and preview admission failures by the opaque request ID and worker failures by job ID. Failure logs show the current stage and its elapsed time. SQL lock failures include the lock class and result, without a shop or resource key. A committed preview attempt and entry into the provider call are logged separately, so a dispatch failure does not look like a failed image generation. Check the durable attempt receipt before retrying.
+
 ## Database burst benchmark
 
 Build the backend and use the local test connections above. The benchmark uses synthetic shoppers and a stub provider. It reports admission and reply timings and checks durable receipts.

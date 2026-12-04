@@ -15,6 +15,7 @@ import { visualizationsEnabled } from "./config.server";
 import { ownedJob, ownedPhoto, renameWindow, selectWindow } from "./repository.server";
 import { startVisualization } from "./jobs.server";
 import { photoDto, photoAnalysisFacts } from "./photo-metadata.server";
+import { safeMediaFailure } from "./diagnostics.server";
 
 import { isVisualizationTool } from "./tool-definitions";
 
@@ -173,6 +174,7 @@ export async function createVisualizationTurn(
             "The earlier photo request's result is unconfirmed. It was not repeated.",
         };
       }
+      let previewAcceptedAt: number | undefined;
       try {
         let result: unknown;
         if (name === "list_windows") {
@@ -250,6 +252,7 @@ export async function createVisualizationTurn(
               windowId: id,
               productPath,
             }, assertOwner);
+            previewAcceptedAt = performance.now();
           }
         }
         await withOwner((tx) => tx.toolInvocation.update({
@@ -262,6 +265,12 @@ export async function createVisualizationTurn(
         }));
         return result;
       } catch (error) {
+        if (previewAcceptedAt !== undefined && !(error instanceof ConversationError)) {
+          console.warn("[Roman] Accepted preview receipt could not be finalized.", {
+            requestId: receipt.id, elapsedMs: Math.round(performance.now() - previewAcceptedAt),
+            ...safeMediaFailure(error),
+          });
+        }
         const message =
           error instanceof ConversationError
             ? error.message

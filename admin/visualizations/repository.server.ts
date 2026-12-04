@@ -9,6 +9,7 @@ import type { GalleryIdentity } from "./auth.server";
 import { readAsset, removeAsset, writeAsset } from "./storage.server";
 import { ACTIVE_JOB_STATUSES, PREPARATION_JOB_STATUSES, retainedPreviewWhere } from "./retained-preview.server.mjs";
 import { mediaSqlNow } from "./clock.server";
+import { mediaRequestDiagnostics } from "./diagnostics.server";
 import {
   MAX_GALLERY_BYTES,
   MAX_STORE_BYTES,
@@ -16,7 +17,7 @@ import {
   PREPARATION_TIMEOUT_NOTICE,
   visualizationsEnabled,
 } from "./config.server";
-import { normalizeRoomPhoto } from "./image.server";
+import { ImageValidationError, normalizeRoomPhoto } from "./image.server";
 import { kickRoomAnalysis } from "./analysis.server";
 import { assertTurnQuota, checkTurnAdmission } from "../quota/repository.server";
 import { photoDto } from "./photo-metadata.server";
@@ -64,11 +65,22 @@ const notFound = () =>
 // limits need one reservation decision across owners, and media deletion must
 // not race a selection, new reference or result publication. Keep provider and
 // file I/O outside this transaction. A deadlock victim can retry only its DB work.
-export async function withGalleryWrite<T>(work: (tx: Prisma.TransactionClient) => Promise<T>) {
-  const run = () => prisma.$transaction(async (tx) => {
-    await lockSqlResource(tx, "RomanGalleryCapacity");
-    return work(tx);
-  });
+export type GalleryWriteStage = "gallery_transaction" | "gallery_lock" | "gallery_work" | "gallery_commit";
+export async function withGalleryWrite<T>(
+  work: (tx: Prisma.TransactionClient) => Promise<T>,
+  onStage?: (stage: GalleryWriteStage) => void,
+) {
+  const run = () => {
+    onStage?.("gallery_transaction");
+    return prisma.$transaction(async (tx) => {
+      onStage?.("gallery_lock");
+      await lockSqlResource(tx, "RomanGalleryCapacity");
+      onStage?.("gallery_work");
+      const result = await work(tx);
+      onStage?.("gallery_commit");
+      return result;
+    });
+  };
   try {
     return await run();
   } catch (error) {
@@ -381,11 +393,12 @@ export async function saveWindow(
   });
   const matchesRequest = (stored: string) =>
     stored === hash || stored === previousHash(true) || stored === previousHash(false);
+  const diagnostics = mediaRequestDiagnostics("gallery_upload", input.requestId);
   const existing = await prisma.windowPhoto.findUnique({
     where: {
       ownerId_requestId: { ownerId: owner.id, requestId: input.requestId },
     },
-  });
+  }).catch(diagnostics.rethrow);
   if (existing) {
     if (existing.createdAt <= customerContentCutoff()) throw notFound();
     if (!matchesRequest(existing.requestHash))
@@ -400,9 +413,13 @@ export async function saveWindow(
       );
     return photoDto(existing);
   }
+  diagnostics.enter("normalize_upload");
   const { image } = await normalizeRoomPhoto(input.bytes, {
     contentType: input.contentType,
     signal: input.signal,
+  }).catch((error: unknown) => {
+    if (error instanceof ImageValidationError || input.signal?.aborted) throw error;
+    return diagnostics.rethrow(error);
   });
   input.signal?.throwIfAborted();
   // The Blob deadline starts before SQL admission. Recovery leaves a minute for
@@ -467,10 +484,11 @@ export async function saveWindow(
       },
     });
     return { photo, created: true };
-  });
+  }, (stage) => diagnostics.enter(`reserve_${stage}`)).catch(diagnostics.rethrow);
   const { photo } = reserved;
   if (!reserved.created) return photoDto(photo);
   try {
+    diagnostics.enter("write_upload_blob");
     await writeAsset(image.bytes, photo.assetKey, writeDeadline);
     const saved = await withGalleryWrite(async (tx) => {
       const allowed = await tx.windowPhoto.updateMany({
@@ -513,10 +531,11 @@ export async function saveWindow(
         photo.createdAt,
       );
       return ready;
-    });
+    }, (stage) => diagnostics.enter(`publish_${stage}`));
     kickRoomAnalysis();
     return photoDto(saved);
   } catch (error) {
+    diagnostics.report(error);
     // A lost commit acknowledgement is observed, never mistaken for permission
     // to remove a ready photo. An unavailable database leaves durable cleanup intent.
     const latest = await prisma.windowPhoto.findUnique({

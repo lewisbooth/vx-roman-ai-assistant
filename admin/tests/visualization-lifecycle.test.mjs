@@ -1659,9 +1659,77 @@ test("a product reference failure gives a safe diagnostic and finishes before pr
   assert.equal(stored.error, "The product images could not be prepared. Please try again.");
   assert.equal(stored.reservedBytes, 0);
   assert.equal(await database.imageGenerationAttempt.count(), 0);
-  assert.deepEqual(warning.mock.calls.map((call) => call.arguments), [[
-    "[Roman] Visualization job failed.", { jobId: job.id, providerAttempted: false, code: "http_502" },
-  ]]);
+  assert.equal(warning.mock.calls.length, 1);
+  const [message, { elapsedMs, stageElapsedMs, ...fields }] = warning.mock.calls[0].arguments;
+  assert.equal(message, "[Roman] Visualization job failed.");
+  assert.deepEqual(fields, {
+    jobId: job.id, stage: "prepare_references", committedAttempts: 0,
+    providerAttempted: false, code: "http_502",
+  });
+  assert.ok(elapsedMs >= stageElapsedMs && stageElapsedMs >= 0);
+});
+
+test("a preview dispatch lock timeout is attributable without starting provider work", { timeout: 15_000 }, async (t) => {
+  const f = await fixture();
+  const preparing = gate(), releasePreparation = gate();
+  const references = global.__romanImageTest.references;
+  global.__romanImageTest.references = async (...args) => {
+    preparing.resolve();
+    await releasePreparation.promise;
+    return references(...args);
+  };
+  const diagnosed = gate();
+  const warning = t.mock.method(console, "warn", (message) => {
+    if (message === "[Roman] Visualization job failed.") diagnosed.resolve();
+  });
+  const job = await prepare(f);
+  const locked = gate(), releaseLock = gate();
+  let blocker;
+  try {
+    await preparing.promise;
+    blocker = database.$transaction(async (tx) => {
+      const resource = `RomanShopInstallation:${shop}`;
+      const [lock] = await tx.$queryRaw`
+        DECLARE @result INT;
+        EXEC @result = sys.sp_getapplock
+          @Resource = ${resource}, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 0;
+        SELECT @result AS [result];
+      `;
+      assert.equal(lock.result, 0);
+      locked.resolve();
+      await releaseLock.promise;
+    }, { timeout: 10_000 });
+    await Promise.race([locked.promise, blocker.then(() => assert.fail("Expected a held SQL lock"))]);
+    releasePreparation.resolve();
+    await Promise.race([
+      diagnosed.promise,
+      pause(7_000, null, { ref: false }).then(() => assert.fail("No preview lock failure was logged")),
+    ]);
+    releaseLock.resolve();
+    await blocker;
+    const stored = await settled(job.id);
+    assert.equal(stored.status, "failed");
+    assert.equal(stored.startedAt, null);
+    assert.equal(stored.reservedBytes, 0);
+    assert.equal(await database.imageGenerationAttempt.count(), 0);
+    assert.equal(await database.providerSpendReservation.count(), 0);
+    assert.equal(calls.length, 0);
+    const [message, fields] = warning.mock.calls[0].arguments;
+    assert.equal(message, "[Roman] Visualization job failed.");
+    assert.equal(fields.jobId, job.id);
+    assert.equal(fields.stage, "dispatch_installation_lock");
+    assert.equal(fields.lockClass, "RomanShopInstallation");
+    assert.equal(fields.lockResult, -1);
+    assert.equal(fields.committedAttempts, 0);
+    assert.equal(fields.providerAttempted, false);
+    assert.ok(fields.stageElapsedMs >= fields.lockElapsedMs && fields.lockElapsedMs >= 2_000);
+    assert.equal(JSON.stringify(fields).includes(shop), false);
+  } finally {
+    releasePreparation.resolve();
+    releaseLock.resolve();
+    await blocker?.catch(() => {});
+    await settled(job.id);
+  }
 });
 
 test("admin can inspect a same-owner photo explicitly reused in another chat", async () => {

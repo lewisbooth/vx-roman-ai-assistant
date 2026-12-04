@@ -1,0 +1,147 @@
+[
+  {
+    "kind": "measuring",
+    "url": "https://cdn.shopify.com/s/files/1/0893/6659/3817/files/Measuring-for-all-Pleated-blinds.pdf?v=1744119133",
+    "sha256": "bfa3508483fe8dbbe28745660e961d7152db0a0ddc8a6364199fdb6ed2f0b568",
+    "formatVersion": 1,
+    "model": "gpt-6.1-terra",
+    "summarizedAt": "2026-12-04T13:00:05.444Z",
+    "summary": {
+      "document": "Blinds2Go Measuring Guide: Pleated Blinds",
+      "branches": [
+        {
+          "appliesTo": "All pleated-blind measurements",
+          "pages": [1],
+          "steps": [
+            "Use a metal tape measure; cloth and plastic can stretch.",
+            "Double-check measurements and repeat any uncertain reading.",
+            "Measure to the nearest millimetre, or the nearest fraction when using inches."
+          ]
+        },
+        {
+          "appliesTo": "Recess fitting: blind measured inside the window recess",
+          "pages": [2, 3],
+          "steps": [
+            "Measure width wall-to-wall inside the recess at the top, middle and bottom; note the smallest reading.",
+            "Measure drop from the top of the recess to the sill at the left, middle and right; note the smallest reading.",
+            "Do not adjust the measurements; the supplier makes the necessary fitting allowances.",
+            "If tiles partway up, a skirting board or a picture rail narrows the recess, take the width at that point.",
+            "Check that the blind clears window handles. Allow at least 50 mm between the handle and the front of the recess to prevent protrusion."
+          ]
+        },
+        {
+          "appliesTo": "Pleated blinds with a no-drill upgrade",
+          "pages": [2, 3],
+          "steps": [
+            "Measure for recess fitting; the width at the top of the recess is the most important width measurement.",
+            "Recesses with tiles partway up, a skirting board or a picture rail are unsuitable for a no-drill upgrade."
+          ]
+        },
+        {
+          "appliesTo": "Exact fitting, usually for a blind outside the recess; supplied measurements are the final blind size",
+          "pages": [4],
+          "steps": [
+            "Measure the recess width and add at least 50 mm on each side.",
+            "Measure from the top of the recess to the sill and add around 70 mm for bracket space above the recess."
+          ]
+        },
+        {
+          "appliesTo": "Exact fitting with a curtain-rail batten above the window",
+          "pages": [5],
+          "steps": [
+            "The supplier recommends fixing the blind to the batten.",
+            "Measure the full batten width for the blind width.",
+            "Measure from the centre of the batten to the sill for the drop."
+          ]
+        },
+        {
+          "appliesTo": "Exact fitting on a decorative architrave",
+          "pages": [5],
+          "steps": [
+            "The supplier recommends fixing the blind to the architrave.",
+            "Measure the width and height of the flat area around the architrave face."
+          ]
+        },
+        {
+          "appliesTo": "Exact fitting when replacing an existing blind with one of the same type",
+          "pages": [5],
+          "steps": ["Measure the existing blind, including any rails, fittings or brackets."]
+        }
+      ],
+      "limitations": [
+        "The guide does not specify which inch fraction to use.",
+        "For no-drill blinds, the guide calls the top width most important but does not explicitly resolve how to choose it against a smaller reading elsewhere.",
+        "The exact-fitting text calls for overlap on all sides, but its sill-based drop method specifies only an addition above the recess.",
+        "The replacement-blind diagram does not clearly show all measurement endpoints; the text says to include rails, fittings and brackets.",
+        "The guide does not provide a method for an opening without a sill or for no-drill fitting in the listed uneven recesses.",
+        "No child-safety or installation steps are provided."
+      ]
+    }
+  },
+  {
+    "kind": "fitting",
+    "url": "https://cdn.shopify.com/s/files/1/0893/6659/3817/files/b2g-pleated-cordless-click2go-smartview.pdf?v=1744100278",
+    "sha256": "2c6eb18dcd762b829f68c398e74e8fbe0f93d1910ca2182047184183bd220400",
+    "formatVersion": 1,
+    "model": "gpt-6.1-terra",
+    "summarizedAt": "2026-12-04T13:00:26.970Z",
+    "summary": {
+      "document": "blinds2go Installation Guide: Cordless / SmartView Electric Pleated Blinds",
+      "branches": [
+        {
+          "appliesTo": "Blinds without a Click2Go rail: bracket positioning",
+          "pages": [1],
+          "steps": [
+            "Keep the back of each bracket clear of protrusions such as handles or vents.",
+            "Position the outermost brackets 5 cm from the ends of the rail. Distribute any additional brackets supplied for wider blinds evenly across the window space, and pencil-mark their positions.",
+            "Use either top-fixing or face-fixing, then fit the blind."
+          ]
+        },
+        {
+          "appliesTo": "Standard brackets: top-fixing to the recess lintel",
+          "pages": [1],
+          "steps": ["Fix to the lintel using the single hole in the top of the bracket."]
+        },
+        {
+          "appliesTo": "Standard brackets: face-fixing to a wall or window frame",
+          "pages": [1],
+          "steps": ["Mount on the facing surface using two screws through the bracket back plate."]
+        },
+        {
+          "appliesTo": "Click2Go rail upgrade: fitting in a recess",
+          "pages": [2, 3],
+          "steps": [
+            "The brackets are pre-attached. Before placing the rail, ensure the lever hangs loose and the grip pad is flush with the rail end; an engaged lever and extended pad make the rail too tight to fit.",
+            "Hold the rail against the top of the recess and push the lever firmly upwards until the rail snaps into place.",
+            "If the fit is not tight enough, use a flat-head screwdriver to twist the small red plugs on the adjustment block at the end opposite the lever towards the rail centre. Slide the block out a few millimetres, then return the plugs to their original positions to lock it. Make small adjustments only, repeating as needed.",
+            "Fit the blind into the pre-attached brackets.",
+            "If the rail slips against the recess wall once the blind is fitted, peel the covers from the supplied friction plates' sticky pads and stick one plate to each rail end."
+          ]
+        },
+        {
+          "appliesTo": "Fitting the blind into brackets, including pre-attached Click2Go brackets",
+          "pages": [3],
+          "steps": [
+            "Place the front lip of the headrail into the bracket's front hook.",
+            "Push the back of the headrail upwards to engage the metal clip at the back of the bracket.",
+            "To remove, insert a flat-head screwdriver into the tab protruding from the rail bottom. Gently pry it back while tilting the rail back downwards; repeat carefully at each bracket."
+          ]
+        },
+        {
+          "appliesTo": "SmartView Electric blinds",
+          "pages": [4],
+          "steps": [
+            "Fully charge the motor before use as recommended: plug the included charging cable into the motor charging port behind the fabric and charge until the charger plug LED turns green.",
+            "Scan the QR code on the front of the blind's swing tag to download the SmartView app; the app guides the remaining setup."
+          ]
+        }
+      ],
+      "limitations": [
+        "On page 1, the top-fixing text specifies a single top hole, but the diagram shows two screws.",
+        "The guide describes Click2Go fitting in a recess, not face-fixing a Click2Go rail.",
+        "The guide does not provide child-safety steps.",
+        "Remaining SmartView setup is referred to the app rather than detailed in the guide."
+      ]
+    }
+  }
+]

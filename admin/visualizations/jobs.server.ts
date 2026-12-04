@@ -51,6 +51,7 @@ import {
 import { readAsset, removeAsset, writeAsset } from "./storage.server";
 import { fetchProductReferences, ProductImageError } from "./product-images.server";
 import { verifyVisualizationProduct } from "./product-provenance.server";
+import { mediaRequestDiagnostics, mediaStageProgress, safeMediaFailure } from "./diagnostics.server";
 import {
   FALLBACK_IMAGE_MODEL,
   generateVisualizationAttempt,
@@ -159,12 +160,13 @@ export async function startVisualization(
   });
   const matchesRequest = (stored: string) =>
     stored === hash || stored === previousHash(true) || stored === previousHash(false);
+  const diagnostics = mediaRequestDiagnostics("preview_admission", input.requestId);
   const existing = await prisma.visualizationJob.findUnique({
     where: {
       ownerId_requestId: { ownerId: owner.id, requestId: input.requestId },
     },
     include: { window: { select: { createdAt: true } } },
-  });
+  }).catch(diagnostics.rethrow);
   const cutoff = customerContentCutoff();
   if (existing) {
     if (existing.createdAt <= cutoff || existing.window.createdAt <= cutoff || !matchesRequest(existing.requestHash) || existing.deletedAt || (retry && existing.conversationId !== conversationId))
@@ -175,6 +177,7 @@ export async function startVisualization(
     return jobDto(existing);
   }
   return withGalleryWrite(async (tx) => {
+    diagnostics.enter("conversation_ownership");
     await assertOwner?.(tx);
     const conversation = await activeGalleryConversation(tx, conversationId, owner.id, owner.shop);
     if (!conversation)
@@ -182,6 +185,7 @@ export async function startVisualization(
         409,
         "Start a chat before visualizing a blind.",
       );
+    diagnostics.enter("request_duplicate");
     const duplicate = await tx.visualizationJob.findUnique({
       where: {
         ownerId_requestId: { ownerId: owner.id, requestId: input.requestId },
@@ -196,10 +200,13 @@ export async function startVisualization(
         );
       return jobDto(duplicate);
     }
+    diagnostics.enter("turn_quota");
     const admittedAt = await assertTurnQuota(tx, conversationId);
     // Release expired reservations before applying the exact admission quota.
+    diagnostics.enter("release_expired_preparations");
     const now = await mediaSqlNow(tx);
     await expirePreparations(tx, now);
+    diagnostics.enter("verify_product_and_photo");
     const previous = retry ? await tx.visualizationJob.findFirst({
       where: { id: input.retryJobId, ownerId: owner.id, conversationId, status: "failed", deletedAt: null, ...unexpiredPreview(customerContentCutoff(now)) },
     }) : null;
@@ -219,6 +226,7 @@ export async function startVisualization(
         409,
         "This photo needs updated image consent. Upload it again.",
       );
+    diagnostics.enter("preview_capacity");
     const [activeOwner, activeGlobal, hourly, total] = await Promise.all([
       tx.visualizationJob.count({
         where: { ownerId: owner.id, status: { in: ACTIVE_JOB_STATUSES } },
@@ -246,7 +254,9 @@ export async function startVisualization(
         429,
         "Your visualization limit has been reached. Try later or delete an old preview.",
       );
+    diagnostics.enter("gallery_storage_capacity");
     await galleryCapacity(tx, owner, RESULT_RESERVATION_BYTES);
+    diagnostics.enter("record_preview");
     const job = await tx.visualizationJob.create({
       data: {
         id: randomUUID(),
@@ -287,7 +297,7 @@ export async function startVisualization(
       job.id,
     );
     return jobDto(job);
-  });
+  }, diagnostics.enter).catch(diagnostics.rethrow);
 }
 export async function claimPreparation(
   ownerId: string,
@@ -450,10 +460,37 @@ export async function completePreparation(
   if (accepted.count) launchJob(jobId, owner.origin);
   return jobDto(await ownedJob(owner.id, jobId));
 }
+function previewJobProgress() {
+  const progress = mediaStageProgress("load_job");
+  return {
+    committedAttempts: 0,
+    providerCalls: 0,
+    mark: progress.enter,
+    snapshot() {
+      return {
+        ...progress.snapshot(),
+        committedAttempts: this.committedAttempts,
+        providerAttempted: this.providerCalls > 0,
+      };
+    },
+  };
+}
+
 function launchJob(id: string, origin: string) {
   if (tasks.has(id)) return;
-  const task = executeJob(id, origin)
+  const progress = previewJobProgress();
+  const task = executeJob(id, origin, progress)
     .catch(async (error: unknown) => {
+      const productImageError = error instanceof ProductImageError;
+      if (!(error instanceof QuotaError)) {
+        // Keep the failure evidence even if the follow-up SQL read also fails.
+        console.warn("[Roman] Visualization job failed.", {
+          jobId: id,
+          ...progress.snapshot(),
+          ...(productImageError ? { code: error.code } : safeMediaFailure(error)),
+        });
+      }
+      progress.mark("recover_outcome");
       const latest = await prisma.imageGenerationAttempt.findFirst({
         where: { jobId: id },
         orderBy: { ordinal: "desc" },
@@ -463,17 +500,6 @@ function launchJob(id: string, origin: string) {
         await finishJob(id, status, error.message);
         return;
       }
-      const productImageError = error instanceof ProductImageError;
-      // Native errors can include URLs, private asset paths or database inputs.
-      const nativeCode = error instanceof Error && "code" in error ? String(error.code) : "";
-      const safeNativeCode = /^(P\d{4}|ENOENT|EACCES|ENOSPC|EIO)$/.test(nativeCode)
-        ? nativeCode
-        : "unexpected_error";
-      console.warn("[Roman] Visualization job failed.", {
-        jobId: id,
-        providerAttempted: Boolean(latest),
-        code: productImageError ? error.code : safeNativeCode,
-      });
       await finishJob(
         id,
         status,
@@ -491,9 +517,11 @@ function launchJob(id: string, origin: string) {
     });
   tasks.set(id, task);
   // Task lifetime belongs to this process, never a storefront request signal.
-  void task.catch(() =>
+  void task.catch((error: unknown) =>
     console.error("[Roman] Visualization recovery could not be persisted.", {
       jobId: id,
+      ...progress.snapshot(),
+      ...safeMediaFailure(error),
     }),
   );
 }
@@ -545,7 +573,7 @@ async function finishJob(
   });
   if (!published && resultKey) await removeAsset(resultKey);
 }
-async function executeJob(id: string, origin: string) {
+async function executeJob(id: string, origin: string, progress: ReturnType<typeof previewJobProgress>) {
   const job = await prisma.visualizationJob.findUniqueOrThrow({
     where: { id },
     include: {
@@ -568,6 +596,7 @@ async function executeJob(id: string, origin: string) {
     const cutoff = customerContentCutoff();
     return queuedAt <= cutoff || job.window.createdAt <= cutoff;
   }
+  progress.mark("check_installation");
   if (!visualizationsEnabled(shop) || photosHaveExpired() || !await storefrontInstallationActive(shop, undefined, queuedAt)) {
     await finishJob(
       id,
@@ -586,6 +615,7 @@ async function executeJob(id: string, origin: string) {
     return;
   }
   // The accepted job owns a frozen reference even if the upload was removed.
+  progress.mark("validate_room_photo");
   const photo = job.window;
   if (
     photo.ownerId !== job.ownerId ||
@@ -599,6 +629,7 @@ async function executeJob(id: string, origin: string) {
     Math.max(1, job.deadlineAt.getTime() - Date.now()),
   );
   const preparation = JSON.parse(job.productJson);
+  progress.mark("verify_product");
   const product = await verifyVisualizationProduct({
     origin,
     path: job.productPath,
@@ -607,6 +638,7 @@ async function executeJob(id: string, origin: string) {
     selected,
     signal,
   });
+  progress.mark("read_room_photo");
   const bytes = await readAsset(job.sourceAssetKey);
   if (createHash("sha256").update(bytes).digest("hex") !== photo.sha256)
     throw new Error("The saved window photo changed.");
@@ -616,10 +648,12 @@ async function executeJob(id: string, origin: string) {
     height: job.height,
     sha256: photo.sha256,
   };
+  progress.mark("prepare_references");
   const references = await fetchProductReferences(product.references, {
     allowedOrigins: [origin, "https://cdn.shopify.com"],
     signal,
   });
+  progress.mark("persist_references");
   const prepared = await prisma.visualizationJob.updateMany({
     where: { id, status: "preparing_assets", deletedAt: null },
     data: {
@@ -647,6 +681,7 @@ async function executeJob(id: string, origin: string) {
     PRIMARY_IMAGE_MODEL,
     FALLBACK_IMAGE_MODEL,
   ] as const).entries()) {
+    progress.mark("check_dispatch");
     signal.throwIfAborted();
     if (!visualizationsEnabled(shop) || photosHaveExpired()) {
       await finishJob(
@@ -674,11 +709,14 @@ async function executeJob(id: string, origin: string) {
       return;
     }
     const attempt = await withGalleryWrite(async (tx) => {
+      progress.mark("dispatch_installation_lock");
       await lockSqlResource(tx, `RomanShopInstallation:${shop}`);
+      progress.mark("dispatch_check_installation");
       const dispatchTime = await mediaSqlNow(tx);
       if (!visualizationsEnabled(shop) || !await storefrontInstallationActive(shop, tx, queuedAt))
         return null;
       const cutoff = customerContentCutoff(dispatchTime);
+      progress.mark("dispatch_claim_job");
       const allowed = await tx.visualizationJob.updateMany({
         where: {
           id,
@@ -700,6 +738,7 @@ async function executeJob(id: string, origin: string) {
       // Reserve each separately billed attempt, including provider failover.
       const attemptId = randomUUID();
       const { prices } = rate;
+      progress.mark("dispatch_reserve_spend");
       await reserveProviderSpend({
         id: attemptId,
         kind: "image",
@@ -712,6 +751,7 @@ async function executeJob(id: string, origin: string) {
         ) / 1_000_000,
         maxDurationMs: index === 0 ? JOB_DEADLINE_MS : FALLBACK_ATTEMPT_MS,
       }, tx);
+      progress.mark("dispatch_insert_attempt");
       return tx.imageGenerationAttempt.create({
         data: {
           id: attemptId,
@@ -723,17 +763,20 @@ async function executeJob(id: string, origin: string) {
           rateSnapshotJson: JSON.stringify(rate),
         },
       });
-    });
+    }, (stage) => progress.mark(`dispatch_${stage}`));
     if (!attempt) {
       await finishJob(id, "failed", "Your preview could not finish.");
       return;
     }
+    progress.committedAttempts++;
+    progress.mark("dispatch_recheck");
     const currentJob = await prisma.visualizationJob.findFirst({
       where: { id, deletedAt: null, owner: { revokedAt: null } },
       select: { id: true },
     });
     if (!currentJob || !await storefrontInstallationActive(shop, undefined, queuedAt) ||
       !visualizationsEnabled(shop) || photosHaveExpired() || signal.aborted) {
+      progress.mark("dispatch_release_unsent");
       await prisma.$transaction(async (tx) => {
         await tx.imageGenerationAttempt.update({
           where: { id: attempt.id },
@@ -755,6 +798,8 @@ async function executeJob(id: string, origin: string) {
     const attemptSignal = index === 0
       ? signal
       : AbortSignal.any([signal, AbortSignal.timeout(FALLBACK_ATTEMPT_MS)]);
+    progress.mark("provider_call");
+    progress.providerCalls++;
     const result = await generateVisualizationAttempt(
       {
         model,
@@ -766,6 +811,7 @@ async function executeJob(id: string, origin: string) {
         signal: attemptSignal,
         primaryResponseHeadersMs: index === 0 ? PRIMARY_RESPONSE_HEADERS_MS : undefined,
         onReceipt: async (receipt) => {
+          progress.mark("persist_provider_receipt");
           const cost = estimateImageUsage(
             {
               ...receipt.usage,
@@ -799,11 +845,13 @@ async function executeJob(id: string, origin: string) {
               await settleProviderSpend(attempt.id, tx);
             }
           });
+          progress.mark("provider_result");
         },
       },
       { apiKey: process.env.OPENAI_API_KEY! },
     );
     if (result.image) {
+      progress.mark("reserve_result_asset");
       const key = `${id}.jpg`;
       const saving = await prisma.visualizationJob.updateMany({
         where: {
@@ -825,11 +873,14 @@ async function executeJob(id: string, origin: string) {
         await finishJob(id, "failed", "This visualization was cancelled.");
         return;
       }
+      progress.mark("write_result");
       await writeAsset(result.image.bytes, key, job.deadlineAt);
+      progress.mark("publish_result");
       await finishJob(id, "completed", null, key, result.image.bytes.length);
       return;
     }
     if (index === 0 && result.receipt.temporaryFailure) {
+      progress.mark("wait_for_fallback");
       const delay = (result.receipt.retryAfterSeconds ?? 0) * 1000;
       if (delay < job.deadlineAt.getTime() - Date.now() - MINIMUM_FALLBACK_TIME_MS) {
         if (delay) await pause(delay, undefined, { signal });
@@ -840,6 +891,7 @@ async function executeJob(id: string, origin: string) {
       index === 1 && attemptSignal.aborted && result.receipt.errorCode === "provider_cancelled";
     const ambiguous =
       result.receipt.outcome === "unknown" && !result.receipt.temporaryFailure && !fallbackTimedOut;
+    progress.mark("publish_failure");
     await finishJob(
       id,
       ambiguous ? "unknown" : "failed",

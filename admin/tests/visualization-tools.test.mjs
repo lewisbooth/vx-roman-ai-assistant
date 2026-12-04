@@ -365,6 +365,30 @@ test("unconfirmed failures are not replayed and cancellation preserves already a
   assert.equal(app.receipts.has("after-abort"), false);
 });
 
+test("an accepted preview receipt failure is diagnosable and does not repeat the job", async (t) => {
+  const app = setup();
+  const turn = await app.create();
+  const warning = t.mock.method(console, "warn", () => {});
+  const update = app.mock.db.toolInvocation.update;
+  app.mock.db.toolInvocation.update = async (input) => {
+    if (input.data.status === "complete") throw new Error("private SQL details");
+    return update(input);
+  };
+  const args = { windowId: app.photoId, productPath: "/products/blind" };
+  const failed = await turn.execute("preview-receipt", "create_visualization", args);
+  assert.equal(failed.error, "The photo request could not be completed.");
+  assert.deepEqual(await turn.execute("preview-receipt", "create_visualization", args), failed);
+  assert.equal(app.calls.filter(([name]) => name === "start").length, 1);
+  assert.equal(warning.mock.calls.length, 1);
+  const [message, { elapsedMs, ...fields }] = warning.mock.calls[0].arguments;
+  assert.equal(message, "[Roman] Accepted preview receipt could not be finalized.");
+  assert.deepEqual(fields, {
+    requestId: app.receipts.get("preview-receipt").id,
+    code: "unexpected_error",
+  });
+  assert.ok(elapsedMs >= 0);
+});
+
 test("a replaced advisor turn cannot reserve, mutate or rewrite a photo tool receipt", async () => {
   const app = setup();
   const turn = await app.create();
