@@ -114,6 +114,7 @@ function fixture() {
   const module = { exports: {} };
   runInNewContext(bundle.outputFiles[0].text, {
     AbortSignal, Buffer, File, Headers, ReadableStream, Request, Response, URL, require,
+    process: { env: {} },
     Date: class extends Date { static now() { return now; } },
     module, exports: module.exports, mock,
   });

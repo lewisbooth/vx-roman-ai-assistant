@@ -48,6 +48,7 @@ function setup(options = {}) {
   const module = {exports: {}};
   runInNewContext(bundle.outputFiles[0].text, {
     module, exports: module.exports, testDependencies: dependencies, Error,
+    process: { env: {} },
     Date: class extends Date {
       constructor(value = now) { super(value); }
       static now() { return now; }
