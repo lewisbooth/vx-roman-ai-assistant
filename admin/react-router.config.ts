@@ -1,5 +1,6 @@
 import type { Config } from "@react-router/dev/config";
 
 export default {
-  appDirectory: "admin",
+  appDirectory: ".",
+  buildDirectory: "../build",
 } satisfies Config;

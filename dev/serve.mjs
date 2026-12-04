@@ -7,6 +7,8 @@ import { createRequestHandler } from "@react-router/express";
 import compression from "compression";
 import express from "express";
 
+const adminRoot = fileURLToPath(new URL("../admin/", import.meta.url));
+
 function routeCategory(path) {
   if (path === "/health/live" || path === "/health/ready") return "health";
   const prefix = path.split("/", 2)[1];
@@ -26,11 +28,12 @@ export function createRomanServer(build, {
   const app = express();
   app.disable("x-powered-by");
   app.use(compression());
+  const clientRoot = resolve(adminRoot, build.assetsBuildDirectory);
   app.use(
     posix.join(build.publicPath, "assets"),
-    express.static(resolve(build.assetsBuildDirectory, "assets"), { immutable: true, maxAge: "1y" }),
+    express.static(resolve(clientRoot, "assets"), { immutable: true, maxAge: "1y" }),
   );
-  app.use(build.publicPath, express.static(resolve(build.assetsBuildDirectory)));
+  app.use(build.publicPath, express.static(clientRoot));
   app.use(express.static("public", { maxAge: "1h" }));
   app.use((request, response, next) => {
     const start = performance.now();

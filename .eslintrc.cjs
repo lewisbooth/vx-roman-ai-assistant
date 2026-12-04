@@ -1,3 +1,10 @@
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
+
+const ignoredFiles = readFileSync(join(__dirname, ".gitignore"), "utf8")
+  .split(/\r?\n/)
+  .filter((line) => line && !line.startsWith("#"));
+
 /** @type {import('eslint').Linter.Config} */
 module.exports = {
   root: true,
@@ -13,7 +20,7 @@ module.exports = {
     commonjs: true,
     es6: true,
   },
-  ignorePatterns: ["!**/.server", "!**/.client", "**/*.bundle.js"],
+  ignorePatterns: [...ignoredFiles, "!**/.server", "!**/.client", "**/*.bundle.js"],
 
   // Base config
   extends: ["eslint:recommended"],

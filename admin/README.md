@@ -50,6 +50,8 @@ npm run dev:admin
 
 For an eligible Shopify CLI preview, set the same host database connection before running `npm run dev` in place of `npm run dev:admin`. The CLI starts the backend on the host and runs Prisma migrations. Use the [storefront workflow](../frontend/README.md#theme-integrations) for the installed dev shops.
 
+Admin Vite and React Router settings live here. Run npm commands from the repository root. The admin build writes to the root `build/` and route type generation writes to `admin/.react-router/`.
+
 ## Backend ownership
 
 | Path | What it owns |

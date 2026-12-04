@@ -60,7 +60,7 @@ npm run build:frontend
 shopify app build
 ```
 
-Shopify's build includes Theme Check. Generated `build/`, `.react-router/`, extension bundles and copied design assets are excluded from Git; rebuild them instead of editing them. `build:frontend` produces the small launcher, the lazy Preact bundle and its external Shadow DOM stylesheet.
+Shopify's build includes Theme Check. Generated `build/`, `admin/.react-router/`, extension bundles and copied design assets are excluded from Git; rebuild them instead of editing them. `build:frontend` produces the small launcher, the lazy Preact bundle and its external Shadow DOM stylesheet.
 
 ## Publish
 
