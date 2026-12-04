@@ -119,6 +119,15 @@ model ConversationJourneyBudget {
   events          Int
 }
 
+// A row exists only while a retention item is claimed or waiting to retry.
+model CustomerContentRetentionRetry {
+  kind       String   @db.NVarChar(16)
+  recordId   String   @db.NVarChar(36)
+  retryAfter DateTime
+
+  @@id([kind, recordId])
+}
+
 model GalleryOwner {
   id            String             @id @db.NVarChar(36)
   shop          String             @db.NVarChar(255)
