@@ -673,8 +673,7 @@ export async function generateReply({
           store: false,
           stream: true,
         };
-        // Reserve each attempt separately, including retries and fallback. A
-        // denied reservation and its pending usage receipt roll back together.
+        // Authorize against the reply's shared allowance before dispatch.
         await onUsage?.(attempt, {
           maxInputTokens: responseInputTokenCeiling(request),
           maxOutputTokens: attemptOutputBudget,

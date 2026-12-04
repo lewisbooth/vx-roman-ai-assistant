@@ -14,6 +14,7 @@ const bundle = await build({
     contents: `export * from "./admin/conversations/repository.server.ts";
       export { ReplyEventChannel, subscribeReplyEvents } from "./admin/conversations/reply-events.server.ts";
       export { reserveVoiceSession } from "./admin/voice/repository.server.ts";
+      export { reserveTextSpend, settleTextSpend } from "./admin/quota/reservation.server.ts";
       export { lockConversationWrite } from "./admin/conversations/transaction.server.ts";`,
     resolveDir: process.cwd(),
   },
@@ -250,13 +251,9 @@ test("a spent session can replay its turn and read history while a refused claim
   const { conversationId: id } = await createTestConversation(repository, shop, origin);
   const message = input();
   const { assistantId } = await repository.beginTurn(id, message);
+  await repository.reserveTextSpend({ id: assistantId, conversationId: id, usd: 10, maxDurationMs: 60_000 });
+  await repository.settleTextSpend(assistantId, id, 10);
   await repository.finishTurn(id, assistantId, { text: "Synthetic response.", status: "complete" });
-  await database.modelUsage.create({ data: {
-    id: randomUUID(), conversationId: id, assistantId,
-    model: "gpt-6-luna", serviceTier: "default", status: "complete",
-    inputTokens: 20_000_000, cachedInputTokens: 0, cacheWriteInputTokens: 0,
-    outputTokens: 20_000_000, reasoningTokens: 0, totalTokens: 40_000_000,
-  } });
   const before = await repository.getSnapshot(id);
   assert.equal((await repository.beginTurn(id, message)).assistantId, null);
   await assert.rejects(repository.beginTurn(id, input()), {

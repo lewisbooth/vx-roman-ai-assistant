@@ -98,6 +98,12 @@ npm run bench:db -- --instances=2 --mode=bootstrap --concurrency=201 --pace-ms=3
 
 Run the same scenario on each candidate using an idle SQL instance. Include `--linked-gallery` and the Azurite fixture when measuring private Gallery reads. Qualify the intended hosting tier and paid providers separately. [Capacity rehearsal](../docs/engineering-handover.md#release-qualification-at-peak-traffic)
 
+To exercise quota contention rather than a single model invocation per reply, replay tool-follow-up rounds with a recent usage history and concurrent Gallery and restore reads. The stub sends the measured number of server-local tool calls and no live model or image request.
+
+```powershell
+npm run bench:db -- --instances=2 --linked-gallery --background-reads --concurrency=30,100 --history-turns=8 --tool-rounds=2 --recent-usage=8000 --sessions-per-hour=500 --provider-ms=50 --sql-connections=16 --app-worker-threads=4 --assert-clean
+```
+
 ## Azure deployment
 
 Each environment uses a dedicated Azure SQL database and private Blob container. All replicas in that environment share them. Leave `ROMAN_LOCAL_SQL`, `ROMAN_LOCAL_BLOB` and `ROMAN_BLOB_CONNECTION_STRING` unset in Azure.

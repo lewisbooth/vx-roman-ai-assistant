@@ -11,12 +11,24 @@ import { startRoomAnalysisWorker } from "./visualizations/analysis.server";
 import { startGalleryMaintenance } from "./visualizations/jobs.server";
 import { startVoiceMaintenance } from "./voice/maintenance.server";
 import { startCustomerRetention } from "./retention/retention.server";
+import prisma from "./db.server";
+import { seedLegacyQuotaLedger } from "./quota/seed.server";
 
-startAvailabilityProbes();
-startRoomAnalysisWorker();
-startGalleryMaintenance();
-startVoiceMaintenance();
-startCustomerRetention();
+let startup: Promise<void> | undefined;
+
+export function initializeRomanRuntime() {
+  return startup ??= seedLegacyQuotaLedger(prisma).then(() => {
+    startAvailabilityProbes();
+    startRoomAnalysisWorker();
+    startGalleryMaintenance();
+    startVoiceMaintenance();
+    startCustomerRetention();
+  });
+}
+
+// Vite serves the development handler directly. The production adapter awaits this
+// same hook before it opens the port, so importing its build does not start work.
+if (import.meta.env.DEV) await initializeRomanRuntime();
 
 export const streamTimeout = 5000;
 

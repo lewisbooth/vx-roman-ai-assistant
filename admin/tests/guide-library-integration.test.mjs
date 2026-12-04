@@ -73,12 +73,19 @@ const runnerBundle = await build({
         build.onResolve(
           {
             filter:
-              /(?:availability|model|repository|browser-tools|service|summary-reader)\.server$/,
+              /(?:availability|model|repository|browser-tools|service|summary-reader|quota\/reservation)\.server$/,
           },
-          (args) => ({ path: args.path, namespace: "stub" }),
+          (args) => ({
+            path: args.importer.endsWith("text-allowance.server.ts") && args.path === "./repository.server"
+              ? "../usage/repository.server"
+              : args.path,
+            namespace: "stub",
+          }),
         );
         build.onLoad({ filter: /.*/, namespace: "stub" }, ({ path }) => ({
-          contents: path.endsWith("model.server")
+          contents: path.endsWith("reservation.server")
+            ? "export const reserveTextSpend=async({usd,preferredUsd})=>preferredUsd??usd;"
+            : path.endsWith("model.server")
             ? `export const TEXT_MODEL="gpt-5.6-terra"; export const generateReply=(options)=>mock.generate(options); export class ModelResponseError extends Error {}; export const providerFailureDiagnostics=()=>({})`
             : path.endsWith("availability.server")
               ? `export const assertServiceAvailable=async()=>{};
@@ -91,7 +98,7 @@ const runnerBundle = await build({
                 : path.endsWith("service.server")
                   ? `export const executeMeasurementTool=()=>{throw new Error("Unexpected measurement call")};`
                   : path.includes("usage")
-                    ? `export const recordModelUsage=()=>{};`
+                    ? `export const recordModelUsage=()=>{}; export const recordReplyModelUsage=()=>{};`
                     : `export const beginTurn=(...args)=>mock.begin(...args);
          export const getSnapshot=(...args)=>mock.snapshot(...args);
          export const getGuideProductPage=(...args)=>mock.guidePage(...args);

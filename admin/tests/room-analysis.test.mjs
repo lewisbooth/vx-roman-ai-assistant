@@ -120,6 +120,48 @@ test("deletion discards observations even when the already dispatched request fi
   const deleted = await database.windowPhoto.findUniqueOrThrow({ where: { id: photo.id } }); assert.equal(deleted.analysisJson, null);
   await assert.rejects(api.readWindowAnalysis(f.owner.id, photo.id), error => error.status === 404);
 });
+test("deleting a photo after budget admission releases unsent analysis spend", { timeout: 10_000 }, async () => {
+  const f = await fixture();
+  const locked = gate(), release = gate();
+  const blocker = database.$transaction(async (tx) => {
+    const resource = `RomanShopInstallation:${shop}`;
+    const [lock] = await tx.$queryRaw`
+      DECLARE @result INT;
+      EXEC @result = sys.sp_getapplock
+        @Resource = ${resource}, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 0;
+      SELECT @result AS [result];
+    `;
+    assert.equal(lock.result, 0);
+    locked.resolve();
+    await release.promise;
+  }, { timeout: 7_000 });
+  try {
+    await Promise.race([locked.promise, blocker.then(() => assert.fail("Expected a held SQL lock"))]);
+    const photo = await api.saveWindow(f.owner, f.conversation.id, f.upload);
+    let hold;
+    await until(async () => {
+      hold = await database.providerSpendReservation.findFirst({
+        where: { conversationId: f.conversation.id, kind: "model", chargedUsd: null },
+      });
+      return !!hold;
+    });
+    assert.ok(Number(hold.reservedUsd) > 0);
+    await api.deleteWindow(f.owner.id, photo.id);
+    release.resolve();
+    await blocker;
+    await until(async () => (await database.providerSpendReservation.findUniqueOrThrow({
+      where: { id: hold.id },
+    })).chargedUsd?.toString() === "0");
+    await until(async () => (await database.windowPhoto.findUniqueOrThrow({
+      where: { id: photo.id },
+    })).analysisLeaseExpiresAt === null);
+    assert.equal(await database.modelUsage.count(), 0);
+    assert.equal(calls.length, 0);
+  } finally {
+    release.resolve();
+    await blocker.catch(() => {});
+  }
+});
 test("two workers share two paid analysis slots including a deleted photo with a request in flight", async () => {
   const f = await fixture(); const release = gate(); const normal = provider;
   provider = async (...args) => { await release.promise; return normal(...args); };

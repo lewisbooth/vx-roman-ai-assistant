@@ -1,6 +1,6 @@
 import type { Prisma } from "@prisma/client";
 
-type LockResource = "RomanApiAvailability" | "RomanGalleryCapacity" | "RomanRoomAnalysis" | "RomanVoiceCapacity" | `RomanProfile:${string}` | `RomanGalleryBootstrap:${string}` | `RomanShopInstallation:${string}` | `RomanJourney:${string}` | `RomanChatStarts:${string}`;
+type LockResource = "RomanApiAvailability" | "RomanGalleryCapacity" | "RomanRoomAnalysis" | "RomanVoiceCapacity" | "RomanQuotaLedgerSeed" | `RomanProfile:${string}` | `RomanGalleryBootstrap:${string}` | `RomanShopInstallation:${string}` | `RomanJourney:${string}` | `RomanChatStarts:${string}`;
 
 export class SqlResourceLockError extends Error {
   constructor(
@@ -17,13 +17,14 @@ export class SqlResourceLockError extends Error {
 export async function lockSqlResource(
   transaction: Prisma.TransactionClient,
   resource: LockResource,
+  timeoutMs = 2500,
 ): Promise<void> {
   const started = performance.now();
   const [lock] = await transaction.$queryRaw<{ result: number }[]>`
     DECLARE @lockResult INT;
     EXEC @lockResult = sys.sp_getapplock
       @Resource = ${resource}, @LockMode = 'Exclusive', @LockOwner = 'Transaction',
-      @LockTimeout = 2500;
+      @LockTimeout = ${timeoutMs};
     SELECT @lockResult AS [result];
   `;
   if (!lock || !Number.isInteger(lock.result) || lock.result < 0)

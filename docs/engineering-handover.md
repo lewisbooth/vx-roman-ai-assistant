@@ -23,13 +23,13 @@ A Roman session begins with shopper engagement and covers all chats in the same 
 | Daily hard spend limit | $1,100 | Stops new paid turns across the service. Shoppers can still read existing content and stop an active session. |
 | Spend per shopper session | $10 | New paid work in that session returns “Please come back later to continue using Roman.” A new chat in the same session uses the same budget. |
 
-Spend uses estimated USD against Roman’s provider usage. Admission compares trailing 24-hour spend and outstanding provider reservations. Settings apply service-wide. Any authenticated admin of either authorized shop may manage them in **Quota**. Treat permission to access this dashboard on those shops as permission to change the common budget.
+Spend is an estimated USD backstop, not an invoice. Admission reads the priced spend ledger for the trailing day and the initiating shopper visit. It does not reprice historical usage on the request path. Provider receipts remain the source for usage reporting. Settings apply service-wide. Any authenticated admin of either authorized shop may manage them in **Quota**.
 
-The server reserves estimated maximum exposure for each physical provider dispatch, including retries, room analysis, previews, voice and availability probes. The database serializes these decisions across replicas. Voice reserves its maximum documented live duration with startup allowance. Text rates use conservative request limits. Image reservation estimates use the bounded preview configuration and token headroom. Record separately any provider-enforced invoice ceiling.
+An advisor reply has one durable spend allowance across its model and tool follow-ups. The reply only asks SQL to grow the allowance when the next estimated call won't fit. Physical model usage receipts are saved together at close. A process loss can leave attribution for an in-progress reply incomplete, while its durable allowance still protects the spend backstop. Voice, room analysis, image generation and availability probes hold separate allowances. Image and analysis workers reserve before taking the Gallery or installation locks and recheck ownership and eligibility before dispatch.
 
-A priced receipt replaces the reserve for 24 hours starting at settlement. A verified non-charge releases it. For an ambiguous outcome the global check retains the reserve until 24 hours after the operation's maximum expected duration, including time the provider might continue after a disconnect. Within the initiating shopper visit, the reserve remains counted until settled. Drain old replicas before promoting this change to ensure all new attempts reserve their exposure. Receipts from older releases retain their original pricing behavior.
+A priced outcome replaces its reserve. A verified non-charge releases it. An ambiguous dispatch is not a confirmed non-charge, even if the shopper saw an error. Do not retry it to recover a missing reply. Record provider evidence before correcting an ambiguous ledger entry. Allowances and estimates do not replace provider-side invoice ceilings.
 
-For invoice reconciliation, inspect `[ProviderSpendReservation]` rows where `chargedUsd` is NULL, using the attempt ID to correlate provider and application records. Record the provider evidence before correcting an ambiguous entry. Keep ambiguous amounts in place while a provider cannot confirm the outcome. The reservation ledger preserves the distinct attempt ID and charged or reserved amount independently of the shopper payload.
+For reconciliation, use the assistant message ID for a text allowance and the attempt, voice session or probe ID for other work. A text allowance is not an individual provider receipt. Check the linked physical usage rows before interpreting the allowance as a charge.
 
 ## Trace a shopper issue
 
@@ -43,6 +43,8 @@ An individual upload deletion preserves the original needed by its surviving pre
 ## Release and recovery decisions
 
 Build and record the source revision, OCI digest, extension asset hashes, schema version and environment-specific Shopify release ID. Apply additive schema changes with a release identity before application rollout. Verify that overlapping worker revisions coordinate safely in SIT. Protect migration, deployment and Shopify release credentials separately.
+
+The spend-ledger cutover is an exception to overlapping releases. Drain the old backend before applying the ledger migration. The new backend imports recent historical spend once before it listens. Keep the database across subsequent releases. After the new backend accepts replies, don't run the old per-attempt quota binary against the same database because it would count reply allowances and their physical receipts twice. Use a ledger-compatible rollback image. Treat restoration of a pre-cutover backup as a data-loss recovery, not a normal rollback.
 
 Release a backward-compatible backend before releasing the extension. Test stale open browser tabs and an earlier extension against it. Roll back by routing traffic to a known compatible image and releasing the corresponding Shopify version. Restoring an older database belongs to a data-loss incident and needs a separate business decision.
 

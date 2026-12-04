@@ -129,6 +129,46 @@ const gate = () => {
   });
   return { promise, resolve };
 };
+function pauseReferences() {
+  const preparing = gate(), release = gate();
+  const references = global.__romanImageTest.references;
+  global.__romanImageTest.references = async (...args) => {
+    preparing.resolve();
+    await release.promise;
+    return references(...args);
+  };
+  return { preparing: preparing.promise, release: release.resolve };
+}
+function holdDispatchFence(resource, beforeCommit) {
+  const locked = gate(), release = gate();
+  const done = database.$transaction(async (tx) => {
+    const [lock] = await tx.$queryRaw`
+      DECLARE @result INT;
+      EXEC @result = sys.sp_getapplock
+        @Resource = ${resource}, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 0;
+      SELECT @result AS [result];
+    `;
+    assert.equal(lock.result, 0);
+    locked.resolve();
+    await release.promise;
+    await beforeCommit?.(tx);
+  }, { timeout: 10_000 });
+  return {
+    locked: Promise.race([locked.promise, done.then(() => assert.fail("Expected a held SQL lock"))]),
+    release: release.resolve,
+    done,
+  };
+}
+async function openImageSpend(conversationId) {
+  for (let n = 0; n < 150; n++) {
+    const hold = await database.providerSpendReservation.findFirst({
+      where: { conversationId, kind: "image", chargedUsd: null },
+    });
+    if (hold) return hold;
+    await pause(10);
+  }
+  throw new Error("Preview spend was not held before the media fence.");
+}
 async function settled(jobId) {
   for (let n = 0; n < 300; n++) {
     const job = await database.visualizationJob.findUniqueOrThrow({
@@ -1669,67 +1709,120 @@ test("a product reference failure gives a safe diagnostic and finishes before pr
   assert.ok(elapsedMs >= stageElapsedMs && stageElapsedMs >= 0);
 });
 
-test("a preview dispatch lock timeout is attributable without starting provider work", { timeout: 15_000 }, async (t) => {
+for (const [resource, stage, lockClass] of [
+  ["RomanGalleryCapacity", "dispatch_gallery_lock", "RomanGalleryCapacity"],
+  [`RomanShopInstallation:${shop}`, "dispatch_installation_lock", "RomanShopInstallation"],
+]) test(`a blocked ${lockClass} fence releases preview spend without starting provider work`, { timeout: 15_000 }, async (t) => {
   const f = await fixture();
-  const preparing = gate(), releasePreparation = gate();
-  const references = global.__romanImageTest.references;
-  global.__romanImageTest.references = async (...args) => {
-    preparing.resolve();
-    await releasePreparation.promise;
-    return references(...args);
-  };
+  const preparation = pauseReferences();
   const diagnosed = gate();
   const warning = t.mock.method(console, "warn", (message) => {
     if (message === "[Roman] Visualization job failed.") diagnosed.resolve();
   });
   const job = await prepare(f);
-  const locked = gate(), releaseLock = gate();
-  let blocker;
+  let fence;
   try {
-    await preparing.promise;
-    blocker = database.$transaction(async (tx) => {
-      const resource = `RomanShopInstallation:${shop}`;
-      const [lock] = await tx.$queryRaw`
-        DECLARE @result INT;
-        EXEC @result = sys.sp_getapplock
-          @Resource = ${resource}, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 0;
-        SELECT @result AS [result];
-      `;
-      assert.equal(lock.result, 0);
-      locked.resolve();
-      await releaseLock.promise;
-    }, { timeout: 10_000 });
-    await Promise.race([locked.promise, blocker.then(() => assert.fail("Expected a held SQL lock"))]);
-    releasePreparation.resolve();
+    await preparation.preparing;
+    fence = holdDispatchFence(resource);
+    await fence.locked;
+    preparation.release();
+    const hold = await openImageSpend(f.conversation.id);
+    assert.ok(Number(hold.reservedUsd) > 0);
     await Promise.race([
       diagnosed.promise,
       pause(7_000, null, { ref: false }).then(() => assert.fail("No preview lock failure was logged")),
     ]);
-    releaseLock.resolve();
-    await blocker;
+    fence.release();
+    await fence.done;
     const stored = await settled(job.id);
     assert.equal(stored.status, "failed");
     assert.equal(stored.startedAt, null);
     assert.equal(stored.reservedBytes, 0);
     assert.equal(await database.imageGenerationAttempt.count(), 0);
-    assert.equal(await database.providerSpendReservation.count(), 0);
+    assert.equal((await database.providerSpendReservation.findUniqueOrThrow({ where: { id: hold.id } })).chargedUsd?.toString(), "0");
     assert.equal(calls.length, 0);
     const [message, fields] = warning.mock.calls[0].arguments;
     assert.equal(message, "[Roman] Visualization job failed.");
     assert.equal(fields.jobId, job.id);
-    assert.equal(fields.stage, "dispatch_installation_lock");
-    assert.equal(fields.lockClass, "RomanShopInstallation");
+    assert.equal(fields.stage, stage);
+    assert.equal(fields.lockClass, lockClass);
     assert.equal(fields.lockResult, -1);
     assert.equal(fields.committedAttempts, 0);
     assert.equal(fields.providerAttempted, false);
     assert.ok(fields.stageElapsedMs >= fields.lockElapsedMs && fields.lockElapsedMs >= 2_000);
     assert.equal(JSON.stringify(fields).includes(shop), false);
   } finally {
-    releasePreparation.resolve();
-    releaseLock.resolve();
-    await blocker?.catch(() => {});
+    preparation.release();
+    fence?.release();
+    await fence?.done.catch(() => {});
     await settled(job.id);
   }
+});
+
+for (const [event, resource, expectedStatus] of [
+  ["uninstall", `RomanShopInstallation:${shop}`, "failed"],
+  ["deletion", "RomanGalleryCapacity", "cancelled"],
+]) test(`${event} during the preview budget-to-dispatch handoff releases unsent spend`, { timeout: 10_000 }, async () => {
+  const f = await fixture();
+  const preparation = pauseReferences();
+  const job = await prepare(f);
+  let fence;
+  try {
+    await preparation.preparing;
+    fence = holdDispatchFence(resource, (tx) => event === "uninstall"
+      ? tx.shopifyInstallationState.create({ data: { shop, uninstalledAt: new Date() } })
+      : tx.visualizationJob.update({ where: { id: job.id }, data: { deletedAt: new Date() } }));
+    await fence.locked;
+    preparation.release();
+    const hold = await openImageSpend(f.conversation.id);
+    assert.equal(await database.imageGenerationAttempt.count(), 0);
+    fence.release();
+    await fence.done;
+    const failed = await settled(job.id);
+    assert.equal(failed.status, expectedStatus);
+    assert.equal(failed.error, event === "uninstall" ? "Your preview could not finish." : null);
+    assert.equal(failed.startedAt, null);
+    assert.equal(calls.length, 0);
+    assert.equal(await database.imageGenerationAttempt.count(), 0);
+    assert.equal((await database.providerSpendReservation.findUniqueOrThrow({ where: { id: hold.id } })).chargedUsd?.toString(), "0");
+  } finally {
+    preparation.release();
+    fence?.release();
+    await fence?.done.catch(() => {});
+    await settled(job.id);
+  }
+});
+
+test("a lost preview dispatch commit acknowledgement cannot start the provider", async () => {
+  const f = await fixture();
+  let committed;
+  const transact = async (...args) => {
+    const result = await database.$transaction(...args);
+    if (result?.conversationId === f.conversation.id && result.status === "dispatched" && result.ordinal === 1) {
+      assert.equal(committed, undefined);
+      committed = result;
+      throw new Error("Fixture lost the dispatch commit acknowledgement");
+    }
+    return result;
+  };
+  global.prismaGlobal = new Proxy(database, {
+    get(target, property) {
+      if (property === "$transaction") return transact;
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  try { api = load(); } finally { global.prismaGlobal = database; }
+  const job = await prepare(f);
+  assert.equal((await settled(job.id)).status, "failed");
+  assert.ok(committed);
+  assert.equal(committed.jobId, job.id);
+  const receipt = await database.imageGenerationAttempt.findUniqueOrThrow({ where: { id: committed.id } });
+  assert.equal(receipt.status, "failed");
+  assert.equal(receipt.errorCode, "dispatch_not_started");
+  assert.equal(await database.imageGenerationAttempt.count(), 1);
+  assert.equal((await database.providerSpendReservation.findUniqueOrThrow({ where: { id: committed.id } })).chargedUsd?.toString(), "0");
+  assert.equal(calls.length, 0);
 });
 
 test("admin can inspect a same-owner photo explicitly reused in another chat", async () => {

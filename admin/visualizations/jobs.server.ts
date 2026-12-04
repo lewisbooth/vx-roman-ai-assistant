@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import type { Prisma } from "@prisma/client";
+import type { ImageGenerationAttempt, Prisma } from "@prisma/client";
 import { setTimeout as pause } from "node:timers/promises";
 import prisma from "../db.server";
 import { ConversationError, QuotaError } from "../conversations/errors.server";
@@ -708,36 +708,13 @@ async function executeJob(id: string, origin: string, progress: ReturnType<typeo
       );
       return;
     }
-    const attempt = await withGalleryWrite(async (tx) => {
-      progress.mark("dispatch_installation_lock");
-      await lockSqlResource(tx, `RomanShopInstallation:${shop}`);
-      progress.mark("dispatch_check_installation");
-      const dispatchTime = await mediaSqlNow(tx);
-      if (!visualizationsEnabled(shop) || !await storefrontInstallationActive(shop, tx, queuedAt))
-        return null;
-      const cutoff = customerContentCutoff(dispatchTime);
-      progress.mark("dispatch_claim_job");
-      const allowed = await tx.visualizationJob.updateMany({
-        where: {
-          id,
-          deletedAt: null,
-          createdAt: { gt: cutoff },
-          window: { createdAt: { gt: cutoff } },
-          owner: { revokedAt: null },
-          status: index === 0 ? "preparing_assets" : "generating",
-          deadlineAt: {
-            gt: new Date(dispatchTime.getTime() + (index === 0 ? 0 : MINIMUM_FALLBACK_TIME_MS)),
-          },
-        },
-        data: {
-          status: "generating",
-          ...(index === 0 ? { startedAt: now } : {}),
-        },
-      });
-      if (!allowed.count) return null;
-      // Reserve each separately billed attempt, including provider failover.
-      const attemptId = randomUUID();
-      const { prices } = rate;
+    // Reserve each separately billed attempt, including provider failover.
+    // The budget transaction must finish before taking either media lock.
+    const attemptId = randomUUID();
+    const { prices } = rate;
+    let attempt: ImageGenerationAttempt | null = null;
+    let authorization: "reserving" | "fencing" | "ready" | "denied" = "reserving";
+    try {
       progress.mark("dispatch_reserve_spend");
       await reserveProviderSpend({
         id: attemptId,
@@ -750,48 +727,95 @@ async function executeJob(id: string, origin: string, progress: ReturnType<typeo
           PREVIEW_RESERVATION_TOKENS.imageOutput * prices.imageOutputPerMillion
         ) / 1_000_000,
         maxDurationMs: index === 0 ? JOB_DEADLINE_MS : FALLBACK_ATTEMPT_MS,
-      }, tx);
-      progress.mark("dispatch_insert_attempt");
-      return tx.imageGenerationAttempt.create({
-        data: {
-          id: attemptId,
-          jobId: id,
-          conversationId: job.conversationId,
-          ordinal: index + 1,
-          model,
-          status: "dispatched",
-          rateSnapshotJson: JSON.stringify(rate),
-        },
       });
-    }, (stage) => progress.mark(`dispatch_${stage}`));
-    if (!attempt) {
-      await finishJob(id, "failed", "Your preview could not finish.");
-      return;
-    }
-    progress.committedAttempts++;
-    progress.mark("dispatch_recheck");
-    const currentJob = await prisma.visualizationJob.findFirst({
-      where: { id, deletedAt: null, owner: { revokedAt: null } },
-      select: { id: true },
-    });
-    if (!currentJob || !await storefrontInstallationActive(shop, undefined, queuedAt) ||
-      !visualizationsEnabled(shop) || photosHaveExpired() || signal.aborted) {
-      progress.mark("dispatch_release_unsent");
-      await prisma.$transaction(async (tx) => {
-        await tx.imageGenerationAttempt.update({
-          where: { id: attempt.id },
+      authorization = "fencing";
+      attempt = await withGalleryWrite(async (tx) => {
+        progress.mark("dispatch_installation_lock");
+        await lockSqlResource(tx, `RomanShopInstallation:${shop}`);
+        progress.mark("dispatch_check_installation");
+        const dispatchTime = await mediaSqlNow(tx);
+        if (!visualizationsEnabled(shop) || !await storefrontInstallationActive(shop, tx, queuedAt))
+          return null;
+        const cutoff = customerContentCutoff(dispatchTime);
+        progress.mark("dispatch_claim_job");
+        const allowed = await tx.visualizationJob.updateMany({
+          where: {
+            id,
+            deletedAt: null,
+            createdAt: { gt: cutoff },
+            window: { createdAt: { gt: cutoff } },
+            owner: { revokedAt: null },
+            status: index === 0 ? "preparing_assets" : "generating",
+            deadlineAt: {
+              gt: new Date(dispatchTime.getTime() + (index === 0 ? 0 : MINIMUM_FALLBACK_TIME_MS)),
+            },
+          },
           data: {
-            status: "failed",
-            errorCode: signal.aborted ? "provider_cancelled" : "feature_disabled_before_dispatch",
-            completedAt: new Date(),
+            status: "generating",
+            ...(index === 0 ? { startedAt: dispatchTime } : {}),
           },
         });
-        await releaseUnsentProviderSpend(attempt.id, tx);
-      });
+        if (!allowed.count) return null;
+        progress.mark("dispatch_insert_attempt");
+        return tx.imageGenerationAttempt.create({
+          data: {
+            id: attemptId,
+            jobId: id,
+            conversationId: job.conversationId,
+            ordinal: index + 1,
+            model,
+            status: "dispatched",
+            rateSnapshotJson: JSON.stringify(rate),
+          },
+        });
+      }, (stage) => progress.mark(`dispatch_${stage}`));
+      if (attempt) {
+        progress.committedAttempts++;
+        progress.mark("dispatch_recheck");
+        const currentJob = await prisma.visualizationJob.findFirst({
+          where: { id, deletedAt: null, owner: { revokedAt: null } },
+          select: { id: true },
+        });
+        if (currentJob && await storefrontInstallationActive(shop, undefined, queuedAt) &&
+          visualizationsEnabled(shop) && !photosHaveExpired() && !signal.aborted)
+          authorization = "ready";
+      }
+    } catch (error) {
+      if (authorization === "reserving" && error instanceof QuotaError) authorization = "denied";
+      throw error;
+    } finally {
+      if (authorization === "reserving" || authorization === "fencing") {
+        // Neither a failed fence nor a lost commit acknowledgement can start
+        // the provider. Close any committed receipt and release this hold.
+        try {
+          if (authorization === "fencing") {
+            await prisma.$transaction(async (tx) => {
+              await tx.imageGenerationAttempt.updateMany({
+                where: { id: attemptId, status: "dispatched" },
+                data: {
+                  status: "failed",
+                  errorCode: signal.aborted ? "provider_cancelled" : "dispatch_not_started",
+                  completedAt: new Date(),
+                },
+              });
+              await releaseUnsentProviderSpend(attemptId, tx);
+            });
+          } else {
+            await releaseUnsentProviderSpend(attemptId);
+          }
+        } catch (error) {
+          console.error("[Roman] Unsent preview reservation could not be released.", {
+            jobId: id,
+            ...safeMediaFailure(error),
+          });
+        }
+      }
+    }
+    if (!attempt || authorization !== "ready") {
       await finishJob(
         id,
         "failed",
-        "Visualizations are currently unavailable.",
+        attempt ? "Visualizations are currently unavailable." : "Your preview could not finish.",
       );
       return;
     }

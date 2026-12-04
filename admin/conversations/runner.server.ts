@@ -33,7 +33,7 @@ import {
   TEXT_MODEL,
   type ModelReply,
 } from "./model.server";
-import { recordModelUsage } from "../usage/repository.server";
+import { createTextSpendAllowance } from "../usage/text-allowance.server";
 import { executeMeasurementTool } from "../measurements/service.server";
 import { latestQuestion, type QuestionPart } from "../../shared/questions";
 import type { ProductGuideKind } from "../../shared/product-guides";
@@ -464,13 +464,25 @@ async function completeTurn(
   let readGuides:
     | (Parameters<GuideReuse["read"]>[0] & { pageId: string; sourceAssistantId: string })
     | undefined;
-  const onUsage: ModelUsageRecorder = (usage, dispatch) => {
+  const allowance = createTextSpendAllowance({
+    id: assistantId, conversationId: id, maxDurationMs: turnBudgetMs, signal,
+  }, persist);
+  let closingAllowance: ReturnType<typeof allowance.close> | undefined;
+  const closeAllowance = () => closingAllowance ??= allowance.close().catch((error: unknown) => {
+    console.error("[Roman] Could not settle the reply allowance.", {
+      conversationId: id, assistantId,
+      category: error instanceof Error ? error.name : "UnknownError",
+      ...databaseFailureDetails(error),
+    });
+    return undefined;
+  });
+  const onUsage: ModelUsageRecorder = (usage, budget) => {
     metrics.usage(usage);
-    // The attempt UUID owns both callbacks, including usage arriving during cancellation.
-    return persist(
-      usage.status === "pending" ? "modelUsagePending" : "modelUsageTerminal",
-      () => recordModelUsage(id, assistantId, usage, { budget: dispatch ?? "settle" }),
-    );
+    if (usage.status === "pending") {
+      if (!budget || budget === "no_charge") throw new Error("Pending model usage has no request budget.");
+      return allowance.prepare(usage, budget);
+    }
+    return allowance.observe(usage, budget === "no_charge");
   };
   const summaries = createGuideSummaryReader(origin, onUsage,
     (stage, durationMs) => metrics.toolDuration(stage, durationMs));
@@ -594,6 +606,10 @@ async function completeTurn(
     });
     signal.throwIfAborted();
     await assertServiceAvailable();
+    // Normally this is settled before publishing the reply so the next queued
+    // shopper message cannot compete against the previous turn's spare budget.
+    await closeAllowance();
+    signal.throwIfAborted();
     const publication = {
       status: "complete" as const,
       voiceId: turn.voiceId,
@@ -679,6 +695,7 @@ async function completeTurn(
         resumeQuestionId: turn.resumeQuestion?.invocationId,
     };
     try {
+      await closeAllowance();
       await persist("failedReplyPublication", () => finishTurn(id, assistantId, failedReply), turn.controller.signal);
     } catch (error) {
       if (!turn.controller.signal.aborted && active.get(id) === turn)
@@ -690,10 +707,12 @@ async function completeTurn(
     }
   } finally {
     if (signal.aborted && outcome !== "complete") outcome = "cancelled";
+    const spend = await closeAllowance();
     console.info("[Roman] Advisor turn metrics.", JSON.stringify({
       conversationId: id, assistantId, requestId: turn.requestId,
       mode: turn.voiceId ? "voice" : "text",
       outcome,
+      ...(spend && { spend }),
       ...metrics.snapshot(),
     }));
     if (!libraryFinished && active.get(id) === turn)

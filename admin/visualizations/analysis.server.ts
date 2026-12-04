@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as pause } from "node:timers/promises";
 import type { Prisma, WindowPhoto } from "@prisma/client";
 import prisma from "../db.server";
-import { ConversationError } from "../conversations/errors.server";
+import { ConversationError, QuotaError } from "../conversations/errors.server";
 import { ROOM_ANALYSIS_VERSION } from "../prompts/room-analysis.server";
 import { ROOM_ANALYSIS_WAIT_MS } from "../../shared/room-analysis";
 import { isMediaId } from "../../shared/visualizations";
@@ -110,6 +110,7 @@ async function claimAnalysis() {
 }
 async function runAnalysis(photo: WindowPhoto, shop: string, usageId: string) {
   const signal = AbortSignal.timeout(ROOM_ANALYSIS_TIMEOUT_MS);
+  let reservationMayExist = false;
   let dispatched = false;
   try {
     if (!visualizationsEnabled(shop) || !await storefrontInstallationActive(shop, undefined, photo.createdAt))
@@ -120,6 +121,17 @@ async function runAnalysis(photo: WindowPhoto, shop: string, usageId: string) {
     const bytes = await readAsset(photo.assetKey);
     if (createHash("sha256").update(bytes).digest("hex") !== photo.sha256) throw new Error("The saved image changed.");
     signal.throwIfAborted();
+    // Keep the shared spend check outside the installation and photo fences.
+    const usd = estimateTokenReservationUsd(ROOM_ANALYSIS_MODEL, ROOM_ANALYSIS_CONTEXT_TOKENS, ROOM_ANALYSIS_MAX_OUTPUT_TOKENS);
+    reservationMayExist = true;
+    await reserveProviderSpend({
+      id: usageId,
+      kind: "model",
+      conversationId: photo.conversationId,
+      initiatedAt: photo.createdAt,
+      usd,
+      maxDurationMs: ROOM_ANALYSIS_TIMEOUT_MS,
+    });
     await prisma.$transaction(async (tx) => {
       await lockSqlResource(tx, `RomanShopInstallation:${shop}`);
       const now = await mediaSqlNow(tx);
@@ -132,24 +144,11 @@ async function runAnalysis(photo: WindowPhoto, shop: string, usageId: string) {
         sha256: photo.sha256, consentVersion: MEDIA_CONSENT_VERSION, analysisVersion: ROOM_ANALYSIS_VERSION,
       }, data: { analysisLeaseExpiresAt: new Date(now.getTime() + LEASE_MS) } });
       if (!retained.count) throw new Error("Room analysis claim expired.");
-      await reserveProviderSpend({
-        id: usageId,
-        kind: "model",
-        conversationId: photo.conversationId,
-        initiatedAt: photo.createdAt,
-        usd: estimateTokenReservationUsd(ROOM_ANALYSIS_MODEL, ROOM_ANALYSIS_CONTEXT_TOKENS, ROOM_ANALYSIS_MAX_OUTPUT_TOKENS, now),
-        maxDurationMs: ROOM_ANALYSIS_TIMEOUT_MS,
-      }, tx);
       await recordModelUsage(photo.conversationId, photo.id, analysisUsage(usageId, "pending"), { db: tx });
     });
     if (!await storefrontInstallationActive(shop, undefined, photo.createdAt) ||
-      !visualizationsEnabled(shop) || photo.createdAt <= customerContentCutoff() || signal.aborted) {
-      await prisma.$transaction(async (tx) => {
-        await recordModelUsage(photo.conversationId, photo.id, analysisUsage(usageId, "failed"), { db: tx });
-        await releaseUnsentProviderSpend(usageId, tx);
-      });
+      !visualizationsEnabled(shop) || photo.createdAt <= customerContentCutoff() || signal.aborted)
       throw new Error("Room analysis is unavailable.");
-    }
     dispatched = true;
     const observations = await analyzeRoomPhoto(bytes, {
       usageId, signal,
@@ -167,10 +166,23 @@ async function runAnalysis(photo: WindowPhoto, shop: string, usageId: string) {
       sha256: photo.sha256, analysisVersion: ROOM_ANALYSIS_VERSION, analysisLeaseExpiresAt: { gt: publishedAt },
     }, data: { analysisStatus: "completed", analysisJson: JSON.stringify(observations), analysisCompletedAt: publishedAt, analysisLeaseExpiresAt: null } });
     if (!published.count) throw new Error("Room analysis could not be published.");
-  } catch {
+  } catch (error) {
     // No remote response text, image data or personal observations enter logs.
-    try { if (dispatched) await recordModelUsage(photo.conversationId, photo.id, analysisUsage(usageId, "failed")); }
-    catch { console.error("[Roman] Room-analysis usage could not be saved."); }
+    try {
+      if (dispatched) {
+        await recordModelUsage(photo.conversationId, photo.id, analysisUsage(usageId, "failed"));
+      } else if (reservationMayExist && !(error instanceof QuotaError)) {
+        // A lost acknowledgement can leave a committed pending receipt even
+        // though this worker never reached the provider.
+        await prisma.$transaction(async (tx) => {
+          await tx.modelUsage.updateMany({
+            where: { id: usageId, assistantId: photo.id, status: "pending" },
+            data: { status: "failed", completedAt: new Date() },
+          });
+          await releaseUnsentProviderSpend(usageId, tx);
+        });
+      }
+    } catch { console.error("[Roman] Room-analysis usage could not be saved."); }
     await prisma.windowPhoto.updateMany({ where: { id: photo.id, analysisStatus: { in: ["analyzing", "failed"] }, analysisUsageId: usageId, analysisLeaseExpiresAt: { not: null } }, data: {
       analysisStatus: "failed", analysisJson: null, analysisCompletedAt: new Date(), analysisLeaseExpiresAt: null,
     } });

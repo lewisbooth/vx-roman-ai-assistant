@@ -19,7 +19,8 @@ const bundle = await build({
       export { ROMAN_VOICE_BRIEFING_PROMPT } from "./admin/prompts/voice.server.ts";
       export { ROMAN_CART_GUIDANCE } from "./admin/prompts/knowledge-base/cart.ts";
       export { readGuideSession, saveGuideSession } from "./admin/guides/session.server.ts";
-      export { ConversationError, StaleMeasurementGuideError } from "./admin/conversations/errors.server.ts";
+      export { ConversationError, QuotaError, StaleMeasurementGuideError } from "./admin/conversations/errors.server.ts";
+      export { createTextSpendAllowance } from "./admin/usage/text-allowance.server.ts";
       export { latestProductPage } from "./admin/guides/product-page.server.ts";
     `,
     resolveDir: process.cwd(),
@@ -32,6 +33,10 @@ const bundle = await build({
     {
       name: "runner-boundaries",
       setup(build) {
+        build.onResolve(
+          { filter: /quota\/reservation\.server$/ },
+          () => ({ path: "text-quota", namespace: "stub" }),
+        );
         build.onResolve(
           { filter: /visualizations\/tools\.server$|upload-analysis\.server$/ },
           (args) => ({ path: args.path, namespace: "gallery-disabled" }),
@@ -50,12 +55,17 @@ const bundle = await build({
               !args.importer.endsWith("runner.server.ts")
             )
               return;
-            return { path: args.path, namespace: "stub" };
+            const path = args.importer.endsWith("text-allowance.server.ts") && args.path === "./repository.server"
+              ? "../usage/repository.server"
+              : args.path;
+            return { path, namespace: "stub" };
           },
         );
         build.onLoad({ filter: /.*/, namespace: "stub" }, (args) => ({
           resolveDir: process.cwd(),
-          contents: args.path.endsWith("availability.server")
+          contents: args.path === "text-quota"
+            ? "export const reserveTextSpend=(...args)=>mock.reserveTextSpend(...args);"
+            : args.path.endsWith("availability.server")
             ? `export const PRIMARY_TEXT_MODEL="gpt-5.6-terra";
                 export const TEXT_SERVICE_TIER="fast";
                 export const FALLBACK_TEXT_MODEL="gpt-5.6-luna";
@@ -88,7 +98,8 @@ const bundle = await build({
                       ? `export const readProductGuideFiles=(...args)=>mock.guideFiles(...args);
                        export const readGuideFile=(...args)=>mock.guideFile(...args);`
                       : args.path.includes("usage")
-                        ? `export const recordModelUsage=(...args)=>mock.usage(...args);`
+                        ? `export const recordModelUsage=(...args)=>mock.usage(...args);
+                          export const recordReplyModelUsage=(...args)=>mock.usageBatch(...args);`
                         : `export const beginTurn=(id,input,voiceId,resumeQuestionId,speech,write,fromRevision)=>write
                ? write(()=>mock.begin(id,input,voiceId,resumeQuestionId,speech,fromRevision),"admission")
                : mock.begin(id,input,voiceId,resumeQuestionId,speech,fromRevision);
@@ -219,6 +230,8 @@ function setup() {
     browserTools: [],
     ends: [],
     usage: [],
+    usageBatches: [],
+    textReservations: [],
     guideReads: [],
     fileReads: [],
   };
@@ -253,6 +266,15 @@ function setup() {
     clients: [],
     origin: guideOrigin,
     usage: async (...args) => calls.usage.push(plain(args)),
+    usageBatch: async (...args) => {
+      calls.usageBatches.push(plain(args));
+      const [id, assistantId, receipts] = args;
+      for (const { usage } of receipts) await mock.usage(id, assistantId, usage);
+    },
+    reserveTextSpend: async (input) => {
+      calls.textReservations.push(plain(input));
+      return input.preferredUsd ?? input.usd;
+    },
     guideFiles: async (...args) => {
       calls.guideReads.push(args);
       return mock.readGuides(...args);
@@ -902,51 +924,102 @@ test("an ambiguous database timeout does not retry admission or dispatch a model
   assert.equal(env.calls.requests.length, 0);
 });
 
-test("pending raw usage retries a SQL Server deadlock with the same attempt before one provider request", async () => {
+test("the allowance retries a SQL Server deadlock with the same turn before one provider request", async () => {
   const env = setup();
-  const usage = env.mock.usage;
-  env.mock.usage = async (...args) => {
-    await usage(...args);
-    if (env.calls.usage.length === 1) {
+  const reserve = env.mock.reserveTextSpend;
+  env.mock.reserveTextSpend = async (input) => {
+    const granted = await reserve(input);
+    if (env.calls.textReservations.length === 1) {
       assert.equal(env.calls.requests.length, 0);
       throw sqlRawError("1205");
     }
+    return granted;
   };
   env.streams.push(events(completed()));
   await env.api.startTurn("one", firstInput);
   await flush();
 
   assert.equal(env.calls.requests.length, 1);
-  assert.equal(env.calls.usage.length, 3);
-  assert.deepEqual(env.calls.usage[0], env.calls.usage[1]);
-  assert.equal(env.calls.usage[2][2].id, env.calls.usage[0][2].id);
+  assert.equal(env.calls.usage.length, 1);
+  assert.equal(env.calls.usage[0][2].status, "completed");
+  assert.equal(env.calls.textReservations.length, 2);
+  assert.deepEqual(env.calls.textReservations[0], env.calls.textReservations[1]);
+  assert.equal(env.calls.usageBatches[0][1], env.calls.textReservations[0].id);
   const metrics = JSON.parse(env.calls.metrics[0][1]);
   assert.equal(metrics.outcome, "complete");
   assert.equal(metrics.completions, 1);
-  assert.equal(metrics.database.modelUsagePending.calls, 1);
-  assert.equal(metrics.database.modelUsagePending.retries, 1);
-  assert.equal(metrics.database.modelUsageTerminal.calls, 1);
+  assert.equal(metrics.database.textSpendAdmission.calls, 1);
+  assert.equal(metrics.database.textSpendAdmission.retries, 1);
+  assert.equal(metrics.database.textSpendSettlement.calls, 1);
   const [, details] = env.logs.find(([message]) => message === "[Roman] Retrying advisor persistence after a database conflict.");
-  assert.equal(details.databaseOperation, "modelUsagePending");
+  assert.equal(details.databaseOperation, "textSpendAdmission");
   assert.equal(details.prismaCode, "P2010");
   assert.doesNotMatch(JSON.stringify(env.logs), /private raw database diagnostic/);
 });
 
-test("a non-deadlock raw usage failure does not retry or dispatch a provider request", async () => {
+test("a non-deadlock allowance failure does not retry or dispatch and closes to zero if committed", async () => {
   const env = setup();
-  const usage = env.mock.usage;
-  env.mock.usage = async (...args) => {
-    await usage(...args);
+  const reserve = env.mock.reserveTextSpend;
+  env.mock.reserveTextSpend = async (input) => {
+    await reserve(input);
     throw sqlRawError("2627");
   };
   await env.api.startTurn("one", firstInput);
   await flush();
 
   assert.equal(env.calls.requests.length, 0);
-  assert.equal(env.calls.usage.length, 1);
+  assert.equal(env.calls.usage.length, 0);
+  assert.equal(env.calls.textReservations.length, 1);
+  assert.deepEqual(env.calls.usageBatches, [["one", env.calls.textReservations[0].id, [], 0]]);
   const metrics = JSON.parse(env.calls.metrics[0][1]);
   assert.equal(metrics.outcome, "failed");
-  assert.equal(metrics.database.modelUsagePending.retries, 0);
+  assert.equal(metrics.database.textSpendAdmission.retries, 0);
+});
+
+test("parallel guide attempts share one allowance without overlooking pending exposure", async () => {
+  const env = setup();
+  const firstReservation = deferred();
+  const reserve = env.mock.reserveTextSpend;
+  let cap;
+  env.mock.reserveTextSpend = async (input) => {
+    await reserve(input);
+    if (cap === undefined) {
+      cap = input.usd;
+      await firstReservation.promise;
+    }
+    if (input.usd > cap) throw new env.api.QuotaError("session_spend");
+    return input.usd;
+  };
+  const allowance = env.api.createTextSpendAllowance({
+    id: "reply", conversationId: "one", maxDurationMs: 1000,
+    signal: new AbortController().signal,
+  }, (_operation, write) => write());
+  const pending = (id) => ({
+    id, model: "gpt-5.6-terra", status: "pending", serviceTier: "priority",
+    inputTokens: null, cachedInputTokens: null, cacheWriteInputTokens: null,
+    outputTokens: null, reasoningTokens: null, totalTokens: null,
+  });
+  const budget = { maxInputTokens: 50_000, maxOutputTokens: 1_000, maxDurationMs: 100 };
+  const first = allowance.prepare(pending("a"), budget);
+  const denied = assert.rejects(allowance.prepare(pending("b"), budget), { name: "QuotaError" });
+  await flush();
+  assert.equal(env.calls.textReservations.length, 1);
+  firstReservation.resolve();
+  await first;
+  await denied;
+  assert.equal(env.calls.textReservations.length, 2);
+  assert.equal(env.calls.textReservations[1].id, "reply");
+  assert.ok(env.calls.textReservations[1].usd > cap);
+
+  allowance.observe({ ...pending("a"), status: "failed" }, true);
+  await allowance.prepare(pending("c"), budget);
+  const settlement = await allowance.close();
+  assert.equal(env.calls.textReservations.length, 2);
+  assert.equal(settlement.quotaUsd, cap);
+  assert.equal(settlement.estimatedAttempts, 1);
+  assert.deepEqual(env.calls.usageBatches[0][2].map(({ usage }) => [usage.id, usage.status]), [
+    ["a", "failed"], ["c", "unavailable"],
+  ]);
 });
 
 test("post-tool database conflicts preserve a completed action and publish one reply", async () => {
@@ -956,17 +1029,26 @@ test("post-tool database conflicts preserve a completed action and publish one r
     status: "already_in_cart",
     message: "The sample is already in the cart.",
   });
-  const usage = env.mock.usage;
-  env.mock.usage = async (...args) => {
-    await usage(...args);
-    if (env.calls.usage.length === 4) throw sqlRawError(1205);
+  const batch = env.mock.usageBatch;
+  env.mock.usageBatch = async (...args) => {
+    await batch(...args);
+    if (env.calls.usageBatches.length === 1) throw sqlRawError(1205);
   };
   env.mock.beforeFinish = () => {
     if (env.calls.finishes.length === 1) throw sqlWriteConflict();
   };
+  const reportedUsage = {
+    model: "gpt-5.6-terra",
+    usage: {
+      input_tokens: 10_000,
+      output_tokens: 100,
+      total_tokens: 10_100,
+      input_tokens_details: { cached_tokens: 2_000, cache_write_tokens: 0 },
+    },
+  };
   env.streams.push(
-    events(completed("", { output: [catalogCall("sample", "add_sample_to_cart", { productPath })] })),
-    events(completed("The sample is already in your cart.")),
+    events(completed("", { ...reportedUsage, output: [catalogCall("sample", "add_sample_to_cart", { productPath })] })),
+    events(completed("The sample is already in your cart.", reportedUsage)),
   );
   await env.api.startTurn("one", { ...firstInput, text: "Please add a sample for this blind." });
   await flush();
@@ -975,8 +1057,10 @@ test("post-tool database conflicts preserve a completed action and publish one r
     ["sample", "add_sample_to_cart", { productPath }],
   ]);
   assert.equal(env.calls.requests.length, 2);
-  assert.equal(env.calls.usage.length, 5);
-  assert.deepEqual(env.calls.usage[3], env.calls.usage[4]);
+  assert.equal(env.calls.textReservations.length, 1);
+  assert.equal(env.calls.usageBatches.length, 2);
+  assert.deepEqual(env.calls.usageBatches[0], env.calls.usageBatches[1]);
+  assert.deepEqual(env.calls.usageBatches[1][2].map(({usage}) => usage.status), ["completed", "completed"]);
   assert.equal(env.calls.finishes.length, 2);
   assert.deepEqual(plain(env.calls.finishes[0]), plain(env.calls.finishes[1]));
   const snapshot = await env.api.readConversation("one");
@@ -986,7 +1070,7 @@ test("post-tool database conflicts preserve a completed action and publish one r
   assert.equal(snapshot.revision, 2);
   const metrics = JSON.parse(env.calls.metrics[0][1]);
   assert.equal(metrics.completions, 2);
-  assert.equal(metrics.database.modelUsageTerminal.retries, 1);
+  assert.equal(metrics.database.textSpendSettlement.retries, 1);
   assert.equal(metrics.database.replyPublication.calls, 1);
   assert.equal(metrics.database.replyPublication.retries, 1);
 });
@@ -1024,11 +1108,11 @@ test("concurrent reads settle a current worker's lost publication without repeat
   assert.equal(env.calls.requests.length, 2);
 });
 
-test("an exhausted pending usage conflict logs its operation and leaves one safe failed reply", async () => {
+test("an exhausted allowance conflict logs its operation and leaves one safe failed reply", async () => {
   const env = setup();
-  const usage = env.mock.usage;
-  env.mock.usage = async (...args) => {
-    await usage(...args);
+  const reserve = env.mock.reserveTextSpend;
+  env.mock.reserveTextSpend = async (input) => {
+    await reserve(input);
     throw sqlWriteConflict();
   };
   env.mock.beforeFinish = () => {
@@ -1038,8 +1122,9 @@ test("an exhausted pending usage conflict logs its operation and leaves one safe
   await flush();
 
   assert.equal(env.calls.requests.length, 0);
-  assert.equal(env.calls.usage.length, 2);
-  assert.deepEqual(env.calls.usage[0], env.calls.usage[1]);
+  assert.equal(env.calls.usage.length, 0);
+  assert.equal(env.calls.textReservations.length, 2);
+  assert.deepEqual(env.calls.textReservations[0], env.calls.textReservations[1]);
   assert.equal(env.calls.finishes.length, 2);
   assert.deepEqual(plain(env.calls.finishes[0]), plain(env.calls.finishes[1]));
   const snapshot = await env.api.readConversation("one");
@@ -1047,7 +1132,7 @@ test("an exhausted pending usage conflict logs its operation and leaves one safe
   assert.equal(snapshot.messages[1].status, "failed");
   const [, details] = env.logs.find(([message]) => message === "[Roman] Text reply failed.");
   assert.equal(details.assistantId, snapshot.messages[1].id);
-  assert.equal(details.databaseOperation, "modelUsagePending");
+  assert.equal(details.databaseOperation, "textSpendAdmission");
   assert.equal(details.prismaCode, "P2034");
   assert.doesNotMatch(JSON.stringify(env.logs), /private database diagnostic/);
   const metrics = JSON.parse(env.calls.metrics[0][1]);
@@ -1162,10 +1247,9 @@ test("reported usage retains its original assistant owner after the chat is ende
   );
   await env.api.startTurn("one", firstInput);
   await flush();
-  assert.equal(env.calls.usage.length, 1);
-  const [conversationId, assistantId, initial] = env.calls.usage[0];
+  assert.equal(env.calls.usage.length, 0);
+  const { conversationId, id: assistantId } = env.calls.textReservations[0];
   assert.equal(conversationId, "one");
-  assert.equal(initial.status, "pending");
   await env.api.endTurn("one");
   terminal.resolve(
     completed("Late response", {
@@ -1179,11 +1263,10 @@ test("reported usage retains its original assistant owner after the chat is ende
     }),
   );
   await flush();
-  assert.equal(env.calls.usage.length, 2);
-  assert.equal(env.calls.usage[1][0], conversationId);
-  assert.equal(env.calls.usage[1][1], assistantId);
-  assert.equal(env.calls.usage[1][2].id, initial.id);
-  assert.equal(env.calls.usage[1][2].totalTokens, 15);
+  assert.equal(env.calls.usage.length, 1);
+  assert.equal(env.calls.usage[0][0], conversationId);
+  assert.equal(env.calls.usage[0][1], assistantId);
+  assert.equal(env.calls.usage[0][2].totalTokens, 15);
   assert.equal(env.rows.get("one").status, "ended");
   assert.equal(env.calls.finishes.length, 0);
 });
@@ -1506,7 +1589,7 @@ test("a failed follow-up after showing Cart logs only provider categories withou
         ],
       ]);
       assert.doesNotMatch(JSON.stringify([snapshot, env.logs]), /PRIVATE_/);
-      assert.equal(env.calls.usage.length, backupAttempt ? 6 : 4);
+      assert.equal(env.calls.usage.length, backupAttempt ? 3 : 2);
       assert.equal(
         env.calls.usage.at(-1)[2].status,
         item.event === "error"
@@ -1568,7 +1651,7 @@ test("a truncated answer after catalogue search publishes only the completed ret
   assert.equal(env.calls.browserTools.length, 1);
   assert.deepEqual(env.calls.requests.map(({ input }) => input.max_output_tokens), [8192, 8192, 16384]);
   assert.deepEqual(env.calls.usage.map((entry) => entry[2].status), [
-    "pending", "completed", "pending", "incomplete", "pending", "completed",
+    "completed", "incomplete", "completed",
   ]);
   assert.deepEqual(env.calls.usage.filter((entry) => entry[2].status !== "pending").map((entry) => entry[2].totalTokens), [30, 150, 30]);
   assert.doesNotMatch(JSON.stringify([snapshot, env.calls.finishes, env.logs, env.calls.requests]), /PRIVATE_INCOMPLETE/);

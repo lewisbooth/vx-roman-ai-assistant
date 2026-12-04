@@ -67,27 +67,11 @@ function chat(romanProfileId, now) {
   } });
 }
 
-// The estimate is pinned to the physical image attempt, including attempts in ended chats.
-async function imageReceipt(conversationId, now, costUsd) {
-  const id = randomUUID();
-  const owner = await database.galleryOwner.create({ data: {
-    id: randomUUID(), shop, origin, tokenHash: randomBytes(32).toString("hex"),
-  } });
-  const photo = await database.windowPhoto.create({ data: {
-    id, ownerId: owner.id, conversationId, requestId: id, requestHash: "0".repeat(64),
-    title: "Window", assetKey: id, sha256: "0".repeat(64), width: 1024, height: 1024,
-    bytes: 100, consentAt: now, consentVersion: "v2",
-  } });
-  const job = await database.visualizationJob.create({ data: {
-    id, ownerId: owner.id, windowId: photo.id, conversationId, requestId: id, requestHash: "0".repeat(64),
-    windowRevision: 1, windowTitle: "Window", sourceAssetKey: id, productPath: "/products/blind",
-    productTitle: "Blind", promptVersion: "v37", width: 1024, height: 1024,
-    deadlineAt: now, createdAt: now,
-  } });
-  await database.imageGenerationAttempt.create({ data: {
-    id, jobId: job.id, conversationId, ordinal: 1, model: "gpt-image-2.6-sunburst",
-    status: "complete", usageValid: true, costEvidence: "reported", costUsd, rateSnapshotJson: "{}",
-    createdAt: now, completedAt: now,
+async function imageCharge(conversationId, sessionId, now, costUsd) {
+  await database.providerSpendReservation.create({ data: {
+    id: randomUUID(), kind: "image", conversationId, sessionId,
+    reservedUsd: costUsd, chargedUsd: costUsd, createdAt: now,
+    windowEndsAt: afterMs(now, 24 * 60 * minute),
   } });
 }
 
@@ -193,13 +177,13 @@ test("the same shopper's chats share a spend cap through End Chat and receive a 
   const first = await admit(shopper, now);
   const firstChat = await chat(first.profileId, now);
   const spentAt = afterMs(now, minute);
-  await imageReceipt(firstChat.id, spentAt, 0.75);
+  await imageCharge(firstChat.id, first.sessionId, spentAt, 0.75);
   await database.conversation.update({ where: { id: firstChat.id }, data: { status: "ended" } });
   const next = await admit(shopper, afterMs(now, 2 * minute));
   assert.deepEqual(first, next);
   const secondChat = await chat(next.profileId, afterMs(now, 2 * minute));
   await startTurn(secondChat.id, afterMs(now, 3 * minute));
-  await imageReceipt(secondChat.id, afterMs(now, 4 * minute), 0.25);
+  await imageCharge(secondChat.id, first.sessionId, afterMs(now, 4 * minute), 0.25);
   await assert.rejects(startTurn(secondChat.id, afterMs(now, 5 * minute)), { status: 429, reason: "session_spend" });
   const renewedAt = afterMs(now, 40 * minute);
   const renewed = await admit(shopper, renewedAt);
@@ -216,13 +200,13 @@ test("soft spend stops new sessions while hard spend stops existing turns, inclu
   const shopper = token();
   const existing = await admit(shopper, now);
   const conversation = await chat(existing.profileId, now);
-  await imageReceipt(conversation.id, afterMs(now, minute), 1);
+  await imageCharge(conversation.id, existing.sessionId, afterMs(now, minute), 1);
   const soft = afterMs(now, 4 * minute);
   assert.equal((await policy.readQuotaDashboard(soft)).spendLast24HoursUsd, 1);
   await assert.rejects(admit(token(), soft, otherShop, otherOrigin), { status: 429, reason: "soft_spend" });
   assert.deepEqual(await admit(shopper, soft), existing);
   await startTurn(conversation.id, soft);
-  await imageReceipt(conversation.id, soft, 0.5);
+  await imageCharge(conversation.id, existing.sessionId, soft, 0.5);
   const hard = afterMs(now, 5 * minute);
   await assert.rejects(startTurn(conversation.id, hard), { status: 429, reason: "hard_spend" });
   // A receipt leaves the trailing window exactly one day after its timestamp.

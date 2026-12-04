@@ -26,12 +26,19 @@ const bundle = await build({
         build.onResolve(
           {
             filter:
-              /availability\.server$|repository\.server$|model\.server$|browser-tools\.server$|measurements\/service\.server$|guides\/(?:library|summary-reader)\.server$/,
+              /availability\.server$|repository\.server$|model\.server$|browser-tools\.server$|measurements\/service\.server$|guides\/(?:library|summary-reader)\.server$|quota\/reservation\.server$/,
           },
-          (args) => ({ path: args.path, namespace: "stub" }),
+          (args) => ({
+            path: args.importer.endsWith("text-allowance.server.ts") && args.path === "./repository.server"
+              ? "../usage/repository.server"
+              : args.path,
+            namespace: "stub",
+          }),
         );
         build.onLoad({ filter: /.*/, namespace: "stub" }, ({ path }) => ({
-          contents: path.endsWith("model.server")
+          contents: path.endsWith("reservation.server")
+            ? "export const reserveTextSpend=async({usd,preferredUsd})=>preferredUsd??usd;"
+            : path.endsWith("model.server")
             ? "export const TEXT_MODEL='synthetic'; export const generateReply=(options)=>mock.generate(options); export class ModelResponseError extends Error {}; export const providerFailureDiagnostics=()=>({})"
             : path.endsWith("availability.server")
               ? "export const assertServiceAvailable=async()=>{}; export const isServiceSuspended=()=>false; export const UNAVAILABLE_MESSAGE='Roman is currently unavailable';"
@@ -48,7 +55,7 @@ const bundle = await build({
                 : path.endsWith("summary-reader.server")
                   ? "export const createGuideSummaryReader=()=>undefined;"
                 : path.includes("usage")
-                  ? "export const recordModelUsage=async()=>{};"
+                  ? "export const recordModelUsage=async()=>{}; export const recordReplyModelUsage=async()=>{};"
                   : path.endsWith("browser-tools.server")
                     ? "export const requestBrowserTool=()=>{throw Error('Unexpected browser action');};"
                     : path.includes("measurements")

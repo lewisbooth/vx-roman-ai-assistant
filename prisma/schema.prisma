@@ -44,12 +44,14 @@ model ShopifyInstallationState {
 }
 
 model RomanQuotaSettings {
-  id              Int     @id
-  sessionsPerHour Int
-  softSpendUsd    Decimal @db.Decimal(11, 2)
-  hardSpendUsd    Decimal @db.Decimal(11, 2)
-  sessionSpendUsd Decimal @db.Decimal(11, 2)
-  revision        Int     @default(1)
+  id                     Int       @id
+  sessionsPerHour        Int
+  softSpendUsd           Decimal   @db.Decimal(11, 2)
+  hardSpendUsd           Decimal   @db.Decimal(11, 2)
+  sessionSpendUsd        Decimal   @db.Decimal(11, 2)
+  revision               Int       @default(1)
+  providerSpendCutoverAt DateTime  @default(dbgenerated("SYSUTCDATETIME()"))
+  providerSpendSeededAt  DateTime?
 }
 
 model RomanProfile {
@@ -500,6 +502,6 @@ model ProviderSpendReservation {
   windowEndsAt   DateTime
 
   @@index([windowEndsAt])
-  @@index([sessionId])
-  @@index([conversationId])
+  @@index([sessionId, createdAt], map: "ProviderSpendReservation_sessionId_idx")
+  @@index([conversationId, createdAt], map: "ProviderSpendReservation_conversationId_idx")
 }

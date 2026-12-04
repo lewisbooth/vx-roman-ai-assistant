@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
+import process from "node:process";
 import { after, before, test } from "node:test";
 import { PrismaClient } from "@prisma/client";
 import { build } from "esbuild";
@@ -16,19 +17,24 @@ const bundle = await build({
   },
   bundle: true, write: false, format: "cjs", platform: "node", external: ["@prisma/client"],
 });
-const module = { exports: {} };
-new Function("require", "module", "exports", bundle.outputFiles[0].text)(
-  createRequire(import.meta.url), module, module.exports,
-);
-const { reserveProviderSpend, settleProbeSpend, releaseUnsentProviderSpend, settleProviderSpend, readQuotaSpend, rollingSpendMs } = module.exports;
-let fixture, first, second;
+const previousGlobal = global.prismaGlobal;
+let fixture, first, second, api;
+let reserveProviderSpend, settleProbeSpend, releaseUnsentProviderSpend, settleProviderSpend, readQuotaSpend, rollingSpendMs;
 
 before(async () => {
   fixture = await createTestDatabase();
   first = new PrismaClient({ datasourceUrl: fixture.url });
   second = new PrismaClient({ datasourceUrl: fixture.url });
+  global.prismaGlobal = first;
+  const module = { exports: {} };
+  new Function("require", "module", "exports", bundle.outputFiles[0].text)(
+    createRequire(import.meta.url), module, module.exports,
+  );
+  api = module.exports;
+  ({ reserveProviderSpend, settleProbeSpend, releaseUnsentProviderSpend, settleProviderSpend, readQuotaSpend, rollingSpendMs } = api);
 });
 after(async () => {
+  global.prismaGlobal = previousGlobal;
   await Promise.all([first?.$disconnect(), second?.$disconnect()]);
   await fixture?.dispose();
 });
@@ -44,6 +50,11 @@ test("two replicas cannot allocate the same budget and provider probes settle on
   const rejected = admissions.find(result => result.status === "rejected");
   assert.equal(rejected.reason.reason, "hard_spend");
   const admitted = requests[admissions.findIndex(result => result.status === "fulfilled")].request;
+  await second.$transaction(tx => reserveProviderSpend(admitted, tx));
+  await assert.rejects(
+    second.$transaction(tx => reserveProviderSpend({ ...admitted, usd: 0.5 }, tx)),
+    /already bound or closed/,
+  );
   assert.equal((await readQuotaSpend(first, { now: new Date() })).rollingReservedUsd, 1);
   await settleProbeSpend(admitted.id, 0.25, first);
   await settleProbeSpend(admitted.id, 0.30, second);
@@ -116,4 +127,45 @@ test("missing usage retains the original visit's hold and priced usage is charge
   assert.equal(estimated.rollingReservedUsd, 0);
   assert.ok(Math.abs(estimated.rollingUsd - 0.40) < 1e-9);
   assert.equal(estimated.sessionUsd, 0.10);
+});
+
+test("one allowance grows by the delta, follows the originating visit and closes only once", async () => {
+  await first.romanQuotaSettings.update({ where: { id: 1 }, data: { hardSpendUsd: 100, sessionSpendUsd: 2 } });
+  const profileId = randomUUID();
+  const conversationId = randomUUID();
+  const id = randomUUID();
+  const shop = "test.myshopify.com";
+  const origin = `https://${shop}`;
+  const now = Date.now();
+  await first.romanProfile.create({ data: { id: profileId, shop, origin, tokenHash: randomUUID() } });
+  const visit = (ms) => first.romanSession.create({ data: {
+    id: randomUUID(), profileId, startedAt: new Date(now + ms), lastActivityAt: new Date(now + ms),
+  } });
+  const originating = await visit(-3_000);
+  await first.conversation.create({ data: {
+    id: conversationId, romanProfileId: profileId, shop, origin, credentialHash: randomUUID(),
+    credentialExpiresAt: new Date(now + 60_000),
+  } });
+  await first.conversationMessage.create({ data: {
+    id, conversationId, requestId: randomUUID(), sequence: 0, role: "assistant",
+    status: "pending", createdAt: new Date(now - 2_000),
+  } });
+  const request = { id, conversationId, usd: 0.4, preferredUsd: 0.75, maxDurationMs: 90_000 };
+  assert.deepEqual(await Promise.all([api.reserveTextSpend(request), api.reserveTextSpend(request)]), [0.75, 0.75]);
+  await visit(-1_000);
+  assert.equal(await api.reserveTextSpend({ ...request, usd: 1.8, preferredUsd: 2.25 }), 1.8);
+  await assert.rejects(api.reserveTextSpend({ ...request, usd: 2.05, preferredUsd: 2.25 }), { reason: "session_spend" });
+  const reserved = await first.providerSpendReservation.findUniqueOrThrow({ where: { id } });
+  assert.equal(reserved.sessionId, originating.id);
+  assert.equal(reserved.kind, "text");
+  assert.equal(Number(reserved.reservedUsd), 1.8);
+
+  await api.settleTextSpend(id, randomUUID(), 0.25);
+  assert.equal((await first.providerSpendReservation.findUniqueOrThrow({ where: { id } })).chargedUsd, null);
+  await api.settleTextSpend(id, conversationId, 0.25);
+  await api.settleTextSpend(id, conversationId, 0.5, second);
+  const spent = await readQuotaSpend(second, { now: new Date(), sessionId: originating.id });
+  assert.equal(spent.sessionUsd, 0.25);
+  assert.equal(spent.sessionReservedUsd, 0);
+  await assert.rejects(api.reserveTextSpend(request), /already bound or closed/);
 });

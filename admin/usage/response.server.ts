@@ -10,12 +10,19 @@ export const TEXT_MODEL_CONTEXT_TOKENS = 1_050_000;
 export function responseInputTokenCeiling({
   input, instructions, tools, tool_choice, context_management,
 }: ResponseCreateParams): number {
-  const opaque = Array.isArray(input) && input.some((item) =>
-    (item.type !== undefined && item.type !== "message") ||
-    !("content" in item) ||
-    (Array.isArray(item.content) && item.content.some((part) =>
-      part.type !== "input_text" && part.type !== "output_text" && part.type !== "refusal")),
-  );
+  const opaque = Array.isArray(input) && input.some((item) => {
+    // Function arguments and text results are sent inline. Only their media
+    // parts can introduce content not accounted for by the serialized bytes.
+    if (item.type === "function_call") return typeof item.arguments !== "string";
+    if (item.type === "function_call_output")
+      return Array.isArray(item.output)
+        ? item.output.some((part) => part.type !== "input_text")
+        : typeof item.output !== "string";
+    return (item.type !== undefined && item.type !== "message") ||
+      !("content" in item) ||
+      (Array.isArray(item.content) && item.content.some((part) =>
+        part.type !== "input_text" && part.type !== "output_text" && part.type !== "refusal"));
+  });
   if (opaque || context_management?.length) return TEXT_MODEL_CONTEXT_TOKENS;
   // Text encodings can consume up to one token per byte. Reserve extra for
   // server framing and tool-schema rendering that the byte count cannot see.

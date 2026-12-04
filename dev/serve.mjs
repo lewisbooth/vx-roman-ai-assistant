@@ -71,6 +71,12 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const buildPath = resolve(process.argv[2] ?? "build/server/index.js");
   const port = Number(process.env.PORT || 3000);
   const build = await import(pathToFileURL(buildPath).href);
+  try {
+    await build.entry.module.initializeRomanRuntime();
+  } catch {
+    console.error("[Roman] Could not prepare the quota spend ledger. Check migrations and SQL access before retrying.");
+    process.exit(1);
+  }
   const app = createRomanServer(build);
   const server = app.listen(port, process.env.HOST || undefined, () => {
     console.log(`[Roman] HTTP server listening on port ${server.address().port}`);

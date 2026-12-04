@@ -15,19 +15,23 @@ export interface ModelUsageUpdate {
   totalTokens: number | null;
 }
 
-interface ModelRequestBudget {
+export interface ModelUsageReceipt {
+  usage: ModelUsageUpdate;
+  createdAt: Date;
+  completedAt: Date | null;
+}
+
+export interface ModelRequestBudget {
   maxInputTokens: number;
   maxOutputTokens: number;
   maxDurationMs: number;
 }
 
-/** Pending usage reserves spend. A rejected or unsent request releases its hold. */
+/** A pending call needs enough spend allowance. "no_charge" means it was not billed. */
 export type ModelUsageRecorder = (
   usage: ModelUsageUpdate,
   dispatch?: ModelRequestBudget | "no_charge",
 ) => void | Promise<void>;
-
-export type ModelUsageBudget = NonNullable<Parameters<ModelUsageRecorder>[1]> | "settle";
 
 export interface VoiceUsage {
   model: string;

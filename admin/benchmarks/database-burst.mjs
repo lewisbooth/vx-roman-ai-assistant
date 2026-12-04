@@ -23,6 +23,7 @@ const prompt = "This is an isolated database benchmark turn.";
 const replyText = "The isolated database benchmark reply is ready.";
 const replyQuestion = "What would you like to do next?";
 const replyAnswers = ["Explore products", "Help me measure"];
+const measurementCallPrefix = "bench_measure_";
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 const runtimeProbe = new URL("./runtime-probe.mjs", import.meta.url).href;
 
@@ -39,6 +40,8 @@ const { values: args } = parseArgs({
     "text-transport": { type: "string" },
     "linked-gallery": { type: "boolean", default: false },
     "background-reads": { type: "boolean", default: false },
+    "tool-rounds": { type: "string", default: "0" },
+    "recent-usage": { type: "string", default: "0" },
     concurrency: { type: "string", default: "30,50,100" },
     "history-turns": { type: "string", default: "0,132" },
     "pace-ms": { type: "string", default: "0" },
@@ -64,6 +67,8 @@ const options = {
   concurrency: args.concurrency.split(",").map((v) => integer(v, "concurrency", 1, 500)),
   histories: args["history-turns"].split(",").map((v) => integer(v, "history-turns", 0, 250)),
   paceMs: integer(args["pace-ms"], "pace-ms", 0, 30_000),
+  toolRounds: integer(args["tool-rounds"], "tool-rounds", 0, 8),
+  recentUsage: integer(args["recent-usage"], "recent-usage", 0, 20_000),
   providerMs: integer(args["provider-ms"], "provider-ms", 0, 30_000),
   deadlineMs: integer(args["deadline-ms"], "deadline-ms", 150, 180_000),
   repeats: integer(args.repeats, "repeats", 1, 10),
@@ -84,6 +89,8 @@ if (args["linked-gallery"] && options.mode !== "turn")
   throw new Error("linked-gallery is only valid in turn mode.");
 if (args["background-reads"] && options.mode !== "turn")
   throw new Error("background-reads is only valid in turn mode.");
+if ((options.toolRounds || options.recentUsage) && options.mode !== "turn")
+  throw new Error("tool-rounds and recent-usage are only valid in turn mode.");
 if ((options.durationSeconds || options.intervalMs) && options.mode !== "turn")
   throw new Error("duration-s and interval-ms repeat turns on the same admitted conversations.");
 if (options.expectedSessionRefusals && options.mode === "turn")
@@ -115,13 +122,21 @@ async function localProvider() {
       }
       const data = [];
       for await (const chunk of request) data.push(chunk);
-      const { model, service_tier } = JSON.parse(Buffer.concat(data));
+      const { model, service_tier, input } = JSON.parse(Buffer.concat(data));
       requests++;
       const id = randomUUID();
-      const item = { type: "function_call", name: "ask_question", id, call_id: id };
+      const measurementReads = Array.isArray(input) ? input.filter((item) =>
+        item.type === "function_call_output" && item.call_id?.startsWith(measurementCallPrefix)).length : 0;
+      const readMeasurements = measurementReads < options.toolRounds;
+      const item = {
+        type: "function_call", id, name: readMeasurements ? "get_measurements" : "ask_question",
+        call_id: readMeasurements ? measurementCallPrefix + id : id,
+      };
       // Only the public message is streamed. The terminal call reviews private
       // memory with null, exactly as a real no-change turn would.
-      const parameters = JSON.stringify({
+      const parameters = JSON.stringify(readMeasurements ? {
+        productPath: `/products/benchmark-roller-blind-${measurementReads + 1}`,
+      } : {
         productIds: [], question: replyQuestion,
         answers: replyAnswers, navigationActions: [],
         message: replyText, memoryUpdate: null,
@@ -276,6 +291,30 @@ async function seed(database, count, historyTurns) {
     }).flat() });
   }
   return lanes;
+}
+
+async function seedRecentUsage(database, count) {
+  if (!count) return null;
+  const createdAt = new Date(Date.now() - 3_600_000);
+  const conversationId = randomUUID();
+  const assistantId = randomUUID();
+  await database.conversation.create({ data: {
+    id: conversationId, shop: shops[0], origin: `https://${shops[0]}`,
+    credentialHash: sha256(randomBytes(32)), credentialExpiresAt: createdAt,
+    createdAt, status: "ended",
+  } });
+  await database.conversationMessage.create({ data: {
+    id: assistantId, conversationId, role: "assistant", sequence: 0,
+    requestId: randomUUID(), status: "complete", createdAt, completedAt: createdAt,
+  } });
+  for (let i = 0; i < count; i += 100) {
+    await database.modelUsage.createMany({ data: Array.from({ length: Math.min(100, count - i) }, () => ({
+      id: randomUUID(), conversationId, assistantId, status: "completed",
+      model: "gpt-6.1-terra", serviceTier: "fast", createdAt, completedAt: createdAt,
+      inputTokens: 1000, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 200,
+    })) });
+  }
+  return conversationId;
 }
 
 function signedPath(operation, lane) {
@@ -494,7 +533,10 @@ async function checkDurability(database, lanes, results) {
   }
   const rows = await database.conversationMessage.findMany({
     where: { requestId: { in: lanes.map(({ requestId }) => requestId) } },
-    select: { role: true, status: true, requestId: true, modelUsage: { select: { status: true } } },
+    select: {
+      role: true, status: true, requestId: true, modelUsage: { select: { status: true } },
+      toolInvocations: { where: { name: "get_measurements" }, select: { status: true } },
+    },
   });
   const byRequest = Map.groupBy(rows, ({ requestId }) => requestId);
   return {
@@ -504,7 +546,9 @@ async function checkDurability(database, lanes, results) {
     unacknowledgedInputs: results.filter((result, index) => result.admissionStatus !== 202 && byRequest.has(lanes[index].requestId)).length,
     pendingReplies: rows.filter(({ role, status }) => role === "assistant" && status === "pending").length,
     invalidUsageReceipts: rows.filter(({ role, status, modelUsage }) => role === "assistant" && status === "complete" &&
-      (modelUsage.length !== 1 || modelUsage[0].status !== "completed")).length,
+      (modelUsage.length !== options.toolRounds + 1 || modelUsage.some((row) => row.status !== "completed"))).length,
+    invalidToolReceipts: rows.filter(({ role, status, toolInvocations }) => role === "assistant" && status === "complete" &&
+      (toolInvocations.length !== options.toolRounds || toolInvocations.some((row) => row.status !== "complete"))).length,
   };
 }
 
@@ -518,6 +562,10 @@ async function sqlCpuSeconds(database) {
 
 async function runWave(servers, provider, database, lanes, wave) {
   const concurrency = lanes.length;
+  const quotaRows = () => options.mode === "turn" ? database.providerSpendReservation.count({
+    where: { conversationId: { in: lanes.map(({ id }) => id) }, kind: { in: ["model", "text"] } },
+  }) : 0;
+  const beforeQuotaRows = await quotaRows();
   const cpuUsage = () => Promise.all([sqlCpuSeconds(database), ...servers.map((server) => server.sample())]);
   const before = await cpuUsage();
   const previousCalls = provider.calls();
@@ -570,6 +618,7 @@ async function runWave(servers, provider, database, lanes, wave) {
   const complete = results.filter(({ outcome }) => outcome === "complete");
   const integrity = await checkDurability(database, lanes, results);
   const providerRequests = provider.calls() - previousCalls;
+  const modelQuotaRows = await quotaRows() - beforeQuotaRows;
   const sessionRefusals = results.filter((r) => r.admissionStatus === 429 && r.refusalCode === "session_rate_limit").length;
   for (const [i, result] of results.entries()) {
     if (options.mode === "turn" && result.outcome === "complete") {
@@ -595,11 +644,12 @@ async function runWave(servers, provider, database, lanes, wave) {
     completionMs: percentiles(complete.map(({ elapsedMs }) => elapsedMs)),
     admissionMs: percentiles(results.map(({ admissionMs }) => admissionMs)),
     firstDraftMs: percentiles(results.map(({ firstDraftMs }) => firstDraftMs)),
-    providerRequests, integrity, cpu,
+    providerRequests, modelQuotaRows, integrity, cpu,
     clean: complete.length + sessionRefusals === concurrency && sessionRefusals === options.expectedSessionRefusals &&
       (!options.backgroundReads || results.every((result) => result.backgroundRead?.endsWith("_ok"))) &&
       Object.values(integrity).every((count) => count === 0) &&
-      (options.mode !== "turn" || (providerRequests === concurrency && results.every((result) => result.sseStatus === 200 && result.refreshes > 0))),
+      (options.mode !== "turn" || (providerRequests === concurrency * (options.toolRounds + 1) &&
+        results.every((result) => result.sseStatus === 200 && result.refreshes > 0))),
   };
 }
 
@@ -615,16 +665,23 @@ async function runScenario(concurrency, historyTurns, repeat) {
     database = new PrismaClient({ datasourceUrl: fixture.url });
     if (options.sessionsPerHour !== undefined)
       await database.romanQuotaSettings.update({ where: { id: 1 }, data: { sessionsPerHour: options.sessionsPerHour } });
-    const quota = await database.romanQuotaSettings.findUniqueOrThrow({ where: { id: 1 } });
+    const quota = await database.romanQuotaSettings.findUniqueOrThrow({
+      where: { id: 1 },
+      select: { sessionsPerHour: true, softSpendUsd: true, hardSpendUsd: true, sessionSpendUsd: true },
+    });
     const lanes = await seed(database, concurrency, historyTurns);
+    const historyId = await seedRecentUsage(database, options.recentUsage);
     provider = await localProvider();
     for (let i = 0; i < options.instances; i++)
       servers.push(await startRoman(fixture.url, provider.url, media?.env, concurrency));
+    const pricedHistoryRows = historyId ? await database.providerSpendReservation.count({
+      where: { conversationId: historyId, chargedUsd: { not: null } },
+    }) : 0;
     const start = performance.now();
     let wave = 0;
     do {
       const result = await runWave(servers, provider, database, lanes, wave++);
-      console.log(JSON.stringify({ type: "scenario", repeat, historyTurns, concurrency, quota, ...result,
+      console.log(JSON.stringify({ type: "scenario", repeat, historyTurns, concurrency, quota, pricedHistoryRows, ...result,
         elapsedSeconds: Math.round((performance.now() - start) / 1000),
         prismaDiagnostics: servers.map((s) => s.prismaDiagnostics), prismaLogMentions: servers.map((s) => s.prismaLogMentions),
       }));

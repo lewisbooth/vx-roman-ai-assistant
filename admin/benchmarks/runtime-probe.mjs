@@ -49,7 +49,10 @@ PrismaClient.prototype.$transaction = async function benchmarkTransaction(action
   }
 };
 
-const operations = new Set(["modelUsagePending", "modelUsageTerminal", "replyPublication", "failedReplyPublication"]);
+const operations = new Set([
+  "modelUsagePending", "modelUsageTerminal", "modelUsageLate", "textSpendAdmission", "textSpendSettlement",
+  "replyPublication", "failedReplyPublication",
+]);
 const routes = new Set(["messages", "events", "journey", "end", "claim", "result", "bootstrap", "voice", "ready", "heartbeat", "stop", "conversation"]);
 const warn = console.warn;
 const logError = console.error;
@@ -65,7 +68,7 @@ console.error = (message, ...args) => {
   const [details] = args;
   if (message === "[Roman] Conversation request failed.") {
     record(details?.prismaCode, "request", routes.has(details?.route) ? details.route : "unknown");
-  } else if (message === "[Roman] Text reply failed.") {
+  } else if (message === "[Roman] Text reply failed." || message === "[Roman] Could not settle the reply allowance.") {
     record(details?.prismaCode, "reply", operations.has(details?.databaseOperation) ? details.databaseOperation : "unknown");
   }
   return logError(message, ...args);
