@@ -31,6 +31,16 @@ const bundle = await build({
       name: "http-boundaries",
       setup(build) {
         build.onResolve(
+          { filter: /storefront-installation\.server$/ },
+          () => ({ path: "installation", namespace: "installation" }),
+        );
+        build.onLoad({ filter: /.*/, namespace: "installation" }, () => ({
+          contents: `
+            export const hasStorefrontAccess=(hasToken,scope)=>Boolean(hasToken && scope?.split(",").some(s=>s.trim()==="write_app_proxy"));
+            export const storefrontInstallationActive=(shop)=>mock.installationActive && shop===mock.installationShop;
+          `,
+        }));
+        build.onResolve(
           { filter: /visualizations\/auth\.server$/ },
           (args) => ({ path: args.path, namespace: "gallery-auth" }),
         );
@@ -128,6 +138,8 @@ function setup() {
       calls.galleryLinks.push(args);
     },
     apiBaseUrl: "https://roman.example/api/conversations",
+    installationActive: true,
+    installationShop: SHOP,
     status: "available",
     assertAvailable: () => {
       if (mock.status === "suspended") throw new api.ServiceUnavailableError();
@@ -196,7 +208,7 @@ function setup() {
     }),
     journey: async (...args) => {
       calls.journey.push(args);
-      return { ...SNAPSHOT, revision: 1 };
+      return { snapshot: { ...SNAPSHOT, revision: 1 }, observation: args[1] };
     },
     end: async (...args) => {
       calls.end.push(args);
@@ -422,7 +434,15 @@ test("signed bootstrap creates only for the authenticated offline development sh
   assert.equal(response.headers.get("Set-Cookie"), null);
 });
 
-test("signed availability remains readable while suspended and customer writes return the outage code", async () => {
+test("signed bootstrap denies a revoked installation even if a session was already loaded", async () => {
+  const env = setup();
+  env.mock.installationActive = false;
+  const response = await run(env.api.bootstrap, bootstrapRequest());
+  assert.equal(response.status, 401);
+  assert.equal(env.calls.create, 0);
+});
+
+test("signed availability reports text suspension without blocking a page observation", async () => {
   const env = setup();
   env.mock.status = "suspended";
   const status = await run(
@@ -447,10 +467,18 @@ test("signed availability remains readable while suspended and customer writes r
   });
   const journey = await run(
     env.api.journey,
-    request(`/api/conversations/${ID}/journey`, { method: "POST", body: "{}" }),
+    request(`/api/conversations/${ID}/journey`, {
+      method: "POST",
+      body: json({
+        requestId: REQUEST_ID,
+        title: "Blackout blinds",
+        path: "/collections/blackout-blinds",
+        occurredAt: new Date().toISOString(),
+      }),
+    }),
   );
-  assert.equal(journey.status, 503);
-  assert.equal(env.calls.journey.length, 0);
+  assert.equal(journey.status, 200);
+  assert.equal(env.calls.journey.length, 1);
   const read = await run(env.api.conversation, request(`/api/conversations/${ID}`));
   assert.equal(read.status, 200);
   env.mock.proxy = async () => { throw new Response("invalid signature", { status: 400 }); };
@@ -726,10 +754,11 @@ test("the signed new-chat route forwards shopper identity and surfaces quota ref
   for (const invalid of [null, 42, "short", "/".repeat(43)])
     assert.equal((await post({ sessionToken: invalid })).status, 400);
   assert.equal(admissions.length, 0);
-  const rejected = await post({ sessionToken });
+  assert.equal((await post({ sessionToken, startRequestId: "bad" })).status, 400);
+  const rejected = await post({ sessionToken, startRequestId: REQUEST_ID });
   assert.equal(rejected.status, 429);
   assert.equal((await rejected.json()).error.message, "Roman is busy. Please try again later.");
-  assert.deepEqual(admissions, [[SHOP, ORIGIN, sessionToken, undefined]]);
+  assert.deepEqual(admissions, [[SHOP, ORIGIN, sessionToken, undefined, REQUEST_ID]]);
   assert.equal((await post({ conversationId: ID, token: TOKEN })).status, 200);
   const original = env.mock.authorize;
   env.mock.authorize = async (...args) => ({ ...await original(...args), romanProfileId: null });
@@ -1191,7 +1220,7 @@ test("catalog endpoints validate invocation and claim before forwarding an exclu
     }),
   );
   assert.equal(rateLimited.status, 200);
-  assert.deepEqual(env.calls.result[2].slice(3), [undefined, "HTTP 429.", "rate_limited", undefined]);
+  assert.deepEqual(env.calls.result[2].slice(3, 7), [undefined, "HTTP 429.", "rate_limited", undefined]);
   const withDelay = await run(
     env.api.result,
     request(`${path}/result`, {
@@ -1200,7 +1229,7 @@ test("catalog endpoints validate invocation and claim before forwarding an exclu
     }),
   );
   assert.equal(withDelay.status, 200);
-  assert.deepEqual(env.calls.result[3].slice(3), [undefined, "HTTP 429.", "rate_limited", 0]);
+  assert.deepEqual(env.calls.result[3].slice(3, 7), [undefined, "HTTP 429.", "rate_limited", 0]);
   for (const [route, value] of [
     ["claim", { ...CLAIM, result }],
     ["claim", { ...CLAIM, clientId: "bad" }],

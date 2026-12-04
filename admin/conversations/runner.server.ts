@@ -4,7 +4,7 @@ import { prepareUploadAnalysis, withUploadAnalysis } from "./upload-analysis.ser
 import type { GuideReuse } from "./guide-turn.server";
 import type { ModelMemory } from "./memory.server";
 import type { ModelMessage } from "./history.server";
-import type { ModelUsageUpdate } from "../usage/contracts";
+import type { ModelUsageRecorder } from "../usage/contracts";
 import { createGuideSummaryReader } from "../guides/summary-reader.server";
 import type {
   ConversationCurrentState,
@@ -16,7 +16,7 @@ import type {
   ConversationTurnFinished,
   SendMessageInput,
 } from "../../shared/conversation";
-import { ConversationError, prismaRequestErrorCode, prismaWriteConflictCode, StaleMeasurementGuideError } from "./errors.server";
+import { ConversationError, prismaRequestErrorCode, prismaWriteConflictCode, QuotaError, StaleMeasurementGuideError } from "./errors.server";
 import { TurnMetrics, type TurnDatabaseOperation } from "./turn-metrics.server";
 import {
   assertServiceAvailable,
@@ -464,12 +464,12 @@ async function completeTurn(
   let readGuides:
     | (Parameters<GuideReuse["read"]>[0] & { pageId: string; sourceAssistantId: string })
     | undefined;
-  const onUsage = (usage: ModelUsageUpdate) => {
+  const onUsage: ModelUsageRecorder = (usage, dispatch) => {
     metrics.usage(usage);
     // The attempt UUID owns both callbacks, including usage arriving during cancellation.
     return persist(
       usage.status === "pending" ? "modelUsagePending" : "modelUsageTerminal",
-      () => recordModelUsage(id, assistantId, usage),
+      () => recordModelUsage(id, assistantId, usage, { budget: dispatch ?? "settle" }),
     );
   };
   const summaries = createGuideSummaryReader(origin, onUsage,
@@ -659,17 +659,19 @@ async function completeTurn(
     turn.events?.updateDraft(null);
     if (turn.controller.signal.aborted) return;
     // Provider messages can include request data. Keep diagnostics categorical.
-    console.error("[Roman] Text reply failed.", {
-      conversationId: id,
-      category: error instanceof Error ? error.name : "UnknownError",
-      ...databaseFailureDetails(error),
-      ...providerFailureDiagnostics(error),
-    });
+    if (!(error instanceof QuotaError)) {
+      console.error("[Roman] Text reply failed.", {
+        conversationId: id,
+        category: error instanceof Error ? error.name : "UnknownError",
+        ...databaseFailureDetails(error),
+        ...providerFailureDiagnostics(error),
+      });
+    }
     const failedReply = {
         requestId: turn.requestId,
         text: "",
         status: "failed" as const,
-        error: isServiceSuspended()
+        error: error instanceof QuotaError ? error.message : isServiceSuspended()
           ? UNAVAILABLE_MESSAGE
           : "Roman could not finish this reply. Please send another message to continue.",
         model: TEXT_MODEL,

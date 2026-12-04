@@ -1,5 +1,34 @@
-import type { Response } from "openai/resources/responses/responses";
+import OpenAI from "openai";
+import type { Response, ResponseCreateParams } from "openai/resources/responses/responses";
 import type { ModelUsageUpdate } from "./contracts";
+
+// Both deployed text models expose this context limit. Use it for requests
+// that can contain a PDF, encrypted context, or provider-rendered tool framing.
+export const TEXT_MODEL_CONTEXT_TOKENS = 1_050_000;
+
+/** Use the whole model allowance when rendering can expand opaque inputs. */
+export function responseInputTokenCeiling({
+  input, instructions, tools, tool_choice, context_management,
+}: ResponseCreateParams): number {
+  const opaque = Array.isArray(input) && input.some((item) =>
+    (item.type !== undefined && item.type !== "message") ||
+    !("content" in item) ||
+    (Array.isArray(item.content) && item.content.some((part) =>
+      part.type !== "input_text" && part.type !== "output_text" && part.type !== "refusal")),
+  );
+  if (opaque || context_management?.length) return TEXT_MODEL_CONTEXT_TOKENS;
+  // Text encodings can consume up to one token per byte. Reserve extra for
+  // server framing and tool-schema rendering that the byte count cannot see.
+  const bytes = Buffer.byteLength(JSON.stringify({ input, instructions, tools, tool_choice }), "utf8");
+  return Math.min(TEXT_MODEL_CONTEXT_TOKENS, 2 * bytes + 8_192);
+}
+
+/** Call only before receiving any response stream or completed response. */
+export function isUnbilledResponseRejection(error: unknown): boolean {
+  return typeof OpenAI.APIError === "function" &&
+    error instanceof OpenAI.APIError &&
+    [400, 401, 403, 404, 413, 415, 422, 429].includes(error.status ?? 0);
+}
 
 function reportedTokens(value: unknown): number | null {
   return typeof value === "number" &&

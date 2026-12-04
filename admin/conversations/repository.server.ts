@@ -1,6 +1,7 @@
 import { parseCheckoutResult, type CheckoutResult } from "../../shared/checkout";
 import type { BrowserToolOutcome } from "./browser-tools.server";
 import { photoDto, photoAnalysisFacts } from "../visualizations/photo-metadata.server";
+import { CUSTOMER_CONTENT_RETENTION_MS, customerContentCutoff, unexpiredMedia, unexpiredPreview } from "../retention/cutoff.server";
 import {
   parseGuideLibraryCall,
   parseGuideLibraryResult,
@@ -18,6 +19,7 @@ import {
 } from "../guides/library.server";
 import {
   createHash,
+  createHmac,
   randomBytes,
   randomUUID,
   timingSafeEqual,
@@ -105,7 +107,7 @@ import {
   type ApplyMeasurementsResult,
 } from "../../shared/measurements";
 import { readDraft, writeDraft } from "../measurements/service.server";
-import { isStorefrontPagePath } from "../../shared/journey";
+import { storefrontPageObservation } from "../../shared/journey";
 import {
   MAX_GALLERY_PHOTOS,
   isCustomerMediaIntent,
@@ -126,8 +128,9 @@ import {
   recoverVoiceSessions,
 } from "../voice/repository.server";
 import prisma from "../db.server";
-import { hasStorefrontAccess, OFFLINE_SESSION_ID_PREFIX } from "../storefront-installation.server";
+import { hasStorefrontAccess, installationEnabled, installationScope, OFFLINE_SESSION_ID_PREFIX } from "../storefront-installation.server";
 import { admitRomanSession, assertTurnQuota } from "../quota/repository.server";
+import { lockSqlResource } from "../sql-lock.server";
 import { withConversationWrite } from "./transaction.server";
 import {
   latestProductPage,
@@ -165,8 +168,14 @@ import {
 } from "./transcript.server";
 
 const credentialLifetimeMs = 7 * 24 * 60 * 60 * 1000;
+const endedCredentialGraceMs = 15 * 60 * 1000;
 // Bound pool admission independently of database transaction execution.
 const conversationPoolWaitMs = 10_000;
+const shopperChatStartsPerHour = 12;
+const shopChatStartsPerHour = 1_200;
+const maxJourneyEventsPerChat = 512;
+const shopperJourneyEventsPerMinute = 60;
+const shopJourneyEventsPerMinute = 4_000;
 
 type StoredActionResult =
   CartToolResult | ApplyMeasurementsResult | ProductConfigurationResult;
@@ -547,14 +556,44 @@ export async function createConversation(
   origin: string,
   sessionToken: string,
   galleryOwnerId?: string,
+  startRequestId?: string,
 ): Promise<ConversationBootstrap> {
   const apiBaseUrl = conversationApiBaseUrl();
-  const token = randomBytes(32).toString("base64url");
-  const now = new Date();
+  if (!/^[A-Za-z0-9_-]{43}$/.test(sessionToken))
+    throw new ConversationError(401, "Roman session authorization failed.");
+  if (startRequestId !== undefined && !storedUuidPattern.test(startRequestId))
+    throw new ConversationError(400, "Send a valid chat start request ID.");
+  // The secret shopper token and a unique browser request recover the same
+  // conversation bearer after an interrupted response, without storing it.
+  const token = startRequestId
+    ? createHmac("sha256", sessionToken)
+      .update(`roman-chat-start:${startRequestId.toLowerCase()}`)
+      .digest("base64url")
+    : randomBytes(32).toString("base64url");
   const credentialHash = tokenHash(token);
-  const conversation = await prisma.$transaction(async (tx) => {
+  function findReplay(tx: Prisma.TransactionClient) {
+    return startRequestId
+      ? tx.conversation.findUnique({ where: { credentialHash } })
+      : null;
+  }
+  const { conversation, replay } = await prisma.$transaction(async (tx) => {
+    const previous = await findReplay(tx);
+    if (previous) return { conversation: previous, replay: true };
     const { profileId } = await admitRomanSession(tx, shop, origin, sessionToken);
-    return tx.conversation.create({
+    const concurrent = await findReplay(tx);
+    if (concurrent) return { conversation: concurrent, replay: true };
+    await lockSqlResource(tx, `RomanChatStarts:${shop}`);
+    const [{ now }] = await tx.$queryRaw<{ now: Date }[]>`SELECT SYSUTCDATETIME() AS [now]`;
+    const createdAt = { gt: new Date(now.getTime() - 60 * 60 * 1_000) };
+    const profileStarts = await tx.conversation.count({
+      where: { romanProfileId: profileId, createdAt },
+    });
+    if (profileStarts >= shopperChatStartsPerHour)
+      throw new ConversationError(429, "You have started too many chats. Please try again later.");
+    const shopStarts = await tx.conversation.count({ where: { shop, createdAt } });
+    if (shopStarts >= shopChatStartsPerHour)
+      throw new ConversationError(429, "Roman is busy. Please try again later.");
+    const created = await tx.conversation.create({
       data: {
         id: randomUUID(),
         shop,
@@ -562,16 +601,25 @@ export async function createConversation(
         romanProfileId: profileId,
         ...(galleryOwnerId ? { galleryOwnerId } : {}),
         credentialHash,
+        createdAt: now,
         credentialExpiresAt: new Date(now.getTime() + credentialLifetimeMs),
       },
     });
+    return { conversation: created, replay: false };
   }, { isolationLevel: "ReadCommitted", maxWait: conversationPoolWaitMs });
+  if (replay && (conversation.shop !== shop || conversation.origin !== origin)) unauthorized();
+  if (replay && (conversation.status !== "active" ||
+      (galleryOwnerId !== undefined && conversation.galleryOwnerId !== galleryOwnerId)))
+    throw new ConversationError(409, "This chat start is no longer available. Start a new chat.");
+  const expiresAt = replay
+    ? (await authorizeCredential(conversation.id, token)).expiresAt
+    : conversation.credentialExpiresAt;
   return {
     conversationId: conversation.id,
     token,
-    expiresAt: conversation.credentialExpiresAt.toISOString(),
+    expiresAt: expiresAt.toISOString(),
     apiBaseUrl,
-    conversation: projectSnapshot({
+    conversation: replay ? await getSnapshot(conversation.id) : projectSnapshot({
       ...conversation,
       messages: [],
       toolInvocations: [],
@@ -589,21 +637,32 @@ export async function createConversation(
 
 type CredentialAuthorizationRow = Pick<
   Conversation,
-  "id" | "shop" | "origin" | "status" | "galleryOwnerId" | "romanProfileId" | "credentialHash" | "credentialExpiresAt"
+  "id" | "shop" | "origin" | "status" | "galleryOwnerId" | "romanProfileId" | "credentialHash" | "credentialExpiresAt" | "createdAt"
 > & { hasAccessToken: boolean | null; scope: string | null };
 
-export async function authorizeCredential(id: string, token: string) {
+type ConversationAuthorization = Pick<CredentialAuthorizationRow,
+  "id" | "shop" | "origin" | "status" | "galleryOwnerId" | "romanProfileId"
+> & { expiresAt: Date };
+
+export function authorizeCredential(id: string, token: string) {
+  return checkCredential(id, token, true);
+}
+
+async function checkCredential(id: string, token: string, renew: boolean): Promise<ConversationAuthorization> {
   if (!storedUuidPattern.test(id) || !/^[A-Za-z0-9_-]{43}$/.test(token))
     unauthorized();
   const [conversation] = await prisma.$queryRaw<CredentialAuthorizationRow[]>`
     SELECT c.[id], c.[shop], c.[origin], c.[status], c.[galleryOwnerId], c.[romanProfileId],
-      c.[credentialHash], c.[credentialExpiresAt],
-      CAST(CASE WHEN DATALENGTH(installation.[accessToken]) > 0 THEN 1 ELSE 0 END AS bit) AS [hasAccessToken],
-      installation.[scope]
+      c.[credentialHash], c.[credentialExpiresAt], c.[createdAt],
+      CAST(CASE WHEN DATALENGTH(installation.[accessToken]) > 0 AND (${installationEnabled})
+        AND (lifecycle.[uninstalledAt] IS NULL OR c.[createdAt] > lifecycle.[uninstalledAt])
+        THEN 1 ELSE 0 END AS bit) AS [hasAccessToken],
+      ${installationScope} AS [scope]
     FROM [dbo].[Conversation] AS c
     LEFT JOIN [dbo].[Session] AS installation
       ON installation.[id] = ${OFFLINE_SESSION_ID_PREFIX} + c.[shop]
       AND installation.[shop] = c.[shop] AND installation.[isOnline] = 0
+    LEFT JOIN [dbo].[ShopifyInstallationState] lifecycle ON lifecycle.[shop] = c.[shop]
     WHERE c.[id] = ${id}
   `;
   const suppliedHash = Buffer.from(tokenHash(token), "hex");
@@ -611,20 +670,34 @@ export async function authorizeCredential(id: string, token: string) {
     conversation?.credentialHash ?? "0".repeat(64),
     "hex",
   );
+  const now = new Date();
   if (
     expectedHash.length !== suppliedHash.length ||
     !timingSafeEqual(expectedHash, suppliedHash) ||
     !conversation ||
-    conversation.credentialExpiresAt.getTime() <= Date.now()
+    conversation.credentialExpiresAt <= now ||
+    conversation.createdAt <= customerContentCutoff(now)
   )
     unauthorized();
   if (!hasStorefrontAccess(conversation.hasAccessToken, conversation.scope)) unauthorized();
-  // Active customers renew the existing bearer; expiry remains an idle-session
-  // authorization boundary, not a lifetime conversation limit. Write at most daily.
-  let expiresAt = conversation.credentialExpiresAt;
-  if (expiresAt.getTime() < Date.now() + 24 * 60 * 60 * 1000) {
-    expiresAt = new Date(Date.now() + credentialLifetimeMs);
-    await prisma.conversation.update({ where: { id }, data: { credentialExpiresAt: expiresAt } });
+  const absoluteExpiry = conversation.createdAt.getTime() + CUSTOMER_CONTENT_RETENTION_MS;
+  let expiresAt = new Date(Math.min(conversation.credentialExpiresAt.getTime(), absoluteExpiry));
+  if (renew && conversation.status === "active" && expiresAt.getTime() < now.getTime() + 86_400_000) {
+    const renewedExpiry = new Date(Math.min(now.getTime() + credentialLifetimeMs, absoluteExpiry));
+    if (renewedExpiry > expiresAt) {
+      const renewed = await prisma.conversation.updateMany({
+        where: {
+          id,
+          status: "active",
+          credentialHash: conversation.credentialHash,
+          credentialExpiresAt: { gt: now, lt: renewedExpiry },
+        },
+        data: { credentialExpiresAt: renewedExpiry },
+      });
+      // A concurrent renewal, end or revocation may have changed this record.
+      if (!renewed.count) return checkCredential(id, token, false);
+      expiresAt = renewedExpiry;
+    }
   }
   return {
     id: conversation.id,
@@ -888,6 +961,7 @@ export async function getCurrentContext(
         conversation.selectedWindowPhotoId
           ? transaction.windowPhoto.findFirst({
               where: {
+                ...unexpiredMedia(),
                 id: conversation.selectedWindowPhotoId,
                 ownerId,
                 uploadStatus: "ready",
@@ -896,10 +970,10 @@ export async function getCurrentContext(
             })
           : null,
         modelGalleryFacts ? transaction.windowPhoto.count({
-          where: { ownerId, uploadStatus: "ready", deletedAt: null },
+          where: { ownerId, uploadStatus: "ready", deletedAt: null, ...unexpiredMedia() },
         }) : 0,
         modelGalleryFacts ? transaction.visualizationJob.findMany({
-          where: { ownerId, deletedAt: null },
+          where: { ownerId, deletedAt: null, ...unexpiredPreview() },
           select: {
             id: true,
             windowId: true,
@@ -1482,9 +1556,18 @@ export async function appendVoiceQuestionAnswer(
   });
 }
 
-export async function getBrowserToolContext(id: string, invocationId: string) {
-  const conversation = await loadConversation(prisma, id);
-  const tool = invocation(conversation, invocationId);
+export async function getBrowserToolContext(id: string, invocationId: string, claim?: ToolClaim) {
+  if (claim) validateClaim(claim);
+  const tool = await prisma.toolInvocation.findFirst({
+    where: { id: invocationId, conversationId: id },
+    select: {
+      name: true, argumentsJson: true, claimClientId: true, claimTokenHash: true,
+      conversation: { select: { origin: true } },
+    },
+  });
+  if (!tool) throw new ConversationError(404, "This storefront action could not be found.");
+  if (claim && !ownsClaim(tool, claim))
+    throw new ConversationError(401, "This storefront result belongs to another executor.");
   if (
     !isCartTool(tool.name) &&
     ![
@@ -1504,7 +1587,7 @@ export async function getBrowserToolContext(id: string, invocationId: string) {
   )
     throw new ConversationError(400, "This invocation is not a browser tool.");
   const call = storedBrowserCall(tool.name, JSON.parse(tool.argumentsJson));
-  return { origin: conversation.origin, ...call };
+  return { origin: tool.conversation.origin, ...call };
 }
 
 export type TurnWriter = <T>(
@@ -2285,7 +2368,7 @@ export async function finishTurn(
         // A persisted picker shows the uploads available when it was offered,
         // rather than acquiring later additions each time history is rendered.
         const photos = await transaction.windowPhoto.findMany({
-          where: { ownerId: conversation.galleryOwnerId, uploadStatus: "ready", deletedAt: null },
+          where: { ownerId: conversation.galleryOwnerId, uploadStatus: "ready", deletedAt: null, ...unexpiredMedia() },
           select: { id: true },
           orderBy: [{ createdAt: "desc" }, { id: "desc" }],
           take: MAX_GALLERY_PHOTOS,
@@ -2592,60 +2675,80 @@ export async function failPending(id: string): Promise<boolean> {
 export async function appendJourney(
   id: string,
   input: JourneyInput,
-): Promise<ConversationSnapshot> {
+): Promise<{ snapshot: ConversationSnapshot; observation: JourneyInput | null }> {
   const occurredAt = Date.parse(input.occurredAt);
   if (
-    !storedUuidPattern.test(input.requestId) ||
-    typeof input.title !== "string" ||
-    !input.title.trim() ||
-    input.title.length > 200 ||
-    !Number.isFinite(occurredAt) ||
-    occurredAt > Date.now() + 5 * 60 * 1000 ||
-    occurredAt < Date.now() - credentialLifetimeMs
-  )
-    throw new ConversationError(
-      400,
-      "Send a valid recent page view with a title of up to 200 characters.",
-    );
-  return withConversationWrite(id, async (transaction) => {
-    const conversation = await loadConversation(transaction, id);
+    !storedUuidPattern.test(input.requestId) || typeof input.title !== "string" ||
+    !input.title.trim() || input.title.length > 200 || !Number.isFinite(occurredAt) ||
+    occurredAt > Date.now() + 5 * 60 * 1000 || occurredAt < Date.now() - credentialLifetimeMs
+  ) throw new ConversationError(400, "Send a valid recent page view with a title of up to 200 characters.");
+  const page = storefrontPageObservation(input.path);
+  if (!page)
+    throw new ConversationError(400, "This page is not a safe storefront destination.");
+  const observation: JourneyInput = {
+    ...page,
+    requestId: input.requestId,
+    occurredAt: new Date(occurredAt).toISOString(),
+  };
+  const partsJson = JSON.stringify([{
+    type: "page_view",
+    version: 1,
+    title: observation.title,
+    path: observation.path,
+    occurredAt: observation.occurredAt,
+  }]);
+  const recorded = await withConversationWrite(id, async (tx) => {
+    const conversation = await tx.conversation.findUnique({ where: { id } });
+    if (!conversation)
+      throw new ConversationError(404, "This chat could not be found. Start a new chat.");
     requireActive(conversation);
-    if (!isStorefrontPagePath(input.path, conversation.origin))
-      throw new ConversationError(
-        400,
-        "This page is not a safe storefront destination.",
-      );
-    const partsJson = JSON.stringify([
-      {
-        type: "page_view",
-        version: 1,
-        title: input.title.trim(),
-        path: input.path,
-        occurredAt: new Date(occurredAt).toISOString(),
-      },
-    ]);
-    const existing = conversation.messages.find(
-      (message) =>
-        message.role === "context" && message.requestId === input.requestId,
-    );
-    if (existing) {
-      if (existing.partsJson !== partsJson)
-        throw new ConversationError(
-          400,
-          "This journey request ID already has different data.",
-        );
-      return projectSnapshot(conversation);
-    }
-    const claimed = await transaction.conversation.updateMany({
-      where: { id, status: "active", nextSequence: conversation.nextSequence },
-      data: { nextSequence: { increment: 1 }, revision: { increment: 1 } },
+    const existing = await tx.conversationMessage.findUnique({
+      where: { conversationId_requestId_role: { conversationId: id, requestId: input.requestId, role: "context" } },
+      select: { partsJson: true },
     });
-    if (!claimed.count)
-      throw new ConversationError(
-        409,
-        "The conversation changed. Retry this page view.",
-      );
-    await transaction.conversationMessage.create({
+    if (existing) {
+      const [previous] = JSON.parse(existing.partsJson) as ConversationPart[];
+      // Old rows used caller-supplied titles. Path and time still identify the same observation.
+      if (previous?.type !== "page_view" || previous.path !== observation.path ||
+          previous.occurredAt !== observation.occurredAt)
+        throw new ConversationError(400, "This journey request ID already has different data.");
+      return false;
+    }
+    if (conversation.journeyEventCount >= maxJourneyEventsPerChat)
+      throw new ConversationError(429, "This chat has reached its page-history limit.");
+
+    await lockSqlResource(tx, `RomanJourney:${conversation.shop}`);
+    const shopperScope = `profile:${conversation.romanProfileId ?? id}`;
+    const shopScope = `shop:${conversation.shop}`;
+    // Hold the shop lock while reserving both short rate windows and inserting the event.
+    const budgets = await tx.$queryRaw<{ scope: string; events: number }[]>`
+      DECLARE @now DATETIME2 = SYSUTCDATETIME();
+      DECLARE @scopes TABLE ([scope] NVARCHAR(300) PRIMARY KEY);
+      INSERT INTO @scopes ([scope]) VALUES (${shopperScope}), (${shopScope});
+      INSERT INTO [dbo].[ConversationJourneyBudget] ([scope], [windowStartedAt], [events])
+        SELECT s.[scope], @now, 0 FROM @scopes AS s WHERE NOT EXISTS (
+          SELECT 1 FROM [dbo].[ConversationJourneyBudget] AS b WHERE b.[scope] = s.[scope]
+        );
+      UPDATE b SET
+        [events] = CASE WHEN b.[windowStartedAt] <= DATEADD(minute, -1, @now) THEN 1 ELSE b.[events] + 1 END,
+        [windowStartedAt] = CASE WHEN b.[windowStartedAt] <= DATEADD(minute, -1, @now) THEN @now ELSE b.[windowStartedAt] END
+      OUTPUT inserted.[scope], inserted.[events]
+      FROM [dbo].[ConversationJourneyBudget] AS b JOIN @scopes AS s ON s.[scope] = b.[scope];
+    `;
+    if (budgets.length !== 2) throw new Error("Could not reserve storefront page history capacity.");
+    if (budgets.some(({ scope, events }) => events > (scope === shopperScope
+      ? shopperJourneyEventsPerMinute : shopJourneyEventsPerMinute)))
+      throw new ConversationError(429, "Roman has reached its page-history rate limit.");
+
+    await tx.conversation.update({
+      where: { id },
+      data: {
+        nextSequence: { increment: 1 },
+        revision: { increment: 1 },
+        journeyEventCount: { increment: 1 },
+      },
+    });
+    await tx.conversationMessage.create({
       data: {
         id: randomUUID(),
         conversationId: id,
@@ -2657,20 +2760,27 @@ export async function appendJourney(
         completedAt: new Date(),
       },
     });
-    return projectSnapshot(await loadConversation(transaction, id));
+    return true;
   });
+  return { snapshot: await getSnapshot(id), observation: recorded ? observation : null };
 }
 
 export async function endConversation(
   id: string,
 ): Promise<ConversationSnapshot> {
-  return withConversationWrite(id, async (transaction) => {
-    const conversation = await loadConversation(transaction, id);
-    if (conversation.status === "ended") return projectSnapshot(conversation);
+  await withConversationWrite(id, async (transaction) => {
+    const conversation = await transaction.conversation.findUnique({
+      where: { id },
+      select: { status: true, credentialExpiresAt: true },
+    });
+    if (!conversation) throw new ConversationError(404, "This conversation could not be found.");
+    if (conversation.status === "ended") return;
+    const expiresAt = new Date(Math.min(conversation.credentialExpiresAt.getTime(), Date.now() + endedCredentialGraceMs));
     await transaction.conversation.update({
       where: { id },
       data: {
         status: "ended",
+        credentialExpiresAt: expiresAt,
         pendingRequestId: null,
         pendingTurnExpiresAt: null,
         revision: { increment: 1 },
@@ -2691,8 +2801,8 @@ export async function endConversation(
       "The conversation ended before this storefront action completed.",
     );
     await closeConversationVoiceSessions(transaction, id);
-    return projectSnapshot(await loadConversation(transaction, id));
   });
+  return getSnapshot(id);
 }
 
 function pendingAssistant(
@@ -2740,7 +2850,7 @@ function validateClaim(claim: ToolClaim) {
     throw new ConversationError(400, "Send a valid catalog executor claim.");
 }
 
-function ownsClaim(tool: StoredTool, claim: ToolClaim): boolean {
+function ownsClaim(tool: Pick<StoredTool, "claimClientId" | "claimTokenHash">, claim: ToolClaim): boolean {
   const expected = Buffer.from(tool.claimTokenHash ?? "0".repeat(64), "hex");
   const supplied = Buffer.from(tokenHash(claim.claimToken), "hex");
   return (
@@ -2912,7 +3022,7 @@ export async function takeBrowserToolDelivery(
 ): Promise<BrowserToolOutcome | undefined> {
   const row = await prisma.toolInvocation.findFirst({
     where: { id: invocationId, conversationId: id },
-    select: { status: true, deliveryJson: true },
+    select: { name: true, status: true, deliveryJson: true, catalogSourceVerified: true },
   });
   if (row?.status === "pending" || row?.status === "running") return undefined;
   if (row?.deliveryJson) {
@@ -2920,7 +3030,13 @@ export async function takeBrowserToolDelivery(
       where: { id: invocationId, conversationId: id, deliveryJson: { not: null } },
       data: { deliveryJson: null },
     });
-    if (consumed.count) return JSON.parse(row.deliveryJson);
+    if (consumed.count) {
+      const outcome = JSON.parse(row.deliveryJson) as BrowserToolOutcome;
+      if ((row.name === "get_product_guides" || row.name === "discover_guides") &&
+        !row.catalogSourceVerified && !("error" in outcome))
+        return { error: "The storefront guide lookup needs fresh verification." };
+      return outcome;
+    }
   }
   throw new Error("This storefront action is no longer waiting for delivery.");
 }
@@ -2934,6 +3050,7 @@ export async function completeToolInvocation(
     catalogQueries?: CatalogQueryOutcome[];
     catalogError?: CatalogQueryError;
     retryAfterSeconds?: number;
+    catalogSourceVerified?: boolean;
     error?: string;
     outcome?:
       | StoredActionResult
@@ -3143,6 +3260,8 @@ export async function completeToolInvocation(
         error,
         resultJson,
         deliveryJson: JSON.stringify(delivery),
+        catalogSourceVerified: result.catalogSourceVerified === true &&
+          (tool.name === "get_product_guides" || tool.name === "discover_guides"),
         completedAt,
       },
     });

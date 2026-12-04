@@ -2,6 +2,7 @@
 set -euo pipefail
 
 script=$(cd "$(dirname "$0")" && pwd)/select-release.sh
+promote=$(dirname "$script")/promote-release.sh
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 export RUNNER_TEMP="$root/run" DEFAULT_BRANCH=main GITHUB_REPOSITORY=test/roman
@@ -56,3 +57,32 @@ for change in '.event="pull_request"' '.conclusion="failure"' '.head_branch="oth
 done
 echo changed >> "$FIXTURES/ci/storefront.tar.gz"
 reject bash "$script"
+
+# Verify the approved configuration travels in the actual promotion receipt.
+# skopeo is the registry boundary and the configuration check must precede it.
+cat > "$root/bin/skopeo" <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+printf '%s\n' "$1" >> "$REGISTRY_CALLS"
+case "$1" in
+  inspect) echo "$IMAGE_DIGEST" ;;
+  login) cat >/dev/null ;;
+  copy) ;;
+  *) exit 1 ;;
+esac
+MOCK
+chmod +x "$root/bin/skopeo"
+export IMAGE_REPOSITORY=registry.example.com/roman SHOPIFY_CONFIG=production
+export SHOPIFY_API_KEY=0123456789abcdef0123456789abcdef SHOPIFY_VERSION=roman-test
+export EVIDENCE_URL=https://example.com/changes/1 GITHUB_RUN_ID=56 GITHUB_RUN_ATTEMPT=1
+export GITHUB_STEP_SUMMARY="$root/summary" REGISTRY_USERNAME=fixture REGISTRY_PASSWORD=fixture
+export REGISTRY_CALLS="$root/registry-calls"
+reject env -u SHOPIFY_CONFIG_SHA256 bash "$promote"
+reject env SHOPIFY_CONFIG_SHA256=unapproved bash "$promote"
+SHOPIFY_CONFIG_SHA256="$(printf '%064d' 9)"
+export SHOPIFY_CONFIG_SHA256
+reject env SHOPIFY_CONFIG=local bash "$promote"
+test ! -e "$REGISTRY_CALLS"
+bash "$promote"
+jq -e --arg hash "$SHOPIFY_CONFIG_SHA256" --arg config "$SHOPIFY_CONFIG" \
+  '.shopifyConfigSha256 == $hash and .shopifyConfig == $config' "$RUNNER_TEMP/roman-release/promotion.json" >/dev/null

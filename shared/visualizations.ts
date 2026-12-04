@@ -3,6 +3,7 @@ import { isPhotoAnalysisStatusDto, type PhotoAnalysisStatusDto } from "./room-an
 export const GALLERY_STORAGE_KEY = "roman-gallery-v1";
 export const DEFAULT_UPLOAD_TITLE = "Uploaded image";
 export const MAX_GALLERY_PHOTOS = 100;
+export const GALLERY_UPLOAD_CHAT_HEADER = "X-Roman-Upload-Chat";
 
 /** Private Gallery DTOs contain metadata only, never credentials or image bytes. */
 export interface WindowPhotoDto {
@@ -60,6 +61,7 @@ export interface VisualizationReference {
 export interface VisualizationPreparation {
   productPath: string;
   productTitle?: string;
+  variantId?: string;
   references: VisualizationReference[];
 }
 export type PhotoPresentation =

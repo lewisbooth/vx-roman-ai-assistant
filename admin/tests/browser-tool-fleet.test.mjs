@@ -15,7 +15,7 @@ const previousPrisma = global.prismaGlobal;
 const bundle = await build({
   stdin: {
     contents: `export { requestBrowserTool, claimBrowserTool, submitBrowserToolResult } from "./admin/conversations/browser-tools.server";
-      export { createConversation, beginTurn, endConversation, getSnapshot, createToolInvocation } from "./admin/conversations/repository.server";`,
+      export { createConversation, beginTurn, endConversation, getSnapshot, createToolInvocation, takeBrowserToolDelivery } from "./admin/conversations/repository.server";`,
     resolveDir: process.cwd(),
   },
   bundle: true, write: false, format: "cjs", platform: "node", external: ["@prisma/client"],
@@ -94,6 +94,28 @@ test("the model owner receives a claimed catalog result submitted on a second No
   } finally {
     abort.abort();
     await owner.catch(() => {});
+  }
+});
+
+test("replacement runners ignore guide deliveries without a verified catalog source", async () => {
+  const { conversationId: id } = await createTestConversation(api, shop, origin);
+  const { assistantId } = await api.beginTurn(id, { requestId: randomUUID(), text: "How do I measure?" });
+  const productPath = "/products/shade";
+  const outcome = {
+    status: "found", productPath,
+    guides: [{ kind: "measuring", url: origin + "/cdn/shop/files/Shade_Guide.pdf" }],
+  };
+  for (const verified of [false, true]) {
+    const invocation = await api.createToolInvocation(id, assistantId, {
+      providerCallId: randomUUID(), name: "get_product_guides", arguments: { productPath },
+    });
+    await database.toolInvocation.update({
+      where: { id: invocation.id },
+      data: { status: "complete", catalogSourceVerified: verified, deliveryJson: JSON.stringify(outcome) },
+    });
+    assert.deepEqual(await api.takeBrowserToolDelivery(id, invocation.id), verified
+      ? outcome
+      : { error: "The storefront guide lookup needs fresh verification." });
   }
 });
 

@@ -1,4 +1,5 @@
 import { useContext, type ReactNode } from "react";
+import { parseInformationalNavigation } from "../../../shared/navigation-tool";
 import { RomanViewContext } from "./views";
 import type { StorefrontNavigation } from "../navigation/shared";
 import { readStoreSupport } from "../tools/store-support";
@@ -25,26 +26,15 @@ export function StorefrontLink({
 }) {
   const showView = useContext(RomanViewContext);
   if (isPdfLink(url)) return null;
-  let href: string | undefined;
+  const label = <span className={className}>{children}</span>;
   try {
-    const target = new URL(url, window.location.origin);
-    // Product choice goes through Roman to preserve selection and task context.
-    // Historical prose links cannot bypass that conversation.
-    if (/(?:^|\/)(?:products|collections)(?:\/|$)/i.test(target.pathname))
-      return <span className={className}>{children}</span>;
-    if (
-      target.origin === window.location.origin &&
-      /^https?:$/.test(target.protocol) &&
-      !target.username &&
-      !target.password
-    )
-      href = target.href;
-    else if (
-      target.protocol === "https:" &&
-      !target.username &&
-      !target.password &&
-      readStoreSupport().contactUrl === target.href
-    )
+    const origin = window.location.origin;
+    const target = new URL(url, origin);
+    if (!/^https?:$/.test(target.protocol) || target.username || target.password)
+      return label;
+    if (target.origin !== origin) {
+      if (target.protocol !== "https:" || readStoreSupport().contactUrl !== target.href)
+        return label;
       return (
         <a
           href={target.href}
@@ -55,39 +45,33 @@ export function StorefrontLink({
           {children}
         </a>
       );
-  } catch {
-    /* Invalid remote links render as text, never as an executable URL. */
-  }
-
-  if (!href) return <span className={className}>{children}</span>;
-  return (
-    <a
-      href={href}
-      className={className}
-      onClick={(event) => {
-        if (
-          event.defaultPrevented ||
-          event.button !== 0 ||
-          event.metaKey ||
-          event.ctrlKey ||
-          event.shiftKey ||
-          event.altKey
-        )
-          return;
-        event.preventDefault();
-        if (
-          showView &&
-          /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?cart\/?$/i.test(
-            new URL(href).pathname,
+    }
+    const { path, isCart } = parseInformationalNavigation(
+      target.pathname + target.search + target.hash,
+    );
+    return (
+      <a
+        href={new URL(path, origin).href}
+        className={className}
+        onClick={(event) => {
+          if (
+            event.defaultPrevented ||
+            event.button !== 0 ||
+            event.metaKey ||
+            event.ctrlKey ||
+            event.shiftKey ||
+            event.altKey
           )
-        ) {
-          showView("cart");
-          return;
-        }
-        void navigation.navigate(href);
-      }}
-    >
-      {children}
-    </a>
-  );
+            return;
+          event.preventDefault();
+          if (showView && isCart) showView("cart");
+          else void navigation.navigate(path, undefined, { source: "model" });
+        }}
+      >
+        {children}
+      </a>
+    );
+  } catch {
+    return label;
+  }
 }

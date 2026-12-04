@@ -1,13 +1,21 @@
 import { Prisma, type ConversationMessage } from "@prisma/client";
 
-type MessageFact = "navigation" | "page" | "question" | "customer" | "speech" | "mediaIntent";
+const factColumns = {
+  navigation: "evidenceNavigation",
+  page: "evidencePage",
+  question: "evidenceQuestion",
+  customer: "role",
+  speech: "evidenceSpeech",
+  mediaIntent: "evidenceMediaIntent",
+} as const;
+type MessageFact = keyof typeof factColumns;
 
-const pageEvidence = Prisma.sql`
-  [status] = N'complete'
-  AND ([partsJson] LIKE N'%"type":"navigation"%' OR [partsJson] LIKE N'%"type":"page_view"%')
-`;
+// SQL owns the derived flags. Project only the public Prisma message shape.
+const messageColumns = Prisma.raw(
+  Object.values(Prisma.ConversationMessageScalarFieldEnum).map((column) => `message.[${column}]`).join(", "),
+);
 
-/** Scan only completed context page events when reconstructing a guide visit. */
+/** Seek completed context page events when reconstructing a guide visit. */
 export function readPageObservationRows(
   transaction: Prisma.TransactionClient,
   id: string,
@@ -15,8 +23,10 @@ export function readPageObservationRows(
   limit: number,
 ) {
   return transaction.$queryRaw<ConversationMessage[]>(Prisma.sql`
-    SELECT TOP (${limit}) * FROM [ConversationMessage]
-    WHERE [conversationId] = ${id} AND [role] = N'context' AND ${pageEvidence}
+    SELECT TOP (${limit}) ${messageColumns}
+    FROM [dbo].[ConversationMessage] AS message
+      WITH (FORCESEEK ([ConversationMessage_conversationId_evidenceGuidePage_sequence_idx] ([conversationId], [evidenceGuidePage])))
+    WHERE [conversationId] = ${id} AND [evidenceGuidePage] = CONVERT(bit, 1)
       ${before === undefined ? Prisma.empty : Prisma.sql`AND [sequence] < ${before}`}
     ORDER BY [sequence] DESC
   `);
@@ -28,39 +38,29 @@ export async function readCurrentEvidence(
   id: string,
   includeMediaIntent: boolean,
 ) {
-  const mediaSequence = includeMediaIntent
-    ? Prisma.sql`MAX(CASE WHEN [status] = N'complete' AND [partsJson] LIKE N'%"customerIntent":true%'
-                THEN [sequence] END)`
-    : Prisma.sql`CAST(NULL AS int)`;
-  // Azure SQL cannot filter an index with LIKE. Evaluate all predicates in one
-  // conversation-scoped pass and project only their original timeline rows.
+  const facts = (Object.keys(factColumns) as MessageFact[]).filter(
+    (fact) => fact !== "mediaIntent" || includeMediaIntent,
+  );
+  // Each fact seeks to one ordered key. Keep the message results in one
+  // statement so concurrent writes cannot mix them across SQL snapshots.
+  const latest = facts.map((fact) => {
+    const column = Prisma.raw(`[${factColumns[fact]}]`);
+    const index = Prisma.raw(`[ConversationMessage_conversationId_${factColumns[fact]}_sequence_idx]`);
+    const match = fact === "customer" ? Prisma.sql`N'user'` : Prisma.sql`CONVERT(bit, 1)`;
+    return Prisma.sql`
+      SELECT ${fact} AS [fact], evidence.*
+      FROM (
+        SELECT TOP (1) ${messageColumns}
+        FROM [dbo].[ConversationMessage] AS message
+          WITH (FORCESEEK (${index} ([conversationId], ${column})))
+        WHERE [conversationId] = ${id} AND ${column} = ${match}
+        ORDER BY [sequence] DESC
+      ) AS evidence
+    `;
+  });
   const [messages, caption] = await Promise.all([
     transaction.$queryRaw<Array<ConversationMessage & { fact: MessageFact }>>(Prisma.sql`
-      WITH latest AS (
-        SELECT [conversationId],
-          MAX(CASE WHEN [status] = N'complete' AND [partsJson] LIKE N'%"type":"navigation"%'
-              THEN [sequence] END) AS [navigation],
-          MAX(CASE WHEN ${pageEvidence} THEN [sequence] END) AS [page],
-          MAX(CASE WHEN [status] = N'complete' AND [partsJson] LIKE N'%"type":"question"%'
-              THEN [sequence] END) AS [question],
-          MAX(CASE WHEN [role] = N'user' THEN [sequence] END) AS [customer],
-          MAX(CASE WHEN [role] = N'context' AND [partsJson] LIKE N'%"type":"voice_turn"%'
-              THEN [sequence] END) AS [speech],
-          ${mediaSequence} AS [mediaIntent]
-        FROM [ConversationMessage]
-        WHERE [conversationId] = ${id}
-        GROUP BY [conversationId]
-      )
-      SELECT evidence.[fact], message.*
-      FROM latest
-      CROSS APPLY (VALUES
-        (N'navigation', latest.[navigation]), (N'page', latest.[page]),
-        (N'question', latest.[question]), (N'customer', latest.[customer]),
-        (N'speech', latest.[speech]), (N'mediaIntent', latest.[mediaIntent])
-      ) AS evidence ([fact], [sequence])
-      JOIN [ConversationMessage] AS message
-        ON message.[conversationId] = latest.[conversationId]
-        AND message.[sequence] = evidence.[sequence]
+      ${Prisma.join(latest, " UNION ALL ")}
     `),
     transaction.voiceTranscript.findFirst({
       where: { conversationId: id, role: "user" },

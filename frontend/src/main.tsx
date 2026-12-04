@@ -9,6 +9,7 @@ import { createConversationClient } from "./session/client";
 import { createStorefrontExecutor } from "./session/storefront-executor";
 import { createJourneyObserver } from "./session/journey";
 import { createComposerFocus } from "./chat/composer-focus";
+import { ClearCartConfirmation, createClearCartConfirmation } from "./chat/ClearCartConfirmation";
 import { createAssistantViewport } from "./assistant-viewport";
 import { createStorefrontScroll } from "./storefront-scroll";
 import { createStorefrontCartNotification } from "./storefront-cart-notification";
@@ -43,6 +44,8 @@ export function mountAssistant(
   );
   const cartNotification = createStorefrontCartNotification();
   const navigation = createStorefrontNavigation(host, storefrontScroll);
+  const clearCartConfirmation = createClearCartConfirmation();
+  let sidebarOpen = false;
   const tools = createAssistantTools(
     host,
     navigation,
@@ -51,6 +54,9 @@ export function mountAssistant(
       if (!navigateView) throw new Error("Roman is still loading. Please try again.");
       await navigateView(view === "chat" ? "/" : `/${view}`);
     },
+    (itemCount, signal) => sidebarOpen
+      ? clearCartConfirmation.request(itemCount, signal)
+      : Promise.resolve(false),
   );
   const executor = createStorefrontExecutor(tools);
   const session = createConversationClient(executor);
@@ -62,7 +68,6 @@ export function mountAssistant(
   let stylesReady = false;
   let readyTimer: number | undefined;
   let stylesheetTimer: number | undefined;
-  let sidebarOpen = false;
   const composerFocus = createComposerFocus(container);
   const viewport = createAssistantViewport(host);
   const stylesheet = document.createElement("link");
@@ -120,6 +125,7 @@ export function mountAssistant(
           onError={onError}
           onNavigate={(navigate) => { navigateView = navigate; }}
         />
+        <ClearCartConfirmation confirmation={clearCartConfirmation} />
       </StrictMode>,
     );
   } catch (error) {
@@ -158,7 +164,10 @@ export function mountAssistant(
         storefrontScroll.setLocked(open);
         cartNotification.setOpen(open);
         viewport.setOpen(open);
-        if (!open) composerFocus.cancel();
+        if (!open) {
+          composerFocus.cancel();
+          clearCartConfirmation.cancel();
+        }
         navigation.setSidebarOpen(open);
         session.setOpen(open);
         const { voice, conversation } = session.getSnapshot();

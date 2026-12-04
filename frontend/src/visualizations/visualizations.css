@@ -58,6 +58,9 @@
 .roman-visualization-gallery { display: flex; flex-direction: column; gap: 42px; }
 .roman-gallery-section-heading { margin-bottom: 20px; text-align: center; }
 .roman-gallery-section-heading h2 { margin: 0; }
+.roman-gallery-privacy { align-self: center; text-align: center; }
+.roman-gallery-privacy p { margin: 0 0 10px; }
+.roman-gallery-privacy-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
 .roman-media-grid { display: flex; flex-wrap: wrap; justify-content: center; gap: 20px; list-style: none; margin: 0; padding: 0; }
 .roman-media-grid > li { min-width: 0; max-width: 100%; }
 .roman-media-grid .roman-visualization-card { width: 100%; }

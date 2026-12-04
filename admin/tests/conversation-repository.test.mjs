@@ -151,6 +151,21 @@ test("simultaneous chat starts share one admission scoped to the shop and origin
   assert.equal(await database.romanSession.count({ where: { profileId: authorized.romanProfileId } }), 1);
 });
 
+test("a start request replays its bearer and does not consume the browser's independent chat allowance", async () => {
+  const sessionToken = randomBytes(32).toString("base64url");
+  const requestId = randomUUID();
+  const create = () => repository.createConversation(shop, origin, sessionToken, undefined, requestId);
+  const [first, replay] = await Promise.all([create(), create()]);
+  assert.equal(replay.conversationId, first.conversationId);
+  assert.equal(replay.token, first.token);
+  for (let index = 1; index < 12; index++)
+    await repository.createConversation(shop, origin, sessionToken);
+  await assert.rejects(repository.createConversation(shop, origin, sessionToken), { status: 429 });
+  assert.equal((await create()).token, first.token);
+  assert.equal(await database.conversation.count(), 12);
+  assert.ok((await createTestConversation(repository, shop, origin)).conversationId);
+});
+
 test("historic chats without a shopper profile remain readable and cannot admit a new turn", async () => {
   const legacy = await database.conversation.create({ data: {
     id: randomUUID(), shop, origin, credentialHash: randomBytes(32).toString("hex"),
@@ -1594,6 +1609,39 @@ test("valid activity renews a near-expiry credential without reviving expired or
   assert.ok(new Date(renewed.credentialExpiresAt ?? renewed.expiresAt).getTime() > Date.now() + 6 * 86400_000);
 });
 
+test("active chat renewal stops at the absolute content-retention boundary", async () => {
+  const { conversationId: id, token } = await createTestConversation(repository, shop, origin);
+  const now = Date.now();
+  const retentionMs = 90 * 86_400_000;
+  const createdAt = new Date(now - retentionMs + 3_600_000);
+  await database.conversation.update({
+    where: { id },
+    data: { createdAt, credentialExpiresAt: new Date(now + 60_000) },
+  });
+  const authorized = await repository.authorizeCredential(id, token);
+  assert.equal(authorized.expiresAt.getTime(), createdAt.getTime() + retentionMs);
+  await database.conversation.update({
+    where: { id }, data: { createdAt: new Date(now - retentionMs - 60_000) },
+  });
+  await assert.rejects(repository.authorizeCredential(id, token), { status: 401 });
+});
+
+test("an ended chat preserves a short read window and does not renew", async () => {
+  const { conversationId: id, token } = await createTestConversation(repository, shop, origin);
+  const start = Date.now();
+  await repository.endConversation(id);
+  const { status, expiresAt } = await repository.authorizeCredential(id, token);
+  assert.equal(status, "ended");
+  assert.ok(expiresAt.getTime() >= start + 15 * 60_000);
+  assert.ok(expiresAt.getTime() <= Date.now() + 15 * 60_000);
+  await repository.endConversation(id);
+  assert.equal((await repository.authorizeCredential(id, token)).expiresAt.getTime(), expiresAt.getTime());
+  await database.conversation.update({
+    where: { id }, data: { credentialExpiresAt: new Date(start - 1) },
+  });
+  await assert.rejects(repository.authorizeCredential(id, token), { status: 401 });
+});
+
 test("private window and layer notes and a model-owned checkpoint commit with the reply and survive reload", async () => {
   const {conversationId:id}=await createTestConversation(repository, shop,origin);
   const turn=await repository.beginTurn(id,{requestId:randomUUID(),text:"A blind and curtains for the kitchen, then the bedroom"});
@@ -2052,7 +2100,7 @@ test("plain text claims commit before constructing the model and public snapshot
     assert.equal(started.history[0].text, "Help me measure.");
   });
   const commit = queries.findIndex((query) => /^COMMIT\b/.test(query));
-  const evidence = queries.findIndex((query) => /WITH\s+latest\s+AS\s*\(/i.test(query));
+  const evidence = queries.findIndex((query) => /FORCESEEK .*ConversationMessage_conversationId_evidenceNavigation_sequence_idx/i.test(query));
   assert.ok(commit >= 0 && evidence > commit, queries.join("\n"));
 });
 
@@ -2273,11 +2321,12 @@ test("journey and turns share one durable order with idempotent revisions and un
     origin,
   );
   const page = pageView();
-  const first = await repository.appendJourney(id, page);
+  const { snapshot: first, observation } = await repository.appendJourney(id, page);
+  assert.equal(observation.path, page.path);
   assert.equal(first.revision, 1);
   assert.equal(first.messages[0].role, "context");
   assert.equal(first.messages[0].parts[0].title, "Blackout blinds");
-  assert.deepEqual(await repository.appendJourney(id, page), first);
+  assert.deepEqual(await repository.appendJourney(id, page), { snapshot: first, observation: null });
   await assert.rejects(
     repository.appendJourney(id, { ...page, path: "/cart" }),
     { status: 400 },
@@ -2290,7 +2339,7 @@ test("journey and turns share one durable order with idempotent revisions and un
   assert.equal(turn.history.at(-1).source, "application_state");
   assert.match(turn.history.at(-1).text, /\/collections\/blackout-blinds/);
   assert.equal(turn.history.filter((row) => row.text.includes("/collections/blackout-blinds")).length, 1);
-  const nextPage = await repository.appendJourney(
+  const { snapshot: nextPage } = await repository.appendJourney(
     id,
     pageView({ path: "/products/blind" }),
   );
@@ -2316,7 +2365,7 @@ test("journey and turns share one durable order with idempotent revisions and un
   );
 });
 
-test("journey rejects sensitive URLs and unbounded timestamps but continues beyond 200 page views", async () => {
+test("journey rejects sensitive URLs and timestamps and stops growing once chat history is full", async () => {
   const { conversationId: id } = await createTestConversation(
     repository,
     shop,
@@ -2356,12 +2405,14 @@ test("journey rejects sensitive URLs and unbounded timestamps but continues beyo
     });
   }
   assert.equal((await repository.getSnapshot(id)).revision, 0);
-  await repository.appendJourney(id, pageView({ path: "/cart" }));
+  const persisted = pageView({ path: "/cart", title: "Private customer heading" });
+  await repository.appendJourney(id, persisted);
   const row = await database.conversationMessage.findFirstOrThrow({
     where: { conversationId: id },
   });
+  assert.equal(JSON.parse(row.partsJson)[0].title, "Cart");
   await database.conversationMessage.createMany({
-    data: Array.from({ length: 199 }, (_, index) => ({
+    data: Array.from({ length: 510 }, (_, index) => ({
       ...row,
       id: randomUUID(),
       requestId: randomUUID(),
@@ -2370,12 +2421,15 @@ test("journey rejects sensitive URLs and unbounded timestamps but continues beyo
   });
   await database.conversation.update({
     where: { id },
-    data: { nextSequence: 200 },
+    data: { nextSequence: 511, journeyEventCount: 511 },
   });
-  await repository.appendJourney(id, pageView());
+  const final = await repository.appendJourney(id, pageView());
+  assert.equal(final.snapshot.history.end, 512);
+  await assert.rejects(repository.appendJourney(id, pageView()), { status: 429 });
+  assert.equal((await repository.appendJourney(id, persisted)).observation, null);
   assert.equal(
     await database.conversationMessage.count({ where: { conversationId: id } }),
-    201,
+    512,
   );
 });
 
@@ -2616,7 +2670,7 @@ test("model history shares the active blind with the UI and distinguishes hidden
   await repository.appendJourney(id, { requestId: randomUUID(), title: "Different hidden blind", path: "/products/different-hidden", occurredAt: new Date().toISOString() });
   const history = await repository.getModelHistory(id);
   assert.match(history.at(-1).text, /"activeBlind":\{"path":"\/products\/chosen-blind","title":"Chosen blind"\}/);
-  assert.match(history.at(-1).text, /"backgroundPage":\{"title":"Different hidden blind","path":"\/products\/different-hidden"\}/);
+  assert.match(history.at(-1).text, /"backgroundPage":\{"title":"Different hidden","path":"\/products\/different-hidden"\}/);
   assert.equal(history.at(-1).source, "application_state");
   await repository.endConversation(id);
   assert.match((await repository.getModelHistory(id)).at(-1).text, /"activeBlind":null/);
@@ -2632,8 +2686,8 @@ test("confirmed navigation persists once before text or voice completion and ret
     const claim = executor();
     await repository.appendJourney(id, {
       requestId: randomUUID(),
-      title: "Manually viewed page",
-      path: "/pages/measuring",
+      title: "A private theme-rendered heading",
+      path: "/collections/measuring",
       occurredAt: new Date().toISOString(),
     });
     await repository.claimToolInvocation(id, tool.id, claim);
@@ -2677,7 +2731,8 @@ test("confirmed navigation persists once before text or voice completion and ret
       events,
     );
     const history = JSON.stringify(await repository.getModelHistory(id));
-    assert.match(history, /Manually viewed page/);
+    assert.match(history, /Measuring/);
+    assert.doesNotMatch(history, /A private theme-rendered heading/);
     assert.match(history, /Application state.*\/search/);
     assert.doesNotMatch(history, /q=roller|#results/);
   }
@@ -3390,7 +3445,7 @@ async function guideLookup(id, assistantId, outcome = guideOutcome()) {
 
 test("only the current observed page's verified native limits carry to the next measuring turn", async () => {
   const { conversationId: id } = await createTestConversation(repository, shop, origin);
-  const firstPage = await repository.appendJourney(id, pageView({ path: guidePath }));
+  const { snapshot: firstPage } = await repository.appendJourney(id, pageView({ path: guidePath }));
   // Separate the observation timestamp from the synthetic browser completion.
   await database.conversationMessage.update({ where: { id: firstPage.messages[0].id },
     data: { createdAt: new Date(Date.now() - 1000) } });
@@ -3432,7 +3487,7 @@ test("only the current observed page's verified native limits carry to the next 
   });
   const beforeSwitch = await repository.getSnapshot(id);
   assert.equal(beforeSwitch.current.measurementRange.range.max, 2200);
-  const sameBlindPage = await repository.appendJourney(id, pageView({ path: `/collections/all${guidePath}` }));
+  const { snapshot: sameBlindPage } = await repository.appendJourney(id, pageView({ path: `/collections/all${guidePath}` }));
   assert.equal(sameBlindPage.current.pendingQuestion.invocationId, beforeSwitch.current.pendingQuestion.invocationId);
   assert.equal(sameBlindPage.current.measurementRange, undefined);
   await repository.appendJourney(id, pageView({ path: "/products/other" }));

@@ -11,6 +11,7 @@ import {
   estimateImageUsage,
   parseImageRateSnapshot,
 } from "../pricing/image-estimate.server";
+import { customerContentCutoff, unexpiredMedia, unexpiredPreview } from "../retention/cutoff.server";
 import {
   getConversationCostSummaries,
   getShopCostSummary,
@@ -198,6 +199,8 @@ export async function getConversationInspection(
     select: { ...conversationSummary, origin: true, galleryOwnerId: true },
   });
   if (!row) return null;
+  const cutoff = customerContentCutoff();
+  const contentExpired = row.createdAt <= cutoff;
 
   // Direct findMany queries apply the limits in SQL. Each query rechecks the shop.
   const scope = { conversationId: id, conversation: { shop } };
@@ -213,12 +216,12 @@ export async function getConversationInspection(
   });
   const [text, captions, tools, calls, voices, attempts, usage, costs] =
     await Promise.all([
-      prisma.conversationMessage.findMany({
+      contentExpired ? [] : prisma.conversationMessage.findMany({
         where: transcriptWhere,
         orderBy: { sequence: "asc" },
         take,
       }),
-      prisma.voiceTranscript.findMany({
+      contentExpired ? [] : prisma.voiceTranscript.findMany({
         where: transcriptWhere,
         orderBy: { sequence: "asc" },
         take,
@@ -231,7 +234,7 @@ export async function getConversationInspection(
           status: true,
           createdAt: true,
           completedAt: true,
-          error: true,
+          error: !contentExpired,
         },
       }),
       prisma.modelUsage.findMany({
@@ -251,7 +254,7 @@ export async function getConversationInspection(
           ...voiceCostFields,
           status: true,
           closedAt: true,
-          error: true,
+          error: !contentExpired,
         },
       }),
       prisma.imageGenerationAttempt.findMany({
@@ -289,9 +292,7 @@ export async function getConversationInspection(
       pageText,
       row.origin,
     ),
-  }).filter(
-    (message) => message.parts.length > 0 || message.status === "failed",
-  );
+  });
 
   const windowIds = new Set<string>();
   const jobIds = new Set<string>();
@@ -311,6 +312,7 @@ export async function getConversationInspection(
           where: {
             id: { in: [...windowIds] },
             owner: { shop },
+            ...unexpiredMedia(cutoff),
             OR: [
               { conversationId: id },
               ...(row.galleryOwnerId ? [{ ownerId: row.galleryOwnerId }] : []),
@@ -329,7 +331,11 @@ export async function getConversationInspection(
       : [],
     jobIds.size
       ? prisma.visualizationJob.findMany({
-          where: { ...scope, id: { in: [...jobIds] } },
+          where: {
+            ...scope,
+            id: { in: [...jobIds] },
+            ...unexpiredPreview(cutoff),
+          },
           select: {
             id: true,
             windowTitle: true,
@@ -344,6 +350,14 @@ export async function getConversationInspection(
         })
       : [],
   ]);
+  const retainedWindowIds = new Set(windows.map(({ id }) => id));
+  // Transcript media parts can hold a copy of the item's earlier title.
+  const retainedMessages = messages.map((message) => ({
+    ...message,
+    parts: message.parts.filter((part) =>
+      part.type !== "media" || !("windowId" in part) || retainedWindowIds.has(part.windowId),
+    ),
+  })).filter((message) => message.parts.length > 0 || message.status === "failed");
   const moreTranscript = Math.min(
     text.find(({ sequence }) => sequence >= end)?.sequence ?? Infinity,
     captions.find(({ sequence }) => sequence >= end)?.sequence ?? Infinity,
@@ -368,6 +382,7 @@ export async function getConversationInspection(
     const estimate = estimateVoiceUsage(voice);
     return {
       ...voice,
+      error: voice.error ?? null,
       cost: estimate,
       createdAt: voice.createdAt.toISOString(),
       closedAt: voice.closedAt?.toISOString() ?? null,
@@ -389,13 +404,14 @@ export async function getConversationInspection(
     });
   return {
     conversation: { ...listItem(row, cost), origin: row.origin },
+    contentExpired,
     galleryLinked: Boolean(row.galleryOwnerId),
-    messages,
+    messages: retainedMessages,
     tools: tools.slice(0, inspectionPageSize).map((tool) => ({
       id: tool.id,
       name: tool.name,
       status: tool.status,
-      error: tool.error,
+      error: tool.error ?? null,
       createdAt: tool.createdAt.toISOString(),
       completedAt: tool.completedAt?.toISOString() ?? null,
     })),

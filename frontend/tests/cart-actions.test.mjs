@@ -60,6 +60,7 @@ function setup(
     notification = false,
     notificationRemoveKeys = [],
     pdpSample,
+    confirm = async () => true,
   } = {},
 ) {
   const quantityControl = (key, quantity) => quantityTag === "quantity-select"
@@ -272,7 +273,11 @@ function setup(
     calls,
     controller,
     listeners,
-    actions: window.RomanCartActions,
+    actions: {
+      ...window.RomanCartActions,
+      clearCart: (signal, decide = confirm) => window.RomanCartActions.clearCart(signal, decide),
+      removeFromCart: (keys, signal) => window.RomanCartActions.removeFromCart(keys, signal, confirm),
+    },
     owner: (tag, key = "123:a") =>
       [...document.querySelectorAll(tag)].find(
         (element) =>
@@ -1380,7 +1385,11 @@ test("quantity-select requires an initialized, current, enabled single native se
 
 test("clear invokes the public theme method once and requires a confirmed empty cart", async (t) => {
   const env = setup(t);
-  const action = env.actions.clearCart(env.controller.signal);
+  const action = env.actions.clearCart(env.controller.signal, async (count) => {
+    assert.equal(count, 3);
+    assert.equal(env.calls.length, 0);
+    return true;
+  });
   await flush();
   assert.equal(env.calls.length, 1);
   assert.equal(env.calls[0].kind, "clear");
@@ -1392,6 +1401,29 @@ test("clear invokes the public theme method once and requires a confirmed empty 
   assert.equal(result.status, "updated");
   assert.equal(result.cart.itemCount, 0);
   assert.equal(env.hasDeadline(), false);
+});
+
+test("whole-basket actions do not submit when approval is unavailable or declined", async (t) => {
+  for (const [name, confirm] of [["missing", null], ["declined", async () => false]]) {
+    await t.test(name, async (t) => {
+      const env = setup(t, { confirm });
+      assert.equal((await env.actions.clearCart(env.controller.signal, confirm)).status, "cancelled");
+      assert.equal((await env.actions.removeFromCart(["123:a", "123:b"], env.controller.signal)).status, "cancelled");
+      assert.deepEqual(env.calls, []);
+    });
+  }
+});
+
+test("approval expires if the native basket changes before submission", async (t) => {
+  const env = setup(t);
+  let approve;
+  const pending = env.actions.clearCart(env.controller.signal, () => new Promise((resolve) => { approve = resolve; }));
+  await flush();
+  assert.deepEqual(env.calls, []);
+  env.setInitial(cart([line("123:a"), line("123:b", 3)]));
+  approve(true);
+  assert.equal((await pending).status, "cancelled");
+  assert.deepEqual(env.calls, []);
 });
 
 test("absent, uninitialized, inert, disabled and stale controls make no mutation", async (t) => {

@@ -121,6 +121,7 @@ function setup(t, options = {}) {
       navigation,
       measurements,
       options.showView,
+      options.confirmClearCart,
     );
     instances.push(instance);
     return instance;
@@ -760,7 +761,10 @@ test("cart preparation and native removal use a 35s deadline instead of the gene
   const second = {...first, key: "12345:second", quantity: 1, final_line_price: 12500};
   const snapshot = (items) => ({...cartData, items, item_count: items.reduce((sum, item) => sum + item.quantity, 0), total_price: items.reduce((sum, item) => sum + item.final_line_price, 0)});
   let current = snapshot([first, second]);
-  const ctx = setup(t, {fetch: async () => cartResponse(current)});
+  const ctx = setup(t, {
+    fetch: async () => cartResponse(current),
+    confirmClearCart: async () => true,
+  });
   const {window} = ctx;
   const ownerTimers = new Map();
   let timerId = 100;
@@ -804,7 +808,7 @@ test("cart preparation and native removal use a 35s deadline instead of the gene
   settle(submitted[1], []);
   assert.equal((await action).status, "updated");
   assert.equal(ownerTimers.size, 0);
-  assert.equal(ctx.calls.length, 2, "one fresh cart read per native removal");
+  assert.equal(ctx.calls.length, 3, "fresh reads confirm the approved basket and each native removal");
 });
 
 test("known removal preflight failures do not navigate to cart or replay the request", async (t) => {
@@ -932,7 +936,7 @@ test("tool timeout aborts the request and allows a later independent call", asyn
 test("aborting an already-submitted cart action preserves its handed-off outcome", async (t) => {
   for (const outcome of ["dispose", "timeout"]) {
     await t.test(outcome, async (t) => {
-      const { window, tools, calls, timers, visits } = setup(t);
+      const { window, tools, calls, timers, visits } = setup(t, { confirmClearCart: async () => true });
       window.customElements.define(
         "app-provider",
         class extends window.HTMLElement {},
@@ -975,7 +979,7 @@ test("aborting an already-submitted cart action preserves its handed-off outcome
         "an unconfirmed mutation must not invent an updated cart",
       );
       assert.equal(calls[0].signal.aborted, true);
-      assert.equal(calls.length, 1);
+      assert.equal(calls.length, 2, "recheck the approved cart before submission");
       assert.equal(submissions, 1);
       assert.equal(timers.size, 0);
       assert.deepEqual(visits, [], "An uncertain submission never triggers background navigation or a replay");

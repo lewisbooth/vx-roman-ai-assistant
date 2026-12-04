@@ -1312,8 +1312,12 @@
     width: calc(100% - 48px);
   }
 
-  .roman-composer-unavailable[data-upload] .roman-unavailable-bar {
+  .roman-composer-unavailable[data-actions="1"] .roman-unavailable-bar {
     padding-right: 52px;
+  }
+
+  .roman-composer-unavailable[data-actions="2"] .roman-unavailable-bar {
+    padding-right: 100px;
   }
 
   .roman-composer textarea {

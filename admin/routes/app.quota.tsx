@@ -63,6 +63,7 @@ export default function QuotaPage() {
     settings,
     sessionsLastHour,
     spendLast24HoursUsd,
+    reservedLast24HoursUsd,
     unpricedLast24Hours,
   } = useLoaderData<typeof loader>();
   const form = useFetcher<typeof action>();
@@ -93,15 +94,19 @@ export default function QuotaPage() {
             {" · "}Soft limit {estimatedUsd(settings.softSpendUsd, "cents")}
             {" · "}Hard limit {estimatedUsd(settings.hardSpendUsd, "cents")}
           </s-paragraph>
+          <s-paragraph>
+            Reserved provider spend{" "}
+            <strong>{estimatedUsd(reservedLast24HoursUsd, "cents")}</strong>
+          </s-paragraph>
           <s-paragraph color="subdued">
-            Spend covers the current UTC hour and the previous 23 hours. It
-            includes provisional estimates for active voice calls. Work already
-            in progress can add charges after a limit is reached.
+            Admission uses a trailing 24-hour window plus outstanding provider
+            reservations. An unconfirmed charge keeps its reservation until
+            settlement or the end of its exposure window.
           </s-paragraph>
           {unpricedLast24Hours > 0 && (
             <s-paragraph>
               Usage records without a price estimate: {unpricedLast24Hours}.
-              These are excluded from the spend total.
+              Provider reservations cover unconfirmed requests sent by this release.
             </s-paragraph>
           )}
         </s-stack>

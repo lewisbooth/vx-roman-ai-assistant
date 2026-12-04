@@ -18,14 +18,18 @@ A Roman session begins with shopper engagement and covers all chats in the same 
 
 | Setting | Default | What it controls |
 | --- | ---: | --- |
-| New sessions per rolling hour | 200 | All authorized shops and backend instances combined. Continuing an active session does not consume another place. |
+| New sessions per rolling hour | 200 | All authorized shops and backend instances combined. When multiple stores are installed, admission leaves up to 10% for each other installed shop until it uses its share. A single installed shop can use the entire allowance. Continuing an active session uses its existing place. |
 | Daily soft spend limit | $1,000 | At the limit new sessions see “Roman is busy. Please try again later.” Active sessions can continue within their other limits. |
 | Daily hard spend limit | $1,100 | Stops new paid turns across the service. Shoppers can still read existing content and stop an active session. |
 | Spend per shopper session | $10 | New paid work in that session returns “Please come back later to continue using Roman.” A new chat in the same session uses the same budget. |
 
-Spend uses estimated USD against Roman’s provider usage. The daily window advances by UTC hour and includes the current partial hour and the preceding 23 hourly buckets. Settings apply service-wide. Any authenticated admin of either authorized shop may manage them in **Quota**. Treat permission to access this dashboard on those shops as permission to change the common budget.
+Spend uses estimated USD against Roman’s provider usage. Admission compares trailing 24-hour spend and outstanding provider reservations. Settings apply service-wide. Any authenticated admin of either authorized shop may manage them in **Quota**. Treat permission to access this dashboard on those shops as permission to change the common budget.
 
-These are admission controls. Calls accepted before a threshold can still finish and incur charges. A provider can report usage after dispatch. Review pending and unpriced usage when reconciling estimates with the provider invoice.
+The server reserves estimated maximum exposure for each physical provider dispatch, including retries, room analysis, previews, voice and availability probes. The database serializes these decisions across replicas. Voice reserves its maximum documented live duration with startup allowance. Text rates use conservative request limits. Image reservation estimates use the bounded preview configuration and token headroom. Record separately any provider-enforced invoice ceiling.
+
+A priced receipt replaces the reserve for 24 hours starting at settlement. A verified non-charge releases it. For an ambiguous outcome the global check retains the reserve until 24 hours after the operation's maximum expected duration, including time the provider might continue after a disconnect. Within the initiating shopper visit, the reserve remains counted until settled. Drain old replicas before promoting this change to ensure all new attempts reserve their exposure. Receipts from older releases retain their original pricing behavior.
+
+For invoice reconciliation, inspect `[ProviderSpendReservation]` rows where `chargedUsd` is NULL, using the attempt ID to correlate provider and application records. Record the provider evidence before correcting an ambiguous entry. Keep ambiguous amounts in place while a provider cannot confirm the outcome. The reservation ledger preserves the distinct attempt ID and charged or reserved amount independently of the shopper payload.
 
 ## Trace a shopper issue
 
@@ -56,4 +60,4 @@ Two backend processes shared one disposable SQL Server database. Across both aut
 
 An independent two-process test exercised reply drafts, retraction, terminal events, browser tool receipts and cancellation. A separate mixed smoke test completed 12 stubbed turns while the other process served Gallery, availability and restore reads. Neither exercise establishes a production engagement rate or a hosted latency target. See the [benchmark commands](../admin/README.md#database-burst-benchmark) and [SIT journey guide](testing/README.md).
 
-For a hosted release, the [promotion workflow](../.github/workflows/promote.yml) ties a successful CI run to an image digest, Shopify target, version and change evidence. Archive its manifests, scan and SBOM in corporate artifact storage. The handover image scan identified one medium advisory, CVE-2025-60876, against three BusyBox packages. The scanner listed no fixed Alpine package for these matches. Platform security owns its review and re-scan on each candidate. DevOps owns the environment approvals and infrastructure. Verify the authenticated storefront, cross-version compatibility, provider capacity and paired restore on the intended Azure tier before production exposure.
+For a hosted release, the [promotion workflow](../.github/workflows/promote.yml) ties a successful CI run to an image digest, Shopify target, approved configuration digest, version and change evidence. Archive the exact reviewed named TOML, manifests, scan and SBOM in corporate artifact storage. The handover image scan identified one medium advisory, CVE-2025-60876, against three BusyBox packages. The scanner listed no fixed Alpine package for these matches. Platform security owns its review and re-scan on each candidate. DevOps owns the environment approvals and infrastructure. Verify the authenticated storefront, cross-version compatibility, provider capacity and paired restore on the intended Azure tier before production exposure.

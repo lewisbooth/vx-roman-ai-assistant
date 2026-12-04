@@ -1,6 +1,8 @@
 import type { Prisma } from "@prisma/client";
 import prisma from "../db.server";
-import type { ModelUsageUpdate, VoiceUsage } from "./contracts";
+import { releaseUnsentProviderSpend, reserveProviderSpend, settleProviderSpend } from "../quota/reservation.server";
+import { estimateTokenReservationUsd } from "../quota/reservation-prices.server";
+import type { ModelUsageBudget, ModelUsageUpdate, VoiceUsage } from "./contracts";
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const modelName = /^[a-zA-Z0-9._:-]{1,100}$/;
@@ -27,9 +29,44 @@ export async function recordModelUsage(
   conversationId: string,
   assistantId: string,
   usage: ModelUsageUpdate,
-  options: { db?: Prisma.TransactionClient; settleUnavailable?: boolean } = {},
+  options: { db?: Prisma.TransactionClient; settleUnavailable?: boolean; budget?: ModelUsageBudget } = {},
 ): Promise<void> {
-  const db = options.db ?? prisma;
+  if (!options.budget)
+    return writeModelUsage(options.db ?? prisma, conversationId, assistantId, usage, options.settleUnavailable);
+
+  const budget = options.budget;
+  const write = async (db: Prisma.TransactionClient) => {
+    if (typeof budget === "object") {
+      if (usage.status !== "pending") throw new Error("A model reservation requires a pending usage record.");
+      const source = await db.conversationMessage.findFirstOrThrow({
+        where: { id: assistantId, conversationId },
+        select: { createdAt: true },
+      });
+      await reserveProviderSpend({
+        id: usage.id,
+        kind: "model",
+        conversationId,
+        initiatedAt: source.createdAt,
+        usd: estimateTokenReservationUsd(usage.model, budget.maxInputTokens, budget.maxOutputTokens),
+        maxDurationMs: budget.maxDurationMs,
+      }, db);
+    } else if (usage.status === "pending") {
+      throw new Error("Pending model usage requires a reservation.");
+    }
+    await writeModelUsage(db, conversationId, assistantId, usage, options.settleUnavailable);
+    if (budget === "no_charge") await releaseUnsentProviderSpend(usage.id, db);
+    if (budget === "settle") await settleProviderSpend(usage.id, db);
+  };
+  return options.db ? write(options.db) : prisma.$transaction(write, { isolationLevel: "ReadCommitted" });
+}
+
+async function writeModelUsage(
+  db: Prisma.TransactionClient,
+  conversationId: string,
+  assistantId: string,
+  usage: ModelUsageUpdate,
+  settleUnavailable = false,
+): Promise<void> {
   const hasReportedCounts = usage.inputTokens !== null || usage.outputTokens !== null || usage.totalTokens !== null;
   const counts = [
     usage.inputTokens,
@@ -81,7 +118,7 @@ export async function recordModelUsage(
     WHEN MATCHED AND existing.[conversationId] = receipt.[conversationId]
       AND existing.[assistantId] = receipt.[assistantId]
       AND (existing.[status] = N'pending' OR (
-        existing.[status] = N'unavailable' AND ${options.settleUnavailable === true && hasReportedCounts} = 1
+        existing.[status] = N'unavailable' AND ${settleUnavailable && hasReportedCounts} = 1
       )) AND receipt.[status] <> N'pending'
       THEN UPDATE SET [model] = receipt.[model], [serviceTier] = receipt.[serviceTier], [status] = receipt.[status],
         [inputTokens] = receipt.[inputTokens], [cachedInputTokens] = receipt.[cachedInputTokens],

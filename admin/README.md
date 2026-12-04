@@ -17,6 +17,12 @@ The development registration on the original workstation uses port 3100 and http
 
 The pre-launch cleanup migration removes the retired room-cleanup column. When updating the existing development installation, retain a paired backup before applying it. Any rollback after applying it needs an image that uses the new schema.
 
+### Shopify installation lifecycle
+
+The uninstall and scope-change endpoints verify Shopify deliveries without loading or refreshing the merchant's access token. SQL retains the latest uninstall and scope event per permanent shop. A fresh admin token exchange records an authorization boundary so a delayed notification from an earlier installation cannot remove the current session. Scope changes from before that boundary are superseded by the token grant. Opening Roman in Shopify admin after reinstall restores storefront access once the new installation has authorized the app.
+
+Queued room analyses and previews check this state and visualization enablement before sending an image to the provider. A reinstall does not restart work accepted before uninstall. Keep deployment clocks synchronized and monitor Shopify webhook delivery failures. If Shopify confirms an uninstall whose webhook failed, address the delivery and clear the stale installation session before restoring storefront traffic.
+
 ### Local integration checks
 
 Use a loopback SQL Server `master` connection that can create test databases and a loopback Azurite endpoint. The tests create disposable databases and private containers. Keep hosted credentials out of these variables.
@@ -55,6 +61,7 @@ For an eligible Shopify CLI preview, set the same host database connection befor
 | [quota/](quota/) | Shopper sessions, global admission and spend limits |
 | [voice/](voice/) | Live connection ownership, transcripts and delegated controls |
 | [visualizations/](visualizations/) | Private uploads, analysis, image jobs and Gallery |
+| [retention/](retention/) | [90-day content erasure](runbooks/customer-data.md#verify-the-90-day-retention-sweep) with metadata and accounting preserved |
 | [insights/](insights/) and [usage/](usage/) | Merchant read models, usage and costs |
 | [../prisma/](../prisma/) | Azure SQL schema and migrations |
 | [../shared/](../shared/) | Browser-safe wire contracts shared with the storefront |
@@ -62,6 +69,10 @@ For an eligible Shopify CLI preview, set the same host database connection befor
 Every protected merchant loader and action calls [authenticateMerchantAdmin](auth.server.ts) and scopes data access to its authenticated shop. That helper also enforces Roman's merchant allowlist. Customer routes authenticate their own shop, origin and resource credentials through the appropriate server entry point. Keep provider credentials and data access in server-only modules. The Prisma Session model is Shopify authentication storage. Shopper conversations and quota sessions have their own models.
 
 Keep each workflow in its owning knowledge module. The channel prompts share the advisor policy. The database owns the conversation and browser-action receipts. Resuming a reply can read existing receipts without repeating a confirmed cart mutation or paid request. Use the [advisor evaluations](evals/README.md) for targeted behaviour checks and the [SIT journeys](../docs/testing/README.md) for a live release.
+
+Voice admission allows 50 simultaneous calls across replicas and one per shopper profile. When several storefronts are installed, admission holds up to five available slots per other shop until that shop uses its share. A single installed shop can use all 50. A camera or photo interaction can add 30 seconds to each quiet period once. The text advisor and live voice have independent failure handling. A temporary text-provider throttle can use the fallback for that reply while healthy voice stays connected.
+
+Roman verifies product guides and preview references against the authenticated shop's published product or guide-library page. A publicly hosted asset needs an independent association to the expected product before Roman uses it for advice or submits it to a provider. Exercise each supported production theme and market during SIT. A password-protected or session-only catalog needs an approved public or server-owned source.
 
 ## Conversation inspection and usage
 
@@ -87,7 +98,7 @@ Each environment uses a dedicated Azure SQL database and private Blob container.
 
 1. Provision SQL with `dbo`, `Latin1_General_100_BIN2`, `ALLOW_SNAPSHOT_ISOLATION` and `READ_COMMITTED_SNAPSHOT`. Set `DATABASE_URL` with TLS verification. Provision a private Blob container and configure `ROMAN_BLOB_SERVICE_URL` and `ROMAN_BLOB_CONTAINER`. Grant the serving managed identity Storage Blob Data Contributor on that container. Set `AZURE_CLIENT_ID` only for a user-assigned identity.
 2. Run `node dev/docker-start.mjs migrate` once using the approved image and the migration principal's `DATABASE_URL`. Install the [runtime SQL role](../dev/sql-runtime-role.sql) after the first migration and grant it to the separate runtime database user.
-3. Deploy that image with the runtime credentials. Configure `/health/live` for liveness and require HTTP 200 from `/health/ready` before traffic. Run signed storefront bootstrap and retrieve an authenticated Gallery image.
+3. Deploy that image with the runtime credentials. Configure `/health/live` for liveness and require HTTP 200 from `/health/ready` before traffic. Run signed storefront bootstrap and retrieve an authenticated Gallery image. Exercise upload with the matching extension. A storefront tab still running the old upload client receives a refresh instruction because the new backend verifies the conversation before reading the photo. Release the matching extension promptly and check the old-tab refresh path in SIT.
 4. Release the matching Shopify extension separately. Record the image digest, migration and Shopify version together. Rehearse rollback to the previous compatible release with the current schema and an open storefront tab.
 
 The [promotion workflow](../.github/workflows/promote.yml) prepares artifacts. Follow the [release handover](../docs/engineering-handover.md) to deploy and record the running pair.
@@ -96,17 +107,21 @@ The [promotion workflow](../.github/workflows/promote.yml) prepares artifacts. F
 
 Use the base `shopify.app.toml` as a starting point for a named environment configuration. Set the matching client ID, public application origin and `/auth/callback`. Preserve the relative app proxy and webhook paths. The original workstation keeps `shopify.app.local.toml` ignored.
 
-For a hosted release, check out the promotion's `sourceCommit` and extract its `storefront.tar.gz`. Set `SHOPIFY_API_KEY` and `SHOPIFY_APP_URL` for the target. With $promotionFile set to the environment's `promotion.json`, create the inactive version after the backend is ready.
+Declare the public Roman backend origin under `[network_access].allowed_sources` in the named file. Shopify requires the declaration for theme app extensions and app proxies from 8 December 2026. Check the storefront's external requests during release qualification. [Shopify network access configuration](https://shopify.dev/docs/apps/build/cli-for-apps/app-configuration#network_access)
+
+For each hosted environment, review the complete named TOML, including access scopes, webhook subscriptions and app proxy target. Set the lowercase SHA-256 of the approved file in that protected GitHub Environment's `ROMAN_SHOPIFY_CONFIG_SHA256` variable before promotion. On PowerShell, `(Get-FileHash -Algorithm SHA256 -LiteralPath shopify.app.production.toml).Hash.ToLowerInvariant()` prints the digest for the production file. Keep the reviewed file with its change record and preserve its exact bytes, including line endings. The promotion receipt records the approved digest. After a reviewed configuration change, rerun promotion for the new digest.
+
+For a hosted release, check out the promotion's `sourceCommit`, extract its `storefront.tar.gz` and place the approved named TOML at the project root. Set `SHOPIFY_API_KEY` and `SHOPIFY_APP_URL` for the target. The publisher checks the registration, exact configuration bytes and storefront against the promotion receipt. With $promotionFile set to the environment's `promotion.json`, create the inactive version after the backend is ready.
 
 ```powershell
 $release = Get-Content -Raw -LiteralPath $promotionFile | ConvertFrom-Json
 npm run deploy -- --config $release.shopifyConfig --version $release.intendedShopifyVersion --prepared $promotionFile --no-release
 ```
 
-After environment smoke checks, activate the recorded version.
+After environment smoke checks, activate the recorded version through the same receipt checks.
 
 ```powershell
-shopify app release --config $release.shopifyConfig --version $release.intendedShopifyVersion
+npm run deploy -- --config $release.shopifyConfig --version $release.intendedShopifyVersion --prepared $promotionFile --activate
 ```
 
-Publication affects every store with that registration. Follow the [root publish instructions](../README.md#publish) for the local registration.
+Publication affects every store with that registration. The unpromoted `local` path accepts the development registration in the tracked base configuration. Follow the [root publish instructions](../README.md#publish) for that registration.

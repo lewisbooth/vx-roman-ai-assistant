@@ -13,7 +13,7 @@ const bundle = await build({
   stdin: {
     contents: `export * from './admin/voice/service.server';
     export { latestQuestion } from './shared/questions';
-    export { ConversationError, QuotaError } from './admin/conversations/errors.server';`,
+    export { ConversationError, QuotaError, ServiceUnavailableError } from './admin/conversations/errors.server';`,
     resolveDir: process.cwd(),
   },
   bundle: true,
@@ -27,7 +27,7 @@ const bundle = await build({
         build.onResolve(
           {
             filter:
-              /availability\.server$|commands\.server$|repository\.server$|provider\.server$|runner\.server$|^node:timers\/promises$/,
+              /commands\.server$|repository\.server$|reservation\.server$|provider\.server$|runner\.server$|^node:timers\/promises$/,
           },
           (args) => ({ path: args.path, namespace: "stub" }),
         );
@@ -35,11 +35,6 @@ const bundle = await build({
           let contents;
           if (args.path === "node:timers/promises")
             contents = `export const setTimeout = (...args) => mock.delay(...args);`;
-          else if (args.path.endsWith("availability.server"))
-            contents = `export const UNAVAILABLE_MESSAGE="Roman is currently unavailable";
-              export const onServiceSuspended=(listener)=>{mock.suspend=listener;return()=>{}};
-              export const isServiceSuspended=()=>mock.suspended;
-              export const assertServiceAvailable=()=>mock.assertAvailable();`;
           else if (args.path.endsWith("provider.server"))
             contents = `export const createVoiceProvider = (...args) => mock.createProvider(...args);
               export const VoiceProviderError = mock.VoiceProviderError;`;
@@ -54,6 +49,9 @@ const bundle = await build({
             export const getVoiceStartupContext = (...args) => mock.context(...args);
             export const findVoiceQuestionAnswer = (...args) => mock.findAnswer(...args);
             export const appendVoiceQuestionAnswer = (...args) => mock.saveAnswer(...args);`;
+          else if (args.path.endsWith("reservation.server"))
+            contents = `export const settleProviderSpend = (...args) => mock.settleSpend(...args);
+              export const releaseUnsentProviderSpend = (...args) => mock.releaseSpend(...args);`;
           else if (args.path.includes("quota"))
             contents = `export const enforceTurnQuota = (...args) => mock.speechQuota?.(...args);`;
           else if (args.path.includes("usage"))
@@ -61,6 +59,7 @@ const bundle = await build({
           else
             contents = `export const VOICE_CAPACITY = 50;
         export const voiceOwnerId = mock.ownerId;
+        export const reserveVoiceProviderSpend = (...args) => mock.reserveSpend(...args);
         export const reserveVoiceSession = (...args) => mock.reserve(...args);
         export const activateVoiceSession = (...args) => mock.activate(...args);
         export const markVoiceStarted = (...args) => mock.markStarted(...args);
@@ -108,6 +107,9 @@ function setup(fleet = { rows: new Map(), controls: [] }) {
     cancelDelegation: [],
     heartbeat: [],
     usage: [],
+    reserveSpend: [],
+    settleSpend: [],
+    releaseSpend: [],
     answer: [],
   };
   let api;
@@ -135,17 +137,24 @@ function setup(fleet = { rows: new Map(), controls: [] }) {
       }
     },
     VoiceProviderError: class extends Error {
-      constructor(code) {
+      constructor(code, unbilled = code === "rate_limited") {
         super(code);
         this.code = code;
+        this.unbilled = unbilled;
       }
     },
-    suspended: false,
-    assertAvailable: async () => {
-      if (mock.suspended)
-        throw new api.ConversationError(503, "Roman is currently unavailable");
-    },
     beforeReserve: undefined,
+    reserveSpend: async (...args) => {
+      calls.reserveSpend.push(args);
+      await mock.beforeReserveSpend?.(...args);
+    },
+    settleSpend: async (id) => {
+      calls.settleSpend.push(id);
+      order.push("spend-settled");
+    },
+    releaseSpend: async (id) => {
+      calls.releaseSpend.push(id);
+    },
     usage: async (...args) => {
       await mock.beforeUsage?.(...args);
       calls.usage.push(plain(args));
@@ -615,17 +624,21 @@ test("a spending limit during voice closes the provider, settles usage and disab
   }
 });
 
-test("a complete Luna outage closes active voice and rejects new voice input", async () => {
+test("voice stays connected when its delegated text advisor is suspended", async () => {
   const state = setup();
+  state.mock.onDelegate = async () => { throw new state.api.ServiceUnavailableError(); };
   await state.start();
-  state.mock.suspended = true;
-  state.mock.suspend();
+  state.ready();
+  state.emit(transcript());
+  await flush();
+  state.emit({ type: "delegation", delegationId: "item_1" });
   await flush();
   await flush();
-  assert.equal(state.providers[0].closeCount, 1);
-  assert.equal(state.calls.close.length, 1);
-  assert.throws(state.ready, { status: 503 });
-  await assert.rejects(state.start(), { status: 503 });
+  assert.equal(state.calls.delegate.length, 1);
+  assert.equal(state.calls.close.length, 0);
+  assert.equal(state.providers[0].closeCount, 0);
+  assert.match(JSON.stringify(state.providers[0].commentaries), /cannot check products or instructions right now/);
+  await state.stop();
 });
 
 test("voice starts once per exact owner, voice and SDP, resuming duplicate HTTP requests safely", async () => {
@@ -863,6 +876,7 @@ test("stop drains final trusted usage before closing the durable voice session",
   const stopped = state.stop();
   await flush();
   assert.equal(state.calls.cancel.length, 0);
+  assert.equal(state.calls.settleSpend.length, 0);
   gate.resolve();
   await stopped;
   assert.deepEqual(state.calls.usage, [
@@ -876,6 +890,8 @@ test("stop drains final trusted usage before closing the durable voice session",
     state.order.indexOf("usage-saved") <
       state.order.indexOf("cancel-persisted"),
   );
+  assert.deepEqual(state.calls.settleSpend, [state.input.requestId]);
+  assert.ok(state.order.indexOf("usage-saved") < state.order.indexOf("spend-settled"));
 });
 
 test("an early native started event waits for provider creation and activation without blocking SDP on the opening", async () => {
@@ -2664,11 +2680,6 @@ test("durable voice close reasons distinguish eligible recovery from terminal po
   await deliberate.start();
   await deliberate.stop();
   assert.equal(deliberate.rows.get(deliberate.input.requestId).closeReason, "user_stop");
-  const outage = setup();
-  await outage.start();
-  outage.mock.suspend();
-  await flush();
-  assert.equal(outage.rows.get(outage.input.requestId).closeReason, "outage");
 });
 
 test("a policy closure during transport shutdown remains ineligible for recovery", async () => {
@@ -2847,6 +2858,29 @@ test("quiet voice closes after a minute; heartbeats cannot extend its idle deadl
   assert.equal(state.timers.size, 0);
 });
 
+test("repeated browser media activity extends each quiet period by at most thirty seconds", async () => {
+  const state = setup();
+  await state.start();
+  state.mock.now = Date.now();
+  const deadline = Date.parse(state.ready());
+  const mediaActivity = () => Date.parse(state.api.noteVoiceMediaActivity(
+    state.conversationId,
+    state.input.requestId,
+    state.input.clientId,
+  ));
+  state.mock.now += 1_000;
+  assert.equal(mediaActivity(), deadline + 30_000);
+  state.mock.now += 30_000;
+  assert.equal(mediaActivity(), deadline + 30_000);
+  state.mock.now += 60_000;
+  assert.equal(mediaActivity(), deadline + 30_000);
+  const idle = [...state.timers].find((timer) => timer.ms === 89_000);
+  assert.ok(idle);
+  idle.callback();
+  await flush();
+  assert.equal(state.rows.get(state.input.requestId).closeReason, "idle");
+});
+
 test("customer and Roman speech renew idle; stale timers cannot close the voice", async () => {
   const state = setup();
   await state.start();
@@ -2951,12 +2985,33 @@ test("provider throttling uses the same busy response and releases the reservati
   assert.equal(failed.status, "failed");
   assert.equal(failed.error, busy.message);
   assert.equal(state.calls.reserve.length, 1);
+  assert.equal(state.calls.reserveSpend.length, 1);
+  assert.deepEqual(state.calls.releaseSpend, [state.input.requestId]);
   assert.equal(state.calls.activate.length, 0);
   assert.equal(state.timers.size, 0);
   state.mock.beforeCreate = undefined;
   const next = { ...state.input, requestId: randomUUID() };
   await state.api.startVoice(state.conversationId, next);
   await state.api.stopVoice(state.conversationId, next.requestId, next.clientId);
+});
+
+test("a denied voice spend reservation prevents provider creation", async () => {
+  const state = setup();
+  state.mock.beforeReserveSpend = async () => { throw new state.api.QuotaError("hard_spend"); };
+  await assert.rejects(state.start(), { status: 429 });
+  assert.equal(state.calls.reserveSpend.length, 1);
+  assert.equal(state.providers.length, 0);
+  assert.equal(state.calls.releaseSpend.length, 0);
+  assert.equal(state.rows.get(state.input.requestId).status, "failed");
+});
+
+test("an ambiguous voice startup failure keeps its spend reservation", async () => {
+  const state = setup();
+  state.mock.beforeCreate = async () => { throw new state.mock.VoiceProviderError("startup_timeout"); };
+  await assert.rejects(state.start(), { status: 503 });
+  assert.equal(state.calls.reserveSpend.length, 1);
+  assert.equal(state.calls.settleSpend.length, 0);
+  assert.equal(state.calls.releaseSpend.length, 0);
 });
 
 test("page observations are quiet context only and stop after voice disconnects", async () => {

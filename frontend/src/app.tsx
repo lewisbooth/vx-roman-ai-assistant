@@ -237,13 +237,6 @@ function Assistant({
       state.conversation?.voice?.status === "active");
   const voiceMode = localVoice || waitingForVoice;
   const suspended = state.availability === "suspended";
-  useEffect(() => {
-    if (suspended) {
-      setMicrophoneDenied(false);
-      setStartError(null);
-      setEndError(null);
-    }
-  }, [suspended]);
   const messageQueue = useMessageQueue(
     session,
     ending || answering || suspended,
@@ -264,10 +257,10 @@ function Assistant({
       ? currentQuestion(state.conversation, storefront.url)
       : undefined;
   const questionDisabled =
-    suspended ||
+    (suspended && voice.status !== "active") ||
     ending ||
     answering ||
-    messageQueue.messages.length > 0 ||
+    ((!suspended || voice.status !== "active") && messageQueue.messages.length > 0) ||
     (!!activeQuestion?.measurement && storefront.pending) ||
     state.pending ||
     !!state.conversation?.busy ||
@@ -331,7 +324,7 @@ function Assistant({
 
   async function answerQuestion(part: QuestionPart, answer: string) {
     const current = session.getSnapshot();
-    if (current.availability === "suspended")
+    if (current.availability === "suspended" && current.voice.status !== "active")
       throw new Error("Roman is currently unavailable");
     const page = navigation.getSnapshot();
     const question = currentQuestion(
@@ -340,7 +333,7 @@ function Assistant({
     );
     if (
       answeringRef.current ||
-      messageQueue.hasMessages() ||
+      (current.availability !== "suspended" && messageQueue.hasMessages()) ||
       endingRef.current ||
       current.pending ||
       current.restoring ||
@@ -919,7 +912,7 @@ function Assistant({
               <Composer
                 key={chatVersion}
                 busy={textBusy}
-                disabled={suspended || ending || state.restoring}
+                disabled={ending || state.restoring || (suspended && (state.pending || !!state.conversation?.busy))}
                 unavailable={suspended}
                 onRetryAvailability={() => session.retryAvailability()}
                 queuedMessages={

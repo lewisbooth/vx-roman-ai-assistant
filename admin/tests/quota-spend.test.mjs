@@ -25,9 +25,9 @@ after(async () => {
   await fixture?.dispose();
 });
 
-test("hourly rolling spend includes all shops and legacy receipts while each visit shares spend across chats and Gallery work", async () => {
+test("exact trailing-day spend includes all shops and legacy receipts while each visit shares spend across chats and Gallery work", async () => {
   const now = new Date("2026-12-03T15:30:00Z");
-  const cutoff = new Date("2026-12-02T16:00:00Z");
+  const cutoff = new Date("2026-12-02T15:30:00.001Z");
   const shop = "first.myshopify.com";
   const origin = "https://first.myshopify.com";
   const profileId = randomUUID();
@@ -100,6 +100,7 @@ test("hourly rolling spend includes all shops and legacy receipts while each vis
   const spend = (scope) => readQuotaSpend(db, { now, ...scope });
   assert.deepEqual(await spend({ sessionId: current.id }), {
     rollingUsd: 33.30, sessionUsd: 18.30, rollingUnpriced: 1, sessionUnpriced: 0,
+    rollingReservedUsd: 0, sessionReservedUsd: 0,
   });
   assert.equal((await spend({ sessionId: first.id })).sessionUsd, 10);
   assert.equal((await spend({ conversationId: legacyChat.id })).sessionUsd, 5);

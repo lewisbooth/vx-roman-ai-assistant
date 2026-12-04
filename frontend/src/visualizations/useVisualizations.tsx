@@ -369,6 +369,7 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
     enabled: gallery.enabled, openUpload, renderMedia, productPreviews,
     analyzingRoom: conversation?.status === "active" && gallery.windows.some((photo) => photoAnalysisProgress(photo.analysis, analysisNow) !== null && (attempts.some((attempt) => attempt.conversationId === conversation.id && attempt.photo?.id === photo.id) || conversation.messages.some((message) => message.parts.some((part) => part.type === "media" && part.kind === "window" && part.customerIntent && part.windowId === photo.id)))),
     galleryView: <VisualizationGallery {...gallery} error={mediaError ?? gallery.error} selectedWindowId={selectedWindow} windowSource={client.windowSource} beforeSource={client.beforeSource} resultSource={client.resultSource}
+      onForget={gallery.hasAccess ? client.forget : undefined}
       onViewWindow={(photo) => { activity(); setViewer({kind: "upload", photo}); }}
       onOpenVisualization={openViewer}
       onCheck={(job) => { void checkJob(job); }}

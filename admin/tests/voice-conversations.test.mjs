@@ -679,7 +679,10 @@ for (const entry of [
     );
     if (!entry.background)
       assert.equal(state.messages[2].parts[0].text, " after");
-    assert.deepEqual(state.messages[1].parts, entry.parts);
+    const projectedParts = entry.parts.map((part) =>
+      part.type === "page_view" ? { ...part, title: "All" } : part,
+    );
+    assert.deepEqual(state.messages[1].parts, projectedParts);
   });
 }
 
@@ -990,7 +993,7 @@ for (const widgetKinds of [
       );
       assert.deepEqual(continued, originalContinued);
       assert.deepEqual(rows.find((row) => row.id === "background").parts, [
-        observation,
+        observation.type === "page_view" ? { ...observation, title: "All" } : observation,
       ]);
     }
     for (const extra of [{ role: "user" }, { voiceId: randomUUID() }]) {

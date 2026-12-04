@@ -222,22 +222,28 @@ export default function ConversationDetail() {
         <EstimatedCosts cost={inspection.cost} />
       </s-section>
       <s-section id="transcript" heading="Transcript">
-        <s-stack gap="base">
-          <s-paragraph color="subdued">
-            Text, voice captions, page visits and product references in their
-            saved order. Voice captions do not confirm which audio the customer
-            heard.
+        {inspection.contentExpired ? (
+          <s-paragraph>
+            Conversation content has reached its 90-day retention limit.
           </s-paragraph>
-          <ConversationTimeline
-            messages={inspection.messages}
-            origin={conversation.origin}
-            conversationId={conversation.id}
-            media={inspection}
-            onMediaRemoved={() => {
-              void revalidator.revalidate();
-            }}
-          />
-        </s-stack>
+        ) : (
+          <s-stack gap="base">
+            <s-paragraph color="subdued">
+              Text, voice captions, page visits and product references in their
+              saved order. Voice captions do not confirm which audio the customer
+              heard.
+            </s-paragraph>
+            <ConversationTimeline
+              messages={inspection.messages}
+              origin={conversation.origin}
+              conversationId={conversation.id}
+              media={inspection}
+              onMediaRemoved={() => {
+                void revalidator.revalidate();
+              }}
+            />
+          </s-stack>
+        )}
         <PageLinks
           section="transcript"
           label="Transcript"

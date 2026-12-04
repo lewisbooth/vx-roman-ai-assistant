@@ -2,6 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { Prisma, type VisualizationJob } from "@prisma/client";
 import prisma from "../db.server";
 import { ConversationError, prismaWriteConflictCode } from "../conversations/errors.server";
+import { lockConversationWrite } from "../conversations/transaction.server";
+import { customerContentCutoff, unexpiredMedia, unexpiredPreview } from "../retention/cutoff.server";
 import { lockSqlResource } from "../sql-lock.server";
 import type { GalleryIdentity } from "./auth.server";
 import { readAsset, removeAsset, writeAsset } from "./storage.server";
@@ -16,7 +18,7 @@ import {
 } from "./config.server";
 import { normalizeRoomPhoto } from "./image.server";
 import { kickRoomAnalysis } from "./analysis.server";
-import { assertTurnQuota } from "../quota/repository.server";
+import { assertTurnQuota, checkTurnAdmission } from "../quota/repository.server";
 import { photoDto } from "./photo-metadata.server";
 import { ROOM_ANALYSIS_VERSION } from "../prompts/room-analysis.server";
 import { parseProductPath } from "../../shared/product-path";
@@ -86,6 +88,7 @@ export async function activeGalleryConversation(
   const [conversation] = await tx.$queryRaw<{ id: string; selectedWindowPhotoId: string | null }[]>`
     SELECT [id], [selectedWindowPhotoId] FROM [dbo].[Conversation] WITH (UPDLOCK, ROWLOCK)
     WHERE [id] = ${id} AND [galleryOwnerId] = ${ownerId} AND [status] = N'active'
+      AND [createdAt] > ${customerContentCutoff()}
       AND EXISTS (SELECT 1 FROM [dbo].[GalleryOwner] WHERE [id] = ${ownerId} AND [revokedAt] IS NULL)
       ${shop === undefined ? Prisma.empty : Prisma.sql`AND [shop] = ${shop}`}
   `;
@@ -99,7 +102,7 @@ export async function ownedPhoto(
 ) {
   const photo = isMediaId(id)
     ? await transaction.windowPhoto.findFirst({
-        where: { id, ownerId, deletedAt: null, uploadStatus: "ready" },
+        where: { id, ownerId, deletedAt: null, uploadStatus: "ready", ...unexpiredMedia() },
       })
     : null;
   if (!photo) throw notFound();
@@ -116,9 +119,14 @@ export async function mediaEvent(
     where: { id: eventId },
   });
   if (exists) return;
-  const conversation = await transaction.conversation.update({
-    where: { id: conversationId },
+  const changed = await transaction.conversation.updateMany({
+    where: { id: conversationId, customerContentPurgedAt: null, createdAt: { gt: customerContentCutoff() } },
     data: { nextSequence: { increment: 1 }, revision: { increment: 1 } },
+  });
+  if (!changed.count) return;
+  const conversation = await transaction.conversation.findUniqueOrThrow({
+    where: { id: conversationId },
+    select: { nextSequence: true },
   });
   await transaction.conversationMessage.create({
     data: {
@@ -154,7 +162,7 @@ export async function selectWindow(
       if (photo.title !== namedTitle)
         throw new ConversationError(409, "This image name changed. Check the current saved photos.");
       const others = await tx.windowPhoto.findMany({
-        where: { ownerId, id: { not: photo.id }, uploadStatus: "ready", deletedAt: null },
+        where: { ownerId, id: { not: photo.id }, uploadStatus: "ready", deletedAt: null, ...unexpiredMedia() },
         select: { title: true },
       });
       if (others.some(({ title }) => title.toLowerCase() === namedTitle.toLowerCase()))
@@ -215,12 +223,16 @@ export async function gallerySnapshot(
     where: { id: ownerId },
     select: { shop: true },
   });
+  const cutoff = customerContentCutoff();
+  const photoAge = unexpiredMedia(cutoff);
+  const previewAge = unexpiredPreview(cutoff);
   const [photos, jobs, livePhotos, liveJobs] = await Promise.all([
     prisma.windowPhoto.findMany({
       where: {
         ownerId,
         deletedAt: null,
         uploadStatus: "ready",
+        ...photoAge,
         ...cursor(windowsCursor),
       },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
@@ -232,14 +244,15 @@ export async function gallerySnapshot(
         deletedAt: null,
         // Failed attempts remain available to chat by ID; Gallery doesn't display them.
         status: { not: "failed" },
+        ...previewAge,
         ...cursor(jobsCursor),
       },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       take: 25,
     }),
-    prisma.windowPhoto.findMany({ where: { ownerId, deletedAt: null, uploadStatus: "ready" }, select: { id: true }, take: MAX_GALLERY_PHOTOS }),
+    prisma.windowPhoto.findMany({ where: { ownerId, deletedAt: null, uploadStatus: "ready", ...photoAge }, select: { id: true }, take: MAX_GALLERY_PHOTOS }),
     prisma.visualizationJob.findMany({
-      where: { ownerId, deletedAt: null },
+      where: { ownerId, deletedAt: null, ...previewAge },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       select: { id: true },
       take: 501,
@@ -250,7 +263,7 @@ export async function gallerySnapshot(
   if (!visualizationInventoryComplete) {
     // All retained comparisons fit by design. Fill spare slots with recent receipts.
     const retained = await prisma.visualizationJob.findMany({
-      where: { ownerId, ...retainedPreviewWhere }, select: { id: true }, take: 500,
+      where: { ownerId, ...retainedPreviewWhere, ...previewAge }, select: { id: true }, take: 500,
     });
     liveVisualizationIds = [...new Set([...retained.map(({ id }) => id), ...liveVisualizationIds])].slice(0, 500);
   }
@@ -274,6 +287,7 @@ export async function productVisualizations(ownerId: string, input: unknown) {
     where: {
       ownerId,
       productPath,
+      ...unexpiredPreview(),
       status: "completed",
       resultKey: { not: null },
       deletedAt: null,
@@ -312,6 +326,12 @@ export async function galleryCapacity(
       "Your photo library is full. Delete an image before adding another.",
     );
 }
+export async function checkGalleryUploadAdmission(owner: GalleryIdentity, conversationId: string) {
+  await checkTurnAdmission(conversationId);
+  if (await prisma.windowPhoto.count({ where: { ownerId: owner.id, deletedAt: null } }) >= MAX_GALLERY_PHOTOS)
+    throw new ConversationError(429, "Your window library is full. Delete a photo first.");
+}
+
 export async function saveWindow(
   owner: GalleryIdentity,
   conversationId: string,
@@ -321,6 +341,7 @@ export async function saveWindow(
     consent: boolean;
     bytes: Buffer;
     contentType: string;
+    signal?: AbortSignal;
   },
 ) {
   if (!visualizationsEnabled(owner.shop))
@@ -366,6 +387,7 @@ export async function saveWindow(
     },
   });
   if (existing) {
+    if (existing.createdAt <= customerContentCutoff()) throw notFound();
     if (!matchesRequest(existing.requestHash))
       throw new ConversationError(
         409,
@@ -380,7 +402,9 @@ export async function saveWindow(
   }
   const { image } = await normalizeRoomPhoto(input.bytes, {
     contentType: input.contentType,
+    signal: input.signal,
   });
+  input.signal?.throwIfAborted();
   // The Blob deadline starts before SQL admission. Recovery leaves a minute for
   // an interrupted network request to settle before reclaiming its unique key.
   const writeDeadline = new Date(Date.now() + 60_000);
@@ -397,6 +421,7 @@ export async function saveWindow(
       },
     });
     if (duplicate) {
+      if (duplicate.createdAt <= customerContentCutoff()) throw notFound();
       if (!matchesRequest(duplicate.requestHash))
         throw new ConversationError(
           409,
@@ -530,7 +555,7 @@ export async function uploadStatus(ownerId: string, requestId: string) {
   const photo = await prisma.windowPhoto.findUnique({
     where: { ownerId_requestId: { ownerId, requestId } },
   });
-  return !photo
+  return !photo || photo.createdAt <= customerContentCutoff()
     ? { status: "not_found", window: null }
     : {
         status: photo.deletedAt ? "failed" : photo.uploadStatus,
@@ -545,7 +570,7 @@ export async function renameWindow(
   id: string,
   titleInput: string,
   revision: number,
-  assertOwner?: (tx: Prisma.TransactionClient) => Promise<void>,
+  toolContext?: { conversationId: string; assertOwner: (tx: Prisma.TransactionClient) => Promise<void> },
 ) {
   let title: string;
   try {
@@ -561,8 +586,8 @@ export async function renameWindow(
       400,
       "The current window revision is required.",
     );
-  return withGalleryWrite(async (tx) => {
-    await assertOwner?.(tx);
+  const rename = () => prisma.$transaction(async (tx) => {
+    await toolContext?.assertOwner(tx);
     const previous = await ownedPhoto(ownerId, id, tx);
     if (previous.revision !== revision)
       throw new ConversationError(
@@ -570,36 +595,59 @@ export async function renameWindow(
         "This window name changed in another tab. Refresh and try again.",
       );
     if (previous.title === title) return photoDto(previous);
-    const photo = await tx.windowPhoto.update({
-      where: { id },
-      data: { title, revision: { increment: 1 } },
-    });
-    const conversations = await tx.conversation.findMany({
+    const conversationId = toolContext?.conversationId ?? previous.conversationId;
+    if (!toolContext) await lockConversationWrite(tx, conversationId);
+    const now = await mediaSqlNow(tx);
+    // Revision one may still be settling its upload or analysis. Once a
+    // title has been changed, allow a short quiet interval between writes.
+    if (previous.revision > 1 && previous.updatedAt.getTime() > now.getTime() - 2_000)
+      throw new ConversationError(429, "Wait a moment before renaming this window again.");
+
+    const updated = await tx.windowPhoto.updateMany({
       where: {
-        galleryOwnerId: ownerId,
-        OR: [
-          { id: previous.conversationId },
-          { selectedWindowPhotoId: id, status: "active" },
-        ],
+        id, ownerId, revision, deletedAt: null, uploadStatus: "ready", owner: { revokedAt: null },
+        createdAt: { gt: customerContentCutoff(now) },
       },
-      select: { id: true },
+      data: { title, revision: { increment: 1 }, updatedAt: now },
     });
-    for (const conversation of conversations)
-      await mediaEvent(
-        tx,
-        conversation.id,
-        {
-          type: "media",
-          version: 1,
-          kind: "renamed",
-          windowId: id,
-          previousTitle: previous.title,
-          title,
+    if (!updated.count)
+      throw new ConversationError(409, "This window changed. Refresh and try again.");
+
+    // Only the chat that requested the change needs a live metadata refresh.
+    // Keep one notification for this photo in that chat, even after repeated renames.
+    const conversation = await tx.conversation.findFirst({
+      where: { id: conversationId, galleryOwnerId: ownerId, createdAt: { gt: customerContentCutoff(now) } },
+      select: { nextSequence: true },
+    });
+    if (conversation) {
+      const eventId = `window-rename-${id}-${conversationId}`;
+      const part: MediaPart = { type: "media", version: 1, kind: "renamed", windowId: id, previousTitle: previous.title, title };
+      const state = { partsJson: JSON.stringify([part]), completedAt: now };
+      const notice = await tx.conversationMessage.updateMany({ where: { id: eventId }, data: state });
+      // Keep the original sequence on later renames. The snapshot includes
+      // recently completed records so it can pick up an older notice's update.
+      if (!notice.count) await tx.conversationMessage.create({
+        data: {
+          ...state, id: eventId, requestId: eventId, conversationId,
+          sequence: conversation.nextSequence, role: "context", status: "complete", createdAt: now,
         },
-        `window-rename-${id}-${photo.revision}-${conversation.id}`,
-      );
-    return photoDto(photo);
-  });
+      });
+      await tx.conversation.update({
+        where: { id: conversationId },
+        data: {
+          ...(!notice.count ? { nextSequence: { increment: 1 } } : {}),
+          revision: { increment: 1 },
+        },
+      });
+    }
+    return photoDto({ ...previous, title, revision: previous.revision + 1, updatedAt: now });
+  }, { isolationLevel: "ReadCommitted" });
+  try {
+    return await rename();
+  } catch (error) {
+    if (!prismaWriteConflictCode(error)) throw error;
+    return rename();
+  }
 }
 export async function deleteWindow(ownerId: string, id: string) {
   await withGalleryWrite(async (tx) => {
@@ -705,10 +753,11 @@ export async function readGalleryAsset(
   ownerId: string,
   assetType: string,
   id: string,
+  signal?: AbortSignal,
 ) {
   if (assetType === "window") {
     const photo = await ownedPhoto(ownerId, id);
-    const bytes = await readAsset(photo.assetKey);
+    const bytes = await readAsset(photo.assetKey, signal);
     await ownedPhoto(ownerId, id);
     return { bytes, width: photo.width, height: photo.height };
   }
@@ -717,12 +766,16 @@ export async function readGalleryAsset(
   const where: Prisma.VisualizationJobWhereInput = assetType === "before"
     ? { id, ownerId, deletedAt: null, OR: [retainedPreviewWhere, { window: { deletedAt: null } }] }
     : { id, ownerId, deletedAt: null, status: "completed", resultKey: { not: null } };
-  const job = await prisma.visualizationJob.findFirst({ where });
+  const eligible = (): Prisma.VisualizationJobWhereInput => {
+    const createdAt = { gt: customerContentCutoff() };
+    return { ...where, createdAt, window: { createdAt } };
+  };
+  const job = await prisma.visualizationJob.findFirst({ where: eligible() });
   if (!job) throw notFound();
   const key = assetType === "before" ? job.sourceAssetKey : assetType === "result" ? job.resultKey : null;
   if (!key) throw notFound();
-  const bytes = await readAsset(key);
-  if (!await prisma.visualizationJob.findFirst({ where, select: { id: true } })) throw notFound();
+  const bytes = await readAsset(key, signal);
+  if (!await prisma.visualizationJob.findFirst({ where: eligible(), select: { id: true } })) throw notFound();
   return { bytes, width: job.width, height: job.height };
 }
 export async function readAdminAsset(
@@ -794,7 +847,7 @@ async function adminWindowReference(
 }
 export async function ownedJob(ownerId: string, id: string) {
   const job = await prisma.visualizationJob.findFirst({
-    where: { ownerId, id, deletedAt: null },
+    where: { ownerId, id, deletedAt: null, ...unexpiredPreview() },
   });
   if (!job) throw notFound();
   return job;

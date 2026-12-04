@@ -22,6 +22,7 @@ function handle({ request, params }: LoaderFunctionArgs) {
       input.error,
       input.catalogError,
       input.retryAfterSeconds,
+      request.signal,
     );
     return readConversation(conversation.id);
   });

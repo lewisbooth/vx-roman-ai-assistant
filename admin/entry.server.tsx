@@ -1,4 +1,5 @@
 import { PassThrough } from "stream";
+import process from "node:process";
 import { renderToPipeableStream } from "react-dom/server";
 import { ServerRouter } from "react-router";
 import { createReadableStreamFromReadable } from "@react-router/node";
@@ -9,13 +10,28 @@ import { startAvailabilityProbes } from "./conversations/availability.server";
 import { startRoomAnalysisWorker } from "./visualizations/analysis.server";
 import { startGalleryMaintenance } from "./visualizations/jobs.server";
 import { startVoiceMaintenance } from "./voice/maintenance.server";
+import { startCustomerRetention } from "./retention/retention.server";
 
 startAvailabilityProbes();
 startRoomAnalysisWorker();
 startGalleryMaintenance();
 startVoiceMaintenance();
+startCustomerRetention();
 
 export const streamTimeout = 5000;
+
+export function handleError(error: unknown, { request }: { request: Request }) {
+  if (request.signal.aborted) return;
+  if (process.env.NODE_ENV === "development") {
+    console.error(error);
+    return;
+  }
+  const requestId = request.headers.get("X-Request-Id");
+  console.error(JSON.stringify({
+    event: "http_router_error",
+    requestId: requestId && /^[a-f0-9-]{36}$/.test(requestId) ? requestId : null,
+  }));
+}
 
 export default async function handleRequest(
   request: Request,
@@ -54,7 +70,7 @@ export default async function handleRequest(
         },
         onError(error) {
           responseStatusCode = 500;
-          console.error(error);
+          handleError(error, { request });
         },
       }
     );

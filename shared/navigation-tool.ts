@@ -157,6 +157,15 @@ export function parseNavigationCall(input: unknown): { path: string } {
   return { path };
 }
 
+/** Assistant prose can link to public information and the cart view. */
+export function parseInformationalNavigation(path: string) {
+  const navigation = parsePublicNavigation({ path });
+  const { category } = navigation;
+  if (category && !["pages", "policies", "blogs", "cart"].includes(category))
+    throw new Error("Roman links require a public information page or the cart view.");
+  return { path: navigation.path, isCart: category === "cart" };
+}
+
 function parsePublicNavigation(input: unknown) {
   if (!input || typeof input !== "object" || Array.isArray(input))
     throw new Error("Navigation arguments must be an object.");
@@ -258,5 +267,5 @@ function parsePublicNavigation(input: unknown) {
       );
     queryKeys.add(key);
   }
-  return { path: `${url.pathname}${url.search}${url.hash}`, isProduct };
+  return { path: `${url.pathname}${url.search}${url.hash}`, isProduct, category };
 }

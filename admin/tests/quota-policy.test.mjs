@@ -132,6 +132,29 @@ test("parallel retries share one admission and the last global slot has one winn
   assert.equal((await policy.readQuotaDashboard(now)).sessionsLastHour, 2);
 });
 
+test("hourly admissions protect an installed shop's share while preserving the global ceiling", async () => {
+  const now = new Date("2030-01-03T10:15:00.000Z");
+  await setLimits(now, { sessionsPerHour: 10 });
+  const installation = await database.session.create({
+    data: {
+      id: "offline_" + otherShop, shop: otherShop, state: "", scope: "write_app_proxy",
+      accessToken: "synthetic-test-token",
+    },
+  });
+  try {
+    const original = token();
+    const existing = await admit(original, now);
+    for (let index = 1; index < 9; index++) await admit(token(), now);
+    await assert.rejects(admit(token(), now), { reason: "hourly_sessions" });
+    await admit(token(), now, otherShop, otherOrigin);
+    assert.equal((await policy.readQuotaDashboard(now)).sessionsLastHour, 10);
+    await assert.rejects(admit(token(), now, otherShop, otherOrigin), { reason: "hourly_sessions" });
+    assert.deepEqual(await admit(original, now), existing);
+  } finally {
+    await database.session.delete({ where: { id: installation.id } });
+  }
+});
+
 test("a saturated rolling hour frees capacity exactly sixty minutes after the oldest admission", async () => {
   const now = new Date("2030-01-04T10:17:34.600Z");
   await setLimits(now, { sessionsPerHour: 1 });
@@ -202,8 +225,8 @@ test("soft spend stops new sessions while hard spend stops existing turns, inclu
   await imageReceipt(conversation.id, soft, 0.5);
   const hard = afterMs(now, 5 * minute);
   await assert.rejects(startTurn(conversation.id, hard), { status: 429, reason: "hard_spend" });
-  // The global window releases the oldest UTC-hour bucket on the next hour.
-  const rollover = new Date("2030-01-10T23:00:00.000Z");
+  // A receipt leaves the trailing window exactly one day after its timestamp.
+  const rollover = new Date("2030-01-10T23:58:00.000Z");
   assert.equal((await policy.readQuotaDashboard(afterMs(rollover, -1))).spendLast24HoursUsd, 1.5);
   assert.equal((await policy.readQuotaDashboard(rollover)).spendLast24HoursUsd, 0.5);
   await admit(token(), rollover);

@@ -21,7 +21,9 @@ const bundle = await build({
   plugins: [{ name: "analysis-provider", setup(builder) {
     builder.onLoad({ filter: /visualizations[\\/]analysis-provider\.server\.ts$/ }, () => ({
       contents: `export const ROOM_ANALYSIS_TIMEOUT_MS=30000;
-      export const analysisUsage=(id,status)=>({id,status,model:'gpt-5.6-luna',serviceTier:null,inputTokens:null,cachedInputTokens:null,cacheWriteInputTokens:null,outputTokens:null,reasoningTokens:null,totalTokens:null});
+      export const ROOM_ANALYSIS_MODEL='gpt-6-luna';
+      export const ROOM_ANALYSIS_MAX_OUTPUT_TOKENS=2400;
+      export const analysisUsage=(id,status)=>({id,status,model:ROOM_ANALYSIS_MODEL,serviceTier:null,inputTokens:null,cachedInputTokens:null,cacheWriteInputTokens:null,outputTokens:null,reasoningTokens:null,totalTokens:null});
       export const analyzeRoomPhoto=(...args)=>global.__roomAnalysis.provider(...args);`, loader: "ts",
     }));
   } }],
@@ -31,6 +33,7 @@ const envNames = ["ROMAN_BLOB_CONNECTION_STRING", "ROMAN_BLOB_CONTAINER", "ROMAN
 const savedEnv = Object.fromEntries(envNames.map(name => [name, process.env[name]]));
 const savedPrisma = global.prismaGlobal;
 const savedProvider = global.__roomAnalysis;
+const shop = "test.myshopify.com";
 let databaseFixture, mediaFixture, database, api, bytes, calls, provider;
 function gate() { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; }
 async function until(check) { for (let i = 0; i < 200; i++) { if (await check()) return; await pause(10); } throw new Error("Analysis did not settle."); }
@@ -41,7 +44,7 @@ async function settled(id) {
   return photo;
 }
 async function fixture() {
-  const owner = await database.galleryOwner.create({ data: { id: randomUUID(), shop: "test.myshopify.com", origin: "https://test.example", tokenHash: randomUUID() } });
+  const owner = await database.galleryOwner.create({ data: { id: randomUUID(), shop, origin: "https://test.example", tokenHash: randomUUID() } });
   const romanProfileId = await createTestShopperProfile(database, owner.shop, owner.origin);
   const conversation = await database.conversation.create({ data: { id: randomUUID(), shop: owner.shop, origin: owner.origin, galleryOwnerId: owner.id, romanProfileId, credentialHash: randomUUID(), credentialExpiresAt: new Date(Date.now() + 60000) } });
   const upload = { requestId: randomUUID(), title: "Living room", consent: true, bytes, contentType: "image/jpeg" };
@@ -52,14 +55,19 @@ before(async () => {
   databaseFixture = await createTestDatabase();
   const datasourceUrl = databaseFixture.url;
   database = new PrismaClient({ datasourceUrl }); global.prismaGlobal = database;
+  await database.session.create({ data: {
+    id: `offline_${shop}`, shop, state: "", scope: "write_app_proxy", accessToken: "fixture-offline-token",
+  } });
   Object.assign(process.env, { ...mediaFixture.env, ROMAN_VISUALIZATIONS_ENABLED: "true", ROMAN_VISUALIZATIONS_SHOPS: "", OPENAI_API_KEY: "synthetic" });
   bytes = await sharp({ create: { width: 64, height: 64, channels: 3, background: "#e0d0c0" } }).jpeg().toBuffer();
 });
 beforeEach(async () => {
+  await database.providerSpendReservation.deleteMany();
+  await database.shopifyInstallationState.deleteMany();
   await database.modelUsage.deleteMany(); await database.conversationMessage.deleteMany(); await database.windowPhoto.deleteMany(); await database.conversation.deleteMany(); await database.galleryOwner.deleteMany();
   calls = [];
   provider = async (_bytes, options) => {
-    await options.onUsage({ id: options.usageId, model: "gpt-5.6-luna", serviceTier: "priority", status: "completed", inputTokens: 100, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 50, reasoningTokens: 0, totalTokens: 150 });
+    await options.onUsage({ id: options.usageId, model: "gpt-6-luna", serviceTier: "priority", status: "completed", inputTokens: 100, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 50, reasoningTokens: 0, totalTokens: 150 });
     return observation;
   };
   global.__roomAnalysis = { provider: (...args) => { calls.push(args); return provider(...args); } };
@@ -83,6 +91,9 @@ test("each new consented upload queues one analysis, caches metadata and attribu
   await api.saveWindow(f.owner, f.conversation.id, f.upload); await pause(25);
   assert.equal(calls.length, 1);
   const usage = await database.modelUsage.findMany(); assert.equal(usage.length, 1); assert.equal(usage[0].assistantId, photo.id); assert.equal(usage[0].inputTokens, 100);
+  const reservation = await database.providerSpendReservation.findUniqueOrThrow({ where: { id: usage[0].id } });
+  assert.equal(Number(reservation.chargedUsd), 0.00007);
+  assert.ok(Number(reservation.reservedUsd) > Number(reservation.chargedUsd));
   assert.equal(await database.conversationMessage.count(), 1, "analysis creates no second message");
   await assert.rejects(api.readWindowAnalysis(randomUUID(), photo.id), error => error.status === 404);
 });
@@ -219,6 +230,39 @@ test("queued photos are processed after server restart without a new customer ac
   await database.windowPhoto.update({ where: { id: photo.id }, data: { analysisStatus: "queued", analysisAttempts: 0, analysisJson: null, analysisUsageId: null } });
   api = load(); api.kickRoomAnalysis(); const resumed = await settled(photo.id);
   assert.equal(resumed.analysisStatus, "completed"); assert.equal(resumed.analysisAttempts, 1); assert.equal(calls.length, 2);
+});
+
+test("queued room photos make no further paid calls after a disable or previous uninstall", async () => {
+  const f = await fixture();
+  const photo = await api.saveWindow(f.owner, f.conversation.id, f.upload);
+  const completed = await settled(photo.id);
+  assert.equal(completed.analysisStatus, "completed");
+  const initialUsage = await database.modelUsage.count();
+  const requeue = () => database.windowPhoto.update({
+    where: { id: photo.id },
+    data: { analysisStatus: "queued", analysisAttempts: 0, analysisJson: null, analysisUsageId: null },
+  });
+
+  process.env.ROMAN_VISUALIZATIONS_ENABLED = "false";
+  try {
+    await requeue();
+    api.kickRoomAnalysis();
+    assert.equal((await settled(photo.id)).analysisStatus, "failed");
+  } finally {
+    process.env.ROMAN_VISUALIZATIONS_ENABLED = "true";
+  }
+
+  // Work accepted before uninstall must not start after a later reinstall.
+  await database.shopifyInstallationState.create({ data: {
+    shop,
+    uninstalledAt: new Date(completed.createdAt.getTime() + 1),
+    authorizedAt: new Date(completed.createdAt.getTime() + 2),
+  } });
+  await requeue();
+  api.kickRoomAnalysis();
+  assert.equal((await settled(photo.id)).analysisStatus, "failed");
+  assert.equal(calls.length, 1);
+  assert.equal(await database.modelUsage.count(), initialUsage);
 });
 test("cached contract rejects invented keys, count mismatches and invalid ratios", () => {
   assert.deepEqual(api.parseRoomAnalysis(observation), observation);

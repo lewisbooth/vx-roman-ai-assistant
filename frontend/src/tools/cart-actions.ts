@@ -8,10 +8,11 @@ import { parseCartCall, type CartSnapshot } from "../../../shared/cart-tools";
 import { currentProductPath } from "./product-controls";
 
 export type CartActionResult = {
-  status: "updated" | "unsupported" | "needs_cart_page" | "handed_off";
+  status: "updated" | "unsupported" | "needs_cart_page" | "handed_off" | "cancelled";
   cart?: CartSnapshot;
   message: string;
 };
+export type ConfirmClearCart = (itemCount: number, signal: AbortSignal) => Promise<boolean>;
 type CartElement = HTMLElement & {
   cart?: unknown;
   shopifyCartLoading?: boolean;
@@ -26,7 +27,7 @@ type CartElement = HTMLElement & {
 type Action =
   | { kind: "remove"; lineKey: string }
   | { kind: "quantity"; lineKey: string; quantity: number }
-  | { kind: "clear" };
+  | { kind: "clear"; confirm?: ConfirmClearCart };
 
 let actionPending = false;
 
@@ -39,6 +40,11 @@ const handedOff: CartActionResult = {
   status: "handed_off",
   message:
     "The request was handed to the storefront, but completion was not confirmed. It may still complete; check the cart before trying again. Stopping Roman cannot undo it.",
+};
+
+const clearingCancelled: CartActionResult = {
+  status: "cancelled",
+  message: "The cart was not emptied. Confirmation was declined, expired, or the cart changed.",
 };
 
 function registered(element: Element): element is CartElement {
@@ -71,6 +77,41 @@ function matchingCart(value: unknown, current: StoreCart): boolean {
     );
   } catch {
     return false;
+  }
+}
+
+/** A confirmation applies to one native cart snapshot and one attempt. */
+async function confirmEntireCart(
+  baseline: StoreCart,
+  signal: AbortSignal,
+  confirm?: ConfirmClearCart,
+): Promise<StoreCart | undefined> {
+  if (!confirm) return;
+  const initialUrl = window.location.href;
+  const navigation = new AbortController();
+  const stop = () => navigation.abort();
+  const approvalSignal = AbortSignal.any([signal, navigation.signal]);
+  document.addEventListener("roman:navigation", stop, { once: true });
+  window.addEventListener("pagehide", stop, { once: true });
+  // Capture immutable values before the dialog. Native theme objects are mutable.
+  const cartIdentity = (cart: StoreCart) => JSON.stringify([
+    cart.token, cart.currency, cart.item_count, cart.total_price,
+    cart.items.map((item) => JSON.stringify([
+      item.key, item.variant_id, item.quantity, item.final_line_price,
+    ])).sort(),
+  ]);
+  const approvedIdentity = cartIdentity(baseline);
+  try {
+    if (!(await confirm(baseline.item_count, approvalSignal)) || approvalSignal.aborted)
+      return;
+    const current = await getStoreCart(approvalSignal);
+    if (window.location.href === initialUrl && cartIdentity(current) === approvedIdentity)
+      return current;
+  } catch (error) {
+    if (!navigation.signal.aborted || signal.aborted) throw error;
+  } finally {
+    document.removeEventListener("roman:navigation", stop);
+    window.removeEventListener("pagehide", stop);
   }
 }
 
@@ -565,8 +606,17 @@ async function runAction(
   if (owner.shopifyCartLoading || owner.classList.contains("loading"))
     throw new Error("Wait for the storefront's current cart update to finish.");
 
-  if (action.kind === "clear")
-    return await observeAction(owner, action, cart, signal, () => owner.clearCart!());
+  if (action.kind === "clear") {
+    const approved = await confirmEntireCart(cart, signal, action.confirm);
+    signal.throwIfAborted();
+    if (
+      !approved || !registered(owner) || owner.closest('[inert], [aria-disabled="true"]') ||
+      owner.shopifyCartLoading || owner.classList.contains("loading") ||
+      !matchingCart(owner.cart, approved)
+    )
+      return clearingCancelled;
+    return await observeAction(owner, action, approved, signal, () => owner.clearCart!());
+  }
 
   if (action.kind === "remove") {
     const control = removalButton(owner);
@@ -804,7 +854,11 @@ async function removeWithoutLineControls(
   );
 }
 
-export async function removeFromCart(lineKeys: string[], signal: AbortSignal) {
+export async function removeFromCart(
+  lineKeys: string[],
+  signal: AbortSignal,
+  confirm?: ConfirmClearCart,
+) {
   const call = parseCartCall("remove_from_cart", { lineKeys });
   const keys = call.arguments.lineKeys as string[];
   return exclusively(async () => {
@@ -823,13 +877,25 @@ export async function removeFromCart(lineKeys: string[], signal: AbortSignal) {
       message: `${confirmedRemoved} of ${keys.length} requested cart lines were confirmed removed before this operation stopped. Check the current cart before requesting another change; do not repeat the batch automatically.`,
     });
     try {
-      const baseline = await getStoreCart(controller.signal);
+      let baseline = await getStoreCart(controller.signal);
       controller.signal.throwIfAborted();
       if (window.location.href !== initialUrl) return needsCartPage;
       // Validate the entire request before the first write: a stale entry must
       // never silently turn a batch into a smaller, unintended cart change.
       if (keys.some((key) => !baseline.items.some((item) => item.key === key)))
         return unsupportedRemoval("A requested cart line no longer exists. Read get_cart for current lineKeys.");
+      // Removing all merchandise can also remove its linked cover. Require the
+      // same approval even if the caller used line removal instead of clear_cart.
+      const selected = new Set(keys);
+      if (baseline.items.every((item) =>
+        selected.has(item.key) || item.product_type === "Insurance" || item.product_type === "Warranty"
+      )) {
+        const controls = inspectRemovalControls(keys, baseline);
+        if (controls.kind === "unavailable") return removalUnavailable(controls.reason);
+        const approved = await confirmEntireCart(baseline, controller.signal, confirm);
+        if (!approved) return clearingCancelled;
+        baseline = approved;
+      }
       const nativeResult = await removeWithoutLineControls(keys, baseline, controller.signal);
       if (nativeResult) return nativeResult;
       let result: CartActionResult | undefined;
@@ -877,6 +943,6 @@ export function setCartQuantity(
   );
 }
 
-export function clearCart(signal: AbortSignal) {
-  return exclusively(() => runAction({ kind: "clear" }, signal));
+export function clearCart(signal: AbortSignal, confirm?: ConfirmClearCart) {
+  return exclusively(() => runAction({ kind: "clear", confirm }, signal));
 }

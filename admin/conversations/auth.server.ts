@@ -1,5 +1,5 @@
 ﻿import { authenticate } from "../shopify.server";
-import { hasStorefrontAccess } from "../storefront-installation.server";
+import { hasStorefrontAccess, storefrontInstallationActive } from "../storefront-installation.server";
 import { authorizeCredential } from "./repository.server";
 import { ConversationError } from "./errors.server";
 import {
@@ -35,7 +35,8 @@ export async function authenticateBootstrap(request: Request) {
     session.isOnline ||
     session.shop !== signedShop ||
     !developmentShops.has(session.shop) ||
-    !hasStorefrontAccess(Boolean(session.accessToken), session.scope)
+    !hasStorefrontAccess(Boolean(session.accessToken), session.scope) ||
+    !await storefrontInstallationActive(session.shop)
   )
     throw new ConversationError(
       401,

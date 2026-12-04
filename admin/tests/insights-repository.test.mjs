@@ -1207,3 +1207,70 @@ test("detail refuses a foreign conversation and exposes only the ordered inspect
     "Merchant inspection must not expire voice, fail a pending reply, or mutate chat",
   );
 });
+
+test("inspection suppresses expired conversation content before purge and retains accounting", async () => {
+  const expired = await conversation({ createdAt: new Date(Date.now() - 91 * 86_400_000) });
+  const reply = await message(expired.id, {
+    partsJson: JSON.stringify([{ type: "text", text: "expired transcript" }]),
+  });
+  const session = await voice(expired.id, { error: "expired voice detail", usageSeconds: 5 });
+  await database.voiceTranscript.create({ data: {
+    id: randomUUID(),
+    voiceId: session.id,
+    conversationId: expired.id,
+    providerEventId: "test-caption",
+    sequence: 2,
+    role: "user",
+    text: "expired caption",
+    startMs: 0,
+    endMs: 20,
+  } });
+  await database.toolInvocation.create({ data: {
+    id: randomUUID(),
+    conversationId: expired.id,
+    assistantId: reply.id,
+    providerCallId: "test-tool",
+    name: "search_products",
+    argumentsJson: "{}",
+    status: "failed",
+    error: "expired tool detail",
+  } });
+  await usage(expired.id, reply.id);
+
+  const inspection = await repository.getConversationInspection(shop, expired.id);
+  assert.equal(inspection.contentExpired, true);
+  assert.deepEqual(inspection.messages, []);
+  assert.equal(inspection.tools[0].name, "search_products");
+  assert.equal(inspection.tools[0].error, null);
+  assert.equal(inspection.voiceSessions[0].error, null);
+  assert.equal(inspection.usage.voiceSeconds, 5);
+  assert.equal(inspection.modelUsage[0].assistantId, reply.id);
+  assert.doesNotMatch(JSON.stringify(inspection), /expired (?:transcript|caption|voice detail|tool detail)/);
+  assert.equal(await database.conversationMessage.count({ where: { conversationId: expired.id } }), 1);
+});
+
+test("inspection excludes aged room details from a newer conversation", async () => {
+  const current = await conversation();
+  const job = await imageJob(current.id, shop);
+  await database.windowPhoto.update({
+    where: { id: job.windowId },
+    data: { createdAt: new Date(Date.now() - 91 * 86_400_000), title: "expired window title" },
+  });
+  await database.visualizationJob.update({
+    where: { id: job.id },
+    data: { deletedAt: null, status: "completed", resultKey: "test-image.jpg", windowTitle: "expired window title" },
+  });
+  await message(current.id, {
+    role: "context",
+    partsJson: JSON.stringify([
+      { type: "media", version: 1, kind: "window", windowId: job.windowId, title: "expired window title", customerIntent: false },
+      { type: "media", version: 1, kind: "visualization", jobId: job.id, customerIntent: false },
+    ]),
+  });
+
+  const inspection = await repository.getConversationInspection(shop, current.id);
+  assert.equal(inspection.contentExpired, false);
+  assert.deepEqual(inspection.windows, []);
+  assert.deepEqual(inspection.visualizations, []);
+  assert.doesNotMatch(JSON.stringify(inspection), /expired window title/);
+});

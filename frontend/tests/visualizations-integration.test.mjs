@@ -86,9 +86,9 @@ async function setup(t, options = {}) {
   window.URL.revokeObjectURL = () => {};
   const xhrs = [];
   window.XMLHttpRequest = class {
-    constructor() { this.upload = {}; xhrs.push(this); }
+    constructor() { this.upload = {}; this.headers = new Map(); xhrs.push(this); }
     open(method, url) { this.method = method; this.url = url; }
-    setRequestHeader() {}
+    setRequestHeader(name, value) { this.headers.set(name, value); }
     send(body) { this.body = body; }
     abort() { this.onabort?.(); this.onloadend?.(); }
     complete(value) { this.status = 200; this.responseText = JSON.stringify(value); this.onload?.(); this.onloadend?.(); }
@@ -212,6 +212,10 @@ async function setup(t, options = {}) {
   const setText = async (input, text) => { Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(input, text); input.dispatchEvent(new window.Event("input", {bubbles: true})); await delay(0); };
   const loaded = async () => { await until(() => dialog()?.querySelector(".roman-photo-preview img"), "Review preview did not load"); dialog().querySelector(".roman-photo-preview img").dispatchEvent(new window.Event("load")); await delay(0); };
   function savePhoto(analysis) {
+    const request = xhrs.at(-1);
+    assert.equal(request.headers.get("X-Roman-Upload-Chat"), "conversation.token");
+    assert.equal(request.body.has("conversationId"), false);
+    assert.equal(request.body.has("conversationToken"), false);
     windows = [{...photo(), createdAt: new Date().toISOString(), title: xhrs.at(-1).body.get("title"), ...(analysis ? {analysis} : {})}];
     pendingParts.push({type: "media", version: 1, kind: "window", windowId, title: windows[0].title, customerIntent: true});
     return windows[0];

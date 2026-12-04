@@ -6,8 +6,9 @@ import { JSDOM } from "jsdom";
 import { preactAliases } from "../preact-aliases.mjs";
 
 const origin = "https://hd-dev-multi.myshopify.com";
-const runtimeUrl =
-  "https://cdn.shopify.com/extensions/roman-assistant.bundle.js";
+const loaderUrl =
+  "https://cdn.shopify.com/extensions/versioned-roman/assets/roman-assistant-loader.bundle.js?v=1";
+const runtimeUrl = new URL("roman-assistant.bundle.js", loaderUrl).href;
 const openStorageKey = "roman:sidebar-open";
 const bundle = await build({
   entryPoints: ["frontend/src/bootstrap.ts"],
@@ -46,12 +47,12 @@ async function until(condition, message) {
   assert.fail(message);
 }
 
-function setup(t, beforeImport, { url = `${origin}/`, storage = {}, header = true } = {}) {
+function setup(t, beforeImport, { url = `${origin}/`, storage = {}, header = true, scriptUrl = loaderUrl } = {}) {
   const dom = new JSDOM(
     `<!doctype html><html data-roman-preview="true"><head><title>Store</title></head>
     <body><app-provider><main id="main"><h1>Store content</h1></main></app-provider>
     <roman-ai-assistant data-shop="hd-dev-multi.myshopify.com" data-label="Roman AI Assistant"
-      data-script-url="${runtimeUrl}" data-logo-url="/roman-logo.svg" data-wordmark-url="/roman-wordmark.svg"></roman-ai-assistant></body></html>`,
+      data-logo-url="/roman-logo.svg" data-wordmark-url="/roman-wordmark.svg"></roman-ai-assistant></body></html>`,
     { url, runScripts: "outside-only", pretendToBeVisual: true },
   );
   const { window } = dom;
@@ -91,7 +92,13 @@ function setup(t, beforeImport, { url = `${origin}/`, storage = {}, header = tru
   if (header) addVisibleHeader(document);
   beforeImport?.(window);
   window.eval(`${focusBundle.outputFiles[0].text}\nwindow.ComposerFocus = ComposerFocus;`);
+  if (scriptUrl) {
+    const script = document.createElement("script");
+    script.src = scriptUrl;
+    Object.defineProperty(document, "currentScript", { configurable: true, value: script });
+  }
   window.eval(bundle.outputFiles[0].text);
+  delete document.currentScript;
   const host = document.querySelector("roman-ai-assistant");
   t.after(async () => {
     host.remove();
@@ -161,6 +168,24 @@ function installRuntime(window, readiness = () => Promise.resolve()) {
 function loadingScript(document) {
   return document.querySelector("script[data-roman-runtime]");
 }
+
+test("the lazy runtime is a sibling of the executing extension loader", async (t) => {
+  const ctx = setup(t);
+  ctx.host.dataset.scriptUrl = "/unapproved-asset.js";
+  ctx.launcher().click();
+  const script = loadingScript(ctx.document);
+  assert.equal(script?.src, runtimeUrl);
+  const mounts = installRuntime(ctx.window);
+  script.dispatchEvent(new ctx.window.Event("load"));
+  await until(() => mounts.length === 1, "Runtime did not mount");
+});
+
+test("the production launcher with no executing loader context fails closed", async (t) => {
+  const ctx = setup(t, undefined, { scriptUrl: null });
+  ctx.launcher().click();
+  await until(() => !hidden(ctx.retry()), "Missing assets did not expose Retry");
+  assert.equal(loadingScript(ctx.document), null);
+});
 
 function hidden(element) {
   return !element || !!element.closest("[hidden]");

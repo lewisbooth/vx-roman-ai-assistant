@@ -1,6 +1,6 @@
 import type { Prisma } from "@prisma/client";
 
-type LockResource = "RomanApiAvailability" | "RomanGalleryCapacity" | "RomanRoomAnalysis" | "RomanVoiceCapacity" | `RomanProfile:${string}` | `RomanGalleryBootstrap:${string}`;
+type LockResource = "RomanApiAvailability" | "RomanGalleryCapacity" | "RomanRoomAnalysis" | "RomanVoiceCapacity" | `RomanProfile:${string}` | `RomanGalleryBootstrap:${string}` | `RomanShopInstallation:${string}` | `RomanJourney:${string}` | `RomanChatStarts:${string}`;
 
 /** Protect a service-wide check and write, even when there is no row to lock yet. */
 export async function lockSqlResource(

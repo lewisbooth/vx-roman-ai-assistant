@@ -4,6 +4,7 @@ import { ConversationError, QuotaError, UnlinkedShopperError } from "../conversa
 import prisma from "../db.server";
 import { lockSqlResource } from "../sql-lock.server";
 import { readQuotaSpend } from "./spend.server";
+import { hasStorefrontCapacity } from "./storefront-capacity.server";
 
 const hourMs = 60 * 60_000;
 const idleMs = 30 * 60_000;
@@ -32,10 +33,34 @@ function settingsRow(tx: Prisma.TransactionClient) {
   return tx.romanQuotaSettings.findUniqueOrThrow({ where: { id: singletonId } });
 }
 
+export async function lockQuotaSettings(tx: Prisma.TransactionClient) {
+  const [row] = await tx.$queryRaw<(RomanQuotaSettings & { now: Date })[]>`
+    DECLARE @lockedSettings INT;
+    SELECT @lockedSettings = [id] FROM [dbo].[RomanQuotaSettings] WITH (UPDLOCK, ROWLOCK)
+    WHERE [id] = ${singletonId};
+    SELECT *, SYSUTCDATETIME() AS [now] FROM [dbo].[RomanQuotaSettings] WHERE [id] = @lockedSettings;
+  `;
+  if (!row) throw new Error("Roman quota settings are missing.");
+  return row;
+}
+
 function sessionsLastHour(tx: Prisma.TransactionClient, now: Date) {
   return tx.romanSession.count({
     where: { startedAt: { gt: new Date(now.getTime() - hourMs), lte: now } },
   });
+}
+
+async function assertSessionCapacity(tx: Prisma.TransactionClient, shop: string, capacity: number, now: Date) {
+  if (capacity === 0) throw new QuotaError("hourly_sessions");
+  const counts = await tx.$queryRaw<{ shop: string; admitted: number }[]>`
+    SELECT profile.[shop], COUNT(*) AS [admitted]
+    FROM [dbo].[RomanSession] session
+    JOIN [dbo].[RomanProfile] profile ON profile.[id] = session.[profileId]
+    WHERE session.[startedAt] > ${new Date(now.getTime() - hourMs)} AND session.[startedAt] <= ${now}
+    GROUP BY profile.[shop]
+  `;
+  if (!await hasStorefrontCapacity(tx, shop, capacity, new Map(counts.map(({ shop, admitted }) => [shop, admitted]))))
+    throw new QuotaError("hourly_sessions");
 }
 
 export async function readQuotaDashboard(now = new Date()) {
@@ -45,7 +70,8 @@ export async function readQuotaDashboard(now = new Date()) {
     ]);
     return {
       settings: settingsDto(row), sessionsLastHour: count,
-      spendLast24HoursUsd: spend.rollingUsd, unpricedLast24Hours: spend.rollingUnpriced,
+      spendLast24HoursUsd: spend.rollingUsd, reservedLast24HoursUsd: spend.rollingReservedUsd,
+      unpricedLast24Hours: spend.rollingUnpriced,
     };
   }, { isolationLevel: "Snapshot" });
 }
@@ -107,14 +133,16 @@ function checkSpend(settings: QuotaSettings, rollingUsd: number, sessionUsd: num
   if (reachedSpend(sessionUsd, settings.sessionSpendUsd)) throw new QuotaError("session_spend");
 }
 
-async function admitProfile(tx: Prisma.TransactionClient, profileId: string, at?: Date) {
+async function admitProfile(
+  tx: Prisma.TransactionClient, profileId: string, at?: Date, activity: "newWork" | "reservedVoice" = "newWork",
+) {
   // Serialize rollover and idle-clock changes per browser. Unrelated shoppers
   // share a lock only when they compete for a new global admission.
-  const [profile] = await tx.$queryRaw<{ now: Date }[]>`
+  const [profile] = await tx.$queryRaw<{ shop: string; now: Date }[]>`
     DECLARE @lockedProfile NVARCHAR(36);
     SELECT @lockedProfile = [id] FROM [dbo].[RomanProfile] WITH (UPDLOCK, ROWLOCK)
     WHERE [id] = ${profileId};
-    SELECT SYSUTCDATETIME() AS [now] WHERE @lockedProfile IS NOT NULL;
+    SELECT [shop], SYSUTCDATETIME() AS [now] FROM [dbo].[RomanProfile] WHERE [id] = @lockedProfile;
   `;
   if (!profile) throw new Error("Roman session profile does not exist.");
   let now = at ?? profile.now;
@@ -123,7 +151,12 @@ async function admitProfile(tx: Prisma.TransactionClient, profileId: string, at?
     const [row, spend] = await Promise.all([
       settingsRow(tx), readQuotaSpend(tx, { now, sessionId: current.id }),
     ]);
-    checkSpend(settingsDto(row), spend.rollingUsd, spend.sessionUsd);
+    // A confirmed customer utterance refreshes the existing voice visit. Its
+    // provider call already holds the maximum charge in the ledger.
+    const newWork = activity === "newWork";
+    checkSpend(settingsDto(row),
+      spend.rollingUsd + (newWork ? spend.rollingReservedUsd : 0),
+      spend.sessionUsd + (newWork ? spend.sessionReservedUsd : 0));
     if (now > current.lastActivityAt)
       await tx.romanSession.update({ where: { id: current.id }, data: { lastActivityAt: now } });
     return { sessionId: current.id, admittedAt: now };
@@ -131,19 +164,14 @@ async function admitProfile(tx: Prisma.TransactionClient, profileId: string, at?
 
   // Hold the singleton row until both this reservation and the caller's new
   // work commit. RCSI readers can still check limits in already active sessions.
-  const [row] = await tx.$queryRaw<(RomanQuotaSettings & { now: Date })[]>`
-    DECLARE @lockedSettings INT;
-    SELECT @lockedSettings = [id] FROM [dbo].[RomanQuotaSettings] WITH (UPDLOCK, ROWLOCK)
-    WHERE [id] = ${singletonId};
-    SELECT *, SYSUTCDATETIME() AS [now] FROM [dbo].[RomanQuotaSettings] WHERE [id] = @lockedSettings;
-  `;
-  if (!row) throw new Error("Roman quota settings are missing.");
+  const row = await lockQuotaSettings(tx);
   now = at ?? row.now;
   const settings = settingsDto(row);
-  if (await sessionsLastHour(tx, now) >= settings.sessionsPerHour) throw new QuotaError("hourly_sessions");
+  await assertSessionCapacity(tx, profile.shop, settings.sessionsPerHour, now);
   const spend = await readQuotaSpend(tx, { now });
-  checkSpend(settings, spend.rollingUsd, 0);
-  if (reachedSpend(spend.rollingUsd, settings.softSpendUsd)) throw new QuotaError("soft_spend");
+  const exposureUsd = spend.rollingUsd + spend.rollingReservedUsd;
+  checkSpend(settings, exposureUsd, 0);
+  if (reachedSpend(exposureUsd, settings.softSpendUsd)) throw new QuotaError("soft_spend");
   const session = await tx.romanSession.create({
     data: { id: randomUUID(), profileId, startedAt: now, lastActivityAt: now }, select: { id: true },
   });
@@ -158,20 +186,42 @@ export async function admitRomanSession(
   return { profileId, sessionId };
 }
 
+/** Recheck eligibility ahead of expensive intake without extending a browser visit.
+ * The final admission transaction still owns the decision to accept work. */
+export async function checkTurnAdmission(conversationId: string, now = new Date()) {
+  const chat = await prisma.conversation.findUniqueOrThrow({
+    where: { id: conversationId }, select: { romanProfileId: true, shop: true },
+  });
+  if (!chat.romanProfileId) throw new UnlinkedShopperError();
+  const current = await latestSession(prisma, chat.romanProfileId);
+  const active = current && now.getTime() - current.lastActivityAt.getTime() < idleMs ? current : null;
+  const [row, spend] = await Promise.all([
+    settingsRow(prisma), readQuotaSpend(prisma, { now, sessionId: active?.id }),
+  ]);
+  const settings = settingsDto(row);
+  const global = spend.rollingUsd + spend.rollingReservedUsd;
+  checkSpend(settings, global, spend.sessionUsd + spend.sessionReservedUsd);
+  if (active) return;
+  if (reachedSpend(global, settings.softSpendUsd)) throw new QuotaError("soft_spend");
+  await assertSessionCapacity(prisma, chat.shop, settings.sessionsPerHour, now);
+}
+
 /** Called in the same transaction as new customer work, after idempotency checks. */
-export async function assertTurnQuota(tx: Prisma.TransactionClient, conversationId: string, now?: Date) {
+export async function assertTurnQuota(
+  tx: Prisma.TransactionClient, conversationId: string, now?: Date, activity: "newWork" | "reservedVoice" = "newWork",
+) {
   const chat = await tx.conversation.findUniqueOrThrow({
     where: { id: conversationId },
     select: { romanProfileId: true },
   });
   if (!chat.romanProfileId) throw new UnlinkedShopperError();
-  const { admittedAt } = await admitProfile(tx, chat.romanProfileId, now);
+  const { admittedAt } = await admitProfile(tx, chat.romanProfileId, now, activity);
   return admittedAt;
 }
 
 export function enforceTurnQuota(conversationId: string, now?: Date) {
   return prisma.$transaction(async tx => {
-    await assertTurnQuota(tx, conversationId, now);
+    await assertTurnQuota(tx, conversationId, now, "reservedVoice");
   }, { isolationLevel: "ReadCommitted" });
 }
 

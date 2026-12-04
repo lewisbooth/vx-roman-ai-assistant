@@ -1,8 +1,8 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createRequire } from "node:module";
-import path from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 import { PrismaClient } from "@prisma/client";
 import { ensurePrivateMediaContainer } from "../admin/visualizations/blob-client.server.mjs";
 import { MigrationCompatibilityError, verifyMigrationLedger } from "./schema-compatibility.mjs";
@@ -111,8 +111,7 @@ async function main() {
   }
   if (command === "migrate") return 0;
   await preparePrivateMedia(url);
-  const serve = path.join(require.resolve("@react-router/serve/package.json"), "../dist/cli.js");
-  return childRun(serve, ["./build/server/index.js"]);
+  return childRun(fileURLToPath(new URL("./serve.mjs", import.meta.url)), []);
 }
 
 try {

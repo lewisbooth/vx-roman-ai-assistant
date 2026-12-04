@@ -1,12 +1,13 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import prisma from "../db.server";
-import { hasStorefrontAccess, OFFLINE_SESSION_ID_PREFIX } from "../storefront-installation.server";
+import { storefrontInstallationActive } from "../storefront-installation.server";
 import { allowedOrigin, authorizeStorefrontCredential } from "../conversations/auth.server";
-import { ConversationError } from "../conversations/errors.server";
+import { ClosedGalleryError, ConversationError } from "../conversations/errors.server";
 import { isMediaId } from "../../shared/visualizations";
 import { isConversationStorefrontForShop } from "../../shared/storefronts";
 import { lockSqlResource } from "../sql-lock.server";
 import { mediaSqlNow } from "./clock.server";
+import { customerContentCutoff } from "../retention/cutoff.server";
 
 export const galleryTokenHash = (token: string) => createHash("sha256").update(token).digest("hex");
 export type GalleryIdentity = { id: string; shop: string; origin: string };
@@ -41,26 +42,44 @@ export async function authorizeGallery(id: string, token: string, origin: string
   if (!isMediaId(id) || !/^[A-Za-z0-9_-]{43}$/.test(token)) throw new ConversationError(401, "Gallery authorization failed.");
   const owner = await prisma.galleryOwner.findUnique({
     where: { id },
-    select: { shop: true, origin: true, revokedAt: true, tokenHash: true, lastSeenAt: true },
+    select: { shop: true, origin: true, createdAt: true, revokedAt: true, tokenHash: true, lastSeenAt: true },
   });
   const valid = timingSafeEqual(Buffer.from(galleryTokenHash(token), "hex"), Buffer.from(owner?.tokenHash ?? "0".repeat(64), "hex"));
   if (!valid || !owner || owner.origin !== origin || (shop && owner.shop !== shop) || !isConversationStorefrontForShop(owner.shop, origin))
     throw new ConversationError(401, "Gallery authorization failed.");
-  const installation = await prisma.session.findUnique({
-    where: { id: OFFLINE_SESSION_ID_PREFIX + owner.shop, shop: owner.shop, isOnline: false },
-    select: { accessToken: true, scope: true },
-  });
-  if (!hasStorefrontAccess(Boolean(installation?.accessToken), installation?.scope))
+  if (!await storefrontInstallationActive(owner.shop, prisma, owner.createdAt)) {
+    if (await storefrontInstallationActive(owner.shop)) throw new RevokedGalleryError();
     throw new ConversationError(401, "Gallery authorization failed.");
-  if (owner.revokedAt) throw new RevokedGalleryError();
-  if (owner.lastSeenAt.getTime() < Date.now() - 86_400_000) await prisma.galleryOwner.update({ where: { id }, data: { lastSeenAt: new Date() } });
+  }
+  const now = new Date();
+  const cutoff = customerContentCutoff(now);
+  if (owner.revokedAt || owner.createdAt <= cutoff) throw new RevokedGalleryError();
+  const refreshBefore = new Date(now.getTime() - 86_400_000);
+  if (owner.lastSeenAt < refreshBefore) {
+    await prisma.galleryOwner.updateMany({
+      where: { id, revokedAt: null, createdAt: { gt: cutoff }, lastSeenAt: { lt: refreshBefore } },
+      data: { lastSeenAt: now },
+    });
+  }
   return { id, shop: owner.shop, origin };
 }
 export async function authenticateGallery(request: Request, id?: string) {
   const origin = allowedOrigin(request);
   const token = request.headers.get("Authorization")?.match(/^Bearer ([A-Za-z0-9_-]{43})$/i)?.[1];
   if (!id || !origin || !token) throw new ConversationError(401, "Gallery authorization failed.");
-  return authorizeGallery(id, token, origin);
+  try {
+    return await authorizeGallery(id, token, origin);
+  } catch (error) {
+    if (!(error instanceof RevokedGalleryError)) throw error;
+    throw new ClosedGalleryError();
+  }
+}
+
+export async function forgetGallery(owner: GalleryIdentity) {
+  await prisma.galleryOwner.updateMany({
+    where: { id: owner.id, shop: owner.shop, origin: owner.origin, revokedAt: null },
+    data: { revokedAt: new Date() },
+  });
 }
 export async function linkGalleryConversation(owner: GalleryIdentity, id: string, token: string) {
   const credential = await authorizeStorefrontCredential(id, token, owner.origin, owner.shop);
@@ -76,20 +95,26 @@ export async function linkAuthorizedGalleryConversation(
     throw new ConversationError(401, "Gallery authorization failed.");
   if (status === "active") {
     if (galleryOwnerId === owner.id) return id;
-    if (galleryOwnerId === null) {
-      const where = { id, shop, origin, status: "active" };
-      const linked = await prisma.conversation.updateMany({
-        where: { ...where, galleryOwnerId: null },
-        data: { galleryOwnerId: owner.id, revision: { increment: 1 } },
-      });
-      if (linked.count) return id;
-      // Another authorized request for this same owner can win the first-link
-      // race and publish the new revision. Reconcile without another write.
-      if (await prisma.conversation.findFirst({
-        where: { ...where, galleryOwnerId: owner.id },
-        select: { id: true },
-      })) return id;
-    }
+    const where = { id, shop, origin, status: "active" };
+    const linked = await prisma.conversation.updateMany({
+      where: {
+        ...where,
+        galleryOwnerId,
+        ...(galleryOwnerId === null ? {} : {
+          galleryOwner: { is: { OR: [
+            { revokedAt: { not: null } },
+            { createdAt: { lte: customerContentCutoff() } },
+          ] } },
+        }),
+      },
+      data: { galleryOwnerId: owner.id, selectedWindowPhotoId: null, revision: { increment: 1 } },
+    });
+    if (linked.count) return id;
+    // Another authorized tab may link the same owner before this update.
+    if (await prisma.conversation.findFirst({
+      where: { ...where, galleryOwnerId: owner.id },
+      select: { id: true },
+    })) return id;
   }
   throw new ConversationError(409, "This chat is linked to a different gallery or has ended.");
 }

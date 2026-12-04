@@ -18,12 +18,14 @@ const bundle = await build({
       name: "measurement-http-boundaries",
       setup(build) {
         build.onResolve(
-          { filter: /(?:availability|shopify|repository|service)\.server$/ },
+          { filter: /(?:availability|shopify|repository|service|storefront-installation)\.server$/ },
           (args) => ({ path: args.path, namespace: "stub" }),
         );
         build.onLoad({ filter: /.*/, namespace: "stub" }, ({ path }) => ({
           contents: path.endsWith("availability.server")
             ? "export const assertServiceAvailable = async () => {};"
+            : path.endsWith("storefront-installation.server")
+            ? "export const storefrontInstallationActive=()=>{throw new Error('unexpected bootstrap auth');}; export const hasStorefrontAccess=storefrontInstallationActive;"
             : path.endsWith("shopify.server")
             ? "export const authenticate = {};"
             : path.endsWith("repository.server")

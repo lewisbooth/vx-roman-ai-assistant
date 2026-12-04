@@ -1,6 +1,6 @@
 import { performance } from "node:perf_hooks";
 import { parseProductGuideUrl } from "../../shared/product-guides";
-import type { ModelUsageUpdate } from "../usage/contracts";
+import type { ModelUsageRecorder } from "../usage/contracts";
 import { readGuideFile } from "./files.server";
 import {
   claimGuideSummary,
@@ -50,7 +50,7 @@ function waitForSummary(pending: Promise<GuideSummary | undefined>, signal: Abor
 /** Public document summaries are independent of a conversation's guide authority. */
 export function createGuideSummaryReader(
   origin: string,
-  onUsage?: (usage: ModelUsageUpdate) => void | Promise<void>,
+  onUsage?: ModelUsageRecorder,
   onStage?: (stage: Stage, durationMs: number) => void,
 ): GuideSummaryReader {
   // Share the cheap availability result between discovery and selected reads in one reply.

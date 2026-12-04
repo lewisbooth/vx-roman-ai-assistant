@@ -236,26 +236,35 @@ test("lifecycle locks alone disable entry and Enter respects composition and mul
   assert.deepEqual(ctx.calls, ["A message"]);
 });
 
-test("an outage replaces the input with a grey status bar and preserves the draft on recovery", async (t) => {
-  const ctx = setup(t);
+test("a text outage replaces the input, offers voice and preserves the draft on recovery", async (t) => {
+  let starts = 0;
+  const ctx = setup(t, { onStartVoice: async () => { starts++; } });
   await ctx.type("Keep my unfinished measurement question");
   const form = ctx.input().closest("form");
   ctx.render({
     unavailable: true,
-    disabled: true,
-    error: "A previous connection error",
+    error: "Voice could not connect",
   });
   assert.equal(ctx.input(), null);
   assert.equal(ctx.send(), null);
   assert.equal(form.dataset.unavailable, "true");
   assert.equal(
     form.querySelector('[role="status"]').textContent,
-    "Roman is currently unavailable",
+    "Text chat is currently unavailable",
   );
-  assert.equal(ctx.container.querySelector('[role="alert"]'), null);
+  assert.match(ctx.container.querySelector('[role="alert"]').textContent, /Voice could not connect/);
+  const start = ctx.container.querySelector('[aria-label="Start voice"]');
+  assert.equal(start.disabled, false);
+  start.click();
+  assert.equal(starts, 1);
   assert.deepEqual(ctx.calls, []);
 
-  ctx.render({ unavailable: false, disabled: false, error: null });
+  ctx.render({ voice: { status: "active", muted: false, error: null }, error: null });
+  assert.ok(form.querySelector('[aria-label="End voice"]'));
+  assert.equal(form.dataset.unavailable, undefined);
+  assert.equal(ctx.input(), null);
+
+  ctx.render({ voice: { status: "idle", muted: false, error: null }, unavailable: false });
   assert.equal(ctx.input().value, "Keep my unfinished measurement question");
   assert.equal(ctx.input().disabled, false);
   assert.equal(ctx.input().closest("form"), form);

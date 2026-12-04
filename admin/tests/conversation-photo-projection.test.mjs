@@ -191,16 +191,18 @@ test("upload pickers persist their complete owner-scoped Gallery snapshot once, 
     const empty = await finishPicker("empty-gallery");
     const readPart = async (assistantId) => JSON.parse((await database.conversationMessage.findUniqueOrThrow({where: {id: assistantId}})).partsJson).find((part) => part.type === "media");
     assert.deepEqual((await readPart(empty.turn.assistantId)).windowIds, []);
+    const photoStartTime = Date.now() - 60_000;
     const photos = Array.from({length: repository.MAX_GALLERY_PHOTOS}, (_, index) => ({
       id: randomUUID(), ownerId, conversationId: id, requestId: randomUUID(), requestHash: "synthetic",
       title: `Image ${index}`, assetKey: `synthetic-${index}.jpg`, sha256: "synthetic", width: 1000, height: 800, bytes: 100,
-      consentVersion: "roman-window-photo-v1", consentAt: new Date(), uploadStatus: "ready", createdAt: new Date(1_700_000_000_000 + index),
+      consentVersion: "roman-window-photo-v1", consentAt: new Date(), uploadStatus: "ready", createdAt: new Date(photoStartTime + index),
     }));
     await database.windowPhoto.createMany({data: [
       ...photos,
       {...photos[0], id: randomUUID(), requestId: randomUUID(), deletedAt: new Date()},
       {...photos[0], id: randomUUID(), requestId: randomUUID(), uploadStatus: "saving"},
       {...photos[0], id: randomUUID(), requestId: randomUUID(), ownerId: otherOwnerId},
+      {...photos[0], id: randomUUID(), requestId: randomUUID(), createdAt: new Date(photoStartTime - 91 * 24 * 60 * 60 * 1000)},
     ]});
     const populated = await finishPicker("full-gallery");
     const saved = await readPart(populated.turn.assistantId);

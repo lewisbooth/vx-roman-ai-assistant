@@ -14,6 +14,7 @@ function releaseArgs(args) {
       config: { type: "string" },
       version: { type: "string" },
       prepared: { type: "string" },
+      activate: { type: "boolean" },
       "no-release": { type: "boolean" },
     },
   });
@@ -26,6 +27,12 @@ function releaseArgs(args) {
   }
   if (values.config !== "local" && !values.prepared) {
     throw new Error("Select this environment's promoted artifacts with --prepared <promotion.json>.");
+  }
+  if (values.config === "local" && values.prepared) {
+    throw new Error("Use a hosted Shopify configuration name with --prepared.");
+  }
+  if (values.activate && (!values.prepared || values["no-release"])) {
+    throw new Error("Use --activate with a prepared release and omit --no-release.");
   }
   return values;
 }
@@ -58,11 +65,15 @@ export async function storefrontHashes(directory, relative = "") {
   return hashes;
 }
 
-export function verifyPreparedStorefront(manifest, commit, files, target) {
+export function verifyPreparedRelease(manifest, commit, files, target) {
   if (manifest.status !== "artifacts-prepared" || !["dev", "sit", "production"].includes(manifest.environment) ||
       manifest.shopifyConfig !== target.config || manifest.intendedShopifyVersion !== target.version ||
       manifest.shopifyRegistration !== target.clientId || !/^sha256:[a-f0-9]{64}$/.test(manifest.imageDigest)) {
     throw new Error("The selected Shopify target and version must match the environment promotion record.");
+  }
+  if (!/^[a-f0-9]{64}$/.test(manifest.shopifyConfigSha256) ||
+      manifest.shopifyConfigSha256 !== target.configSha256) {
+    throw new Error("The named Shopify configuration must match the SHA-256 approved in the environment promotion record.");
   }
   if (!/^[a-f0-9]{40}$/.test(commit) || manifest.sourceCommit !== commit) {
     throw new Error("Check out the source revision recorded in the environment promotion.");
@@ -91,21 +102,41 @@ export async function release(args) {
   }
   const clientId = process.env.SHOPIFY_API_KEY ?? local.SHOPIFY_API_KEY;
   const origin = process.env.SHOPIFY_APP_URL ?? local.SHOPIFY_APP_URL;
-  const config = parse(await readFile("shopify.app." + options.config + ".toml", "utf8"));
-  verifyShopifyTarget(config, clientId, origin);
+  const configPath = "shopify.app." + options.config + ".toml";
+  const configBytes = await readFile(configPath);
+  verifyShopifyTarget(parse(configBytes.toString("utf8")), clientId, origin);
+  if (process.env.SHOPIFY_FLAG_CLIENT_ID) {
+    throw new Error("Remove the Shopify CLI client ID override before publishing a named configuration.");
+  }
 
   if (options.prepared) {
     const manifest = JSON.parse(await readFile(options.prepared, "utf8"));
     const git = spawnSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" });
     if (git.status !== 0) throw new Error("Cannot identify the checked-out source revision.");
     const files = await storefrontHashes("extensions/vx-roman-ai-assistant");
-    verifyPreparedStorefront(manifest, git.stdout.trim(), files, { config: options.config, version: options.version, clientId });
+    verifyPreparedRelease(manifest, git.stdout.trim(), files, {
+      config: options.config,
+      version: options.version,
+      clientId,
+      configSha256: createHash("sha256").update(configBytes).digest("hex"),
+    });
   } else {
+    const development = parse(await readFile("shopify.app.toml", "utf8"));
+    if (development.client_id !== clientId) {
+      throw new Error("Unpromoted publication is limited to the development registration in shopify.app.toml.");
+    }
     run("npm", ["run", "check"]);
     run("npm", ["run", "build:frontend"]);
   }
-  const target = ["--config", options.config, "--client-id", clientId, "--path", "."];
+  const target = ["--config", options.config, "--path", "."];
+  if (options.activate) {
+    run("shopify", ["app", "release", ...target, "--version", options.version]);
+    return;
+  }
   run("shopify", ["app", "config", "validate", ...target, "--json"]);
+  if (!configBytes.equals(await readFile(configPath))) {
+    throw new Error("The named Shopify configuration changed during preparation. Verify it before retrying.");
+  }
   const flags = options.version ? ["--version", options.version] : [];
   if (options["no-release"]) flags.push("--no-release");
   run("shopify", ["app", "deploy", ...target, ...flags]);

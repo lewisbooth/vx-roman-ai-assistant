@@ -26,9 +26,15 @@ Open http://127.0.0.1:5173. To work against the real backend, follow the [admin 
 
 The session client owns publication of conversation state. `response-decoders.ts` validates wire responses. `voice-lifecycle.ts` manages the tab's voice transport and timers. Keep rendering on the public session interface. End Chat closes the conversation. Reload can restore it, and tabs on the same storefront share the shopper identity used for spending and admissions. Voice starts by choice and reopening the app restores text mode.
 
-Native controls determine configuration, settled price and cart outcomes. Preserve request IDs when checking uncertain writes and rely on the actual native result. A verified product selection can continue across a full page load when leaving the native cart. The restored tab reports the original navigation result after checking the landing product. Browse links and voice retain their own navigation rules.
+The availability notice reports text-provider health. A text outage pauses queued text input while voice controls and heartbeats continue. Voice can still start when its own admission checks pass.
+
+Native controls determine configuration, settled price and cart outcomes. Roman asks for on-screen confirmation before a text or voice action can empty the basket. If the basket changes before submission, the approval expires. Preserve request IDs when checking uncertain writes and rely on the actual native result. A verified product selection can continue across a full page load when leaving the native cart. The restored tab reports the original navigation result after checking the landing product. Browse links and voice retain their own navigation rules.
 
 Private Gallery credentials belong to the browser for the current shop and origin. Uploads require explicit shopper consent and start analysis separately from preview generation. The image viewer shares controls for originals and comparisons. Failed previews stay in the chat where the shopper can retry with the saved source. See the [customer data runbook](../admin/runbooks/customer-data.md) for individual media deletion and support erasure.
+
+Photo uploads use chat proof in the `X-Roman-Upload-Chat` header so the server can authorize the chat before reading the image. Promote the matching backend and Shopify extension together. If a shopper still has an older storefront tab open, refresh the storefront before uploading again. Private Gallery reads use a bounded browser queue and revalidate cached bytes after one minute. Already displayed and downloaded images may remain on the device.
+
+Quiet journey capture keeps home, cart, search, and catalog paths, including localized catalog routes. It derives labels from those paths and ignores theme headings, custom pages, query strings, and fragments.
 
 ## Theme integrations
 
@@ -48,7 +54,7 @@ When in-place storefront navigation fails, preserve the browser console across n
 
 Styles live in the Shadow DOM. Use the established theme fonts with the existing fallbacks. Keep brand sources under [src/assets/](src/assets/). The build uses the Blinds2go lockup and keeps the SelectBlinds lockup for future use. The build generates ivory variants and the runtime stylesheet.
 
-The [theme extension](../extensions/vx-roman-ai-assistant) owns Liquid and translations. The initial launcher has a 10 KB budget. Put customer features in the lazy runtime and verify focus, scroll, viewport and reduced motion within the Shadow DOM. Generated bundles, style sheets and copied assets are excluded from Git.
+The [theme extension](../extensions/vx-roman-ai-assistant) owns Liquid and translations. The initial launcher has a 10 KB budget and resolves its fixed lazy runtime from the same versioned Shopify CDN directory as the running loader. Put customer features in the lazy runtime and verify focus, scroll, viewport and reduced motion within the Shadow DOM. Generated bundles, style sheets and copied assets are excluded from Git.
 
 ## Verification
 

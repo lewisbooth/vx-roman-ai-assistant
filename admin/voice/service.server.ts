@@ -19,14 +19,9 @@ import {
   QuotaError,
   ServiceUnavailableError,
 } from "../conversations/errors.server";
-import {
-  assertServiceAvailable,
-  isServiceSuspended,
-  onServiceSuspended,
-  UNAVAILABLE_MESSAGE,
-} from "../conversations/availability.server";
 import { ROMAN_WELCOME_QUESTION } from "../prompts/shared.server";
 import { enforceTurnQuota } from "../quota/repository.server";
+import { releaseUnsentProviderSpend, settleProviderSpend } from "../quota/reservation.server";
 import { recordVoiceUsage } from "../usage/repository.server";
 import {
   failPending,
@@ -58,6 +53,7 @@ import {
   getVoiceState,
   heartbeatVoiceSession,
   markVoiceStarted,
+  reserveVoiceProviderSpend,
   reserveVoiceSession,
   voiceOwnerId,
   VOICE_CAPACITY,
@@ -109,6 +105,7 @@ interface VoiceOwner {
   timer?: ReturnType<typeof setTimeout>;
   idleTimer?: ReturnType<typeof setTimeout>;
   idleExpiresAt?: number;
+  mediaGraceUsed?: boolean;
   lastAssistantOutputAt?: number;
   lastAssistantCaptionAt?: number;
   progress?: VoiceProgress;
@@ -168,6 +165,7 @@ const TOOL_PROGRESS_DELAY_MS = 2_500;
 const PROGRESS_AUDIO_QUIET_MS = 650;
 const PROGRESS_NO_AUDIO_HOLD_MS = 1_200;
 const PROGRESS_MAX_HOLD_MS = 8_000;
+const MEDIA_IDLE_GRACE_MS = 30_000;
 const disconnected = "Voice disconnected. Start voice again to reconnect.";
 
 function pollVoiceControls(waitMs = 250) {
@@ -225,16 +223,6 @@ async function handleVoiceControl(
   return null;
 }
 
-onServiceSuspended(() => {
-  for (const owner of owners.values()) {
-    owner.error ??= UNAVAILABLE_MESSAGE;
-    owner.closeReason = "outage";
-    void closeOwner(owner).catch(() => {
-      console.error("[Roman] Could not save voice outage shutdown.");
-    });
-  }
-});
-
 function fail(owner: VoiceOwner, error: string, category: string, closeReason: VoiceCloseReason = "error") {
   owner.error ??= error;
   // A delayed transport callback must not renew a customer who is already idle.
@@ -266,8 +254,14 @@ function idleDeadline(owner: VoiceOwner): string | null {
 /** Only conversation activity renews this deadline; transport heartbeats do not. */
 function voiceActivity(owner: VoiceOwner) {
   if (owner.stopping || owners.get(owner.conversationId) !== owner) return;
+  owner.mediaGraceUsed = false;
+  const now = Date.now();
+  armVoiceIdle(owner, now, now + VOICE_IDLE_MS);
+}
+
+function armVoiceIdle(owner: VoiceOwner, now: number, expiresAt: number) {
   if (owner.idleTimer) clearTimeout(owner.idleTimer);
-  owner.idleExpiresAt = Date.now() + VOICE_IDLE_MS;
+  owner.idleExpiresAt = expiresAt;
   const timer = setTimeout(() => {
     if (owner.idleTimer !== timer || owner.stopping) return;
     if (owner.delegationCount > 0) {
@@ -280,7 +274,7 @@ function voiceActivity(owner: VoiceOwner) {
     void closeOwner(owner).catch(() => {
       console.error("[Roman] Could not save idle voice shutdown.");
     });
-  }, VOICE_IDLE_MS);
+  }, expiresAt - now);
   owner.idleTimer = timer;
   timer.unref();
 }
@@ -622,6 +616,7 @@ function scheduleAdvisorReply(owner: VoiceOwner, request: AdvisorRequest) {
       if (request.kind === "speech")
         owner.delegatedCaption = owner.latestUserCaption;
       startInputProgress();
+      let advisorUnavailable = false;
       const reply = await runVoiceDelegation(
         owner.conversationId,
         owner.voiceId,
@@ -639,7 +634,12 @@ function scheduleAdvisorReply(owner: VoiceOwner, request: AdvisorRequest) {
             : {}),
           onToolActivity,
         },
-      );
+      ).catch((error: unknown) => {
+        // Live can continue speaking even while the text advisor is suspended.
+        if (!(error instanceof ServiceUnavailableError)) throw error;
+        advisorUnavailable = true;
+        return undefined;
+      });
       // The result is ready; a pending courtesy cue must not overtake it while
       // caption/event persistence drains before the verified briefing.
       clearProgressTimer();
@@ -655,6 +655,8 @@ function scheduleAdvisorReply(owner: VoiceOwner, request: AdvisorRequest) {
           : undefined);
       const response = briefing
         ? briefing
+        : advisorUnavailable
+          ? "Roman cannot check products or instructions right now. Explain that briefly without claiming any action or result."
         : resumeQuestionId
           ? "The saved question could not be resumed. Do not repeat its previous instructions or claim any action. Ask the customer what they would like to continue with."
           : "The requested work could not be completed. Explain this briefly and ask the customer how they would like to continue. Do not claim an action succeeded.";
@@ -720,9 +722,11 @@ function receive(owner: VoiceOwner, event: VoiceProviderEvent) {
       // Keep final provider usage in the same drain as captions. It remains
       // writable even if stopping already retired the conversation's reply.
       owner.events = owner.events
-        .then(() =>
-          recordVoiceUsage(owner.conversationId, owner.voiceId, usage),
-        )
+        .then(async () => {
+          await recordVoiceUsage(owner.conversationId, owner.voiceId, usage);
+          if (event.confirmed && usage.seconds !== null)
+            await settleProviderSpend(owner.voiceId);
+        })
         .catch(() => {
           owner.error ??= "Voice stopped, but its usage could not be saved.";
           console.error("[Roman] Voice usage could not be saved.");
@@ -899,7 +903,6 @@ export async function startVoice(
     voice?: LiveVoice;
   },
 ): Promise<VoiceStartResult> {
-  await assertServiceAvailable();
   const offerHash = createHash("sha256").update(input.sdp).digest("hex");
   const voice = input.voice ?? DEFAULT_LIVE_VOICE;
   const replayRemoteStart = async (): Promise<VoiceStartResult> => {
@@ -994,15 +997,29 @@ export async function startVoice(
       ? undefined
       : pendingQuestion?.invocationId;
     owner.lastPage = lastPage;
-    owner.provider = await createVoiceProvider({
-      sdp: input.sdp,
-      voice,
-      history,
-      pendingQuestion,
-      resumePendingQuestion: !!owner.resumeQuestionId,
-      signal: owner.controller.signal,
-      onEvent: (event) => receive(owner, event),
-    });
+    owner.controller.signal.throwIfAborted();
+    await reserveVoiceProviderSpend(conversationId, owner.voiceId, owner.clientId);
+    let attempted = false;
+    try {
+      owner.controller.signal.throwIfAborted();
+      attempted = true;
+      owner.provider = await createVoiceProvider({
+        sdp: input.sdp,
+        voice,
+        history,
+        pendingQuestion,
+        resumePendingQuestion: !!owner.resumeQuestionId,
+        signal: owner.controller.signal,
+        onEvent: (event) => receive(owner, event),
+      });
+    } catch (error) {
+      if (!attempted || (error instanceof VoiceProviderError && error.unbilled)) {
+        await releaseUnsentProviderSpend(owner.voiceId).catch(() => {
+          console.error("[Roman] Unused voice spend reservation could not be released.");
+        });
+      }
+      throw error;
+    }
     const providerAt = Date.now();
     owner.controller.signal.throwIfAborted();
     await activateVoiceSession(
@@ -1046,7 +1063,6 @@ export function readyVoice(
   clientId: string,
   input?: { requestId: string; text: string },
 ): string | null | Promise<string | null> {
-  if (isServiceSuspended()) throw new ServiceUnavailableError();
   const owner = owners.get(conversationId);
   if (!owner || owner.voiceId !== voiceId || !owner.reserved)
     return dispatchVoiceControl(conversationId, voiceId, clientId, { kind: "ready", input });
@@ -1104,14 +1120,18 @@ export async function heartbeatVoice(
   }
 }
 
-/** Explicit camera/photo interaction is activity; image jobs and polling are not. */
+/** A client-reported camera/photo action can extend each quiet period once. */
 export function noteVoiceMediaActivity(conversationId: string, voiceId: string, clientId: string) {
   const owner = owners.get(conversationId);
   if (!owner || owner.voiceId !== voiceId || !owner.reserved)
     return dispatchVoiceControl(conversationId, voiceId, clientId, { kind: "media" });
   if (!owner || owner.voiceId !== voiceId || owner.clientId !== clientId || owner.stopping)
     throw new ConversationError(409, disconnected);
-  voiceActivity(owner);
+  const now = Date.now();
+  if (owner.idleExpiresAt !== undefined && owner.idleExpiresAt > now && !owner.mediaGraceUsed) {
+    owner.mediaGraceUsed = true;
+    armVoiceIdle(owner, now, owner.idleExpiresAt + MEDIA_IDLE_GRACE_MS);
+  }
   return idleDeadline(owner);
 }
 
@@ -1198,7 +1218,6 @@ async function submitVoiceInput(
   input: VoiceSelectionInput,
   startsConversation = false,
 ): Promise<void> {
-  await assertServiceAvailable();
   // Read-only receipts can reconcile a lost response even after voice stopped.
   // Persisting the user row is the one-use delivery boundary: never replay it.
   if (await findVoiceQuestionAnswer(conversationId, voiceId, input)) return;
@@ -1352,7 +1371,6 @@ async function submitVoiceInput(
 
 /** Called only after the authenticated journey input has been validated and saved. */
 export async function noteVoicePageView(conversationId: string, input: JourneyInput) {
-  if (isServiceSuspended()) return;
   const owner = owners.get(conversationId);
   if (owner?.reserved) return noteOwnerPageView(owner, input);
   const session = await getVoiceState(conversationId);

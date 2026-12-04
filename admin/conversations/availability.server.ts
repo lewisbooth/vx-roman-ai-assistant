@@ -1,4 +1,6 @@
 import OpenAI from "openai";
+import { randomUUID } from "node:crypto";
+import type { ResponseCreateParamsStreaming } from "openai/resources/responses/responses";
 import {
   claimApiProbe,
   finishApiProbe,
@@ -7,6 +9,10 @@ import {
   type ApiAvailability,
 } from "../api-errors/repository.server";
 import { ServiceUnavailableError } from "./errors.server";
+import { estimateModelUsage } from "../pricing/estimate.server";
+import { estimateTokenReservationUsd } from "../quota/reservation-prices.server";
+import { releaseUnsentProviderSpend, reserveProviderSpend, settleProbeSpend } from "../quota/reservation.server";
+import { isUnbilledResponseRejection, responseInputTokenCeiling, responseUsage } from "../usage/response.server";
 
 export const PRIMARY_TEXT_MODEL = "gpt-6.1-terra";
 export const TEXT_SERVICE_TIER = "fast";
@@ -26,7 +32,6 @@ let probeTimer: ReturnType<typeof setTimeout> | undefined;
 let probing = false;
 let probeDelayMs = 1_000;
 let probeClient: OpenAI | undefined;
-const suspensionListeners = new Set<() => void>();
 
 function scheduleProbe() {
   if (status === "available" || probeTimer || probing) return;
@@ -38,10 +43,16 @@ function scheduleProbe() {
 }
 
 async function checkModel(model: string): Promise<boolean> {
+  const usageId = randomUUID();
+  const maxOutputTokens = 1_024;
+  const timeoutMs = 10_000;
+  const createdAt = new Date();
+  let reserved = false;
+  let streamOpened = false;
   try {
-    probeClient ??= new OpenAI({ maxRetries: 0, timeout: 10_000 });
+    probeClient ??= new OpenAI({ maxRetries: 0, timeout: timeoutMs });
     const healthTool = "report_api_health";
-    const stream = await probeClient.responses.create({
+    const request: ResponseCreateParamsStreaming = {
       model,
       service_tier: model === PRIMARY_TEXT_MODEL ? TEXT_SERVICE_TIER : "default",
       reasoning: { effort: "medium" },
@@ -67,24 +78,39 @@ async function checkModel(model: string): Promise<boolean> {
       prompt_cache_key: `roman-api-health-${model}`,
       prompt_cache_options: { mode: "implicit", ttl: "30m" },
       include: ["reasoning.encrypted_content"],
-      max_output_tokens: 1024,
+      max_output_tokens: maxOutputTokens,
       store: false,
       stream: true,
-    }, { signal: AbortSignal.timeout(10_000) });
-    let healthy = false;
+    };
+    await reserveProviderSpend({
+      id: usageId,
+      kind: "probe",
+      usd: estimateTokenReservationUsd(model, responseInputTokenCeiling(request), maxOutputTokens, createdAt),
+      maxDurationMs: timeoutMs,
+    });
+    reserved = true;
+    const stream = await probeClient.responses.create(request, { signal: AbortSignal.timeout(timeoutMs) });
+    streamOpened = true;
     for await (const event of stream) {
-      if (["response.failed", "response.incomplete", "error"].includes(event.type))
-        return false;
-      if (event.type !== "response.completed") continue;
+      if (event.type === "error") return false;
+      if (event.type !== "response.completed" && event.type !== "response.failed" && event.type !== "response.incomplete") continue;
+      const reported = responseUsage(usageId, event.type === "response.completed" ? "completed" : "failed", event.response, model);
+      const usd = estimateModelUsage({ ...reported, createdAt }).usd;
+      await settleProbeSpend(usageId, usd ?? (reported.model === model && reported.inputTokens !== null && reported.outputTokens !== null
+        ? estimateTokenReservationUsd(model, reported.inputTokens, reported.outputTokens, createdAt)
+        : undefined));
+      if (event.type !== "response.completed") return false;
       const calls = event.response.output.filter((item) => item.type === "function_call");
       // Plain text readiness does not prove the advisor's streamed, strict
       // function path works. This synthetic call is validated, never executed.
-      healthy = event.response.status === "completed" &&
+      return event.response.status === "completed" &&
         event.response.model === model && calls.length === 1 &&
         calls[0].name === healthTool && /^\{\s*"ok"\s*:\s*true\s*\}$/.test(calls[0].arguments.trim());
     }
-    return healthy;
-  } catch {
+    return false;
+  } catch (error) {
+    if (reserved && !streamOpened && isUnbilledResponseRejection(error))
+      await releaseUnsentProviderSpend(usageId);
     // Probe failures are represented by the open incident, not a log entry
     // containing a provider error body every few seconds.
     return false;
@@ -128,9 +154,7 @@ function applyStatus(state: ApiAvailability) {
       clearTimeout(probeTimer);
       probeTimer = undefined;
     }
-    if (next === "suspended")
-      for (const listener of suspensionListeners) listener();
-    console.warn("[Roman] API availability changed.", { status: next });
+    console.warn("[Roman] Text advisor availability changed.", { status: next });
   }
   scheduleProbe();
 }
@@ -166,7 +190,7 @@ function initialize(force = false): Promise<void> {
   return refreshing;
 }
 
-/** Refresh even on idle hosts so local voice listeners see remote suspensions. */
+/** Refresh even on idle hosts so any replica can pick up recovery probes. */
 export function startAvailabilityProbes(): void {
   void initialize();
   if (!refreshTimer) {
@@ -222,9 +246,4 @@ function reportFailure(state: ApiAvailability, expected: ApiAvailability) {
       markStoreUnavailable();
     }
   });
-}
-
-export function onServiceSuspended(listener: () => void): () => void {
-  suspensionListeners.add(listener);
-  return () => suspensionListeners.delete(listener);
 }

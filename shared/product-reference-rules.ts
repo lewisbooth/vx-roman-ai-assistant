@@ -1,3 +1,27 @@
+import type { ProductImageRole } from "./visualizations";
+
+export const DETAIL_IMAGE_ALT = /^Colorized(?:FabricZoom|PLA)\b/i;
+
+/** Observed catalogue labels. A plain Zoom image does not establish its role. */
+export function classifyShopifyImage(image: { url: string; alt?: string }): ProductImageRole {
+  const alt = image.alt?.trim() ?? "";
+  const fromAlt: ProductImageRole = DETAIL_IMAGE_ALT.test(alt)
+    ? "detail"
+    : /^Colorized(?:FullRoom|RoomAngle)?(?:\s|$)/i.test(alt)
+      ? "installation"
+      : "unknown";
+  const file = new URL(image.url).pathname.split("/").at(-1) ?? "";
+  const fromFile: ProductImageRole = isCatalogueProductDetailFile(file)
+    ? "detail"
+    : /_(?:FR|FullRoom|RoomAngle|Colorized)(?:_|\.)/i.test(file) ||
+        /^PID-\d+_CID-\d+_R(?:_|\.)/i.test(file)
+      ? "installation"
+      : "unknown";
+  if (fromAlt !== "unknown" && fromFile !== "unknown" && fromAlt !== fromFile)
+    return "unknown";
+  return fromAlt !== "unknown" ? fromAlt : fromFile;
+}
+
 export function isCatalogueProductDetailFile(file: string): boolean {
   return (
     /_(?:FZ|FabricZoom)(?:_|\.)/i.test(file) ||

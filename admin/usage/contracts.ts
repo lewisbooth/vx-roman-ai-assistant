@@ -15,6 +15,20 @@ export interface ModelUsageUpdate {
   totalTokens: number | null;
 }
 
+interface ModelRequestBudget {
+  maxInputTokens: number;
+  maxOutputTokens: number;
+  maxDurationMs: number;
+}
+
+/** Pending usage reserves spend. A rejected or unsent request releases its hold. */
+export type ModelUsageRecorder = (
+  usage: ModelUsageUpdate,
+  dispatch?: ModelRequestBudget | "no_charge",
+) => void | Promise<void>;
+
+export type ModelUsageBudget = NonNullable<Parameters<ModelUsageRecorder>[1]> | "settle";
+
 export interface VoiceUsage {
   model: string;
   seconds: number | null;

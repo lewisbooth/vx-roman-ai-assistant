@@ -25,6 +25,7 @@ test("analysis uses the benchmarked narrow request, no persistence or SDK retrie
   const result = await api.analyzeRoomPhoto(Buffer.from("private image"), { usageId: "usage", signal, onUsage: async value => usage.push(value) });
   assert.deepEqual(JSON.parse(JSON.stringify(result)), observed);
   assert.equal(mock.options.maxRetries, 0); assert.equal(mock.options.timeout, 30000); assert.equal(options.signal, signal);
+  assert.equal(options.headers["X-Client-Request-Id"], "usage");
   assert.equal(request.model, "gpt-6-luna"); assert.equal(request.service_tier, "fast"); assert.equal(request.store, false); assert.equal(request.reasoning.effort, "none");
   assert.equal(request.input[0].content[1].detail, "high"); assert.equal(request.text.format.strict, true);
   assert.equal(request.max_output_tokens, 2400); assert.equal(usage[0].model, "gpt-6-luna"); assert.equal(usage[0].serviceTier, "fast"); assert.equal(usage[0].cacheWriteInputTokens, 20);

@@ -730,7 +730,7 @@ test("a slow download adds no further loading delay after React commits", async 
   assert.equal(ctx.timers.size, 0);
 });
 
-for (const failure of ["connection loss", "suspended service"]) {
+for (const failure of ["connection loss", "backend unavailable"]) {
   test(`initial restoration ${failure} retains the saved loader appearance and rejects readiness`, async (t) => {
     const ctx = setup(t, 1500);
     const access = {
@@ -750,7 +750,7 @@ for (const failure of ["connection loss", "suspended service"]) {
           ok: false,
           status: 503,
           headers: { get: () => "application/json" },
-          json: async () => ({ error: { code: "SERVICE_UNAVAILABLE", message: "Roman is currently unavailable" } }),
+          json: async () => ({ error: { code: "unavailable", message: "Roman is currently unavailable" } }),
         });
       };
     });
@@ -759,7 +759,7 @@ for (const failure of ["connection loss", "suspended service"]) {
     assert.equal(mounted.state, "pending");
     failBootstrap();
     await until(() => mounted.state === "rejected", "an unresolved saved session was incorrectly shown as a fresh chat");
-    assert.match(String(mounted.error), failure === "connection loss" ? /could not connect/i : /could not restore/i);
+    assert.match(String(mounted.error), /could not connect/i);
     assert.deepEqual(ctx.themes, [], "failed restoration must not switch the loader to a guessed fresh palette");
     assert.equal(ctx.window.sessionStorage.getItem("roman:welcome-state"), appearance);
     assert.equal(JSON.parse(ctx.window.sessionStorage.getItem("roman:conversation")).conversationId, access.conversationId);

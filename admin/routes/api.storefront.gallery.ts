@@ -2,7 +2,7 @@ import type { ActionFunctionArgs } from "react-router";
 import { measureAdmission } from "../conversations/admission-metrics.server";
 import { authenticateBootstrap } from "../conversations/auth.server";
 import { handleJsonRequest, readJsonObject } from "../conversations/http.server";
-import { ConversationError } from "../conversations/errors.server";
+import { ClosedGalleryError, ConversationError } from "../conversations/errors.server";
 import { authorizeGallery, createGalleryOwner, RevokedGalleryError } from "../visualizations/auth.server";
 import { gallerySnapshot } from "../visualizations/repository.server";
 
@@ -20,7 +20,7 @@ export function action({ request }: ActionFunctionArgs) {
         await measureAdmission("gallery_resume", shop, () => authorizeGallery(ownerId, token, origin, shop));
       } catch (error) {
         if (!(error instanceof RevokedGalleryError)) throw error;
-        throw new ConversationError(410, "This Gallery was closed.");
+        throw new ClosedGalleryError();
       }
       credential = { ownerId: body.ownerId, token: body.token, apiBaseUrl: `${new URL(process.env.SHOPIFY_APP_URL!).origin}/api/gallery` };
     } else throw new ConversationError(400, "Send an empty object or your saved gallery credential.");

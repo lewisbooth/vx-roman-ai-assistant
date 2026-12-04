@@ -1,7 +1,6 @@
 import type { StorefrontNavigation } from "../navigation/shared";
 import type { ConversationClient } from "./types";
-import { isStorefrontPagePath } from "../../../shared/journey";
-import { storefrontPageTitle } from "./page-title";
+import { storefrontPageObservation } from "../../../shared/journey";
 
 /** Observe completed pages, independently of whether the sidebar is visible. */
 export function createJourneyObserver(
@@ -13,7 +12,7 @@ export function createJourneyObserver(
   let disposed = false;
 
   function recordPage() {
-    const { conversation, restoring, availability } = session.getSnapshot();
+    const { conversation, restoring } = session.getSnapshot();
     if (disposed || restoring) return;
     if (!conversation || conversation.status !== "active") {
       conversationId = undefined;
@@ -24,32 +23,21 @@ export function createJourneyObserver(
       conversationId = conversation.id;
       previousPath = undefined;
     }
-    if (availability === "suspended") return;
     if (navigation.getSnapshot().pending) return;
-    // Query strings/fragments can hold personal data and are not journey input.
-    const path = window.location.pathname;
-    if (!isStorefrontPagePath(path, window.location.origin)) {
+    const page = storefrontPageObservation(window.location.pathname);
+    if (!page) {
       previousPath = undefined;
       return;
     }
-    if (path === previousPath) return;
-    previousPath = path;
+    if (page.path === previousPath) return;
+    previousPath = page.path;
     // The client owns retry identity and reports failures in its normal state.
     void session
       .recordPage({
-        title: storefrontPageTitle(path),
-        path,
+        ...page,
         occurredAt: new Date().toISOString(),
       })
-      .catch(() => {
-        // A suspended backend rejected this visit. The current page can be
-        // recorded once after service recovery without replaying older pages.
-        if (
-          session.getSnapshot().availability === "suspended" &&
-          previousPath === path
-        )
-          previousPath = undefined;
-      });
+      .catch(() => undefined);
   }
 
   function onPageShow(event: PageTransitionEvent) {

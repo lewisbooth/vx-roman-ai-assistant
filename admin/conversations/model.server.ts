@@ -10,6 +10,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import type {
   Response,
+  ResponseCreateParamsStreaming,
   ResponseError,
   ResponseInput,
 } from "openai/resources/responses/responses";
@@ -32,7 +33,7 @@ import {
   applyMeasurementsToolDefinition,
   type MeasurementToolResult,
 } from "../../shared/measurements";
-import type { ModelUsageUpdate } from "../usage/contracts";
+import type { ModelUsageRecorder, ModelUsageUpdate } from "../usage/contracts";
 import {
   productGuidesToolDefinition,
   type ProductGuideKind,
@@ -80,7 +81,7 @@ import {
 import { guideLibraryToolDefinition } from "../../shared/guide-library";
 import { storeSupportToolDefinition } from "../../shared/store-support";
 import { readLibraryGuidesToolDefinition } from "../guides/library.server";
-import { responseUsage } from "../usage/response.server";
+import { isUnbilledResponseRejection, responseInputTokenCeiling, responseUsage } from "../usage/response.server";
 import {
   createGuideTurn,
   isGuideTool,
@@ -117,6 +118,7 @@ export type ModelTurnDiagnostic =
 // The provider counts reasoning and structured tool arguments as output too.
 const OUTPUT_TOKEN_BUDGET = 8192;
 const EXPANDED_OUTPUT_TOKEN_BUDGET = 16384;
+const REQUEST_TIMEOUT_MS = 90_000;
 // Two verified sample targets can each need identity, navigation and native add.
 const MAX_SAMPLE_TOOL_CALLS = 6;
 const MAX_HISTORY_LOOKUPS = 2;
@@ -207,12 +209,18 @@ export function providerFailureDiagnostics(error: unknown) {
   };
 }
 
+function isProviderThrottle(error: unknown): boolean {
+  if (error instanceof ModelResponseError)
+    return error.diagnostics.providerCode === "rate_limit_exceeded";
+  return error instanceof OpenAI.APIError && error.status === 429 && error.code !== "insufficient_quota";
+}
+
 function isProviderAvailabilityFailure(error: unknown): boolean {
   if (error instanceof ModelResponseError) {
     if (error.diagnostics.providerStatus === "stream_ended") return true;
     return (
       error.diagnostics.providerStatus !== "incomplete" &&
-      ["server_error", "rate_limit_exceeded", "vector_store_timeout"].includes(
+      ["server_error", "vector_store_timeout"].includes(
         error.diagnostics.providerCode ?? "",
       )
     );
@@ -229,7 +237,8 @@ function isProviderAvailabilityFailure(error: unknown): boolean {
     error.status === 401 ||
     (error.status === 403 && !policyCode) ||
     (error.status === 404 && error.code === "model_not_found") ||
-    [408, 429, 500, 502, 503, 504].includes(error.status ?? -1)
+    (error.status === 429 && error.code === "insufficient_quota") ||
+    [408, 500, 502, 503, 504].includes(error.status ?? -1)
   );
 }
 
@@ -279,7 +288,7 @@ type GenerateReplyOptions = {
     input: unknown,
   ) => Promise<ModelToolOutcome>;
   mode?: "text" | "voice";
-  onUsage?: (usage: ModelUsageUpdate) => Promise<void>;
+  onUsage?: ModelUsageRecorder;
   storefrontOrigin?: string;
   resumeQuestion?: QuestionPart;
   onGuideReading?: (kinds: ProductGuideKind[] | undefined) => void;
@@ -329,7 +338,7 @@ export async function generateReply({
     }
   };
   let turnModel = await textModelForRequest();
-  client ??= new OpenAI({ maxRetries: 0, timeout: 90_000 });
+  client ??= new OpenAI({ maxRetries: 0, timeout: REQUEST_TIMEOUT_MS });
   // Provider checkpoints are model-specific; this turn's verified results are
   // separately retained so failover never replays actions or uses foreign state.
   const input: ResponseInput = [];
@@ -555,13 +564,15 @@ export async function generateReply({
       ];
       const usageId = randomUUID();
       const attempt = responseUsage(usageId, "pending", undefined, model);
-      // Persist each provider attempt before issuing a possibly billed request.
-      await onUsage?.(attempt);
-      const ordinal = ++requestOrdinal;
       const attemptOutputBudget = outputTokenBudget;
+      const ordinal = requestOrdinal + 1;
       let incompleteReason: ReturnType<typeof classifyIncompleteReason> | undefined;
       let recovery: "none" | "initial_request_retry" | "output_budget_retry" | "terminal_repair" = "none";
       let terminalReceived = false;
+      let reserved = false;
+      let dispatchStarted = false;
+      let streamOpened = false;
+      let rejectedBeforeStream = false;
       text = "";
       streamedQuestion = draftEligible && !sourceRecovery && !actions.checkoutHandoff
         ? new QuestionDraftDecoder(verifiedProductIds) : undefined;
@@ -584,68 +595,78 @@ export async function generateReply({
           compactionEnabled,
           allowedTools: tools.length, cacheMode: "implicit",
         });
-        const stream = await client.responses.create(
-          {
-            model,
-            service_tier: model === PRIMARY_TEXT_MODEL ? TEXT_SERVICE_TIER : "default",
-            reasoning: { effort: reasoningEffort },
-            instructions:
-              mode === "voice"
-                ? ROMAN_VOICE_BRIEFING_PROMPT
-                : ROMAN_TEXT_PROMPT,
-            input: [
-              ...prefix,
-              ...guideInput,
-              ...resumeInput,
-              ...durableInput,
-            ],
-            ...(compactionEnabled
-              ? {
-                  context_management: [
-                    {
-                      type: "compaction" as const,
-                      compact_threshold: COMPACT_THRESHOLD_TOKENS,
-                    },
-                  ],
-                }
-              : {}),
-            prompt_cache_key: createHash("sha256")
-              .update(
-                JSON.stringify([
-                  "roman-guides-v1",
-                  storefrontOrigin ?? "no-store",
-                  mode,
-                  resumeQuestion ? resumePresentation : "regular",
-                  model,
-                ]),
-              )
-              .digest("hex"),
-            // Keep explicit stable/PDF prefixes while permitting reuse at
-            // immutable history/tool endings before changing notes/state.
-            prompt_cache_options: { mode: "implicit", ttl: "30m" },
-            include: ["reasoning.encrypted_content"],
-            ...(stableTools.length
-              ? {
-                  tools: stableTools,
-                  parallel_tool_calls: false,
-                  tool_choice: tools.length
-                    ? {
-                        type: "allowed_tools" as const,
-                        mode: "required" as const,
-                        tools: tools.map(({ name }) => ({
-                          type: "function" as const,
-                          name,
-                        })),
-                      }
-                    : ("none" as const),
-                }
-              : {}),
-            max_output_tokens: attemptOutputBudget,
-            store: false,
-            stream: true,
-          },
-          { signal },
-        );
+        const request: ResponseCreateParamsStreaming = {
+          model,
+          service_tier: model === PRIMARY_TEXT_MODEL ? TEXT_SERVICE_TIER : "default",
+          reasoning: { effort: reasoningEffort },
+          instructions:
+            mode === "voice"
+              ? ROMAN_VOICE_BRIEFING_PROMPT
+              : ROMAN_TEXT_PROMPT,
+          input: [
+            ...prefix,
+            ...guideInput,
+            ...resumeInput,
+            ...durableInput,
+          ],
+          ...(compactionEnabled
+            ? {
+                context_management: [
+                  {
+                    type: "compaction" as const,
+                    compact_threshold: COMPACT_THRESHOLD_TOKENS,
+                  },
+                ],
+              }
+            : {}),
+          prompt_cache_key: createHash("sha256")
+            .update(
+              JSON.stringify([
+                "roman-guides-v1",
+                storefrontOrigin ?? "no-store",
+                mode,
+                resumeQuestion ? resumePresentation : "regular",
+                model,
+              ]),
+            )
+            .digest("hex"),
+          // Keep explicit stable/PDF prefixes while permitting reuse at
+          // immutable history/tool endings before changing notes/state.
+          prompt_cache_options: { mode: "implicit", ttl: "30m" },
+          include: ["reasoning.encrypted_content"],
+          ...(stableTools.length
+            ? {
+                tools: stableTools,
+                parallel_tool_calls: false,
+                tool_choice: tools.length
+                  ? {
+                      type: "allowed_tools" as const,
+                      mode: "required" as const,
+                      tools: tools.map(({ name }) => ({
+                        type: "function" as const,
+                        name,
+                      })),
+                    }
+                  : ("none" as const),
+              }
+            : {}),
+          max_output_tokens: attemptOutputBudget,
+          store: false,
+          stream: true,
+        };
+        // Reserve each attempt separately, including retries and fallback. A
+        // denied reservation and its pending usage receipt roll back together.
+        await onUsage?.(attempt, {
+          maxInputTokens: responseInputTokenCeiling(request),
+          maxOutputTokens: attemptOutputBudget,
+          maxDurationMs: REQUEST_TIMEOUT_MS,
+        });
+        reserved = true;
+        requestOrdinal = ordinal;
+        signal.throwIfAborted();
+        dispatchStarted = true;
+        const stream = await client.responses.create(request, { signal });
+        streamOpened = true;
         for await (const event of stream) {
           if (!sawProviderOutput &&
               (event.type === "response.function_call_arguments.delta" || event.type === "response.output_text.delta") &&
@@ -722,6 +743,7 @@ export async function generateReply({
           throw new ModelResponseError("stream_ended");
       } catch (error) {
         discardDraft();
+        rejectedBeforeStream = !streamOpened && isUnbilledResponseRejection(error);
         if (
           error instanceof ModelResponseError &&
           error.diagnostics.incompleteReason === "max_messages" &&
@@ -756,9 +778,12 @@ export async function generateReply({
           });
           continue;
         }
-        if (!signal.aborted && isProviderAvailabilityFailure(error)) {
+        const throttled = isProviderThrottle(error);
+        if (!signal.aborted && (throttled || isProviderAvailabilityFailure(error))) {
           if (model === PRIMARY_TEXT_MODEL) {
-            await reportPrimaryUnavailable();
+            // A temporary rate limit may use the fallback for this turn,
+            // without changing the fleet's preferred model or availability.
+            if (!throttled) await reportPrimaryUnavailable();
             // Provisional text has been retracted and no calls from the failed
             // round were dispatched. Prior outcomes are already in its input.
             if (FALLBACK_TEXT_MODEL && !fallbackAttempted && !isServiceSuspended()) {
@@ -778,7 +803,7 @@ export async function generateReply({
               );
               continue;
             }
-          } else await reportFallbackUnavailable();
+          } else if (!throttled) await reportFallbackUnavailable();
         }
         throw error;
       } finally {
@@ -797,8 +822,9 @@ export async function generateReply({
             priorToolResults: input.filter((item) => item.type === "function_call_output").length,
           });
         }
-        if (!terminalReceived)
-          await onUsage?.({ ...attempt, status: "unavailable" });
+        if (reserved && !terminalReceived)
+          await onUsage?.({ ...attempt, status: "unavailable" },
+            !dispatchStarted || rejectedBeforeStream ? "no_charge" : undefined);
       }
       break;
     }

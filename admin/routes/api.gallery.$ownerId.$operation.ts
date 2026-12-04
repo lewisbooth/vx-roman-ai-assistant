@@ -1,19 +1,23 @@
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
+import { visualizationsEnabled } from "../visualizations/config.server";
+import { ImageValidationError } from "../visualizations/image.server";
+import { beginGalleryTransfer, MAX_UPLOAD_BODY_BYTES } from "../visualizations/transfers.server";
+import { unexpiredMedia, unexpiredPreview } from "../retention/cutoff.server";
 import { measureAdmission } from "../conversations/admission-metrics.server";
 import prisma from "../db.server";
 import { handleJsonRequest, readJsonObject } from "../conversations/http.server";
 import { ConversationError } from "../conversations/errors.server";
-import { authenticateGallery, linkGalleryConversation } from "../visualizations/auth.server";
-import { deleteVisualization, deleteWindow, gallerySnapshot, jobDto, ownedJob, productVisualizations, renameWindow, saveWindow, selectWindow, uploadStatus } from "../visualizations/repository.server";
+import { authenticateGallery, forgetGallery, linkGalleryConversation } from "../visualizations/auth.server";
+import { deleteVisualization, deleteWindow, gallerySnapshot, jobDto, ownedJob, productVisualizations, renameWindow, saveWindow, selectWindow, uploadStatus, checkGalleryUploadAdmission } from "../visualizations/repository.server";
 import { photoDto } from "../visualizations/photo-metadata.server";
 import { claimPreparation, completePreparation, startVisualization } from "../visualizations/jobs.server";
-import { isMediaId, type VisualizationPreparation } from "../../shared/visualizations";
+import { GALLERY_UPLOAD_CHAT_HEADER, isMediaId, type VisualizationPreparation } from "../../shared/visualizations";
 
 const string = (body: Record<string, unknown>, key: string) => {
   if (typeof body[key] !== "string") throw new ConversationError(400, `A ${key} is required.`);
   return body[key] as string;
 };
-const uploadOwners = new Set<string>();
+const uploadHeader = (operation?: string) => operation === "upload" ? GALLERY_UPLOAD_CHAT_HEADER : undefined;
 export function loader({ request, params }: LoaderFunctionArgs) {
   return handleJsonRequest(request, "GET", async () => {
     const owner = await authenticateGallery(request, params.ownerId);
@@ -24,28 +28,48 @@ export function loader({ request, params }: LoaderFunctionArgs) {
       case "job": return jobDto(await ownedJob(owner.id, query.get("id") ?? ""));
       case "upload-status": return uploadStatus(owner.id, query.get("requestId") ?? "");
       case "request-status": {
-        const job = await prisma.visualizationJob.findUnique({ where: { ownerId_requestId: { ownerId: owner.id, requestId: query.get("requestId") ?? "" } } });
-        return { job: job && !job.deletedAt ? jobDto(job) : null };
+        const job = await prisma.visualizationJob.findFirst({ where: { ownerId: owner.id, requestId: query.get("requestId") ?? "", deletedAt: null, ...unexpiredPreview() } });
+        return { job: job ? jobDto(job) : null };
       }
       default: throw new ConversationError(404, "Gallery operation not found.");
     }
-  });
+  }, 200, uploadHeader(params.operation));
 }
 export function action({ request, params }: ActionFunctionArgs) {
   return handleJsonRequest(request, "POST", async () => {
     const owner = await authenticateGallery(request, params.ownerId);
     if (params.operation === "upload") {
-      if (uploadOwners.size >= 4 || uploadOwners.has(owner.id)) throw new ConversationError(429, "A photo is already uploading. Please try again in a moment.");
-      uploadOwners.add(owner.id);
+      if (!visualizationsEnabled(owner.shop))
+        throw new ConversationError(503, "Image uploads are currently unavailable.");
+      const [id, token, extra] = (request.headers.get(GALLERY_UPLOAD_CHAT_HEADER) ?? "").split(".");
+      if (!id || !token || extra !== undefined)
+        throw new ConversationError(401, "Refresh the storefront and reopen Roman to upload photos.");
+      const conversationId = await linkGalleryConversation(owner, id, token);
+      const transfer = beginGalleryTransfer(owner, "upload");
+      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(30_000)]);
       try {
-        const form = await readPhotoForm(request);
-        const fields = ["conversationId", "conversationToken", "requestId", "title", "consent", "photo"];
-        if ([...form.keys()].length !== fields.length || fields.some((key) => form.getAll(key).length !== 1) || [...form.keys()].some((key) => !fields.includes(key))) throw new ConversationError(400, "Send one photo and its window details.");
-        const conversationId = await linkGalleryConversation(owner, String(form.get("conversationId") ?? ""), String(form.get("conversationToken") ?? ""));
+        await checkGalleryUploadAdmission(owner, conversationId);
+        const form = await readPhotoForm(request, signal);
+        const fields = ["requestId", "title", "consent", "photo"];
+        if ([...form.keys()].length !== fields.length || fields.some((key) => form.getAll(key).length !== 1))
+          throw new ConversationError(400, "Send one photo and its window details.");
+        const requestId = form.get("requestId");
+        const title = form.get("title");
         const photo = form.get("photo");
-        if (!(photo instanceof File)) throw new ConversationError(400, "Choose a room photo.");
-        return await saveWindow(owner, conversationId, { requestId: String(form.get("requestId") ?? ""), title: String(form.get("title") ?? ""), consent: form.get("consent") === "true", bytes: Buffer.from(await photo.arrayBuffer()), contentType: photo.type });
-      } finally { uploadOwners.delete(owner.id); }
+        if (typeof requestId !== "string" || typeof title !== "string" || !(photo instanceof File))
+          throw new ConversationError(400, "Choose a room photo and enter its window details.");
+        return await saveWindow(owner, conversationId, {
+          requestId, title, consent: form.get("consent") === "true",
+          bytes: Buffer.from(await photo.arrayBuffer()), contentType: photo.type, signal,
+        });
+      } catch (error) {
+        if (signal.aborted) throw new ConversationError(400, "The photo upload was interrupted or timed out.");
+        if (error instanceof ImageValidationError)
+          throw new ConversationError(error.code === "image_processing_busy" ? 429 : 400, error.message);
+        throw error;
+      } finally {
+        transfer.release();
+      }
     }
     const body = await readJsonObject(request);
     switch (params.operation) {
@@ -58,12 +82,17 @@ export function action({ request, params }: ActionFunctionArgs) {
         const windowIds = ids("windowIds");
         const jobIds = ids("jobIds");
         const [windows, jobs] = await Promise.all([
-          windowIds.length ? prisma.windowPhoto.findMany({ where: { ownerId: owner.id, id: { in: windowIds }, deletedAt: null, uploadStatus: "ready" } }) : [],
-          jobIds.length ? prisma.visualizationJob.findMany({ where: { ownerId: owner.id, id: { in: jobIds }, deletedAt: null } }) : [],
+          windowIds.length ? prisma.windowPhoto.findMany({ where: { ownerId: owner.id, id: { in: windowIds }, deletedAt: null, uploadStatus: "ready", ...unexpiredMedia() } }) : [],
+          jobIds.length ? prisma.visualizationJob.findMany({ where: { ownerId: owner.id, id: { in: jobIds }, deletedAt: null, ...unexpiredPreview() } }) : [],
         ]);
         return { windows: windows.map(photoDto), visualizations: jobs.map(jobDto) };
       }
       case "link": return { conversationId: await linkGalleryConversation(owner, string(body, "conversationId"), string(body, "conversationToken")) };
+      case "forget": {
+        if (Object.keys(body).length) throw new ConversationError(400, "Send an empty object.");
+        await forgetGallery(owner);
+        return { closed: true };
+      }
       case "select": {
         const conversationId = await linkGalleryConversation(owner, string(body, "conversationId"), string(body, "conversationToken"));
         return selectWindow(owner.id, conversationId, string(body, "windowId"));
@@ -83,10 +112,10 @@ export function action({ request, params }: ActionFunctionArgs) {
       case "prepare": return completePreparation(owner, string(body, "jobId"), string(body, "claimToken"), body.preparation as VisualizationPreparation | undefined, body.error as string | undefined);
       default: throw new ConversationError(404, "Gallery operation not found.");
     }
-  });
+  }, 200, uploadHeader(params.operation));
 }
-async function readPhotoForm(request: Request) {
-  const limit = 26 * 1024 * 1024;
+async function readPhotoForm(request: Request, deadline: AbortSignal) {
+  const limit = MAX_UPLOAD_BODY_BYTES;
   const type = request.headers.get("Content-Type") ?? "";
   if (!type.toLowerCase().startsWith("multipart/form-data;") || !request.body) throw new ConversationError(400, "A multipart room photo is required.");
   const declared = request.headers.get("Content-Length");
@@ -94,7 +123,6 @@ async function readPhotoForm(request: Request) {
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
   let length = 0;
-  const deadline = AbortSignal.any([request.signal, AbortSignal.timeout(30_000)]);
   let rejectTimeout: (error: Error) => void = () => undefined;
   const timedOut = new Promise<never>((_, reject) => { rejectTimeout = reject; });
   const abort = () => rejectTimeout(new ConversationError(400, "The photo upload timed out."));
@@ -111,5 +139,5 @@ async function readPhotoForm(request: Request) {
     const body = Buffer.concat(chunks, length);
     try { return await new Response(body, { headers: { "Content-Type": type } }).formData(); }
     catch { throw new ConversationError(400, "The photo upload could not be read."); }
-  } finally { deadline.removeEventListener("abort", abort); await reader.cancel().catch(() => undefined); reader.releaseLock(); }
+  } finally { deadline.removeEventListener("abort", abort); void reader.cancel().catch(() => undefined); reader.releaseLock(); }
 }

@@ -61,6 +61,7 @@ jobs:
           PREVIOUS_RUN: ${{ inputs.previous_run }}
           IMAGE_REPOSITORY: ${{ vars.ROMAN_IMAGE_REPOSITORY }}
           SHOPIFY_CONFIG: ${{ vars.ROMAN_SHOPIFY_CONFIG }}
+          SHOPIFY_CONFIG_SHA256: ${{ vars.ROMAN_SHOPIFY_CONFIG_SHA256 }}
           SHOPIFY_API_KEY: ${{ vars.SHOPIFY_API_KEY }}
           REGISTRY_USERNAME: ${{ secrets.ROMAN_REGISTRY_USER }}
           REGISTRY_PASSWORD: ${{ secrets.ROMAN_REGISTRY_PASSWORD }}

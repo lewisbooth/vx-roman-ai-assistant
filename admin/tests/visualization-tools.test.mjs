@@ -28,7 +28,7 @@ const bundle = await build({
               ? "export const visualizationsEnabled=()=>mock.enabled;"
               : args.path.includes("jobs.server")
                 ? "export const startVisualization=(...args)=>mock.start(...args);"
-                : "export const ownedPhoto=(...args)=>mock.photo(...args); export const photoDto=p=>p; export const renameWindow=(...args)=>mock.rename(...args); export const selectWindow=(...args)=>mock.select(...args);",
+                : "export const ownedJob=(...args)=>mock.job(...args); export const ownedPhoto=(...args)=>mock.photo(...args); export const photoDto=p=>p; export const renameWindow=(...args)=>mock.rename(...args); export const selectWindow=(...args)=>mock.select(...args);",
         }));
       },
     },
@@ -79,11 +79,13 @@ function setup() {
       windowPhoto: {
         count: async (input) => {
           calls.push(["count", input]);
-          return mock.present ? 1 : 0;
+          const cutoff = input.where.createdAt?.gt;
+          return mock.present && (!cutoff || photo.createdAt > cutoff) ? 1 : 0;
         },
         findMany: async (input) => {
           calls.push(["list", input]);
-          return mock.present ? [photo] : [];
+          const cutoff = input.where.createdAt?.gt;
+          return mock.present && (!cutoff || photo.createdAt > cutoff) ? [photo] : [];
         },
       },
       toolInvocation: {
@@ -110,6 +112,11 @@ function setup() {
       assert.equal(args[1], photoId);
       return photo;
     },
+    job: async (...args) => {
+      calls.push(["job", args]);
+      assert.equal(args[0], owner);
+      if (!mock.present) throw new module.exports.ConversationError(404, "Preview not found.");
+    },
     selectedWindowPhotoId: photoId,
     select: async (...args) => {
       await args.pop()(mock.db);
@@ -117,7 +124,9 @@ function setup() {
       return photo;
     },
     rename: async (...args) => {
-      await args.pop()(mock.db);
+      const context = args.pop();
+      assert.equal(context.conversationId, conversationId);
+      await context.assertOwner(mock.db);
       calls.push(["rename", args]);
       if (args[3] !== photo.revision)
         throw new module.exports.ConversationError(409, "This image name changed in another tab.");
@@ -217,6 +226,22 @@ test("cached observations are retrievable and reference cards cannot resurrect d
   await assert.rejects(turn.validatePresentation({ kind: "windows", windowIds: [app.photoId], purpose: "reference" }), /no longer available/);
 });
 
+test("fresh and replayed tool results exclude expired photos before storage cleanup", async () => {
+  const app = setup();
+  const turn = await app.create();
+  const args = { query: null, cursor: null };
+  assert.equal((await turn.execute("known-photo", "list_windows", args)).windows[0].id, app.photoId);
+
+  app.photo.createdAt = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+  const fresh = await turn.execute("aged-photo", "list_windows", args);
+  assert.deepEqual(fresh, { windows: [], total: 0, nextCursor: null });
+  assert.deepEqual((await turn.execute("known-photo", "list_windows", args)).windows, []);
+  await assert.rejects(
+    turn.validatePresentation({ kind: "windows", windowIds: [app.photoId] }),
+    /no longer available/,
+  );
+});
+
 test("the advisor can select a verified named saved photo once without dispatching a preview", async () => {
   const app = setup();
   app.mock.selectedWindowPhotoId = randomUUID();
@@ -297,6 +322,9 @@ test("generation uses one durable request and no retired cleanup option on repla
   const job = await turn.execute("create", "create_visualization", args);
   const replay = await turn.execute("create", "create_visualization", args);
   assert.equal(replay.id, job.id);
+  assert.deepEqual(app.calls.find(([name]) => name === "job")[1], [app.owner, job.id]);
+  app.mock.present = false;
+  await assert.rejects(turn.execute("create", "create_visualization", args), /Preview not found/);
   const starts = app.calls.filter(([name]) => name === "start");
   assert.equal(starts.length, 1);
   const [owner, conversationId, request] = starts[0][1];

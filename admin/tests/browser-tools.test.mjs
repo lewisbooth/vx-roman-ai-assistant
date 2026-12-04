@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import { setImmediate } from "node:timers";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
@@ -14,6 +15,17 @@ const bundle = await build({
     {
       name: "tool-repository-boundary",
       setup(build) {
+        build.onResolve(
+          { filter: /public-https\.server$/ },
+          () => ({ path: "storefront-source", namespace: "storefront-stub" }),
+        );
+        build.onLoad(
+          { filter: /.*/, namespace: "storefront-stub" },
+          () => ({ contents: `
+        export const readPublicHttpsBody=(...args)=>mock.catalogRead(...args);
+        export const raceAbort=(work)=>work;
+      ` }),
+        );
         build.onResolve(
           { filter: /repository\.server$/ },
           (args) => ({
@@ -66,7 +78,7 @@ function deferred() {
 }
 
 function setup(deliveries = new Map()) {
-  const calls = { create: [], complete: [], fail: [], context: [] };
+  const calls = { create: [], complete: [], fail: [], context: [], catalog: [] };
   const deadlines = [];
   let sequence = 0;
   const mock = {
@@ -74,6 +86,11 @@ function setup(deliveries = new Map()) {
     beforeCreate: undefined,
     beforeComplete: undefined,
     beforeFail: undefined,
+    catalogHtml: "",
+    catalogRead: async (url, options) => {
+      calls.catalog.push([url.href, options.contentType]);
+      return Buffer.from(mock.catalogHtml);
+    },
     create: async (...args) => {
       calls.create.push(args);
       await mock.beforeCreate?.(...args);
@@ -106,6 +123,7 @@ function setup(deliveries = new Map()) {
   runInNewContext(bundle.outputFiles[0].text, {
     module,
     exports: module.exports,
+    require: createRequire(import.meta.url),
     mock,
     URL,
     Intl,
@@ -178,6 +196,17 @@ test("guide lookup preserves verified current-product links and configuration af
     kind: "measuring",
     url: `${origin}/cdn/shop/files/Shade_Measuring.pdf?v=123456`,
   };
+  env.mock.catalogHtml = `
+    <body class="template-product"><app-provider><main id="main">
+      <main-product update-url="true" product-url="/products/shade">
+        <div>
+          <h2 id="measuring-title">Measuring guide</h2>
+          <div role="region" aria-labelledby="measuring-title">
+            <a href="${guide.url}">Download guide</a>
+          </div>
+        </div>
+      </main-product>
+    </main></app-provider></body>`;
   const result = {
     status: "found",
     productPath: "/products/shade",
@@ -240,11 +269,89 @@ test("guide lookup preserves verified current-product links and configuration af
   assert.equal(resolved, false);
   assert.deepEqual(plain(env.calls.complete[0][3]), {
     productIds: [],
+    catalogSourceVerified: true,
     outcome: result,
   });
   gate.resolve();
   await submission;
   assert.deepEqual(plain(await pending), result);
+});
+
+test("the catalog source owns guide publication and retains native form evidence", async () => {
+  const env = setup();
+  const productPath = "/products/shade";
+  const measuring = `${origin}/cdn/shop/files/Measuring.pdf?v=123`;
+  const fitting = `${origin}/cdn/shop/files/Fitting.pdf?v=124`;
+  const mismatch = `${origin}/cdn/shop/files/Same_Store_Different_Product.pdf?v=125`;
+  env.mock.toolName = "get_product_guides";
+  env.mock.toolArguments = { productPath };
+  env.mock.catalogHtml = `
+    <body class="template-product"><app-provider><main id="main">
+      <main-product update-url="true" product-url="${productPath}">
+        <div>
+          <h2 id="measuring">Measuring guide</h2>
+          <div role="region" aria-labelledby="measuring">
+            <a href="${measuring}">Download guide</a>
+          </div>
+        </div>
+        <div>
+          <h2 id="fitting">Fitting guide</h2>
+          <div role="region" aria-labelledby="fitting">
+            <a href="${fitting}">Download guide</a>
+          </div>
+        </div>
+      </main-product>
+      <main-product data-product-card>
+        <a href="${mismatch}">Download guide</a>
+      </main-product>
+    </main></app-provider></body>`;
+  const configuration = {
+    status: "unavailable", productPath, configurationId: null, controls: [],
+    measurements: null, configuredPrice: null, message: "No supported product controls.",
+  };
+  await env.api.submitBrowserToolResult("conversation-1", "invocation-1", claim, {
+    status: "found", productPath,
+    guides: [{ kind: "measuring", url: mismatch }, { kind: "fitting", url: fitting }],
+    configuration,
+  });
+  assert.deepEqual(env.calls.catalog, [[origin + productPath, "text/html"]]);
+  assert.deepEqual(plain(env.calls.complete[0][4]), {
+    status: "found", productPath, guides: [{ kind: "fitting", url: fitting }], configuration,
+  });
+});
+
+test("guide library receipts are reconstructed from the storefront page", async () => {
+  const env = setup();
+  const pagePath = "/pages/measuring-blinds";
+  const url = `${origin}/cdn/shop/files/Measuring.pdf?v=123`;
+  env.mock.toolName = "discover_guides";
+  env.mock.toolArguments = { library: "blinds" };
+  env.mock.catalogHtml = `
+    <main id="main"><div class="shopify-section" id="shopify-section-page__main">
+      <h1>Measuring blinds</h1>
+      <div class="rte">
+        <h2>Roller blinds</h2>
+        <p>Take measurements in three places.</p>
+        <a href="${url}">Roller guide</a>
+        <p hidden>Hidden theme content</p>
+      </div>
+    </div></main>`;
+  await env.api.submitBrowserToolResult("conversation-1", "invocation-1", claim, {
+    library: "blinds", pagePath, title: "Stale browser title",
+    diagramNotice: "Diagrams and videos were not interpreted; do not infer instructions that depend on them.",
+    sections: [{ id: "s_" + "1".repeat(24), title: "Stale heading", text: "Stale notes" }],
+    guides: [],
+  });
+  assert.deepEqual(env.calls.catalog, [[origin + pagePath, "text/html"]]);
+  const outcome = plain(env.calls.complete[0][4]);
+  assert.equal(outcome.title, "Measuring blinds");
+  assert.deepEqual(outcome.sections.map(({ title, text }) => ({ title, text })), [
+    { title: "Roller blinds", text: "Take measurements in three places.\n\nRoller guide" },
+  ]);
+  assert.deepEqual(outcome.guides.map(({ title, url }) => ({ title, url })), [
+    { title: "Roller guide", url },
+  ]);
+  assert.equal(outcome.guides[0].section, outcome.sections[0].id);
 });
 
 test("unavailable current-product guides are an explicit empty result, not an invented guide", async () => {
@@ -274,6 +381,7 @@ test("unavailable current-product guides are an explicit empty result, not an in
   assert.deepEqual(plain(await pending), result);
   assert.deepEqual(plain(env.calls.complete[0][3]), {
     productIds: [],
+    catalogSourceVerified: true,
     outcome: result,
   });
 });
@@ -1017,6 +1125,7 @@ test("navigation validates its own result against the stored tool and releases a
   assert.deepEqual(plain(env.calls.context[0]), [
     "conversation-1",
     "invocation-1",
+    claim,
   ]);
 });
 

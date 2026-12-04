@@ -4,15 +4,22 @@ import type { VoiceTranscriptFragment } from "../../shared/voice-transcript";
 import { isVoiceCloseReason, type VoiceCloseReason, type VoiceEventPart } from "../../shared/voice";
 import type { QuestionPart } from "../../shared/questions";
 import { ROMAN_WELCOME_QUESTION } from "../prompts/shared.server";
+import { estimateVoiceUsage } from "../pricing/estimate.server";
 import { assertCurrentSpend, assertTurnQuota } from "../quota/repository.server";
+import { reserveProviderSpend } from "../quota/reservation.server";
 import { VOICE_MODEL } from "./provider.server";
 import prisma from "../db.server";
 import { ConversationError } from "../conversations/errors.server";
 import { withConversationWrite } from "../conversations/transaction.server";
 import { lockSqlResource } from "../sql-lock.server";
+import { hasStorefrontCapacity } from "../quota/storefront-capacity.server";
 
 export const VOICE_LEASE_MS = 45_000;
 export const VOICE_CAPACITY = 50;
+const VOICE_DURATION_MS = 2 * 60 * 60 * 1_000;
+// Include Live's 15-second setup charge and time to drain the final receipt.
+const VOICE_LIABILITY_MS = VOICE_DURATION_MS + 30_000;
+const MAX_EARLY_VOICE_CANCELLATIONS = 16;
 // Each process has exactly one identity for the lifetime of its sideband sockets.
 export const voiceOwnerId = randomUUID();
 const activeStatuses = ["starting", "active"];
@@ -31,7 +38,7 @@ async function requireConversation(
   requireUuid(id);
   const conversation = await transaction.conversation.findUnique({
     where: { id },
-    select: { status: true, pendingRequestId: true, nextSequence: true },
+    select: { status: true, pendingRequestId: true, nextSequence: true, romanProfileId: true, shop: true },
   });
   if (!conversation)
     throw new ConversationError(404, "This chat could not be found.");
@@ -120,6 +127,31 @@ export async function recoverVoiceSessions(conversationId: string) {
     );
 }
 
+// A cancellation before reservation has no owner or provider and its original
+// lease and close time equal its creation time. Reserved sessions always begin
+// with a positive lease, including older rows that predate owner tracking.
+async function requireEarlyCancellationCapacity(
+  transaction: Prisma.TransactionClient,
+  conversationId: string,
+) {
+  const timestamp = transaction.voiceSession.fields.createdAt;
+  const cancellations = await transaction.voiceSession.findMany({
+    where: {
+      conversationId,
+      status: { in: ["closed", "failed"] },
+      ownerId: null,
+      providerId: null,
+      closedAt: { equals: timestamp },
+      leaseExpiresAt: { equals: timestamp },
+    },
+    orderBy: { createdAt: "desc" },
+    take: MAX_EARLY_VOICE_CANCELLATIONS,
+    select: { id: true },
+  });
+  if (cancellations.length === MAX_EARLY_VOICE_CANCELLATIONS)
+    throw new ConversationError(429, "This chat reached its voice cancellation limit. Start a new chat to use voice.");
+}
+
 // Commit expiry recovery even when the requested operation then reports a conflict.
 // Other failures roll back. Each operation validates before making its own writes.
 async function voiceTransaction<T>(
@@ -165,6 +197,8 @@ export async function reserveVoiceSession(
         );
       return { session: existing, created: false };
     }
+    // Once full, a new start could outrun a stop we can no longer record.
+    await requireEarlyCancellationCapacity(transaction, conversationId);
     if (conversation.pendingRequestId)
       throw new ConversationError(
         409,
@@ -178,10 +212,19 @@ export async function reserveVoiceSession(
       throw new ConversationError(409, "Voice is already active in this chat.");
     const admittedAt = await assertTurnQuota(transaction, conversationId);
     await lockSqlResource(transaction, "RomanVoiceCapacity");
-    const occupied = await transaction.voiceSession.count({
+    const occupied = await transaction.voiceSession.findMany({
       where: { status: { in: activeStatuses }, leaseExpiresAt: { gt: new Date() } },
+      select: { conversation: { select: { romanProfileId: true, shop: true } } },
+      take: VOICE_CAPACITY,
     });
-    if (occupied >= VOICE_CAPACITY)
+    if (conversation.romanProfileId && occupied.some((entry) =>
+      entry.conversation.romanProfileId === conversation.romanProfileId))
+      throw new ConversationError(429, "Voice is already active in another chat. End that call before starting a new one.");
+
+    const usedByShop = new Map<string, number>();
+    for (const { conversation: { shop } } of occupied)
+      usedByShop.set(shop, (usedByShop.get(shop) ?? 0) + 1);
+    if (!await hasStorefrontCapacity(transaction, conversation.shop, VOICE_CAPACITY, usedByShop))
       throw new ConversationError(429, "Roman is helping other customers. Try voice again shortly.");
     const session = await transaction.voiceSession.create({
       data: {
@@ -198,6 +241,32 @@ export async function reserveVoiceSession(
       data: { revision: { increment: 1 } },
     });
     return { session, created: true };
+  });
+}
+
+/** The next operation is the provider create, which can bill before a browser connects. */
+export function reserveVoiceProviderSpend(conversationId: string, voiceId: string, clientId: string) {
+  return voiceTransaction(conversationId, async (transaction) => {
+    const conversation = await requireConversation(transaction, conversationId);
+    const session = await requireSession(transaction, conversationId, voiceId, clientId);
+    requireActiveConversation(conversation.status);
+    if (session.status !== "starting" || session.ownerId !== voiceOwnerId ||
+        session.leaseExpiresAt.getTime() <= Date.now())
+      throw new ConversationError(409, "This voice session has ended. Start voice again to reconnect.");
+    const { usd } = estimateVoiceUsage({
+      model: VOICE_MODEL,
+      createdAt: session.createdAt,
+      usageSeconds: VOICE_LIABILITY_MS / 1_000,
+    });
+    if (usd === null) throw new Error("Voice reservation requires a verified rate.");
+    await reserveProviderSpend({
+      id: voiceId,
+      kind: "voice",
+      conversationId,
+      initiatedAt: session.createdAt,
+      usd,
+      maxDurationMs: VOICE_LIABILITY_MS,
+    }, transaction);
   });
 }
 
@@ -411,9 +480,14 @@ export async function heartbeatVoiceSession(
     // Check after locking the conversation. A heartbeat that waited for another
     // write cannot revive a lease that has already expired.
     const now = new Date();
+    const proposedExpiry = new Date(now.getTime() + VOICE_LEASE_MS);
     const [renewed] = await transaction.$queryRaw<VoiceSession[]>`
       UPDATE [dbo].[VoiceSession]
-      SET [leaseExpiresAt] = ${new Date(now.getTime() + VOICE_LEASE_MS)}
+      SET [leaseExpiresAt] = CASE
+        WHEN DATEADD(millisecond, ${VOICE_DURATION_MS}, [createdAt]) < ${proposedExpiry}
+        THEN DATEADD(millisecond, ${VOICE_DURATION_MS}, [createdAt])
+        ELSE ${proposedExpiry}
+      END
       OUTPUT INSERTED.*
       WHERE [id] = ${voiceId} AND [conversationId] = ${conversationId}
         AND [clientId] = ${clientId} AND [status] IN (N'starting', N'active')
@@ -549,6 +623,7 @@ export async function cancelVoiceSession(
       return closeSession(transaction, existing, outcome);
     }
     requireActiveConversation(conversation.status);
+    await requireEarlyCancellationCapacity(transaction, conversationId);
     const now = new Date();
     const cancelled = await transaction.voiceSession.create({
       data: {

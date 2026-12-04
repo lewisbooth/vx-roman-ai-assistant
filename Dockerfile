@@ -20,7 +20,7 @@ ENV PORT=3000
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/build ./build
 COPY --from=build /app/prisma ./prisma
-COPY --from=build /app/dev/docker-start.mjs /app/dev/schema-compatibility.mjs ./dev/
+COPY --from=build /app/dev/docker-start.mjs /app/dev/schema-compatibility.mjs /app/dev/serve.mjs ./dev/
 COPY --from=build /app/admin/visualizations/blob-client.server.mjs ./admin/visualizations/
 COPY --from=build /app/package.json /app/package-lock.json ./
 USER node

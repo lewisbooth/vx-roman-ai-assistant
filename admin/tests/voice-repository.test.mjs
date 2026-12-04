@@ -220,6 +220,61 @@ test("two servers racing for the fiftieth fleet slot admit exactly one caller", 
   assert.equal(await database.voiceSession.count(), 50);
 });
 
+test("replicas admit one simultaneous voice call per shopper profile across chats", async () => {
+  const current = await storedConversation();
+  const other = await database.conversation.create({
+    data: {
+      id: randomUUID(), shop: current.shop, origin: current.origin, romanProfileId: current.romanProfileId,
+      credentialHash: randomUUID(), credentialExpiresAt: current.credentialExpiresAt,
+    },
+  });
+  const peer = load();
+  const results = await Promise.allSettled([
+    reserve(),
+    peer.reserveVoiceSession(other.id, { voiceId: randomUUID(), clientId }),
+  ]);
+  assert.equal(results.filter((entry) => entry.status === "fulfilled").length, 1);
+  assert.equal(results.find((entry) => entry.status === "rejected").reason.status, 429);
+  assert.equal(await database.voiceSession.count(), 1);
+});
+
+test("one shop cannot occupy the slots reserved for another installed shop", async () => {
+  const current = await storedConversation();
+  const otherShop = "hd-dev-multi.myshopify.com";
+  const otherOrigin = "https://" + otherShop;
+  const installation = await database.session.create({
+    data: {
+      id: "offline_" + otherShop, shop: otherShop, state: "", scope: "write_app_proxy",
+      accessToken: "synthetic-test-token",
+    },
+  });
+  try {
+    const occupied = Array.from({ length: 45 }, () => ({
+      id: randomUUID(), shop: current.shop, origin: current.origin,
+      credentialHash: randomUUID(), credentialExpiresAt: current.credentialExpiresAt,
+    }));
+    await database.conversation.createMany({ data: occupied });
+    await database.voiceSession.createMany({
+      data: occupied.map(({ id }) => ({
+        id: randomUUID(), conversationId: id, clientId, ownerId: repository.voiceOwnerId,
+        leaseExpiresAt: new Date(clock + 45_000),
+      })),
+    });
+    await assert.rejects(reserve(), { status: 429 });
+    const romanProfileId = await createTestShopperProfile(database, otherShop, otherOrigin);
+    const other = await database.conversation.create({
+      data: {
+        id: randomUUID(), shop: otherShop, origin: otherOrigin, romanProfileId,
+        credentialHash: randomUUID(), credentialExpiresAt: current.credentialExpiresAt,
+      },
+    });
+    assert.equal((await load().reserveVoiceSession(other.id, { voiceId: randomUUID(), clientId })).created, true);
+    await assert.rejects(reserve(), { status: 429 });
+  } finally {
+    await database.session.delete({ where: { id: installation.id } });
+  }
+});
+
 test("cancel before start persists a terminal request and prevents late provider reservation", async () => {
   const voiceId = randomUUID();
   const cancelled = await repository.cancelVoiceSession(
@@ -288,17 +343,23 @@ test("cancellation is scoped and tombstones cannot hide another active session",
   await assert.rejects(reserve(), { status: 409 });
 });
 
-test("cancel tombstones remain idempotent without a cumulative connection bound", async () => {
-  for (let index = 0; index < 10; index++)
+test("stop-before-start receipts stay bounded across replicas without losing existing cancellations", async () => {
+  const { session: started } = await reserve();
+  for (let index = 0; index < 15; index++)
     await repository.cancelVoiceSession(conversationId, randomUUID(), clientId);
-  const blockedRequestId = randomUUID();
-  const cancelled = await repository.cancelVoiceSession(conversationId, blockedRequestId, clientId);
-  assert.equal(cancelled.status, "closed");
-  assert.equal(cancelled.closeReason, "user_stop");
-  assert.deepEqual(await repository.cancelVoiceSession(conversationId, blockedRequestId, clientId), cancelled);
-  assert.equal((await reserve(blockedRequestId)).created, false);
-  assert.equal((await reserve()).created, true);
-  assert.equal(await database.voiceSession.count(), 12);
+  const contenders = [repository, load()];
+  const outcomes = await Promise.allSettled(contenders.map((instance) =>
+    instance.cancelVoiceSession(conversationId, randomUUID(), clientId)));
+  const accepted = outcomes.filter(({ status }) => status === "fulfilled");
+  assert.equal(accepted.length, 1);
+  assert.equal(outcomes.find(({ status }) => status === "rejected").reason.status, 429);
+
+  const cancelled = accepted[0].value;
+  assert.deepEqual(await repository.cancelVoiceSession(conversationId, cancelled.id, clientId), cancelled);
+  assert.equal((await reserve(cancelled.id)).created, false);
+  assert.equal((await repository.cancelVoiceSession(conversationId, started.id, clientId)).status, "closed");
+  await assert.rejects(reserve(), { status: 429 });
+  assert.equal(await database.voiceSession.count(), 17);
 });
 
 test("ending chat permits existing voice cancellation but rejects unknown new tombstones", async () => {
@@ -397,6 +458,17 @@ test("an expired heartbeat cannot revive voice, and terminal failure remains vis
   assert.equal((await reserve(session.id)).session.status, "failed");
   clock++;
   assert.equal((await reserve()).created, true);
+});
+
+test("voice lease renewal cannot exceed the reserved connection lifetime", async () => {
+  const { session } = await reserve();
+  const cutoff = session.createdAt.getTime() + 2 * 60 * 60 * 1_000;
+  clock = cutoff - 1_000;
+  await database.voiceSession.update({ where: { id: session.id }, data: { leaseExpiresAt: new Date(cutoff) } });
+  const renewed = await repository.heartbeatVoiceSession(conversationId, session.id, clientId);
+  assert.equal(renewed.leaseExpiresAt.getTime(), cutoff);
+  clock = cutoff;
+  await assert.rejects(repository.heartbeatVoiceSession(conversationId, session.id, clientId), { status: 409 });
 });
 
 test("a healthy heartbeat checks quota under its chat lock and renews with one update", async () => {

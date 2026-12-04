@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import prisma from "../db.server";
 import { ConversationError } from "./errors.server";
+import { customerContentCutoff } from "../retention/cutoff.server";
 import type { ProductGuideKind } from "../../shared/product-guides";
 import type { ReplyDraftContent } from "../../shared/reply-stream";
 
@@ -15,14 +16,14 @@ export interface ReplyProgress {
 export function saveReplyProgress(assistantId: string, progress: ReplyProgress) {
   // A delayed preview write must never restore cleared state after settlement.
   return prisma.conversationMessage.updateMany({
-    where: { id: assistantId, status: "pending" },
+    where: { id: assistantId, status: "pending", conversation: { status: "active", createdAt: { gt: customerContentCutoff() } } },
     data: { streamStateJson: JSON.stringify(progress) },
   });
 }
 
 export async function readReplyProgress(id: string, requestId: string) {
   const message = await prisma.conversationMessage.findFirst({
-    where: { conversationId: id, requestId, role: { in: ["assistant", "context"] }, status: "pending" },
+    where: { conversationId: id, requestId, role: { in: ["assistant", "context"] }, status: "pending", conversation: { status: "active", createdAt: { gt: customerContentCutoff() } } },
     select: { id: true, role: true, streamStateJson: true },
   });
   if (!message) return;
@@ -35,7 +36,7 @@ export async function pollReplyStream(assistantId: string) {
     SELECT c.revision, m.streamStateJson FROM dbo.ConversationMessage m
     JOIN dbo.Conversation c ON c.id = m.conversationId AND c.pendingRequestId = m.requestId
     WHERE m.id = ${assistantId} AND m.status = 'pending' AND c.status = 'active'
-      AND c.pendingTurnExpiresAt > SYSUTCDATETIME()`;
+      AND c.pendingTurnExpiresAt > SYSUTCDATETIME() AND c.createdAt > ${customerContentCutoff()}`;
   if (row) return { revision: row.revision,
     progress: row.streamStateJson ? JSON.parse(row.streamStateJson) as ReplyProgress : undefined };
 }

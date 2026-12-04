@@ -24,6 +24,7 @@ import {
 } from "../../shared/navigation-tool";
 import { productPagePath } from "../../shared/product-path";
 import type { ToolClaim } from "../../shared/conversation";
+import { readStorefrontGuideLibrary, verifyProductGuideDiscovery } from "../guides/storefront-source.server";
 import {
   isCartTool,
   parseCartCall,
@@ -204,9 +205,10 @@ export async function submitBrowserToolResult(
   error?: string,
   catalogError?: CatalogQueryError,
   retryAfterSeconds?: number,
+  signal?: AbortSignal,
 ): Promise<void> {
   let outcome: BrowserToolOutcome;
-  const context = await getBrowserToolContext(conversationId, invocationId);
+  const context = await getBrowserToolContext(conversationId, invocationId, claim);
   if (
     (catalogError !== undefined &&
       (error === undefined || !isCatalogTool(context.name) || !isCatalogQueryError(catalogError))) ||
@@ -254,16 +256,22 @@ export async function submitBrowserToolResult(
         if (outcome.view !== context.arguments.view)
           throw new Error("The browser showed a different Roman view.");
       } else if (context.name === "discover_guides") {
-        outcome = parseGuideLibraryResult(result, context.origin);
-        if (outcome.library !== context.arguments.library)
+        const observed = parseGuideLibraryResult(result, context.origin);
+        if (observed.library !== context.arguments.library)
           throw new Error("The guide library belongs to another page.");
+        try {
+          outcome = await readStorefrontGuideLibrary(observed.library, context.origin, signal ?? AbortSignal.timeout(10_000));
+        } catch {
+          signal?.throwIfAborted();
+          outcome = { error: "The store's guide library could not be verified." };
+        }
       } else if (context.name === "get_store_support") {
         outcome = parseStoreSupportResult(result, context.origin);
       } else if (context.name === "get_product_guides") {
         const guides = parseProductGuidesResult(result, context.origin);
         if (guides.productPath !== context.arguments.productPath)
           throw new Error("Guide links belong to another product.");
-        outcome = guides;
+        outcome = await verifyProductGuideDiscovery(guides, context.origin, signal ?? AbortSignal.timeout(10_000));
       } else if (context.name === "navigate") {
         outcome = parseNavigationResult(result);
         if (
@@ -309,6 +317,9 @@ export async function submitBrowserToolResult(
               : [],
           ...(context.name === "search_products" && "products" in outcome
             ? { catalogQueries: outcome.queries }
+            : {}),
+          ...(context.name === "get_product_guides" || context.name === "discover_guides"
+            ? { catalogSourceVerified: true }
             : {}),
           ...(isCartTool(context.name) ||
           context.name === "navigate" ||

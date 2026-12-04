@@ -34,7 +34,7 @@ function handle({ request }: LoaderFunctionArgs) {
           )
         : undefined;
       if (input.conversationId === undefined)
-        return createConversation(shop, origin, input.sessionToken, gallery?.id);
+        return createConversation(shop, origin, input.sessionToken, gallery?.id, input.startRequestId);
       const credential = await authorizeStorefrontCredential(
         input.conversationId,
         input.token,

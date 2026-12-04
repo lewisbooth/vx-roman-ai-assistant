@@ -33,7 +33,7 @@ import {
   parseCartAddedProduct,
   parseCartAddedSample,
 } from "../../shared/cart-tools";
-import { isStorefrontPagePath } from "../../shared/journey";
+import { storefrontPageObservation } from "../../shared/journey";
 import { projectConversationTimeline } from "../../shared/conversation-timeline";
 import { isMediaPart } from "../../shared/visualizations";
 import { parseVoiceEventPart, parseVoiceTurnPart, isVoiceCloseReason } from "../../shared/voice";
@@ -136,7 +136,7 @@ export function readStoredParts(message: StoredMessage, origin: string): Convers
       typeof part.title === "string" &&
       part.title.length <= 200 &&
       typeof part.path === "string" &&
-      isStorefrontPagePath(part.path, origin) &&
+      part.path.length <= 2048 &&
       typeof part.occurredAt === "string" &&
       Number.isFinite(Date.parse(part.occurredAt)) &&
       Object.keys(part).length === 5
@@ -144,7 +144,13 @@ export function readStoredParts(message: StoredMessage, origin: string): Convers
       continue;
     throw new Error("Invalid stored conversation part.");
   }
-  return value as ConversationPart[];
+  // Older observations can carry custom paths and page headings. Project only
+  // approved observations with canonical labels when reading those rows.
+  return (value as ConversationPart[]).flatMap<ConversationPart>((part) => {
+    if (part.type !== "page_view") return [part];
+    const page = storefrontPageObservation(part.path);
+    return page ? [{ ...part, ...page }] : [];
+  });
 }
 
 export function conversationEntries(

@@ -26,12 +26,14 @@ const bundle = await build({
       name: "voice-http-boundaries",
       setup(build) {
         build.onResolve(
-          { filter: /(?:shopify|repository|runner|service)\.server$/ },
+          { filter: /(?:shopify|repository|runner|service|storefront-installation)\.server$/ },
           (args) => ({ path: args.path, namespace: "stub" }),
         );
         build.onLoad({ filter: /.*/, namespace: "stub" }, (args) => ({
           contents: args.path.endsWith("shopify.server")
             ? "export const authenticate={};"
+            : args.path.endsWith("storefront-installation.server")
+            ? "export const storefrontInstallationActive=()=>{throw new Error('unexpected bootstrap auth');}; export const hasStorefrontAccess=storefrontInstallationActive;"
             : args.path.endsWith("repository.server")
               ? "export const authorizeCredential=(...args)=>mock.authorize(...args);"
               : args.path.endsWith("runner.server")

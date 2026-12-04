@@ -44,7 +44,7 @@ const definitions = [
   ],
   [
     "remove_from_cart",
-    "Remove the explicitly requested cart lines in one operation using exact current lineKeys from get_cart, without another confirmation. One line uses a one-element array. Removes whole lines; the theme owns linked items. Never infer line keys or linked insurance from variant IDs, titles or order.",
+    "Remove the explicitly requested cart lines in one operation using exact current lineKeys from get_cart. The browser requires separate confirmation if the change could empty the basket. One line uses a one-element array. Removes whole lines; the theme owns linked items. Never infer line keys or linked insurance from variant IDs, titles or order.",
     {
       lineKeys: {
         type: "array",
@@ -64,7 +64,7 @@ const definitions = [
   ],
   [
     "clear_cart",
-    "Empty the entire current cart through the theme, including linked items, when the shopper asks to clear the whole cart.",
+    "Request to empty the entire current cart, including linked items, when the shopper asks to clear the whole cart. The browser requires a separate on-screen confirmation bound to the current basket before it makes the native change.",
     {},
   ],
 ] as const;

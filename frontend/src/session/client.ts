@@ -188,6 +188,7 @@ export function createConversationClient(
   let access: ConversationCredential | null = null;
   let resumeAccess: ConversationCredential | null = null;
   let bootstrapping: { epoch: number; promise: Promise<void> } | undefined;
+  let startRequestId: string | undefined;
   let disposed = false;
   let pollTimer: number | undefined;
   let availabilityTimer: number | undefined;
@@ -278,7 +279,7 @@ export function createConversationClient(
   });
 
   function update(change: Partial<ConversationClientState>) {
-    if (state.availability === "suspended" && "error" in change)
+    if (state.availability === "suspended" && change.error === UNAVAILABLE_MESSAGE)
       change = { ...change, error: null };
     if (
       state.optimisticMessage &&
@@ -319,6 +320,11 @@ export function createConversationClient(
     return state.availability === "suspended";
   }
 
+  function hasLiveVoice() {
+    const status = state.conversation?.voice?.status;
+    return !!voiceId || status === "starting" || status === "active";
+  }
+
   function refreshAfterRecovery() {
     if (
       !recoveryRefreshPending ||
@@ -342,21 +348,15 @@ export function createConversationClient(
     if (state.availability === availability && state.availabilityChecked) return;
     const wasSuspended = state.availability === "suspended";
     if (availability === "suspended" && !wasSuspended) {
-      cancelVoiceRecovery();
       recoveryRefreshPending = false;
-      const id = voiceId;
-      closeVoiceLocally(false);
       if (!activeToolClaimed) toolController?.abort();
-      voiceId = undefined;
-      if (id) bestEffortVoiceStop(id);
-      window.clearTimeout(pollTimer);
       update({
         availability,
         availabilityChecked: true,
-        voice: idleVoice,
         error: null,
       });
       scheduleAvailability();
+      schedulePoll();
       return;
     }
     update({ availability, availabilityChecked: true });
@@ -399,7 +399,7 @@ export function createConversationClient(
           setAvailability(result.status);
       } catch {
         // Keep the last confirmed status. A browser or proxy error cannot prove
-        // that the global AI service is suspended or recovered.
+        // that the text provider is suspended or recovered.
       } finally {
         checkingAvailability = undefined;
         scheduleAvailability();
@@ -444,8 +444,6 @@ export function createConversationClient(
 
   function setVoice(voice: LiveVoice) {
     if (disposed) throw new Error("Roman has been removed.");
-    if (state.availability === "suspended")
-      throw new Error(UNAVAILABLE_MESSAGE);
     if (!isLiveVoice(voice))
       throw new Error("Choose one of the available voices.");
     if (
@@ -467,7 +465,7 @@ export function createConversationClient(
     }
   }
 
-  async function request(url: string, init: RequestInit): Promise<unknown> {
+  async function request(url: string, init: RequestInit, textRequest = false): Promise<unknown> {
     try {
       const response = await window.fetch(url, {
         ...init,
@@ -489,7 +487,7 @@ export function createConversationClient(
       if (disposed) throw new SessionRequestError("Roman has been removed.");
       if (!response.ok) {
         if (
-          response.status === 503 &&
+          textRequest && response.status === 503 &&
           isRecord(body) &&
           isRecord(body.error) &&
           body.error.code === "SERVICE_UNAVAILABLE"
@@ -539,12 +537,13 @@ export function createConversationClient(
       const stored: unknown = JSON.parse(window.localStorage.getItem(GALLERY_STORAGE_KEY) ?? "null");
       if (isRecord(stored) && isMediaId(stored.ownerId) && typeof stored.token === "string" && /^[A-Za-z0-9_-]{43}$/.test(stored.token)) gallery = { ownerId: stored.ownerId, token: stored.token };
     } catch { /* Gallery persistence is optional; its owner reports storage availability. */ }
-    let identity: { conversationId: string; token: string } | { sessionToken: string };
+    let identity: { conversationId: string; token: string } | { sessionToken: string; startRequestId: string };
     if (resume) {
       identity = { conversationId: resume.conversationId, token: resume.token };
     } else {
       const token = shopperToken();
-      identity = { sessionToken: typeof token === "string" ? token : await token };
+      startRequestId ??= window.crypto.randomUUID();
+      identity = { sessionToken: typeof token === "string" ? token : await token, startRequestId };
     }
     if (requestedEpoch !== epoch || disposed)
       throw new SessionRequestError("The conversation has changed.");
@@ -598,12 +597,9 @@ export function createConversationClient(
   async function rawApi(path = "", body?: unknown, signal?: AbortSignal) {
     const credential = access;
     const requestedEpoch = epoch;
-    const cleanup =
-      (body === undefined && (path === "" || path.startsWith("?") || path.startsWith("/history?"))) ||
-      path === "/end" ||
-      /^\/voice\/[^/]+\/stop$/.test(path) ||
-      /^\/tools\/[^/]+\/result$/.test(path);
-    if (isSuspended() && !cleanup)
+    const textRequest = path === "/messages" || path.startsWith("/messages?") ||
+      /^\/tools\/[^/]+\/claim$/.test(path);
+    if (isSuspended() && textRequest)
       throw new SessionRequestError(UNAVAILABLE_MESSAGE, 503);
     if (!credential)
       throw new SessionRequestError("Start a conversation first.");
@@ -620,8 +616,9 @@ export function createConversationClient(
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         signal,
       },
+      textRequest,
     );
-    if (isSuspended() && !cleanup)
+    if (isSuspended() && textRequest)
       throw new SessionRequestError(UNAVAILABLE_MESSAGE, 503);
     if (
       requestedEpoch !== epoch ||
@@ -827,6 +824,7 @@ export function createConversationClient(
     voiceStop = undefined;
     toolController?.abort();
     epoch++;
+    startRequestId = undefined;
     access = null;
     readVersion = undefined;
     compactReply = undefined;
@@ -1237,14 +1235,7 @@ export function createConversationClient(
       return attempt && attempt.attempts < 5;
     });
     if (pageHidden || (replyStream?.healthy && !pollFailures && !retryTool)) return;
-    if (
-      !disposed &&
-      state.availability !== "suspended" &&
-      (hasPendingWork() ||
-        state.conversation?.voice?.status === "starting" ||
-        state.conversation?.voice?.status === "active" ||
-        voiceId)
-    )
+    if (!disposed && (hasLiveVoice() || hasPendingWork()))
       pollTimer = window.setTimeout(() => {
         void poll();
       }, delay);
@@ -1255,8 +1246,7 @@ export function createConversationClient(
       disposed ||
       polling ||
       state.pending ||
-      ending ||
-      state.availability === "suspended"
+      ending
     )
       return;
     polling = true;
@@ -1299,13 +1289,13 @@ export function createConversationClient(
     }
   }
 
-  function closeVoiceLocally(abortTool = true) {
+  function closeVoiceLocally() {
     voiceEpoch++;
     voiceLifecycle.close();
     queuedVoiceInput?.cancel?.();
     queuedVoiceInput = undefined;
     window.clearTimeout(voiceStableTimer);
-    if (abortTool && !(isSuspended() && activeToolClaimed))
+    if (!(isSuspended() && activeToolClaimed))
       toolController?.abort();
   }
 
@@ -1413,8 +1403,6 @@ export function createConversationClient(
     requestId?: string,
   ) {
     if (disposed) throw new Error("Roman has been removed.");
-    if (state.availability === "suspended")
-      throw new Error(UNAVAILABLE_MESSAGE);
     let id = voiceId;
     const starting =
       "text" in selection && state.voice.status === "starting" && voiceStart;
@@ -1633,11 +1621,11 @@ export function createConversationClient(
   }
 
   function scheduleVoiceRecovery() {
-    if (!voiceRecoveryEnabled || disposed || ending || isSuspended() ||
+    if (!voiceRecoveryEnabled || disposed || ending ||
         voiceRecoveryTimer !== undefined || recoveringVoice || voiceRecoveryAttempts >= 3) return;
     const recoveryEpoch = voiceRecoveryEpoch;
     const conversationEpoch = epoch;
-    const current = () => voiceRecoveryEnabled && !disposed && !ending && !isSuspended() &&
+    const current = () => voiceRecoveryEnabled && !disposed && !ending &&
       recoveryEpoch === voiceRecoveryEpoch && conversationEpoch === epoch;
     voiceRecoveryTimer = window.setTimeout(() => {
       voiceRecoveryTimer = undefined;
@@ -1771,7 +1759,6 @@ export function createConversationClient(
     if (
       disposed ||
       ending ||
-      state.availability === "suspended" ||
       state.pending ||
       state.restoring ||
       state.conversation?.busy ||
@@ -1836,7 +1823,7 @@ export function createConversationClient(
         result.sdp.length > 65_536
       )
         throw new Error("Roman received an invalid voice connection response.");
-      voiceLifecycle.startHeartbeat(id, () => current() && !isSuspended() && voiceId === id);
+      voiceLifecycle.startHeartbeat(id, () => current() && voiceId === id);
       schedulePoll();
       await connection.connect(result.sdp, async () => {
         if (!current()) throw new Error("Voice was stopped.");
@@ -2061,8 +2048,6 @@ export function createConversationClient(
       } else window.clearTimeout(availabilityTimer);
     },
     async sendMessage(value, selectedProduct, requestId) {
-      if (state.availability === "suspended")
-        throw new Error(UNAVAILABLE_MESSAGE);
       const choice = selectedProduct
         ? parseProductChoice(selectedProduct)
         : undefined;
@@ -2100,6 +2085,7 @@ export function createConversationClient(
         );
       if (state.voice.status === "starting" || state.voice.status === "active")
         return sendVoiceSelection(choice ?? { text }, requestId);
+      if (isSuspended()) throw new Error(UNAVAILABLE_MESSAGE);
       cancelVoiceRecovery();
       if (
         ending ||
@@ -2187,7 +2173,6 @@ export function createConversationClient(
       if (
         disposed ||
         ending ||
-        state.availability === "suspended" ||
         !access ||
         state.restoring ||
         state.conversation?.status !== "active"
@@ -2200,6 +2185,7 @@ export function createConversationClient(
         try {
           await api("/journey", observation);
         } catch (error) {
+          if (error instanceof SessionRequestError && error.status === 429) return;
           if (!disposed && epoch === observedEpoch)
             update({
               error:
@@ -2212,8 +2198,6 @@ export function createConversationClient(
       return task;
     },
     async executeMeasurements(name, input, signal) {
-      if (state.availability === "suspended")
-        throw new Error(UNAVAILABLE_MESSAGE);
       const call = parseMeasurementCall(name, input);
       signal?.throwIfAborted();
       if (
@@ -2339,15 +2323,13 @@ export function createConversationClient(
       return executor.loadProductGallery(url, signal);
     },
     startVoice() {
-      if (state.availability === "suspended")
-        return Promise.reject(new Error(UNAVAILABLE_MESSAGE));
       // A refused duplicate start must not unmute the existing microphone.
       if (!voiceLifecycle.hasConnection() && state.voice.status !== "active")
         microphoneMuted = false;
       return startVoice();
     },
     setMicrophoneMuted(muted) {
-      if (disposed || ending || isSuspended() ||
+      if (disposed || ending ||
           state.voice.status !== "active" || !voiceLifecycle.hasConnection()) return;
       voiceLifecycle.setMicrophoneMuted(muted);
       microphoneMuted = muted;
@@ -2408,7 +2390,7 @@ export function createConversationClient(
     clearError() {
       pollFailures = 0;
       update({ error: null });
-      if (access && state.availability !== "suspended") void poll();
+      if (access) void poll();
     },
     dispose() {
       onPageHide();

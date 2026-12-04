@@ -17,6 +17,7 @@ const bundle = await build({
   } }],
 });
 const plain = (value) => JSON.parse(JSON.stringify(value));
+const retentionMs = 90 * 24 * 60 * 60 * 1000;
 function setup(options = {}) {
   let now = 12_000;
   const requests = [], waits = [], contextReads = [];
@@ -26,7 +27,11 @@ function setup(options = {}) {
   const dependencies = {
     prisma: {
       conversation: {async findFirst(args) { requests.push(["conversation", plain(args)]); return options.conversation === null ? null : {galleryOwnerId: "owner", selectedWindowPhotoId: "photo", ...options.conversation}; }},
-      windowPhoto: {async findFirst(args) { requests.push(["photo", plain(args)]); return options.photo === null ? null : {id: "photo", analysisQueuedAt: new Date(10_000), ...options.photo}; }},
+      windowPhoto: {async findFirst(args) {
+        requests.push(["photo", plain(args)]);
+        const photo = {id: "photo", createdAt: new Date(10_000), analysisQueuedAt: new Date(10_000), ...options.photo};
+        return options.photo === null || photo.createdAt <= args.where.createdAt.gt ? null : photo;
+      }},
       conversationMessage: {async findFirst(args) {
         requests.push(["message", plain(args)]);
         if (args.where.id === "photo") return options.upload === null ? null : {sequence: 20, ...options.upload};
@@ -41,7 +46,13 @@ function setup(options = {}) {
     async context(id) { contextReads.push(id); return current; },
   };
   const module = {exports: {}};
-  runInNewContext(bundle.outputFiles[0].text, {module, exports: module.exports, testDependencies: dependencies, Error, Date: class extends Date {static now() { return now; }}});
+  runInNewContext(bundle.outputFiles[0].text, {
+    module, exports: module.exports, testDependencies: dependencies, Error,
+    Date: class extends Date {
+      constructor(value = now) { super(value); }
+      static now() { return now; }
+    },
+  });
   return {api: module.exports, current, requests, waits, contextReads, setNow(value) { now = value; }};
 }
 
@@ -55,10 +66,19 @@ test("first reply joins the exact owned upload, refreshes facts and includes a f
   assert.deepEqual(ctx.contextReads, ["conversation"]);
   assert.deepEqual(ctx.requests.find(([table]) => table === "photo")[1].where, {
     id: "photo", ownerId: "owner", conversationId: "conversation", uploadStatus: "ready", deletedAt: null,
+    createdAt: { gt: new Date(12_000 - retentionMs).toISOString() },
   });
   assert.deepEqual(ctx.requests.find(([table]) => table === "conversation")[1].where, {
     id: "conversation", status: "active", galleryOwner: {revokedAt: null},
   });
+});
+
+test("upload analysis ignores a selected photo that has reached its retention boundary", async () => {
+  const ctx = setup({ photo: { createdAt: new Date(12_000 - retentionMs) } });
+  const gallery = await ctx.api.prepareUploadAnalysis("conversation", "reply", new AbortController().signal);
+  assert.equal(gallery, undefined);
+  assert.equal(ctx.waits.length, 0);
+  assert.equal(ctx.contextReads.length, 0);
 });
 
 test("only a fresh default title permits an inferred name and a customer rename during analysis wins", async () => {

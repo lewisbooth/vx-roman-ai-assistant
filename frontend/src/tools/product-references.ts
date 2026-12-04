@@ -1,10 +1,10 @@
 import {
-  isCatalogueProductDetailFile,
+  classifyShopifyImage,
+  DETAIL_IMAGE_ALT,
   isKnownProductDetailUrl,
   isShopifyProductAssetPath,
 } from "../../../shared/product-reference-rules";
 import type {
-  ProductImageRole,
   VisualizationPreparation,
   VisualizationReference,
 } from "../../../shared/visualizations";
@@ -16,31 +16,9 @@ import {
 } from "./product-image";
 
 type ReferenceCandidate = { url: string; alt?: string };
-const DETAIL_ALT = /^Colorized(?:FabricZoom|PLA)\b/i;
+export { classifyShopifyImage } from "../../../shared/product-reference-rules";
 const NON_PRODUCT =
   /(?:swatch|sample|size[-_ ]?chart|diagram|guide|measure|instruction)/i;
-
-/** Observed catalogue labels. A plain Zoom image does not establish its role. */
-export function classifyShopifyImage(
-  image: ReferenceCandidate,
-): ProductImageRole {
-  const alt = image.alt?.trim() ?? "";
-  const fromAlt: ProductImageRole = DETAIL_ALT.test(alt)
-    ? "detail"
-    : /^Colorized(?:FullRoom|RoomAngle)?(?:\s|$)/i.test(alt)
-      ? "installation"
-      : "unknown";
-  const file = new URL(image.url).pathname.split("/").at(-1) ?? "";
-  const fromFile: ProductImageRole = isCatalogueProductDetailFile(file)
-    ? "detail"
-    : /_(?:FR|FullRoom|RoomAngle|Colorized)(?:_|\.)/i.test(file) ||
-        /^PID-\d+_CID-\d+_R(?:_|\.)/i.test(file)
-      ? "installation"
-      : "unknown";
-  if (fromAlt !== "unknown" && fromFile !== "unknown" && fromAlt !== fromFile)
-    return "unknown";
-  return fromAlt !== "unknown" ? fromAlt : fromFile;
-}
 
 export function selectVisualizationProductReferences(
   candidates: readonly ReferenceCandidate[],
@@ -51,7 +29,7 @@ export function selectVisualizationProductReferences(
     .filter(
       ({ url, alt }) =>
         !isKnownProductDetailUrl(new URL(url)) &&
-        !DETAIL_ALT.test(alt?.trim() ?? ""),
+        !DETAIL_IMAGE_ALT.test(alt?.trim() ?? ""),
     )
     .map((image) => ({
       url: image.url,
@@ -301,6 +279,7 @@ export async function loadVisualizationProductPreparation(
     return {
       productPath,
       productTitle,
+      variantId: selected.variantId,
       references: selectVisualizationProductReferences([
         ...candidates.values(),
       ]),

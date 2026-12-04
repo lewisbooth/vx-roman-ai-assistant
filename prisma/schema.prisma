@@ -33,6 +33,16 @@ model Session {
   refreshTokenExpires DateTime?
 }
 
+model ShopifyInstallationState {
+  shop            String    @id @db.NVarChar(255)
+  authorizedAt    DateTime?
+  uninstalledAt   DateTime?
+  uninstallId     String?   @db.NVarChar(128)
+  scopeUpdatedAt  DateTime?
+  scopeEventId    String?   @db.NVarChar(128)
+  scope           String?   @db.NVarChar(Max)
+}
+
 model RomanQuotaSettings {
   id              Int     @id
   sessionsPerHour Int
@@ -70,6 +80,7 @@ model Conversation {
   credentialExpiresAt   DateTime
   turnCount             Int                       @default(0)
   nextSequence          Int                       @default(0)
+  journeyEventCount     Int                       @default(0)
   revision              Int                       @default(0)
   status                String                    @default("active") @db.NVarChar(32)
   pendingRequestId      String?                   @db.NVarChar(36)
@@ -94,9 +105,18 @@ model Conversation {
   visualizationJobs     VisualizationJob[]
   imageAttempts         ImageGenerationAttempt[]
   pendingTurnExpiresAt  DateTime?
+  customerContentPurgedAt DateTime?
 
+  @@index([customerContentPurgedAt, createdAt, id], map: "Conversation_content_retention_idx")
+  @@index([selectedWindowPhotoId])
   @@index([shop, createdAt])
-  @@index([romanProfileId])
+  @@index([romanProfileId, createdAt])
+}
+
+model ConversationJourneyBudget {
+  scope           String   @id @db.NVarChar(300)
+  windowStartedAt DateTime
+  events          Int
 }
 
 model GalleryOwner {
@@ -147,7 +167,9 @@ model WindowPhoto {
   analysisUsageId        String?            @db.NVarChar(36)
   analysisJson           String?            @db.NVarChar(Max)
   jobs                   VisualizationJob[]
+  customerContentPurgedAt DateTime?
 
+  @@index([customerContentPurgedAt, createdAt, id], map: "WindowPhoto_content_retention_idx")
   @@unique([ownerId, requestId])
   @@index([ownerId, createdAt, id])
   @@index([analysisStatus, analysisQueuedAt])
@@ -191,7 +213,10 @@ model VisualizationJob {
   deletedAt         DateTime?
   mediaCleanupAfter DateTime?
   attempts          ImageGenerationAttempt[]
+  customerContentPurgedAt DateTime?
 
+  @@index([customerContentPurgedAt, createdAt, id], map: "VisualizationJob_content_retention_idx")
+  @@index([windowId, customerContentPurgedAt], map: "VisualizationJob_source_retention_idx")
   @@unique([ownerId, requestId])
   @@index([ownerId, createdAt, id])
   @@index([status, deadlineAt])
@@ -259,7 +284,9 @@ model ConversationMessage {
   modelUsage          ModelUsage[]
   streamStateJson     String?                   @db.NVarChar(Max)
   streamSubscriptions ReplyStreamSubscription[]
+  customerContentPurgedAt DateTime?
 
+  @@index([conversationId, customerContentPurgedAt], map: "ConversationMessage_content_retention_idx")
   @@unique([conversationId, requestId, role])
   @@unique([conversationId, sequence])
   @@index([conversationId, completedAt, sequence])
@@ -285,7 +312,10 @@ model ToolInvocation {
   createdAt      DateTime            @default(now())
   completedAt    DateTime?
   deliveryJson   String?             @db.NVarChar(Max)
+  catalogSourceVerified Boolean       @default(false)
+  customerContentPurgedAt DateTime?
 
+  @@index([conversationId, customerContentPurgedAt], map: "ToolInvocation_content_retention_idx")
   @@unique([conversationId, providerCallId])
   @@index([conversationId, status])
   @@index([conversationId, name, status])
@@ -337,7 +367,9 @@ model VoiceSession {
 
   // The migration additionally enforces one starting/active session per conversation.
   ownerId            String?           @db.NVarChar(36)
+  customerContentPurgedAt DateTime?
 
+  @@index([conversationId, customerContentPurgedAt], map: "VoiceSession_content_retention_idx")
   @@index([status, leaseExpiresAt])
   @@index([conversationId, status])
   @@index([conversationId, createdAt])
@@ -395,7 +427,9 @@ model VoiceTranscript {
   startMs         Float
   endMs           Float
   createdAt       DateTime     @default(now())
+  customerContentPurgedAt DateTime?
 
+  @@index([conversationId, customerContentPurgedAt], map: "VoiceTranscript_content_retention_idx")
   @@unique([voiceId, providerEventId])
   @@unique([conversationId, sequence])
   @@index([conversationId, role, sequence])
@@ -444,4 +478,19 @@ model ReplyStreamSubscription {
 
   @@index([assistantId, expiresAt])
   @@index([expiresAt])
+}
+
+model ProviderSpendReservation {
+  id             String   @id @db.NVarChar(36)
+  kind           String   @db.NVarChar(16)
+  conversationId String?  @db.NVarChar(36)
+  sessionId      String?  @db.NVarChar(36)
+  reservedUsd    Decimal  @db.Decimal(19, 9)
+  chargedUsd     Decimal? @db.Decimal(19, 9)
+  createdAt      DateTime
+  windowEndsAt   DateTime
+
+  @@index([windowEndsAt])
+  @@index([sessionId])
+  @@index([conversationId])
 }

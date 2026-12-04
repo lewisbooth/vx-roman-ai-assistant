@@ -215,10 +215,11 @@ test("a new chat has an independent shopper token even when a Gallery is saved",
   const gallery = { ownerId: conversationId, token: "G".repeat(43) };
   const ctx = setup(t, { gallery });
   const starting = ctx.client.ensureMediaConversation();
-  const { sessionToken } = ctx.calls[0].body;
+  const { sessionToken, startRequestId } = ctx.calls[0].body;
   assert.match(sessionToken, /^[A-Za-z0-9_-]{43}$/);
   assert.notEqual(sessionToken, gallery.token);
-  assert.deepEqual(ctx.calls[0].body, { sessionToken, gallery });
+  assert.match(startRequestId, /^[a-f0-9-]{36}$/i);
+  assert.deepEqual(ctx.calls[0].body, { sessionToken, startRequestId, gallery });
   ctx.respond(0, { ...access, conversation: empty });
   await starting;
   assert.equal(ctx.window.localStorage.getItem("roman:shopper"), sessionToken);
@@ -231,14 +232,15 @@ test("a historic chat needing a new shopper profile is cleared without clearing 
   ctx.respond(0, { error: { message: "Please start a new chat to continue with Roman." } }, 410);
   await until(() => !ctx.client.getSnapshot().restoring, "Historic chat recovery did not settle");
   const starting = ctx.client.ensureMediaConversation();
-  const { sessionToken } = ctx.calls[1].body;
+  const { sessionToken, startRequestId } = ctx.calls[1].body;
   assert.match(sessionToken, /^[A-Za-z0-9_-]{43}$/);
-  assert.deepEqual(ctx.calls[1].body, { sessionToken, gallery });
+  assert.match(startRequestId, /^[a-f0-9-]{36}$/i);
+  assert.deepEqual(ctx.calls[1].body, { sessionToken, startRequestId, gallery });
   ctx.respond(1, { ...access, conversation: empty });
   await starting;
 });
 
-test("a suspended service pauses a restored chat and resumes it after availability recovers", async (t) => {
+test("a suspended text provider pauses submissions and refreshes the chat after recovery", async (t) => {
   const ctx = setup(t, { saved: access });
   ctx.respond(0, { ...access, conversation: complete });
   await until(() => ctx.calls.length === 2, "Restored chat was not refreshed");
@@ -262,10 +264,6 @@ test("a suspended service pauses a restored chat and resumes it after availabili
   assert.equal(ctx.client.getSnapshot().conversation.messages.length, 2);
   await assert.rejects(
     ctx.client.sendMessage("Please continue"),
-    /Roman is currently unavailable/,
-  );
-  await assert.rejects(
-    ctx.client.startVoice(),
     /Roman is currently unavailable/,
   );
   assert.equal(ctx.calls.length, 2);
@@ -400,7 +398,7 @@ test("recovery refresh waits for an in-flight message before reading the convers
     () => ctx.client.getSnapshot().availability === "suspended",
     "Suspension was not applied",
   );
-  ctx.tick();
+  fireVoiceTimer(ctx, 3_000);
   ctx.respondAvailability(1, { status: "available" });
   await until(
     () => ctx.client.getSnapshot().availability === "available",
@@ -425,7 +423,8 @@ test("a rejected Gallery capability does not discard or block an independent cha
   assert.match(sessionToken, /^[A-Za-z0-9_-]{43}$/);
   ctx.respond(0, { error: { message: "Gallery authorization failed." } }, 401);
   await until(() => ctx.calls.length === 2, "Independent chat bootstrap was not retried");
-  assert.deepEqual(ctx.calls[1].body, { sessionToken });
+  const { startRequestId } = ctx.calls[0].body;
+  assert.deepEqual(ctx.calls[1].body, { sessionToken, startRequestId });
   ctx.respond(1, { ...access, conversation: empty });
   await until(() => ctx.calls.length === 3, "First chat message was blocked by Gallery");
   ctx.respond(2, pending);
@@ -471,7 +470,7 @@ test("session creation is lazy and first send uses the signed proxy then the aut
   assert.equal(ctx.calls[0].init.mode, "same-origin");
   assert.equal(ctx.calls[0].init.redirect, "error");
   assert.match(ctx.calls[0].body.sessionToken, /^[A-Za-z0-9_-]{43}$/);
-  assert.deepEqual(Object.keys(ctx.calls[0].body), ["sessionToken"]);
+  assert.deepEqual(Object.keys(ctx.calls[0].body), ["sessionToken", "startRequestId"]);
   ctx.respond(0, { ...access, conversation: empty });
   await until(
     () => ctx.calls.length === 2,
@@ -527,7 +526,8 @@ test("concurrent first photo and chat requests share the shopper credential acro
   await until(() => photoTab.calls.length === 1 && chatTab.calls.length === 1, "Both signed bootstraps should be ready");
   const sessionToken = photoTab.calls[0].body.sessionToken;
   assert.match(sessionToken, /^[A-Za-z0-9_-]{43}$/);
-  assert.deepEqual(chatTab.calls[0].body, { sessionToken });
+  assert.equal(chatTab.calls[0].body.sessionToken, sessionToken);
+  assert.notEqual(chatTab.calls[0].body.startRequestId, photoTab.calls[0].body.startRequestId);
 
   const photoConversationId = "22222222-2222-4222-8222-222222222222";
   const photoAccess = { ...access, conversationId: photoConversationId, token: "p".repeat(43) };
@@ -3467,7 +3467,8 @@ test("End chat followed by manual voice creates a fresh conversation without old
   assert.match(ctx.calls[4].url, /\/apps\/roman\/bootstrap\?/);
   const sessionToken = ctx.calls[0].body.sessionToken;
   assert.match(sessionToken, /^[A-Za-z0-9_-]{43}$/);
-  assert.deepEqual(ctx.calls[4].body, { sessionToken }, "End Chat preserves the shopper credential for the new conversation");
+  assert.equal(ctx.calls[4].body.sessionToken, sessionToken, "End Chat preserves the shopper credential");
+  assert.notEqual(ctx.calls[4].body.startRequestId, ctx.calls[0].body.startRequestId);
   const nextId = "44444444-4444-4444-8444-444444444444";
   const nextAccess = { ...access, conversationId: nextId, token: "b".repeat(43) };
   ctx.respond(4, { ...nextAccess, conversation: { ...empty, id: nextId } });
@@ -4113,7 +4114,18 @@ test("shutdown aborts an in-flight heartbeat and ignores its late successful res
   assert.equal(ctx.timers.size, 0);
 });
 
-test("a service outage or server idle closure cancels a pending heartbeat retry", async (t) => {
+test("voice can start while the text provider is suspended", async (t) => {
+  const ctx = setup(t, { mediaOptions: {} });
+  ctx.client.setOpen(true);
+  ctx.respondAvailability(0, { status: "suspended" });
+  await until(() => ctx.client.getSnapshot().availability === "suspended", "Text outage was not applied");
+  await activeVoice(ctx);
+  ctx.client.setMicrophoneMuted(true);
+  assert.equal(ctx.client.getSnapshot().voice.muted, true);
+  assert.equal(ctx.client.getSnapshot().voice.status, "active");
+});
+
+test("a text outage preserves a heartbeat retry and server idle still ends voice", async (t) => {
   for (const cause of ["outage", "idle"]) {
     const ctx = setup(t, { mediaOptions: {} });
     const voice = await activeVoice(ctx);
@@ -4124,7 +4136,13 @@ test("a service outage or server idle closure cancels a pending heartbeat retry"
     if (cause === "outage") {
       ctx.client.setOpen(true);
       ctx.respondAvailability(0, { status: "suspended" });
-      await until(() => ctx.client.getSnapshot().availability === "suspended", "Outage did not suspend voice");
+      await until(() => ctx.client.getSnapshot().availability === "suspended", "Text outage was not applied");
+      fireVoiceTimer(ctx, 1_000);
+      await until(() => ctx.calls.filter(({ url }) => url.endsWith("/heartbeat")).length === 2, "Text outage cancelled voice retry");
+      assert.equal(ctx.media.tracks[0].stopped, false);
+      assert.equal(ctx.client.getSnapshot().voice.status, "active");
+      ctx.respond(4, { ok: true, idleRemainingMs: 60_000 });
+      continue;
     } else {
       fireVoiceTimer(ctx, 500);
       ctx.respond(4, { ...empty, revision: 2, voice: { ...voice, status: "closed", closeReason: "idle" } });

@@ -20,7 +20,7 @@ function setup(t, respond) {
   const timers = new Map();
   let nextTimer = 0;
   const module = { exports: {} };
-  const ctx = { module, exports: module.exports, AbortController, AbortSignal, URL, URLSearchParams, crypto: { randomUUID }, FormData, XMLHttpRequest: class {}, navigator: {}, document: { hidden: false, addEventListener() {}, removeEventListener() {} }, localStorage: { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) }, location: { origin: "https://shopify-single-dev.hdecom.com" }, fetch: async (url, init) => {
+  const ctx = { module, exports: module.exports, AbortController, AbortSignal, URL, URLSearchParams, crypto: { randomUUID }, FormData, XMLHttpRequest: class {}, navigator: {}, document: { hidden: false, addEventListener() {}, removeEventListener() {} }, localStorage: { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: (key) => storage.delete(key) }, location: { origin: "https://shopify-single-dev.hdecom.com" }, fetch: async (url, init) => {
     calls.push({ url, init });
     if (url.includes("/apps/roman/gallery")) return Response.json({ credential: { ownerId, token: "x".repeat(43), apiBaseUrl: "https://roman.example/api/gallery" }, gallery });
     if (url.endsWith("/link")) return Response.json({ conversationId: conversation?.id });
@@ -61,6 +61,31 @@ test("opening and refreshing Gallery without a chat only reads the shopper's gal
     `/api/gallery/${ownerId}/list`,
   ]);
   assert.equal(client.getSnapshot().windows[0].id, photoId);
+});
+test("forget closes Gallery access and clears the stored credential after a confirmed response", async (t) => {
+  const { client, calls, storage } = setup(t, async () => Response.json({ closed: true }));
+  await client.initialize();
+  assert.equal(client.getSnapshot().hasAccess, true);
+  await client.forget();
+  assert.match(calls.at(-1).url, /\/forget$/);
+  assert.equal(storage.has("roman-gallery-v1"), false);
+  assert.equal(client.getSnapshot().hasAccess, false);
+  assert.equal(client.getSnapshot().windows.length, 0);
+});
+test("a verified closed Gallery clears cached metadata on the next authorized read", async (t) => {
+  const { client, storage } = setup(t, async () => Response.json({ error: { code: "gallery_closed", message: "This Gallery was closed." } }, { status: 410 }));
+  await client.initialize();
+  await assert.rejects(client.refresh(), { message: "This Gallery was closed." });
+  assert.equal(storage.has("roman-gallery-v1"), false);
+  assert.equal(client.getSnapshot().windows.length, 0);
+});
+test("a closed linked chat does not remove the independent Gallery credential", async (t) => {
+  const { client, storage } = setup(t, async () => Response.json({ error: { code: "gone", message: "Please start a new chat." } }, { status: 410 }));
+  await client.initialize();
+  const selected = client.getSnapshot().windows[0];
+  await assert.rejects(client.select(selected), { message: "Please start a new chat." });
+  assert.equal(JSON.parse(storage.get("roman-gallery-v1")).ownerId, ownerId);
+  assert.equal(client.getSnapshot().hasAccess, true);
 });
 test("A lost start acknowledgement recovers the exact request without another paid start", async (t) => {
   const id = randomUUID();

@@ -77,16 +77,18 @@ function setup(t) {
   const container = window.document.createElement("div");
   host.attachShadow({ mode: "open" }).append(container);
   const calls = [];
+  const options = [];
   const view = window.RomanRichTextTest.mount(container, {
-    navigate: async (path) => {
-      calls.push(path);
+    navigate: async (path, _signal, navigationOptions) => {
+      calls.push(new URL(path, window.location.origin).href);
+      options.push(navigationOptions);
     },
   });
   t.after(() => {
     view.dispose();
     window.close();
   });
-  return { window, container, calls, ...view };
+  return { window, container, calls, options, ...view };
 }
 
 test("unchanged history and control renders do not reparse Markdown; one changed reply does", (t) => {
@@ -300,7 +302,7 @@ test("model HTML, images and external or unsafe links never become active conten
 });
 
 test("same-store information links use background navigation and preserve modified clicks", (t) => {
-  const { window, container, render, calls } = setup(t);
+  const { window, container, render, calls, options } = setup(t);
   render("[Store help](/pages/help)");
   const link = container.querySelector("a");
   const destination = "https://hd-dev-single.myshopify.com/pages/help";
@@ -327,9 +329,33 @@ test("same-store information links use background navigation and preserve modifi
   }
   assert.equal(click(), true);
   assert.deepEqual(calls, [destination]);
+  assert.equal(options[0].source, "model");
   for (const modifier of ["ctrlKey", "metaKey", "shiftKey", "altKey"])
     assert.equal(click({ [modifier]: true }), false);
   assert.deepEqual(calls, [destination]);
+});
+
+test("same-store routes outside the prose link policy render as inert labels", (t) => {
+  const { container, render, calls } = setup(t);
+  for (const path of [
+    "/account",
+    "/apps/example",
+    "/cart/example",
+    "/en-gb/checkout",
+    "/collections/roller",
+    "/pages/help?unexpected=1",
+    "/en-gb/pages/help%2Fdetail",
+  ]) {
+    render(`[Store information](${path})`);
+    assert.equal(container.querySelector("a"), null, path);
+    assert.equal(container.textContent, "Store information", path);
+  }
+  assert.deepEqual(calls, []);
+  render("[Returns](/en-gb/policies/refund-policy)");
+  assert.equal(
+    container.querySelector("a").pathname,
+    "/en-gb/policies/refund-policy",
+  );
 });
 
 test("streamed partial Markdown can complete without duplicate or executable content", (t) => {

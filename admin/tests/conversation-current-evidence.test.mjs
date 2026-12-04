@@ -114,6 +114,14 @@ test("indexed facts retain the original row, date types, statuses and owner scop
   await database.conversationMessage.delete({ where: { id: pendingQuestion.id } });
   assert.equal((await readCurrentEvidence(database, id, false)).question.id, latestQuestion.id);
 
+  // A retention scrub clears materialized evidence without deleting its receipt.
+  await database.conversationMessage.update({
+    where: { id: latestPage.id },
+    data: { partsJson: "[]" },
+  });
+  assert.equal((await readCurrentEvidence(database, id, true)).page.id, initialNavigation.id);
+  assert.equal((await database.conversationMessage.findUnique({ where: { id: latestPage.id } })).partsJson, "[]");
+
   const noMatch = await readCurrentEvidence(database, "' OR 1=1 --", true);
   assert.ok(Object.values(noMatch).every((value) => value === null));
 });

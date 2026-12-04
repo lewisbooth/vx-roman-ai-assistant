@@ -78,6 +78,15 @@ const buildModelBundle = (fallbackOverride) => build({
               return { state:store.state, delayMs:Math.min(30000, 1000 * 2 ** store.failures) };
             };`,
         }));
+        build.onResolve({ filter: /quota\/reservation\.server$/ }, (args) => ({
+          path: args.path,
+          namespace: "probe-spend",
+        }));
+        build.onLoad({ filter: /.*/, namespace: "probe-spend" }, () => ({
+          contents: `export const reserveProviderSpend=(...args)=>mock.reserveProbe?.(...args);
+            export const settleProbeSpend=(...args)=>mock.settleProbe?.(...args);
+            export const releaseUnsentProviderSpend=async()=>{};`,
+        }));
         build.onResolve({ filter: /^openai$/ }, (args) => ({
           path: args.path,
           namespace: "stub",
@@ -152,6 +161,7 @@ function setup(scripts, initialAvailability = "healthy", { fallback, store, cloc
   const incidents = [];
   const timers = [];
   const probeDeadlines = [];
+  const probeReservations = [];
   const clients = [];
   const controller = new AbortController();
   const mock = {
@@ -169,6 +179,7 @@ function setup(scripts, initialAvailability = "healthy", { fallback, store, cloc
     },
     incidents,
     clients,
+    reserveProbe: (reservation) => { probeReservations.push(plain(reservation)); },
     create: async (...args) => {
       requests.push(args);
       const script = scripts.shift();
@@ -185,6 +196,7 @@ function setup(scripts, initialAvailability = "healthy", { fallback, store, cloc
     require,
     mock,
     Buffer,
+    URL,
     Date: clock,
     AbortSignal: { timeout: (ms) => {
       const deadline = new AbortController();
@@ -207,10 +219,10 @@ function setup(scripts, initialAvailability = "healthy", { fallback, store, cloc
     incidents,
     timers,
     probeDeadlines,
+    probeReservations,
     clients,
     primaryModel: module.exports.PRIMARY_TEXT_MODEL,
     fallbackModel: module.exports.FALLBACK_TEXT_MODEL,
-    onSuspended: module.exports.onServiceSuspended,
     status: () => module.exports.getAvailabilityStatus(),
     tick: async () => {
       const timer = timers.find((item) => !item.cancelled && !item.ran);
@@ -256,6 +268,20 @@ function streamingQuestion(callId, args, chunks = [JSON.stringify(args)]) {
     completed: terminal("completed", undefined, [{ ...item, arguments: JSON.stringify(args) }]),
   };
 }
+
+test("denied advisor reservation stops before provider dispatch and a terminal usage record", async () => {
+  const app = setup([]);
+  const denial = new Error("Synthetic quota denial");
+  const attempted = [];
+  await assert.rejects(app.run(async (usage, budget) => {
+    attempted.push(usage.status);
+    assert.ok(budget.maxInputTokens > 0 && budget.maxInputTokens < 1_050_000);
+    assert.equal(budget.maxOutputTokens, 8_192);
+    throw denial;
+  }), (error) => error === denial);
+  assert.deepEqual(attempted, ["pending"]);
+  assert.deepEqual(app.requests, []);
+});
 
 test("question streaming publishes a validated header and decoded prose before provider completion", async () => {
   const message = 'These "linen" options work.\nRoom 🌞';
@@ -376,10 +402,7 @@ test("configured Terra access rejection transparently uses Luna Standard for tex
         async () => { throw rejection; },
         events(servedTerminal("gpt-6-luna")),
       ]);
-      let suspensions = 0;
-      const unsubscribe = app.onSuspended(() => suspensions++);
       const reply = await app.run(undefined, { mode });
-      unsubscribe();
       assert.equal(app.primaryModel, EXPECTED_PRIMARY_MODEL);
       assert.equal(app.fallbackModel, "gpt-6-luna");
       assert.deepEqual(app.requests.map(([request]) => request.model), [
@@ -396,7 +419,6 @@ test("configured Terra access rejection transparently uses Luna Standard for tex
       ]);
       assert.deepEqual(app.incidents, ["fallback"]);
       assert.equal(await app.status(), "degraded");
-      assert.equal(suspensions, 0);
     });
 });
 
@@ -415,8 +437,6 @@ test("configured Terra to Luna failover retains completed tools without replay i
         events(servedTerminal("gpt-6-luna")),
       ]);
       let actions = 0;
-      let suspensions = 0;
-      const unsubscribe = app.onSuspended(() => suspensions++);
       const reply = await app.run(undefined, {
         mode,
         execute: async () => {
@@ -424,9 +444,7 @@ test("configured Terra to Luna failover retains completed tools without replay i
           return { products: [], messages: [] };
         },
       });
-      unsubscribe();
       assert.equal(actions, 1);
-      assert.equal(suspensions, 0);
       assert.equal(reply.model, "gpt-6-luna");
       assert.equal(reply.questionPresentation.question, "Which room are you shopping for?");
       assert.deepEqual(app.requests.map(([request]) => request.model), [
@@ -457,8 +475,6 @@ test("configured Luna remains usable while background probes recover Terra for l
         events(healthTerminal()),
         events(servedTerminal(EXPECTED_PRIMARY_MODEL)),
       ]);
-      let suspensions = 0;
-      const unsubscribe = app.onSuspended(() => suspensions++);
       assert.equal((await app.run(undefined, { mode })).model, "gpt-6-luna");
       assert.equal(await app.tick(), 1_000);
       assert.equal(await app.status(), "degraded");
@@ -466,8 +482,6 @@ test("configured Luna remains usable while background probes recover Terra for l
       assert.equal(await app.tick(), 2_000);
       assert.equal(await app.status(), "available");
       assert.equal((await app.run(undefined, { mode })).model, EXPECTED_PRIMARY_MODEL);
-      unsubscribe();
-      assert.equal(suspensions, 0);
       assert.deepEqual(app.incidents, ["fallback", "healthy"]);
       assert.deepEqual(app.requests.map(([request]) => request.model), [
         EXPECTED_PRIMARY_MODEL, "gpt-6-luna", EXPECTED_PRIMARY_MODEL, "gpt-6-luna", EXPECTED_PRIMARY_MODEL, EXPECTED_PRIMARY_MODEL,
@@ -813,6 +827,10 @@ test("recovery exercises the advisor's strict streamed function envelope without
   assert.equal(options.signal, app.probeDeadlines[0].controller.signal);
   assert.equal(app.probeDeadlines[0].ms, 10_000);
   assert.deepEqual(plain(app.clients), [{ maxRetries: 0, timeout: 10_000 }]);
+  assert.equal(app.probeReservations.length, 1);
+  assert.equal(app.probeReservations[0].kind, "probe");
+  assert.equal(app.probeReservations[0].maxDurationMs, 10_000);
+  assert.ok(app.probeReservations[0].usd > 0);
   assert.deepEqual(app.records, []);
 });
 
@@ -955,6 +973,8 @@ test("provider rate limits use the fallback, but invalid prompts do not", async 
   ], "healthy", { fallback: "gpt-5.6-luna" });
   await app.run();
   assert.equal(app.requests.length, 2);
+  assert.equal(await app.status(), "available");
+  assert.deepEqual(app.incidents, []);
   assert.deepEqual(plain(app.diagnostics(rejection)), {
     providerHttpStatus: 429,
     providerCode: "rate_limit_exceeded",
@@ -964,6 +984,20 @@ test("provider rate limits use the fallback, but invalid prompts do not", async 
   await assert.rejects(rejected.run(), (error) => error === invalid);
   assert.equal(rejected.requests.length, 1);
   assert.deepEqual(rejected.incidents, []);
+});
+
+test("transient rate limits on both text models do not open a fleet outage", async () => {
+  const throttle = async () => { throw new StubAPIError(429, "rate_limit_exceeded"); };
+  const app = setup([throttle, throttle, events(terminal())]);
+  await assert.rejects(app.run(), { status: 429 });
+  assert.equal(await app.status(), "available");
+  assert.deepEqual(app.incidents, []);
+  await app.run();
+  assert.deepEqual(app.requests.map(([request]) => request.model), [
+    app.primaryModel,
+    app.fallbackModel,
+    app.primaryModel,
+  ]);
 });
 
 test("connection, authentication and model access failures trigger fallback, while policy failures do not", async () => {
@@ -1074,15 +1108,12 @@ test("two hosts observe remote suspension and recovery while only the lease owne
     await hold;
     return events(healthTerminal())();
   }], "healthy", { store, clock: Clock });
-  let suspensions = 0;
-  first.onSuspended(() => { suspensions++; });
   assert.equal(await first.status(), "available");
   store.state = "outage";
   assert.equal(await second.status(), "suspended");
   assert.equal(await first.status(), "available");
   time += 3_000;
   assert.equal(await first.status(), "suspended");
-  assert.equal(suspensions, 1);
   await second.tick();
   await first.tick();
   assert.equal(second.requests.length, 1);
@@ -1093,7 +1124,6 @@ test("two hosts observe remote suspension and recovery while only the lease owne
   time += 3_000;
   assert.equal(await first.status(), "available");
   assert.equal(first.requests.length, 0);
-  assert.equal(suspensions, 1);
 });
 
 test("every tool round records a durable attempt and its own provider-reported usage", async () => {

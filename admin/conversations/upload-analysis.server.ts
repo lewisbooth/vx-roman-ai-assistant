@@ -1,6 +1,7 @@
 import prisma from "../db.server";
 import { ROOM_ANALYSIS_WAIT_MS } from "../../shared/room-analysis";
 import { DEFAULT_UPLOAD_TITLE } from "../../shared/visualizations";
+import { unexpiredMedia } from "../retention/cutoff.server";
 import { waitForWindowAnalysis } from "../visualizations/analysis.server";
 import { getCurrentContext } from "./repository.server";
 import type { ModelMessage } from "./history.server";
@@ -13,7 +14,7 @@ export async function prepareUploadAnalysis(conversationId: string, assistantId:
   if (!conversation?.galleryOwnerId || !conversation.selectedWindowPhotoId) return;
   const photo = await prisma.windowPhoto.findFirst({ where: {
     id: conversation.selectedWindowPhotoId, ownerId: conversation.galleryOwnerId,
-    conversationId, uploadStatus: "ready", deletedAt: null,
+    conversationId, uploadStatus: "ready", deletedAt: null, ...unexpiredMedia(),
   }, select: { id: true, analysisQueuedAt: true } });
   if (!photo?.analysisQueuedAt) return;
   const [upload, reply] = await Promise.all([

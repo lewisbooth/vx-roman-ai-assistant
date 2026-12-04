@@ -3,7 +3,7 @@ import { env as processEnv } from "node:process";
 import { ManagedIdentityCredential } from "@azure/identity";
 import { BlobServiceClient } from "@azure/storage-blob";
 
-const MAX_MEDIA_BYTES = 10 * 1024 * 1024;
+export const MAX_MEDIA_BYTES = 10 * 1024 * 1024;
 const JPEG = "image/jpeg";
 const KEY = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.jpg$/;
 const retryOptions = { maxTries: 3, tryTimeoutInMs: 8_000, retryDelayInMs: 250, maxRetryDelayInMs: 1_000 };
@@ -69,20 +69,30 @@ export async function uploadMediaBlob(blob, bytes, deadline) {
   });
 }
 
-/** @param {import('@azure/storage-blob').BlobClient} blob */
-export async function downloadMediaBlob(blob) {
-  const { contentLength, contentType, readableStreamBody: stream } = await blob.download(0, undefined, { abortSignal: timeout() });
+/** @param {import('@azure/storage-blob').BlobClient} blob @param {AbortSignal} [signal] */
+export async function downloadMediaBlob(blob, signal) {
+  const abortSignal = signal ? AbortSignal.any([signal, timeout()]) : timeout();
+  const { contentLength, contentType, readableStreamBody: stream } = await blob.download(0, undefined, { abortSignal });
   if (!stream || !contentLength || contentLength > MAX_MEDIA_BYTES || contentType !== JPEG) {
     if (stream && "destroy" in stream) stream.destroy();
     throw new Error("Invalid private image size or content type.");
   }
-  const chunks = [];
+  const bytes = Buffer.alloc(contentLength);
   let length = 0;
-  for await (const chunk of stream) {
-    length += chunk.length;
-    if (length > contentLength) throw new Error("Invalid private image length.");
-    chunks.push(chunk);
+  const abort = () => { if ("destroy" in stream) stream.destroy(); };
+  abortSignal.addEventListener("abort", abort, { once: true });
+  try {
+    abortSignal.throwIfAborted();
+    for await (const chunk of stream) {
+      if (length + chunk.length > contentLength) throw new Error("Invalid private image length.");
+      bytes.set(chunk, length);
+      length += chunk.length;
+    }
+    abortSignal.throwIfAborted();
+    if (length !== contentLength) throw new Error("Invalid private image length.");
+    return bytes;
+  } finally {
+    abortSignal.removeEventListener("abort", abort);
+    abort();
   }
-  if (length !== contentLength) throw new Error("Invalid private image length.");
-  return Buffer.concat(chunks, length);
 }

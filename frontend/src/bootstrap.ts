@@ -22,8 +22,11 @@ declare global {
   }
 }
 
-let download:
-  { url: string; promise: Promise<RuntimeModule>; failed: boolean } | undefined;
+// Shopify serves both files from the same versioned extension directory.
+// Capture the running classic script before the browser clears currentScript.
+const loaderUrl = (document.currentScript as HTMLScriptElement | null)?.src;
+
+let download: { promise: Promise<RuntimeModule>; failed: boolean } | undefined;
 let loadingStartedAt: number | undefined;
 
 const visibilityKey = "roman:sidebar-open";
@@ -46,20 +49,13 @@ function savedState(value?: string, key = visibilityKey): string | null {
   }
 }
 
-function loadRuntime(url: string, retry: boolean): Promise<RuntimeModule> {
+function loadRuntime(retry: boolean): Promise<RuntimeModule> {
   if (import.meta.env.DEV) return import("./main");
-  if (retry && download?.failed) download = undefined;
-  if (download) {
-    if (download.url !== url)
-      return Promise.reject(
-        new Error("Roman changed. Refresh."),
-      );
-    return download.promise;
-  }
+  if (download && (!retry || !download.failed)) return download.promise;
   let failed = false;
   const promise = new Promise<RuntimeModule>((resolve, reject) => {
     const script = createElement("script");
-    script.src = url;
+    script.src = new URL("roman-assistant.bundle.js", loaderUrl).href;
     script.dataset.romanRuntime = "";
     const finish = (error?: Error) => {
       clearTimeout(timeout);
@@ -91,7 +87,6 @@ function loadRuntime(url: string, retry: boolean): Promise<RuntimeModule> {
     }
   });
   download = {
-    url,
     promise,
     get failed() {
       return failed;
@@ -278,12 +273,9 @@ class RomanAssistant extends HTMLElement {
       this.#closeButton?.focus();
     this.#retryButton!.hidden = true;
     try {
-      if (
-        !this.dataset.logoUrl ||
-        (!import.meta.env.DEV && !this.dataset.scriptUrl)
-      )
+      if (!this.dataset.logoUrl || (!import.meta.env.DEV && !loaderUrl))
         throw new Error("Roman assets missing. Refresh.");
-      const module = await loadRuntime(this.dataset.scriptUrl || "", retry);
+      const module = await loadRuntime(retry);
       if (!this.isConnected || generation !== this.#generation) return;
       const runtime = module.mountAssistant(
         this,

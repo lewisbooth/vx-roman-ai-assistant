@@ -15,7 +15,7 @@
     "deploy": "node dev/shopify-release.mjs",
     "config:use": "shopify app config use",
     "env": "shopify app env",
-    "start": "react-router-serve ./build/server/index.js",
+    "start": "node dev/serve.mjs",
     "docker-start": "node dev/docker-start.mjs",
     "setup": "prisma generate && prisma migrate deploy",
     "lint": "eslint --ignore-path .gitignore --cache --cache-location ./node_modules/.cache/eslint .",
@@ -35,14 +35,18 @@
     "@azure/identity": "4.14.1",
     "@azure/storage-blob": "12.33.0",
     "@prisma/client": "^6.16.3",
+    "@react-router/express": "7.18.7",
     "@react-router/node": "7.18.7",
-    "@react-router/serve": "7.18.7",
+    "@shopify/shopify-api": "13.1.0",
     "@shopify/shopify-app-react-router": "^1.2.1",
     "@shopify/shopify-app-session-storage-prisma": "^9.0.0",
+    "compression": "1.8.2",
+    "express": "4.22.3",
     "isbot": "^5.1.31",
     "mdast-util-from-markdown": "^2.0.3",
     "micromark-util-sanitize-uri": "^2.0.1",
     "openai": "^7.15.0",
+    "parse5": "7.3.0",
     "preact": "^11.0.1",
     "prisma": "^6.16.3",
     "react": "^18.3.1",
@@ -54,7 +58,6 @@
   },
   "devDependencies": {
     "@react-router/dev": "7.18.7",
-    "@react-router/fs-routes": "7.18.7",
     "@shopify/polaris-types": "^1.0.1",
     "@tailwindcss/vite": "^4.3.3",
     "@types/eslint": "^9.6.1",
@@ -76,10 +79,15 @@
     "smol-toml": "1.9.1",
     "tailwindcss": "^4.3.3",
     "typescript": "^5.9.3",
-    "vite": "^6.3.6"
+    "vite": "^6.4.6"
   },
   "overrides": {
     "qs": "^6.17.1",
+    "brace-expansion@1": "^1.1.21",
+    "brace-expansion@2": "^2.1.7",
+    "cross-spawn@7": "^7.1.0",
+    "minimatch@9": "^11.0.8",
+    "source-map-js@1": "^1.2.2",
     "@prisma/config": {
       "deepmerge-ts": "8.0.1",
       "effect": "3.22.1"

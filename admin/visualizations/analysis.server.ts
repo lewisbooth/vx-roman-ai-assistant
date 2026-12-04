@@ -7,16 +7,22 @@ import { ROOM_ANALYSIS_VERSION } from "../prompts/room-analysis.server";
 import { ROOM_ANALYSIS_WAIT_MS } from "../../shared/room-analysis";
 import { isMediaId } from "../../shared/visualizations";
 import { recordModelUsage } from "../usage/repository.server";
-import { assertCurrentSpend } from "../quota/repository.server";
+import { estimateTokenReservationUsd } from "../quota/reservation-prices.server";
+import { releaseUnsentProviderSpend, reserveProviderSpend, settleProviderSpend } from "../quota/reservation.server";
 import { lockSqlResource } from "../sql-lock.server";
+import { customerContentCutoff, unexpiredMedia } from "../retention/cutoff.server";
+import { storefrontInstallationActive } from "../storefront-installation.server";
 import { mediaSqlNow } from "./clock.server";
-import { MEDIA_CONSENT_VERSION } from "./config.server";
+import { MEDIA_CONSENT_VERSION, visualizationsEnabled } from "./config.server";
 import { readAsset } from "./storage.server";
-import { analyzeRoomPhoto, analysisUsage, ROOM_ANALYSIS_TIMEOUT_MS } from "./analysis-provider.server";
+import { analyzeRoomPhoto, analysisUsage, ROOM_ANALYSIS_MAX_OUTPUT_TOKENS, ROOM_ANALYSIS_MODEL, ROOM_ANALYSIS_TIMEOUT_MS } from "./analysis-provider.server";
 import { photoAnalysisFacts, type WindowAnalysisRead } from "./photo-metadata.server";
 
 const MAX_CONCURRENT = 2;
 const MAX_ATTEMPTS = 2;
+// Use the model's published context window to cover the image and prompt,
+// including provider charges for the most expensive supported input tier.
+const ROOM_ANALYSIS_CONTEXT_TOKENS = 1_050_000;
 // Covers the entire 30-second provider request plus SQL/Blob bookkeeping.
 const LEASE_MS = 120_000;
 const tasks = new Set<string>();
@@ -27,6 +33,7 @@ let timer: ReturnType<typeof setInterval> | undefined;
 async function availablePhoto(ownerId: string, windowId: string) {
   const photo = isMediaId(windowId) ? await prisma.windowPhoto.findFirst({ where: {
     id: windowId, ownerId, uploadStatus: "ready", deletedAt: null, owner: { revokedAt: null },
+    ...unexpiredMedia(),
   } }) : null;
   if (!photo) throw new ConversationError(404, "This image is no longer available.");
   return photo;
@@ -87,8 +94,9 @@ async function claimAnalysis() {
     const photo = await tx.windowPhoto.findFirst({ where: {
       analysisStatus: "queued", analysisVersion: ROOM_ANALYSIS_VERSION, consentVersion: MEDIA_CONSENT_VERSION,
       analysisAttempts: { lt: MAX_ATTEMPTS }, uploadStatus: "ready", deletedAt: null,
+      ...unexpiredMedia(customerContentCutoff(now)),
       owner: { revokedAt: null },
-    }, orderBy: [{ analysisQueuedAt: "asc" }, { id: "asc" }] });
+    }, include: { owner: { select: { shop: true } } }, orderBy: [{ analysisQueuedAt: "asc" }, { id: "asc" }] });
     if (!photo) return null;
     const usageId = randomUUID();
     const claimed = await tx.windowPhoto.updateMany({ where: {
@@ -100,38 +108,64 @@ async function claimAnalysis() {
     return claimed.count ? { photo, usageId } : null;
   });
 }
-async function runAnalysis(photo: WindowPhoto, usageId: string) {
+async function runAnalysis(photo: WindowPhoto, shop: string, usageId: string) {
   const signal = AbortSignal.timeout(ROOM_ANALYSIS_TIMEOUT_MS);
   let dispatched = false;
   try {
+    if (!visualizationsEnabled(shop) || !await storefrontInstallationActive(shop, undefined, photo.createdAt))
+      throw new Error("Room analysis is unavailable.");
     const live = await availablePhoto(photo.ownerId, photo.id);
-    if (live.consentVersion !== MEDIA_CONSENT_VERSION || live.analysisVersion !== ROOM_ANALYSIS_VERSION || !process.env.OPENAI_API_KEY?.trim()) throw new Error("Room analysis is unavailable.");
+    if (live.consentVersion !== MEDIA_CONSENT_VERSION || live.analysisVersion !== ROOM_ANALYSIS_VERSION)
+      throw new Error("Room analysis is unavailable.");
     const bytes = await readAsset(photo.assetKey);
     if (createHash("sha256").update(bytes).digest("hex") !== photo.sha256) throw new Error("The saved image changed.");
     signal.throwIfAborted();
     await prisma.$transaction(async (tx) => {
+      await lockSqlResource(tx, `RomanShopInstallation:${shop}`);
       const now = await mediaSqlNow(tx);
+      if (!visualizationsEnabled(shop) || !await storefrontInstallationActive(shop, tx, photo.createdAt))
+        throw new Error("Room analysis is unavailable.");
       const retained = await tx.windowPhoto.updateMany({ where: {
         id: photo.id, ownerId: photo.ownerId, deletedAt: null, uploadStatus: "ready", owner: { revokedAt: null },
+        ...unexpiredMedia(customerContentCutoff(now)),
         analysisStatus: "analyzing", analysisUsageId: usageId, analysisLeaseExpiresAt: { gt: now },
         sha256: photo.sha256, consentVersion: MEDIA_CONSENT_VERSION, analysisVersion: ROOM_ANALYSIS_VERSION,
       }, data: { analysisLeaseExpiresAt: new Date(now.getTime() + LEASE_MS) } });
       if (!retained.count) throw new Error("Room analysis claim expired.");
-      await assertCurrentSpend(tx, photo.conversationId, now, photo.createdAt);
+      await reserveProviderSpend({
+        id: usageId,
+        kind: "model",
+        conversationId: photo.conversationId,
+        initiatedAt: photo.createdAt,
+        usd: estimateTokenReservationUsd(ROOM_ANALYSIS_MODEL, ROOM_ANALYSIS_CONTEXT_TOKENS, ROOM_ANALYSIS_MAX_OUTPUT_TOKENS, now),
+        maxDurationMs: ROOM_ANALYSIS_TIMEOUT_MS,
+      }, tx);
       await recordModelUsage(photo.conversationId, photo.id, analysisUsage(usageId, "pending"), { db: tx });
     });
+    if (!await storefrontInstallationActive(shop, undefined, photo.createdAt) ||
+      !visualizationsEnabled(shop) || photo.createdAt <= customerContentCutoff() || signal.aborted) {
+      await prisma.$transaction(async (tx) => {
+        await recordModelUsage(photo.conversationId, photo.id, analysisUsage(usageId, "failed"), { db: tx });
+        await releaseUnsentProviderSpend(usageId, tx);
+      });
+      throw new Error("Room analysis is unavailable.");
+    }
     dispatched = true;
-    signal.throwIfAborted();
     const observations = await analyzeRoomPhoto(bytes, {
       usageId, signal,
-      onUsage: (usage) => recordModelUsage(photo.conversationId, photo.id, usage, { settleUnavailable: true }),
+      onUsage: (usage) => prisma.$transaction(async (tx) => {
+        await recordModelUsage(photo.conversationId, photo.id, usage, { db: tx, settleUnavailable: true });
+        await settleProviderSpend(usageId, tx);
+      }),
     });
-    // A deleted/revoked photo must never receive newly completed metadata.
+    // A deleted, revoked or expired photo must never receive fresh observations.
+    const publishedAt = await mediaSqlNow();
     const published = await prisma.windowPhoto.updateMany({ where: {
       id: photo.id, ownerId: photo.ownerId, deletedAt: null, uploadStatus: "ready",
+      ...unexpiredMedia(customerContentCutoff(publishedAt)),
       owner: { revokedAt: null }, analysisStatus: "analyzing", analysisUsageId: usageId,
-      sha256: photo.sha256, analysisVersion: ROOM_ANALYSIS_VERSION, analysisLeaseExpiresAt: { gt: await mediaSqlNow() },
-    }, data: { analysisStatus: "completed", analysisJson: JSON.stringify(observations), analysisCompletedAt: new Date(), analysisLeaseExpiresAt: null } });
+      sha256: photo.sha256, analysisVersion: ROOM_ANALYSIS_VERSION, analysisLeaseExpiresAt: { gt: publishedAt },
+    }, data: { analysisStatus: "completed", analysisJson: JSON.stringify(observations), analysisCompletedAt: publishedAt, analysisLeaseExpiresAt: null } });
     if (!published.count) throw new Error("Room analysis could not be published.");
   } catch {
     // No remote response text, image data or personal observations enter logs.
@@ -148,7 +182,7 @@ async function pump() {
     if (!claimed) break;
     const { photo, usageId } = claimed;
     tasks.add(usageId);
-    void runAnalysis(photo, usageId).catch(() => {
+    void runAnalysis(photo, photo.owner.shop, usageId).catch(() => {
       console.error("[Roman] Room analysis could not be saved.");
     }).finally(() => { tasks.delete(usageId); kickRoomAnalysis(); });
   }

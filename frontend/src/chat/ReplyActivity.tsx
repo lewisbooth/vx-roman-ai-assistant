@@ -27,7 +27,7 @@ function activityLabel(state: ConversationClientState, ending: boolean, analyzin
   const conversation = state.conversation;
   if (
     ending ||
-    state.availability === "suspended" ||
+    (state.availability === "suspended" && state.voice.status !== "active" && !analyzingRoom) ||
     state.restoring ||
     state.error ||
     state.voice.status === "starting" ||

@@ -4,7 +4,6 @@ import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { access } from "node:fs/promises";
 import { createServer } from "node:http";
-import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import process from "node:process";
@@ -16,7 +15,7 @@ import { createTestMedia } from "../tests/helpers/blob.mjs";
 import { createTestDatabase } from "../tests/helpers/database.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-const serve = join(createRequire(import.meta.url).resolve("@react-router/serve/package.json"), "../dist/cli.js");
+const serve = join(root, "dev/serve.mjs");
 const loopback = "127.0.0.1";
 const secret = "roman-burst-benchmark-synthetic-app-secret";
 const shops = ["hd-dev-single.myshopify.com", "hd-dev-multi.myshopify.com"];
@@ -184,7 +183,7 @@ async function startRoman(databaseUrl, providerUrl, mediaEnv, concurrency) {
     let partial = "";
     stream.setEncoding("utf8").on("data", (chunk) => {
       tail = (tail + chunk).slice(-4096);
-      ready ||= tail.includes("[react-router-serve] http://localhost:");
+      ready ||= tail.includes("[Roman] HTTP server listening on port ");
       const lines = (partial + chunk).split("\n");
       partial = lines.pop();
       for (const line of lines) {

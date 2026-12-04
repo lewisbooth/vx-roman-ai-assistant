@@ -87,7 +87,7 @@ export interface VoiceProvider {
 }
 
 export class VoiceProviderError extends Error {
-  constructor(readonly code: VoiceProviderErrorCode) {
+  constructor(readonly code: VoiceProviderErrorCode, readonly unbilled = code === "rate_limited") {
     super(`Voice provider ${code}.`);
     this.name = "VoiceProviderError";
   }
@@ -247,7 +247,7 @@ export async function createVoiceProvider(options: {
   try {
     client ??= new OpenAI({ maxRetries: 0, timeout: STARTUP_MS });
   } catch {
-    throw new VoiceProviderError("connection_failed");
+    throw new VoiceProviderError("connection_failed", true);
   }
   const startup = new AbortController();
   let timedOut = false;
@@ -535,6 +535,7 @@ export async function createVoiceProvider(options: {
     startup.abort();
     failOpen?.(new VoiceProviderError("startup_timeout"));
   }, STARTUP_MS);
+  let createReturned = false;
   try {
     const createStartedAt = Date.now();
     const created = await client.live.create(
@@ -560,6 +561,7 @@ export async function createVoiceProvider(options: {
       },
       { signal: startup.signal },
     );
+    createReturned = true;
     const createdAt = Date.now();
     if (!identifier(created.session?.id)) {
       throw new VoiceProviderError("invalid_event");
@@ -732,7 +734,7 @@ export async function createVoiceProvider(options: {
     else options.signal.removeEventListener("abort", abort);
     if (options.signal.aborted)
       throw new VoiceProviderError("connection_failed");
-    if (!sideband && !timedOut && error instanceof OpenAI.RateLimitError)
+    if (!createReturned && !timedOut && error instanceof OpenAI.RateLimitError)
       throw new VoiceProviderError("rate_limited");
     throw error instanceof VoiceProviderError
       ? error

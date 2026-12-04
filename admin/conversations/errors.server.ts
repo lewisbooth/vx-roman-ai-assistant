@@ -42,6 +42,15 @@ export class UnlinkedShopperError extends ConversationError {
   }
 }
 
+export class ClosedGalleryError extends ConversationError {
+  readonly code = "gallery_closed";
+
+  constructor() {
+    super(410, "This Gallery was closed.");
+    this.name = "ClosedGalleryError";
+  }
+}
+
 type QuotaReason = "hourly_sessions" | "soft_spend" | "hard_spend" | "session_spend";
 
 export class QuotaError extends ConversationError {

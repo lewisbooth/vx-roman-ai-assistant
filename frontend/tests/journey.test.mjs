@@ -65,9 +65,9 @@ function setup(t) {
   };
 }
 
-test("journey starts with an active conversation and excludes query, fragment and input values", (t) => {
+test("journey captures public paths and derives labels without reading private DOM or URL data", (t) => {
   const ctx = setup(t);
-  ctx.navigate("/products/roman?token=private#customer", "  Roman   blinds ");
+  ctx.navigate("/products/roman?token=private#customer", "Private customer heading");
   assert.equal(ctx.calls.length, 0);
   ctx.update({
     conversation: { id: "one", status: "active" },
@@ -76,10 +76,10 @@ test("journey starts with an active conversation and excludes query, fragment an
   assert.equal(ctx.calls.length, 0);
   ctx.update({ restoring: false });
   assert.equal(ctx.calls.length, 1);
-  assert.equal(ctx.calls[0].title, "Roman blinds");
+  assert.equal(ctx.calls[0].title, "Roman");
   assert.equal(ctx.calls[0].path, "/products/roman");
   assert.ok(Number.isFinite(Date.parse(ctx.calls[0].occurredAt)));
-  assert.doesNotMatch(JSON.stringify(ctx.calls), /private|customer|dimensions/);
+  assert.doesNotMatch(JSON.stringify(ctx.calls), /private|customer|dimensions/i);
 });
 
 test("only committed page changes are recorded, including revisits, without duplicate snapshot events", (t) => {
@@ -101,20 +101,16 @@ test("only committed page changes are recorded, including revisits, without dupl
   );
 });
 
-test("visits pause during suspension and the current page records once on recovery", (t) => {
+test("visits continue during a text suspension without duplicate observations on recovery", (t) => {
   const ctx = setup(t);
   ctx.update({ conversation: { id: "one", status: "active" } });
   ctx.update({ availability: "suspended" });
   ctx.navigate("/collections/all", "All blinds");
   ctx.navigate("/products/other", "Other blinds");
-  assert.deepEqual(ctx.calls.map((call) => call.path), ["/products/roman"]);
+  const observed = ["/products/roman", "/collections/all", "/products/other"];
+  assert.deepEqual(ctx.calls.map((call) => call.path), observed);
   ctx.update({ availability: "available" });
-  assert.deepEqual(
-    ctx.calls.map((call) => call.path),
-    ["/products/roman", "/products/other"],
-  );
-  ctx.update({ pending: false });
-  assert.equal(ctx.calls.length, 2);
+  assert.deepEqual(ctx.calls.map((call) => call.path), observed);
 });
 
 test("End stops tracking, a new conversation starts fresh, and disposal removes all observers", (t) => {
@@ -135,7 +131,7 @@ test("End stops tracking, a new conversation starts fresh, and disposal removes 
   assert.equal(ctx.listeners.size, 0);
 });
 
-test("BFCache records a return after credential restoration, with document-title fallback", (t) => {
+test("BFCache records a return after credential restoration with the canonical label", (t) => {
   const ctx = setup(t);
   ctx.update({ conversation: { id: "one", status: "active" } });
   ctx.update({ restoring: true });
@@ -147,10 +143,10 @@ test("BFCache records a return after credential restoration, with document-title
   assert.equal(ctx.calls.length, 1);
   ctx.update({ restoring: false });
   assert.equal(ctx.calls.length, 2);
-  assert.equal(ctx.calls[1].title, "Saved collection");
+  assert.equal(ctx.calls[1].title, "Roman");
 });
 
-test("private Shopify pages are skipped before reading their title or submitting a visit", (t) => {
+test("private and custom Shopify pages are skipped without reading theme headings", (t) => {
   const ctx = setup(t);
   ctx.update({ conversation: { id: "one", status: "active" } });
   const heading = ctx.window.document.querySelector("h1");
@@ -167,6 +163,10 @@ test("private Shopify pages are skipped before reading their title or submitting
     "/checkouts/private",
     "/challenge",
     "/password",
+    "/pages/custom-customer-page",
+    "/apps/merchant/receipt/123",
+    "/collections/all/customer-tag",
+    "/products/%2fprivate",
   ]) {
     ctx.window.history.pushState({}, "", path);
     ctx.window.document.dispatchEvent(
@@ -174,11 +174,20 @@ test("private Shopify pages are skipped before reading their title or submitting
     );
   }
   assert.equal(ctx.calls.length, 1);
-  delete heading.textContent;
-  ctx.navigate("/products/roman", "Roman blinds");
+  ctx.window.history.pushState({}, "", "/products/roman");
+  ctx.window.document.dispatchEvent(new ctx.window.CustomEvent("roman:navigation"));
   assert.equal(
     ctx.calls.length,
     2,
     "Returning from an untracked page is a new storefront visit",
   );
+});
+
+test("a localized product observation preserves its collection route for product navigation", (t) => {
+  const ctx = setup(t);
+  ctx.update({ conversation: { id: "one", status: "active" } });
+  const path = "/en-gb/collections/all/products/corded-roman/";
+  ctx.navigate(path + "?variant=1234");
+  assert.equal(ctx.calls[1].path, path);
+  assert.equal(ctx.calls[1].title, "Corded roman");
 });

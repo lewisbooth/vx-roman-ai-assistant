@@ -38,9 +38,10 @@ export function Composer({
   const submitting = useRef(false);
   const draftRevision = useRef(0);
   const textarea = useRef<HTMLTextAreaElement>(null);
-  const sendDisabled = disabled || sending;
+  const textUnavailable = unavailable && !voiceControls;
+  const sendDisabled = disabled || sending || textUnavailable;
   const hasMessage = !!message.trim();
-  const displayedError = unavailable ? null : error || sendError;
+  const displayedError = error || (!textUnavailable && sendError);
   const sendLabel = busy ? "Queue message" : "Send";
 
   async function retryConnection() {
@@ -58,7 +59,7 @@ export function Composer({
   async function submit(event?: FormEvent) {
     event?.preventDefault();
     const text = message.trim();
-    if (!text || disabled || voiceControls || submitting.current) return;
+    if (!text || sendDisabled || voiceControls || submitting.current) return;
     // Focus during the user's submission, never after the network response: a
     // later completion must not steal focus from another control or voice mode.
     textarea.current?.focus({ preventScroll: true });
@@ -86,7 +87,7 @@ export function Composer({
   return (
     <div className="roman-composer">
       {queuedMessages}
-      {unavailable && onRetryAvailability && (
+      {textUnavailable && onRetryAvailability && (
         <div className="roman-unavailable-retry">
           <button
             type="button"
@@ -118,18 +119,23 @@ export function Composer({
         className="roman-text-entry"
         onSubmit={(event) => void submit(event)}
         aria-busy={sending}
-        data-unavailable={unavailable || undefined}
+        data-unavailable={textUnavailable || undefined}
       >
         <span className="roman-text-entry-glow" aria-hidden="true" />
-        {unavailable ? (
+        {textUnavailable ? (
           <div
             className="roman-composer-unavailable"
-            data-upload={!!onUpload || undefined}
+            data-actions={onUpload && onStartVoice ? 2 : onUpload || onStartVoice ? 1 : undefined}
           >
             <div className="roman-unavailable-bar" role="status">
-              Roman is currently unavailable
+              Text chat is currently unavailable
             </div>
-            {onUpload && <UploadImageButton onUpload={onUpload} />}
+            {(onStartVoice || onUpload) && (
+              <div className="roman-composer-actions" data-upload={!!onUpload && !!onStartVoice || undefined}>
+                {onStartVoice && <StartVoiceButton onStart={onStartVoice} disabled={disabled} />}
+                {onUpload && <UploadImageButton onUpload={onUpload} />}
+              </div>
+            )}
           </div>
         ) : voiceControls ? (
           <div

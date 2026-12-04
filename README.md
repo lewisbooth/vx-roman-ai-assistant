@@ -76,6 +76,6 @@ Deploy the backend and matching schema before publishing the storefront assets. 
 
 ## Conventions and references
 
-Read [AGENTS.md](AGENTS.md) before changing code. Keep React Router packages aligned and API versions consistent. The root manifest overrides `qs` and Prisma config's `deepmerge-ts` and `effect` dependencies for security fixes. Remove an override once supported upstream versions include its fix.
+Read [AGENTS.md](AGENTS.md) before changing code. Keep React Router packages aligned and API versions consistent. The root manifest carries security overrides for runtime and build dependencies. Remove an override once supported upstream versions resolve to patched packages. CI checks the full npm lockfile for high-severity advisories and scans the built serving image separately.
 
 See [Shopify React Router](https://shopify.dev/docs/api/shopify-app-react-router), [theme app extensions](https://shopify.dev/docs/apps/build/online-store/theme-app-extensions/configuration), [Shopify deployment](https://shopify.dev/docs/api/shopify-cli/app/app-deploy) and [Tailwind with Vite](https://tailwindcss.com/docs/installation/using-vite).

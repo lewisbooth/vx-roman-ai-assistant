@@ -1,11 +1,11 @@
-import { GALLERY_STORAGE_KEY, MAX_GALLERY_PHOTOS, isMediaId, isWindowPhotoDto as photo, isVisualizationJobDto as job, type GalleryCredential, type GallerySnapshot, type MediaPart, type VisualizationJobDto, type WindowPhotoDto } from "../../../shared/visualizations";
+import { GALLERY_STORAGE_KEY, GALLERY_UPLOAD_CHAT_HEADER, MAX_GALLERY_PHOTOS, isMediaId, isWindowPhotoDto as photo, isVisualizationJobDto as job, type GalleryCredential, type GallerySnapshot, type MediaPart, type VisualizationJobDto, type WindowPhotoDto } from "../../../shared/visualizations";
 import type { ConversationClient } from "../session/types";
 import { SessionRequestError } from "../session/request-error";
 import type { ImageLease } from "../../../shared/visualizations/ImageComparison";
 import { parseProductPath } from "../../../shared/product-path";
 import { photoAnalysisProgress } from "./photo-analysis-progress";
 
-type State = GallerySnapshot & { loading: boolean; error: string | null; persistent: boolean };
+type State = GallerySnapshot & { loading: boolean; error: string | null; persistent: boolean; hasAccess: boolean };
 type MediaKind = "window" | "visualization";
 type MediaReadExclusions = Record<MediaKind, Set<string>>;
 export type ChatReferenceRead = { resolved: boolean; absentWindowIds: ReadonlySet<string> };
@@ -20,6 +20,9 @@ const UPLOAD_STATUS_CHECKS = 3;
 const UPLOAD_STATUS_INTERVAL_MS = 500;
 const UPLOAD_STATUS_DEADLINE_MS = 3_000;
 const FULL_GALLERY_REFRESH_INTERVAL_MS = 15_000;
+const ASSET_CACHE_TTL_MS = 60_000;
+const MAX_CONCURRENT_ASSET_READS = 4;
+const MAX_PENDING_ASSET_READS = 64;
 
 function waitForUploadStatus(signal: AbortSignal) {
   return new Promise<void>((resolve, reject) => {
@@ -45,17 +48,30 @@ function snapshot(value: unknown): value is GallerySnapshot {
   const ids = (value: unknown, max: number) => Array.isArray(value) && value.length <= max && value.every(isMediaId) && new Set(value).size === value.length;
   return typeof value.enabled === "boolean" && ids(value.liveWindowIds, 100) && ids(value.liveVisualizationIds, 500) && Array.isArray(value.windows) && value.windows.length <= 24 && value.windows.every(photo) && Array.isArray(value.visualizations) && value.visualizations.length <= 24 && value.visualizations.every(job) && [value.nextWindowsCursor, value.nextVisualizationsCursor].every((cursor) => cursor === null || typeof cursor === "string" && cursor.length <= 300);
 }
+function readSavedCredential(stored: string | null) {
+  try {
+    const value: unknown = JSON.parse(stored ?? "null");
+    return credential(value) ? value : null;
+  } catch { return null; }
+}
+const sameCredential = (left: GalleryCredential | null, right: GalleryCredential) =>
+  left !== null && left.ownerId === right.ownerId && left.token === right.token;
+const emptyGallery: GallerySnapshot = { enabled: false, liveWindowIds: [], liveVisualizationIds: [], visualizationInventoryComplete: false, windows: [], visualizations: [], nextWindowsCursor: null, nextVisualizationsCursor: null };
+
 export function createGalleryClient(session: ConversationClient) {
-  let state: State = { enabled: false, liveWindowIds: [], liveVisualizationIds: [], visualizationInventoryComplete: false, windows: [], visualizations: [], nextWindowsCursor: null, nextVisualizationsCursor: null, loading: false, error: null, persistent: true };
+  let state: State = { ...emptyGallery, loading: false, error: null, persistent: true, hasAccess: false };
   let access: GalleryCredential | null = null;
   let boot: Promise<void> | undefined;
   let disposed = false;
   const lifetime = new AbortController();
+  let credentialLifetime = new AbortController();
   const listeners = new Set<() => void>();
   const preparing = new Set<string>();
   const failedPreparations = new Set<string>();
   // Cache compressed bytes only: eviction cannot revoke a mounted consumer's URL.
-  const assets = new Map<string, Blob>();
+  const assets = new Map<string, { blob: Blob; expiresAt: number }>();
+  const waitingAssetReads: (() => void)[] = [];
+  let activeAssetReads = 0;
   const assetRequests = new Map<string, { promise: Promise<Blob | null>; controller: AbortController }>();
   const leases = new Map<string, ImageLease & { key: string; blob: Blob }>();
   let timer: number | undefined;
@@ -66,14 +82,42 @@ export function createGalleryClient(session: ConversationClient) {
   const mediaReads = new Set<MediaReadExclusions>();
   const clientId = crypto.randomUUID();
   const update = (patch: Partial<State>) => { if (!disposed) { state = { ...state, ...patch }; listeners.forEach((listener) => listener()); } };
-  function saved() { try { const value: unknown = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null"); return credential(value) ? value : null; } catch { update({ persistent: false }); return null; } }
+  function saved() { try { return readSavedCredential(localStorage.getItem(STORAGE_KEY)); } catch { update({ persistent: false }); return null; } }
   function persist(value: GalleryCredential) { try { localStorage.setItem(STORAGE_KEY, JSON.stringify(value)); } catch { update({ persistent: false }); } }
+  function clearAccess(previous: GalleryCredential, removeStored: boolean) {
+    if (access !== previous) return;
+    access = null;
+    credentialLifetime.abort();
+    credentialLifetime = new AbortController();
+    if (removeStored && sameCredential(saved(), previous)) {
+      try { localStorage.removeItem(STORAGE_KEY); }
+      catch { update({ persistent: false }); }
+    }
+    productRead?.controller.abort();
+    window.clearTimeout(timer);
+    for (const request of assetRequests.values()) request.controller.abort();
+    for (const lease of leases.values()) lease.release();
+    assets.clear();
+    update({ ...emptyGallery, loading: false, error: null, hasAccess: false });
+  }
+  function onStorage(event: StorageEvent) {
+    if (!access || event.key !== STORAGE_KEY || !sameCredential(readSavedCredential(event.oldValue), access)) return;
+    if (!sameCredential(readSavedCredential(event.newValue), access)) clearAccess(access, false);
+  }
   async function readJson(url: string, init: RequestInit = {}) {
     if (disposed) throw new Error("Roman has been removed.");
     const response = await fetch(url, { ...init, cache: "no-store", redirect: "error", signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(30_000), ...(init.signal ? [init.signal] : [])]) });
     if (disposed) throw new Error("Roman has been removed.");
     const value: unknown = await response.json();
-    if (!response.ok) throw new SessionRequestError(record(value) && record(value.error) && typeof value.error.message === "string" ? value.error.message : "Your image request could not be completed.", response.status);
+    if (!response.ok) {
+      const error = record(value) && record(value.error) ? value.error : null;
+      throw new SessionRequestError(
+        typeof error?.message === "string" ? error.message : "Your image request could not be completed.",
+        response.status,
+        typeof error?.code === "string" ? error.code : undefined,
+      );
+    }
+    init.signal?.throwIfAborted();
     return value;
   }
   async function bootstrap() {
@@ -94,7 +138,7 @@ export function createGalleryClient(session: ConversationClient) {
     access = value.credential;
     persist(access);
     lastFullRefresh = Date.now();
-    update({ ...value.gallery, loading: false, error: null });
+    update({ ...value.gallery, loading: false, error: null, hasAccess: true });
     if (session.getSnapshot().conversation) await link();
     schedule();
   }
@@ -114,7 +158,14 @@ export function createGalleryClient(session: ConversationClient) {
     if (!access) await initialize();
     if (disposed) throw new Error("Roman has been removed.");
     if (!access) throw new Error("Your gallery is unavailable.");
-    return readJson(`${access.apiBaseUrl}/${access.ownerId}/${operation}`, { method: body === undefined ? "GET" : "POST", mode: "cors", credentials: "omit", signal, headers: { Authorization: `Bearer ${access.token}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    const owner = access;
+    const requestSignal = AbortSignal.any([credentialLifetime.signal, ...(signal ? [signal] : [])]);
+    try {
+      return await readJson(`${owner.apiBaseUrl}/${owner.ownerId}/${operation}`, { method: body === undefined ? "GET" : "POST", mode: "cors", credentials: "omit", signal: requestSignal, headers: { Authorization: `Bearer ${owner.token}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    } catch (error) {
+      if (error instanceof SessionRequestError && error.code === "gallery_closed") clearAccess(owner, true);
+      throw error;
+    }
   }
   async function readMedia<T>(operation: string, body: unknown, apply: (value: unknown, excluded: MediaReadExclusions) => T, signal?: AbortSignal): Promise<T> {
     const excluded = { window: new Set<string>(), visualization: new Set<string>() };
@@ -298,28 +349,77 @@ export function createGalleryClient(session: ConversationClient) {
     }
     schedule();
   }
+  async function runAssetRead(signal: AbortSignal, read: () => Promise<Blob | null>) {
+    signal.throwIfAborted();
+    if (activeAssetReads >= MAX_CONCURRENT_ASSET_READS) {
+      await new Promise<void>((resolve, reject) => {
+        const start = () => {
+          signal.removeEventListener("abort", abort);
+          activeAssetReads++;
+          resolve();
+        };
+        const abort = () => {
+          waitingAssetReads.splice(waitingAssetReads.indexOf(start), 1);
+          reject(signal.reason);
+        };
+        waitingAssetReads.push(start);
+        signal.addEventListener("abort", abort, { once: true });
+      });
+    } else activeAssetReads++;
+    try {
+      signal.throwIfAborted();
+      return await read();
+    } finally {
+      activeAssetReads--;
+      waitingAssetReads.shift()?.();
+    }
+  }
+
   async function asset(type: "window" | "before" | "result", id: string) {
     await initialize();
-    if (!isMediaId(id) || !access || disposed) return null;
+    const owner = access;
+    if (!isMediaId(id) || !owner || disposed) return null;
     const key = `${type}/${id}`;
     const cached = assets.get(key);
-    if (cached) { assets.delete(key); assets.set(key, cached); return cached; }
+    if (cached) {
+      assets.delete(key);
+      if (cached.expiresAt > Date.now()) {
+        assets.set(key, cached);
+        return cached.blob;
+      }
+    }
     const existing = assetRequests.get(key);
     if (existing) return existing.promise;
+    if (assetRequests.size >= MAX_PENDING_ASSET_READS) return null;
+
     const controller = new AbortController();
-    const request = (async () => {
-      const response = await fetch(`${access!.apiBaseUrl}/${access!.ownerId}/media/${key}`, { credentials: "omit", mode: "cors", redirect: "error", cache: "no-store", headers: { Authorization: `Bearer ${access!.token}` }, signal: AbortSignal.any([lifetime.signal, controller.signal, AbortSignal.timeout(20_000)]) });
+    const signal = AbortSignal.any([lifetime.signal, credentialLifetime.signal, controller.signal]);
+    const request = runAssetRead(signal, async () => {
+      const response = await fetch(`${owner.apiBaseUrl}/${owner.ownerId}/media/${key}`, {
+        credentials: "omit", mode: "cors", redirect: "error", cache: "no-store",
+        headers: { Authorization: `Bearer ${owner.token}` },
+        signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
+      });
+      if (response.status === 410) clearAccess(owner, true);
       if (!response.ok || !response.headers.get("content-type")?.startsWith("image/jpeg")) return null;
       const blob = await response.blob();
-      if (disposed || controller.signal.aborted || blob.size > 10 * 1024 * 1024) return null;
-      assets.set(key, blob);
-      let total = [...assets.values()].reduce((sum, item) => sum + item.size, 0);
-      for (const [oldKey, old] of assets) { if (assets.size <= 12 && total <= 32 * 1024 * 1024) break; if (oldKey === key) continue; total -= old.size; assets.delete(oldKey); }
+      if (disposed || signal.aborted || blob.size > 10 * 1024 * 1024) return null;
+      assets.set(key, { blob, expiresAt: Date.now() + ASSET_CACHE_TTL_MS });
+      let total = [...assets.values()].reduce((sum, item) => sum + item.blob.size, 0);
+      for (const [oldKey, old] of assets) {
+        if (assets.size <= 12 && total <= 32 * 1024 * 1024) break;
+        if (oldKey === key) continue;
+        total -= old.blob.size;
+        assets.delete(oldKey);
+      }
       return blob;
-    })().catch(() => null).finally(() => assetRequests.delete(key));
+    }).catch(() => null).finally(() => {
+      if (assetRequests.get(key)?.controller === controller) assetRequests.delete(key);
+    });
     assetRequests.set(key, { promise: request, controller });
     return request;
   }
+
   async function acquire(type: "window" | "before" | "result", id: string) {
     const blob = await asset(type, id);
     if (!blob || disposed) return null;
@@ -363,7 +463,19 @@ export function createGalleryClient(session: ConversationClient) {
     return absentJobs;
   }
   document.addEventListener("visibilitychange", onVisibility);
+  window.addEventListener?.("storage", onStorage);
   return {
+    async forget() {
+      const owner = access;
+      if (!owner) return;
+      try {
+        const value = await api("forget", {});
+        if (!record(value) || value.closed !== true) throw new Error("Your Gallery could not be closed.");
+      } catch (error) {
+        if (access === owner && (!(error instanceof SessionRequestError) || error.code !== "gallery_closed")) throw error;
+      }
+      clearAccess(owner, true);
+    },
     getSnapshot: () => state,
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     initialize, refresh, link,
@@ -463,34 +575,43 @@ export function createGalleryClient(session: ConversationClient) {
       lifetime.signal.throwIfAborted();
       const linked = session.getSnapshot().conversation;
       if (conversation.conversationId !== input.conversationId || linked?.id !== input.conversationId || linked.status !== "active") throw new Error("This chat has ended.");
+      const owner = access;
+      if (!owner) throw new Error("Your gallery is unavailable.");
+      const uploadSignal = AbortSignal.any([lifetime.signal, credentialLifetime.signal]);
+      uploadSignal.throwIfAborted();
       const form = new FormData();
-      Object.entries({ ...conversation, requestId: input.requestId, title: input.title, consent: "true" }).forEach(([key, value]) => form.set(key, value));
+      Object.entries({ requestId: input.requestId, title: input.title, consent: "true" }).forEach(([key, value]) => form.set(key, value));
       form.set("photo", input.file);
       let saved: WindowPhotoDto;
       try {
-        saved = acceptUpload(await new Promise<unknown>((resolve, reject) => {
+        const result = await new Promise<unknown>((resolve, reject) => {
           const xhr = new XMLHttpRequest();
-          xhr.open("POST", `${access!.apiBaseUrl}/${access!.ownerId}/upload`);
-          xhr.setRequestHeader("Authorization", `Bearer ${access!.token}`);
+          xhr.open("POST", `${owner.apiBaseUrl}/${owner.ownerId}/upload`);
+          xhr.setRequestHeader("Authorization", `Bearer ${owner.token}`);
+          xhr.setRequestHeader(GALLERY_UPLOAD_CHAT_HEADER, `${conversation.conversationId}.${conversation.conversationToken}`);
           xhr.timeout = 30_000;
           xhr.upload.onprogress = (event) => { if (event.lengthComputable) onProgress(event.loaded / event.total * 100); };
           const abort = () => xhr.abort();
-          lifetime.signal.addEventListener("abort", abort, { once: true });
-          xhr.onloadend = () => lifetime.signal.removeEventListener("abort", abort);
+          uploadSignal.addEventListener("abort", abort, { once: true });
+          xhr.onloadend = () => uploadSignal.removeEventListener("abort", abort);
           xhr.onload = () => { try { const body: unknown = JSON.parse(xhr.responseText); if (xhr.status < 200 || xhr.status >= 300) throw new Error(record(body) && record(body.error) && typeof body.error.message === "string" ? body.error.message : "Your photo could not be saved."); resolve(body); } catch (error) { reject(error); } };
           xhr.onerror = xhr.ontimeout = xhr.onabort = () => reject(new Error("Your photo upload was interrupted."));
           onProgress(0);
           xhr.send(form);
-        }));
+        });
+        uploadSignal.throwIfAborted();
+        saved = acceptUpload(result);
       } catch (error) {
+        uploadSignal.throwIfAborted();
         onChecking();
         const status = await recoverUpload(input.requestId, scope);
+        uploadSignal.throwIfAborted();
         if (status.status !== "ready") return { ...status, error: error instanceof Error ? error.message : undefined };
         saved = status.window;
       }
       return { status: "ready", window: saved };
     },
-    dispose() { disposed = true; productRead?.controller.abort(); lifetime.abort(); window.clearTimeout(timer); document.removeEventListener("visibilitychange", onVisibility); for (const lease of leases.values()) lease.release(); assets.clear(); listeners.clear(); },
+    dispose() { disposed = true; productRead?.controller.abort(); lifetime.abort(); credentialLifetime.abort(); window.clearTimeout(timer); document.removeEventListener("visibilitychange", onVisibility); window.removeEventListener?.("storage", onStorage); for (const lease of leases.values()) lease.release(); assets.clear(); listeners.clear(); },
   };
 }
 export type GalleryClient = ReturnType<typeof createGalleryClient>;

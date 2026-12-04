@@ -39,6 +39,26 @@ const bundle = await build({
           contents: `export const kickRoomAnalysis=()=>{};`,
           loader: "ts",
         }));
+        builder.onLoad({ filter: /public-https\.server\.ts$/ }, () => ({
+          contents: `
+            export function isPublicAddress() { return false; }
+            export function raceAbort(promise) { return promise; }
+            export function requestPinnedHttps() { throw new Error("Unexpected network request."); }
+            export async function readPublicHttpsBody(url) {
+              if (url.pathname !== "/products/test-roman-blind.js")
+                throw new Error("No published catalog evidence for this test path.");
+              const image = url.origin + "/cdn/shop/files/blind.jpg";
+              return Buffer.from(JSON.stringify({
+                handle: "test-roman-blind",
+                title: "Test Roman Blind",
+                images: [image],
+                media: [{media_type: "image", src: image, alt: "ColorizedFullRoom"}],
+                variants: [{id: 2, title: "Oak"}],
+              }));
+            }
+          `,
+          loader: "ts",
+        }));
         builder.onLoad(
           { filter: /visualizations[\\/]product-images\.server\.ts$/ },
           () => ({
@@ -185,6 +205,8 @@ async function success(input, options) {
   };
 }
 async function fixture(pageKind = "navigation") {
+  const installation = { id: `offline_${shop}`, shop, state: "test", accessToken: "test-install-token", scope: "write_app_proxy" };
+  await database.session.upsert({ where: { id: installation.id }, create: installation, update: {} });
   const owner = await database.galleryOwner.create({
     data: {
       id: randomUUID(),
@@ -296,6 +318,8 @@ before(async () => {
     .toBuffer();
 });
 beforeEach(async () => {
+  await database.providerSpendReservation.deleteMany();
+  await database.shopifyInstallationState.deleteMany();
   await database.imageGenerationAttempt.deleteMany();
   await database.visualizationJob.deleteMany();
   await database.windowPhoto.deleteMany();
@@ -576,6 +600,29 @@ test("spoken or typed photo choices require a current unique name and record one
     type: "media", version: 1, kind: "window", windowId: f.photo.id, title: f.photo.title, customerIntent: false,
   }]);
   assert.equal(await database.visualizationJob.count({ where: { conversationId: f.conversation.id } }), 0);
+});
+
+test("Gallery renames update the canonical title and one bounded notification without revising other chats", async () => {
+  const f = await fixture();
+  const other = await database.conversation.create({ data: {
+    id: randomUUID(), shop, origin, credentialHash: randomBytes(32).toString("hex"),
+    credentialExpiresAt: new Date(Date.now() + 3_600_000), galleryOwnerId: f.owner.id,
+    selectedWindowPhotoId: f.photo.id,
+  } });
+  const first = await api.renameWindow(f.owner.id, f.photo.id, "Kitchen bay", f.photo.revision);
+  assert.equal((await api.getCurrentContext(other.id)).current.selectedWindow.title, "Kitchen bay");
+  assert.equal((await database.conversation.findUniqueOrThrow({ where: { id: other.id } })).revision, other.revision);
+  assert.equal(await database.conversationMessage.count({ where: { conversationId: other.id } }), 0);
+  assert.deepEqual(await api.renameWindow(f.owner.id, f.photo.id, first.title, first.revision), first);
+  await assert.rejects(api.renameWindow(f.owner.id, f.photo.id, "Breakfast room", first.revision), errorStatus(429));
+  await database.$executeRaw`UPDATE [dbo].[WindowPhoto] SET [updatedAt] = DATEADD(second, -3, SYSUTCDATETIME()) WHERE [id] = ${f.photo.id}`;
+  const second = await api.renameWindow(f.owner.id, f.photo.id, "Breakfast room", first.revision);
+  const notices = await database.conversationMessage.findMany({ where: {
+    conversationId: f.conversation.id, partsJson: { contains: '"kind":"renamed"' },
+  } });
+  assert.equal(notices.length, 1);
+  assert.equal(JSON.parse(notices[0].partsJson)[0].title, second.title);
+  assert.equal((await api.getCurrentContext(other.id)).current.selectedWindow.title, second.title);
 });
 
 test("generation needs an actively selected blind, admission is idempotent, and claims expire atomically", async () => {
@@ -896,6 +943,33 @@ test("eligible primary failure keeps one job and two physical receipts, ambiguou
   assert.equal(calls.length, 3);
 });
 
+test("unpriced primary work counts against the session before dispatching a fallback", async () => {
+  const f = await fixture();
+  const where = { id: 1 };
+  const settings = await database.romanQuotaSettings.findUniqueOrThrow({ where });
+  await database.romanQuotaSettings.update({ where, data: { sessionSpendUsd: 2 } });
+  try {
+    global.__romanImageTest.provider = async (input) => {
+      calls.push(input);
+      const physical = receipt(input, "unknown", true);
+      physical.httpStatus = 500;
+      physical.errorCode = "provider_http_500";
+      await input.onReceipt(physical);
+      return { receipt: physical, image: null, imageErrorCode: null };
+    };
+    const job = await prepare(f);
+    const final = await settled(job.id);
+    assert.equal(final.status, "unknown");
+    assert.equal(final.error, "Please come back later to continue using Roman.");
+    assert.equal(calls.length, 1);
+    const hold = await database.providerSpendReservation.findUniqueOrThrow({ where: { id: calls[0].requestId } });
+    assert.equal(hold.chargedUsd, null);
+    assert.equal(await database.imageGenerationAttempt.count({ where: { jobId: job.id } }), 1);
+  } finally {
+    await database.romanQuotaSettings.update({ where, data: { sessionSpendUsd: settings.sessionSpendUsd } });
+  }
+});
+
 test("fallback needs enough time for another paid attempt at reservation", async () => {
   const f = await fixture();
   global.__romanImageTest.provider = async (input) => {
@@ -1060,7 +1134,8 @@ test("selected-product previews include older results and exclude other owners, 
       createdAt: new Date(), ...overrides,
     } });
   };
-  const older = await clone({ createdAt: new Date("2025-01-01T00:00:00Z") });
+  const older = await clone({ createdAt: new Date(Date.now() - 2 * 86_400_000) });
+  await clone({ createdAt: new Date(Date.now() - 91 * 86_400_000) });
   for (let i = 0; i < 25; i++) await clone({ productPath: "/products/another-blind" });
   const newer = await clone();
   await clone({ deletedAt: new Date() });
@@ -1310,13 +1385,13 @@ test("an advisor without the pending reply cannot change selection, rename a pho
   const staleId = randomUUID();
   const stale = (tx) => api.assertPendingAssistant(tx, f.conversation.id, staleId);
   await assert.rejects(api.selectWindow(f.owner.id, f.conversation.id, f.photo.id, f.photo.title, stale), /no longer pending/);
-  await assert.rejects(api.renameWindow(f.owner.id, f.photo.id, "Stale rename", f.photo.revision, stale), /no longer pending/);
+  await assert.rejects(api.renameWindow(f.owner.id, f.photo.id, "Stale rename", f.photo.revision, { conversationId: f.conversation.id, assertOwner: stale }), /no longer pending/);
   await assert.rejects(api.startVisualization(f.owner, f.conversation.id, f.input, stale), /no longer pending/);
   const current = await database.conversation.findUniqueOrThrow({ where: { id: f.conversation.id } });
   assert.equal(current.selectedWindowPhotoId, null);
   assert.equal(await database.visualizationJob.count({ where: { conversationId: f.conversation.id } }), 0);
   const pending = (tx) => api.assertPendingAssistant(tx, f.conversation.id, assistant.id);
-  assert.equal((await api.renameWindow(f.owner.id, f.photo.id, "Current rename", f.photo.revision, pending)).revision, f.photo.revision + 1);
+  assert.equal((await api.renameWindow(f.owner.id, f.photo.id, "Current rename", f.photo.revision, { conversationId: f.conversation.id, assertOwner: pending })).revision, f.photo.revision + 1);
 });
 
 test("an expired private write deadline prevents dispatch to Blob Storage", async () => {
@@ -1718,6 +1793,25 @@ test("bootstrap creates a linked chat and its empty snapshot from the same write
   assert.equal(created.conversation.current.selectedWindow, null);
   assert.equal(created.conversation.current.hasCustomerReply, false);
   assert.deepEqual(created.conversation, await api.getSnapshot(stored.id));
+});
+
+test("Gallery credentials expire without extending the owner or deleting its records", async () => {
+  await database.session.create({
+    data: { id: `offline_${shop}`, shop, state: "test", accessToken: "test-install-token", scope: "write_app_proxy" },
+  });
+  const credential = await api.createGalleryOwner(shop, origin);
+  const stale = new Date(Date.now() - 90 * 86_400_000 - 60_000);
+  await database.galleryOwner.update({
+    where: { id: credential.ownerId }, data: { createdAt: stale, lastSeenAt: new Date() },
+  });
+  const request = (token) => new Request(`https://roman.example.test/api/gallery/${credential.ownerId}`, {
+    headers: { Origin: origin, Authorization: `Bearer ${token}` },
+  });
+  await assert.rejects(api.authenticateGallery(request(credential.token), credential.ownerId), errorStatus(410));
+  await assert.rejects(api.authenticateGallery(request("0".repeat(43)), credential.ownerId), errorStatus(401));
+  const owner = await database.galleryOwner.findUniqueOrThrow({ where: { id: credential.ownerId } });
+  assert.equal(owner.createdAt.getTime(), stale.getTime());
+  assert.equal(owner.revokedAt, null);
 });
 
 test("first gallery links publish exactly one revision, including racing and repeated links", async () => {

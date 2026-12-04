@@ -48,6 +48,7 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - run: npm audit --audit-level=high --package-lock-only
       - name: Check responsive gallery selection in Chrome
         run: node --test dev/testing/responsive-gallery.test.mjs
       - name: Check promotion source and artifact integrity

@@ -6,6 +6,7 @@ import type { ModelUsageUpdate } from "../usage/contracts";
 
 export const ROOM_ANALYSIS_MODEL = "gpt-6-luna";
 export const ROOM_ANALYSIS_TIMEOUT_MS = 30_000;
+export const ROOM_ANALYSIS_MAX_OUTPUT_TOKENS = 2_400;
 const count = (value: unknown) => typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 2_147_483_647 ? value : null;
 export function analysisUsage(id: string, status: ModelUsageUpdate["status"], response?: Response): ModelUsageUpdate {
   const usage = response?.usage;
@@ -44,9 +45,9 @@ export async function analyzeRoomPhoto(bytes: Buffer, options: {
       { type: "input_image", image_url: `data:image/jpeg;base64,${bytes.toString("base64")}`, detail: "high" },
     ] }],
     text: { format: { type: "json_schema", name: "roman_room_observations", strict: true, schema: roomAnalysisSchema } },
-    max_output_tokens: 2_400,
+    max_output_tokens: ROOM_ANALYSIS_MAX_OUTPUT_TOKENS,
     store: false,
-  }, { signal: options.signal });
+  }, { signal: options.signal, headers: { "X-Client-Request-Id": options.usageId } });
   // Account for a physical response even when its output is incomplete or invalid.
   await options.onUsage(analysisUsage(options.usageId, response.status === "completed" ? "completed" : response.status === "incomplete" ? "incomplete" : "failed", response));
   if (response.status !== "completed") throw new Error("Room analysis did not complete.");

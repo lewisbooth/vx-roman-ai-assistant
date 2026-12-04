@@ -11,6 +11,7 @@ import {
 } from "../../shared/conversation";
 import { allowedOrigin, UUID_PATTERN } from "./auth.server";
 import {
+  ClosedGalleryError,
   ConversationError,
   QuotaError,
   prismaRequestErrorCode,
@@ -36,7 +37,7 @@ export function conversationRevisionParam(query: URLSearchParams, name: string):
   return Number(value);
 }
 
-function headersFor(request: Request) {
+function headersFor(request: Request, additionalHeader?: string) {
   const headers = new Headers({
     "Cache-Control": "no-store",
     "Content-Type": "application/json; charset=utf-8",
@@ -47,7 +48,7 @@ function headersFor(request: Request) {
   if (origin) {
     headers.set("Access-Control-Allow-Origin", origin);
     headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type");
+    headers.set("Access-Control-Allow-Headers", ["Authorization", "Content-Type", additionalHeader].filter(Boolean).join(", "));
   }
   return headers;
 }
@@ -57,9 +58,10 @@ export function handleJsonRequest(
   method: "GET" | "POST",
   operation: () => Promise<unknown>,
   status = 200,
+  additionalHeader?: string,
 ): Promise<Response> {
   return handleRequest(request, method, async (headers) =>
-    Response.json(await operation(), { status, headers }));
+    Response.json(await operation(), { status, headers }), additionalHeader);
 }
 
 export function handleEventStreamRequest(
@@ -79,8 +81,9 @@ async function handleRequest(
   request: Request,
   method: "GET" | "POST",
   respond: (headers: Headers) => Promise<Response>,
+  additionalHeader?: string,
 ): Promise<Response> {
-  const headers = headersFor(request);
+  const headers = headersFor(request, additionalHeader);
   try {
     if (request.method === "OPTIONS") {
       if (!allowedOrigin(request))
@@ -133,7 +136,7 @@ async function handleRequest(
             error instanceof ServiceUnavailableError
               ? "SERVICE_UNAVAILABLE"
               : known
-                ? error instanceof QuotaError ? error.code : errorCodes[error.status]
+                ? error instanceof QuotaError || error instanceof ClosedGalleryError ? error.code : errorCodes[error.status]
                 : "server_error",
           message: known
             ? error.message
@@ -215,10 +218,13 @@ export function bootstrapInput(value: Record<string, unknown>) {
     gallery = { ownerId: input.ownerId, token: input.token };
   }
   const keys = Object.keys(value).filter((key) => key !== "gallery" && key !== "sessionToken");
-  if (keys.length === 0) {
+  const startRequestId = value.startRequestId;
+  if (keys.length === 0 || (keys.length === 1 && keys[0] === "startRequestId")) {
     if (typeof sessionToken !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(sessionToken))
       throw new ConversationError(400, "Send a valid shopper session credential.");
-    return { sessionToken, gallery, conversationId: undefined, token: undefined };
+    if (startRequestId !== undefined && (typeof startRequestId !== "string" || !UUID_PATTERN.test(startRequestId)))
+      throw new ConversationError(400, "Send a valid chat start request ID.");
+    return { sessionToken, startRequestId, gallery, conversationId: undefined, token: undefined };
   }
   if (
     sessionToken !== undefined ||

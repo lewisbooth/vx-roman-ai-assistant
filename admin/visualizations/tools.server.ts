@@ -3,15 +3,16 @@ import type { Prisma } from "@prisma/client";
 import prisma from "../db.server";
 import { ConversationError } from "../conversations/errors.server";
 import { assertPendingAssistant } from "../conversations/transaction.server";
+import { customerContentCutoff, unexpiredMedia } from "../retention/cutoff.server";
 import {
   isMediaId,
   parsePhotoPresentation,
   windowTitle,
   type PhotoPresentation,
 } from "../../shared/visualizations";
-import { isStorefrontPagePath } from "../../shared/journey";
+import { productPagePath } from "../../shared/product-path";
 import { visualizationsEnabled } from "./config.server";
-import { ownedPhoto, renameWindow, selectWindow } from "./repository.server";
+import { ownedJob, ownedPhoto, renameWindow, selectWindow } from "./repository.server";
 import { startVisualization } from "./jobs.server";
 import { photoDto, photoAnalysisFacts } from "./photo-metadata.server";
 
@@ -43,7 +44,7 @@ export async function createVisualizationTurn(
       status: true,
       galleryOwnerId: true,
       selectedWindowPhotoId: true,
-      galleryOwner: { select: { id: true, revokedAt: true } },
+      galleryOwner: { select: { createdAt: true, revokedAt: true } },
     },
   });
   if (
@@ -51,7 +52,9 @@ export async function createVisualizationTurn(
     !visualizationsEnabled(conversation.shop) ||
     conversation.status !== "active" ||
     !conversation.galleryOwnerId ||
-    conversation.galleryOwner?.revokedAt
+    !conversation.galleryOwner ||
+    conversation.galleryOwner.revokedAt ||
+    conversation.galleryOwner.createdAt <= customerContentCutoff()
   )
     return undefined;
   const owner = {
@@ -84,6 +87,8 @@ export async function createVisualizationTurn(
           id: { in: selection.windowIds },
           uploadStatus: "ready",
           deletedAt: null,
+          owner: { revokedAt: null, ...unexpiredMedia() },
+          ...unexpiredMedia(),
         },
       });
       if (count !== selection.windowIds.length)
@@ -111,7 +116,7 @@ export async function createVisualizationTurn(
           id: conversationId,
           status: "active",
           galleryOwnerId: owner.id,
-          galleryOwner: { revokedAt: null },
+          galleryOwner: { revokedAt: null, ...unexpiredMedia() },
         },
       });
       if (!active)
@@ -151,9 +156,14 @@ export async function createVisualizationTurn(
               id: { in: result.windows.map((photo: { id: string }) => photo.id).filter(isMediaId) },
               ownerId: owner.id, uploadStatus: "ready", deletedAt: null,
               owner: { revokedAt: null },
+              ...unexpiredMedia(),
             } });
             result.windows = photos.map((photo) => ({ ...photoDto(photo), analysis: photoAnalysisFacts(photo) }));
             for (const photo of result.windows) verified.add(photo.id);
+          } else if (name === "create_visualization") {
+            await ownedJob(owner.id, result.id);
+          } else if (name === "select_window" || name === "rename_window") {
+            await ownedPhoto(owner.id, result.id);
           }
           return result;
         }
@@ -183,6 +193,8 @@ export async function createVisualizationTurn(
             ownerId: owner.id,
             uploadStatus: "ready",
             deletedAt: null,
+            owner: { revokedAt: null },
+            ...unexpiredMedia(),
             ...(raw.query
               ? { title: { contains: (raw.query as string).trim() } }
               : {}),
@@ -227,18 +239,16 @@ export async function createVisualizationTurn(
             const title = windowTitle(raw.title);
             if (!Number.isSafeInteger(raw.revision) || Number(raw.revision) < 1)
               throw new ConversationError(400, "Use the image revision from its current metadata.");
-            result = await renameWindow(owner.id, id, title, raw.revision as number, assertOwner);
+            result = await renameWindow(owner.id, id, title, raw.revision as number, { conversationId, assertOwner });
           } else {
             exact(raw, ["windowId", "productPath"]);
-            if (
-              typeof raw.productPath !== "string" ||
-              !isStorefrontPagePath(raw.productPath, owner.origin)
-            )
+            const productPath = typeof raw.productPath === "string" ? productPagePath(raw.productPath) : undefined;
+            if (productPath === undefined || productPath !== raw.productPath)
               throw new ConversationError(400, "Send the active product path.");
             result = await startVisualization(owner, conversationId, {
               requestId: receipt.id,
               windowId: id,
-              productPath: raw.productPath,
+              productPath,
             }, assertOwner);
           }
         }

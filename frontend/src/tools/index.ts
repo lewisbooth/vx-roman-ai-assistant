@@ -9,6 +9,7 @@ import {
   removeFromCart,
   setCartQuantity,
   type CartActionResult,
+  type ConfirmClearCart,
 } from "./cart-actions";
 import { getProduct, lookupCatalog, searchProducts } from "./catalog";
 import { isCatalogTool, parseCatalogCall } from "../../../shared/catalog-tools";
@@ -71,6 +72,7 @@ export function createAssistantTools(
   navigation: StorefrontNavigation,
   accessMeasurements?: MeasurementAccess,
   showView?: (view: AssistantView) => Promise<void>,
+  confirmClearCart?: ConfirmClearCart,
 ) {
   let active: AbortController | undefined;
   let disposed = false;
@@ -313,7 +315,7 @@ export function createAssistantTools(
                   "Wait for storefront navigation to finish before changing the cart.",
                 );
               return runCartAction(() =>
-                removeFromCart(call.arguments.lineKeys as string[], request.signal),
+                removeFromCart(call.arguments.lineKeys as string[], request.signal, confirmClearCart),
               );
             }
             case "set_cart_quantity": {
@@ -342,7 +344,7 @@ export function createAssistantTools(
                 throw new Error(
                   "Wait for storefront navigation to finish before changing the cart.",
                 );
-              return runCartAction(() => clearCart(request.signal));
+              return runCartAction(() => clearCart(request.signal, confirmClearCart));
             case "set_measurements": {
               const args = argumentsObject(input, [
                 "width",

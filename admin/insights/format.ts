@@ -1,4 +1,4 @@
-import { isStorefrontPagePath } from "../../shared/journey";
+import { parseNavigationCall } from "../../shared/navigation-tool";
 
 const numberFormat = new Intl.NumberFormat("en-GB", {
   maximumFractionDigits: 2,
@@ -52,15 +52,16 @@ export function storefrontHref(value: string, origin: string): string | null {
   try {
     const storefront = new URL(origin);
     const target = new URL(value, storefront);
-    return storefront.protocol === "https:" &&
-      target.origin === storefront.origin &&
-      !target.username &&
-      !target.password &&
-      !target.search &&
-      !target.hash &&
-      isStorefrontPagePath(target.pathname, storefront.origin)
-      ? target.href
-      : null;
+    if (
+      storefront.protocol !== "https:" ||
+      target.origin !== storefront.origin ||
+      target.username ||
+      target.password ||
+      target.search ||
+      target.hash
+    ) return null;
+    parseNavigationCall({ path: target.pathname });
+    return target.href;
   } catch {
     return null;
   }

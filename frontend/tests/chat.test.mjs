@@ -2908,13 +2908,13 @@ test("a suspended pending turn still allows End Chat while input stays unavailab
     },
   });
   const status = ctx.container.querySelector(".roman-unavailable-bar");
-  assert.equal(status.textContent, "Roman is currently unavailable");
+  assert.equal(status.textContent, "Text chat is currently unavailable");
   assert.equal(ctx.input(), null);
   const end = ctx.container.querySelector(".roman-end-chat");
   assert.equal(end.disabled, false);
   await confirmEnd(ctx);
   await until(() => ctx.endCalls.length === 1, "End Chat was blocked by suspension");
-  assert.equal(ctx.container.querySelector(".roman-unavailable-bar")?.textContent, "Roman is currently unavailable");
+  assert.equal(ctx.container.querySelector(".roman-unavailable-bar")?.textContent, "Text chat is currently unavailable");
 });
 
 test("ending a chat retains its transcript and draft until acknowledged, then starts clean", async (t) => {
