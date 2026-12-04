@@ -646,6 +646,25 @@ test("a stale photo presentation repairs only the terminal answer without repeat
 });
 
 for (const mode of ["text", "voice"]) {
+  test(`${mode} can offer a first upload without any saved-photo tools`, async () => {
+    const photoPresentation = { kind: "upload", suggestedTitle: "Kitchen" };
+    const args = (selection) => JSON.stringify({ message: "Upload your kitchen photo.", photoPresentation: selection, clarification: null });
+    const app = setup([
+      events(terminal("completed", tokens(20, 5), [{ type: "function_call", name: "present_photos", call_id: "foreign-photo",
+        arguments: args({kind: "windows", windowIds: ["abbf52a1-79c2-41b5-aafc-90089c6f3c34"]}) }])),
+      events(terminal("completed", tokens(20, 5), [{ type: "function_call", name: "present_photos", call_id: "first-upload",
+        arguments: args(photoPresentation) }])),
+    ]);
+    const reply = await app.run(undefined, { mode, visualizations: "upload-only" });
+    const tools = app.requests[0][0].tools;
+    assert.equal(tools.some((tool) => ["list_windows", "select_window", "rename_window", "create_visualization"].includes(tool.name)), false);
+    const schema = tools.find((tool) => tool.name === "present_photos").parameters.properties;
+    assert.deepEqual(plain(schema.photoPresentation.properties.kind.enum), ["upload"]);
+    assert.equal(schema.clarification.type, "null");
+    assert.match(JSON.stringify(app.requests[1][0].input), /no saved photos/i);
+    assert.deepEqual(plain(reply.photoPresentation), {...photoPresentation, callId: "first-upload"});
+  });
+
   test(`${mode} photo picker rejects mixed widgets and repairs to one upload carousel`, async () => {
     const photoPresentation = { kind: "upload", suggestedTitle: "Kitchen" };
     const photoReply = {

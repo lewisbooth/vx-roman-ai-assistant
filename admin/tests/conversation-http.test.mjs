@@ -48,6 +48,10 @@ const bundle = await build({
           contents:
             "export const authorizeGallery=(...args)=>mock.galleryAuthorize(...args); export const linkAuthorizedGalleryConversation=(...args)=>mock.galleryLink(...args);",
         }));
+        build.onResolve({ filter: /visualizations\/config\.server$/ }, () => ({ path: "gallery-config", namespace: "gallery-config" }));
+        build.onLoad({ filter: /.*/, namespace: "gallery-config" }, () => ({
+          contents: "export const visualizationsEnabled=(shop)=>shop===mock.galleryEnabledShop;",
+        }));
         build.onResolve(
           { filter: /transcript\.server$/ },
           () => ({ path: "transcript", namespace: "transcript" }),
@@ -140,6 +144,7 @@ function setup() {
     apiBaseUrl: "https://roman.example/api/conversations",
     installationActive: true,
     installationShop: SHOP,
+    galleryEnabledShop: SHOP,
     status: "available",
     assertAvailable: () => {
       if (mock.status === "suspended") throw new api.ServiceUnavailableError();
@@ -452,8 +457,11 @@ test("signed availability reports text suspension without blocking a page observ
     }),
   );
   assert.equal(status.status, 200);
-  assert.deepEqual(await status.json(), { status: "suspended" });
+  assert.deepEqual(await status.json(), { status: "suspended", galleryEnabled: true });
   assert.equal(status.headers.get("Cache-Control"), "no-store");
+  env.mock.galleryEnabledShop = "other.myshopify.com";
+  const noGallery = await run(env.api.availability, request(`/api/storefront/availability?shop=${SHOP}&signature=fixture`, {authorization: false}));
+  assert.deepEqual(await noGallery.json(), { status: "suspended", galleryEnabled: false });
   const blocked = await run(
     env.api.messages,
     request(`/api/conversations/${ID}/messages`, {

@@ -15,6 +15,7 @@ export interface ConversationClientState {
   open: boolean;
   availability: "available" | "degraded" | "suspended";
   availabilityChecked: boolean;
+  galleryEnabled: boolean;
   conversation: ConversationSnapshot | null;
   /** Unacknowledged local text only; never an authoritative or persisted session. */
   optimisticMessage?: ConversationMessage | null;

@@ -184,6 +184,7 @@ export interface ConversationCurrentState {
   /** Deadline for the current timed catalogue question, in Unix milliseconds. */
   catalogueRetry?: { at: number; automatic: boolean };
   hasCustomerReply: boolean;
+  /** Present for a linked Gallery, including null when no photo is selected. */
   selectedWindow?: WindowPhotoDto | null;
   galleryEnabled?: boolean;
 }

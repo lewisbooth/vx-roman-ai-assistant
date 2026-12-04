@@ -8,12 +8,13 @@ import { build } from "esbuild";
 
 const bundle = await build({ stdin: { contents: "export {createGalleryClient} from './frontend/src/visualizations/client'", resolveDir: cwd() }, bundle: true, write: false, format: "cjs", platform: "browser" });
 const ownerId = randomUUID();
+const credential = { ownerId, token: "x".repeat(43), apiBaseUrl: "https://roman.example/api/gallery" };
 const photoId = randomUUID();
 const photo = { id: photoId, title: "Kitchen", revision: 1, width: 1024, height: 1024, createdAt: "2026-10-06T12:00:00Z" };
 const gallery = { enabled: true, liveWindowIds: [photoId], liveVisualizationIds: [], visualizationInventoryComplete: true, windows: [photo], visualizations: [], nextWindowsCursor: null, nextVisualizationsCursor: null };
 function setup(t, respond) {
   const calls = [];
-  const storage = new Map();
+  const storage = new Map([["roman-gallery-v1", JSON.stringify(credential)]]);
   let conversation = { id: randomUUID() };
   let prepared = 0;
   let contextRefreshes = 0;
@@ -22,7 +23,7 @@ function setup(t, respond) {
   const module = { exports: {} };
   const ctx = { module, exports: module.exports, AbortController, AbortSignal, URL, URLSearchParams, crypto: { randomUUID }, FormData, XMLHttpRequest: class {}, navigator: {}, document: { hidden: false, addEventListener() {}, removeEventListener() {} }, localStorage: { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: (key) => storage.delete(key) }, location: { origin: "https://shopify-single-dev.hdecom.com" }, fetch: async (url, init) => {
     calls.push({ url, init });
-    if (url.includes("/apps/roman/gallery")) return Response.json({ credential: { ownerId, token: "x".repeat(43), apiBaseUrl: "https://roman.example/api/gallery" }, gallery });
+    if (url.includes("/apps/roman/gallery")) return Response.json({ credential, gallery });
     if (url.endsWith("/link")) return Response.json({ conversationId: conversation?.id });
     return respond(url, init, calls);
   }, window: {
@@ -42,7 +43,8 @@ function setup(t, respond) {
 }
 test("Gallery capability survives End Chat and reads independently", async (t) => {
   const { client, calls, storage, end } = setup(t, async () => Response.json(gallery));
-  await client.initialize();
+  await client.restore();
+  await Promise.all([client.link(), client.link()]);
   end();
   await client.refresh();
   assert.equal(client.getSnapshot().windows[0].id, photoId);
@@ -54,7 +56,7 @@ test("Gallery capability survives End Chat and reads independently", async (t) =
 test("opening and refreshing Gallery without a chat only reads the shopper's gallery", async (t) => {
   const { client, calls, end } = setup(t, async () => Response.json(gallery));
   end();
-  await client.initialize();
+  await client.restore();
   await client.refresh();
   assert.deepEqual(calls.map(({ url }) => new URL(url, "https://shopify-single-dev.hdecom.com").pathname), [
     "/apps/roman/gallery",
@@ -64,7 +66,7 @@ test("opening and refreshing Gallery without a chat only reads the shopper's gal
 });
 test("forget closes Gallery access and clears the stored credential after a confirmed response", async (t) => {
   const { client, calls, storage } = setup(t, async () => Response.json({ closed: true }));
-  await client.initialize();
+  await client.restore();
   assert.equal(client.getSnapshot().hasAccess, true);
   await client.forget();
   assert.match(calls.at(-1).url, /\/forget$/);
@@ -74,14 +76,14 @@ test("forget closes Gallery access and clears the stored credential after a conf
 });
 test("a verified closed Gallery clears cached metadata on the next authorized read", async (t) => {
   const { client, storage } = setup(t, async () => Response.json({ error: { code: "gallery_closed", message: "This Gallery was closed." } }, { status: 410 }));
-  await client.initialize();
+  await client.restore();
   await assert.rejects(client.refresh(), { message: "This Gallery was closed." });
   assert.equal(storage.has("roman-gallery-v1"), false);
   assert.equal(client.getSnapshot().windows.length, 0);
 });
 test("a closed linked chat does not remove the independent Gallery credential", async (t) => {
   const { client, storage } = setup(t, async () => Response.json({ error: { code: "gone", message: "Please start a new chat." } }, { status: 410 }));
-  await client.initialize();
+  await client.restore();
   const selected = client.getSnapshot().windows[0];
   await assert.rejects(client.select(selected), { message: "Please start a new chat." });
   assert.equal(JSON.parse(storage.get("roman-gallery-v1")).ownerId, ownerId);
@@ -122,7 +124,7 @@ test("an incomplete visualization inventory retains historical receipts until ex
     if (url.includes("/list")) return Response.json({ ...initial, visualizations: [retained] });
     throw new Error("Unexpected gallery request");
   });
-  await client.initialize();
+  await client.restore();
   await client.loadReferences([{ type: "media", kind: "visualization", jobId: historical.id }, { type: "media", kind: "visualization", jobId: failed.id }]);
   await client.refresh();
   assert.ok(queried >= 2);
@@ -237,7 +239,7 @@ test("Gallery refresh removes photos deleted elsewhere and rejects late private-
     if (url.includes(`/media/window/${photoId}`)) return new Promise((resolve) => { finishImage = resolve; });
     return Response.json({ ...gallery, liveWindowIds: [], windows: [] });
   });
-  await client.initialize();
+  await client.restore();
   const image = client.windowSource(photo);
   await nextTick();
   const fetch = calls.find((call) => call.url.includes(`/media/window/${photoId}`));
@@ -256,7 +258,7 @@ test("A chat restore does not treat an earlier in-flight inventory as proof of d
     assert.ok(url.endsWith("/list"));
     return earlierInventory;
   });
-  await client.initialize();
+  await client.restore();
   const earlier = client.refresh();
   await nextTick();
   const restored = client.loadReferences([{type: "media", version: 1, kind: "window", windowId: photoId, title: photo.title, customerIntent: true}]);

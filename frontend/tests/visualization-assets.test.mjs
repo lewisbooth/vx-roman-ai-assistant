@@ -21,6 +21,8 @@ const photos=Array.from({length:20},(_,i)=>({id:id(i+1),title:`Window ${i+1}`,re
 async function until(condition,message){for(let i=0;i<100;i++){if(condition())return;await delay(5);}assert.fail(message);}
 function setup(t,{size=51697,blocked=false}={}){
  const dom=new JSDOM("<div id='mount'></div>",{url:"https://shop.example/",runScripts:"outside-only",pretendToBeVisual:true}),w=dom.window;
+ const credential={ownerId:id(99),token:"a".repeat(43),apiBaseUrl:"https://roman.example/api/gallery"};
+ w.localStorage.setItem("roman-gallery-v1",JSON.stringify(credential));
  Object.assign(w,{Response,Headers,Request,AbortSignal,AbortController});
  const active=new Map(),revoked=new Set(),requests=[],observers=[],deferred=[];let index=0,livePhotos=photos;
  w.URL.createObjectURL=blob=>{const url=`blob:https://shop.example/${++index}`;active.set(url,blob);return url;};
@@ -31,7 +33,7 @@ function setup(t,{size=51697,blocked=false}={}){
  const gallery=()=>({enabled:true,liveWindowIds:livePhotos.map(p=>p.id),liveVisualizationIds:[],visualizationInventoryComplete:true,windows:livePhotos,visualizations:[],nextWindowsCursor:null,nextVisualizationsCursor:null});
  const json=value=>new Response(JSON.stringify(value),{headers:{"content-type":"application/json"}});
  w.fetch=async url=>{
-  if(String(url).includes("/apps/roman/gallery"))return json({credential:{ownerId:id(99),token:"a".repeat(43),apiBaseUrl:"https://roman.example/api/gallery"},gallery:gallery()});
+  if(String(url).includes("/apps/roman/gallery"))return json({credential,gallery:gallery()});
   if(String(url).endsWith("/list"))return json(gallery());
   requests.push(String(url));
   const response=new Response(new Uint8Array(size),{headers:{"content-type":"image/jpeg"}});
@@ -45,7 +47,7 @@ function setup(t,{size=51697,blocked=false}={}){
 }
 
 test("20 concurrent Gallery consumers retain valid URLs through cache eviction and release offscreen, then resolve again",async t=>{
- const f=setup(t);await f.client.initialize();f.mountPhotos();
+ const f=setup(t);await f.client.restore();f.mountPhotos();
  f.observers.forEach(observer=>observer.callback([{isIntersecting:true}]));
  await until(()=>f.mount.querySelectorAll("img").length===20,"all visible consumers should resolve");
  assert.equal(f.active.size,20);assert.equal(f.revoked.size,0);
@@ -61,7 +63,7 @@ test("20 concurrent Gallery consumers retain valid URLs through cache eviction a
 });
 
 test("private URL leases have a bounded count without evicting an existing consumer",async t=>{
- const f=setup(t);await f.client.initialize();
+ const f=setup(t);await f.client.restore();
  const leases=await Promise.all(Array.from({length:65},()=>f.client.windowSource(photos[0])));
  assert.equal(leases.filter(Boolean).length,64);assert.equal(leases.at(-1),null);
  assert.equal(f.active.size,64);assert.equal(f.requests.length,1,"one Blob fetch is shared across concurrent consumers");
@@ -72,7 +74,7 @@ test("private URL leases have a bounded count without evicting an existing consu
 });
 
 test("compressed cache and live consumer bytes are independently bounded",async t=>{
- const f=setup(t,{size:9*1024*1024});await f.client.initialize();
+ const f=setup(t,{size:9*1024*1024});await f.client.restore();
  const leases=await Promise.all(photos.slice(0,8).map(photo=>f.client.windowSource(photo)));
  assert.equal(leases.filter(Boolean).length,7,"live consumers cannot retain more than64MiB of distinct Blob bytes");
  assert.equal(f.active.size,7);assert.equal(f.revoked.size,0);
@@ -84,14 +86,14 @@ test("compressed cache and live consumer bytes are independently bounded",async 
 });
 
 test("late private media responses after disposal cannot allocate URLs",async t=>{
- const f=setup(t,{blocked:true});await f.client.initialize();
+ const f=setup(t,{blocked:true});await f.client.restore();
  const source=f.client.windowSource(photos[0]);await until(()=>f.deferred.length===1,"body should be pending");
  f.client.dispose();f.deferred[0]();
  assert.equal(await source,null);assert.equal(f.active.size,0);assert.equal(f.revoked.size,0);
 });
 
 test("late image resolution after it leaves view releases its unconsumed lease",async t=>{
- const f=setup(t,{blocked:true});await f.client.initialize();f.mountPhotos();
+ const f=setup(t,{blocked:true});await f.client.restore();f.mountPhotos();
  f.observers[0].callback([{isIntersecting:true}]);await until(()=>f.deferred.length===1,"body should be pending");
  f.observers[0].callback([{isIntersecting:false}]);f.deferred[0]();
  await until(()=>f.revoked.size===1,"stale image resolution must release its lease");
@@ -99,7 +101,7 @@ test("late image resolution after it leaves view releases its unconsumed lease",
 });
 
 test("photos deleted in another tab invalidate active leases and reject late media responses",async t=>{
- const f=setup(t,{blocked:true});await f.client.initialize();
+ const f=setup(t,{blocked:true});await f.client.restore();
  const source=f.client.windowSource(photos[0]);await until(()=>f.deferred.length===1,"first body should be pending");f.deferred[0]();
  const lease=await source;assert.ok(lease);assert.equal(f.active.size,1);
  const late=f.client.windowSource(photos[1]);await until(()=>f.deferred.length===2,"second body should be pending");

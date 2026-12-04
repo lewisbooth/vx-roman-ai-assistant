@@ -376,6 +376,25 @@ test("manual availability retry shares its request, retains suspension on failur
   assert.equal([...ctx.timers.values()][0].ms, 10_000);
 });
 
+test("the availability response carries Gallery access independently of text provider health", async (t) => {
+  const ctx = setup(t);
+  assert.equal(ctx.client.getSnapshot().galleryEnabled, false);
+  ctx.client.setOpen(true);
+  for (const [index, result, enabled] of [
+    [0, { status: "available" }, false],
+    [1, { status: "available", galleryEnabled: true }, true],
+    [2, { status: "degraded" }, true],
+    [3, { status: "degraded", galleryEnabled: false }, false],
+  ]) {
+    const checked = ctx.client.retryAvailability();
+    ctx.respondAvailability(index, result);
+    await checked;
+    assert.equal(ctx.client.getSnapshot().availability, result.status);
+    assert.equal(ctx.client.getSnapshot().galleryEnabled, enabled);
+  }
+  assert.equal(ctx.calls.length, 0);
+});
+
 test("SERVICE_UNAVAILABLE from a chat request suspends input before the next status poll", async (t) => {
   const ctx = setup(t);
   const sending = ctx.client.sendMessage("Hello");

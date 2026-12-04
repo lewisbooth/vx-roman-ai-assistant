@@ -614,6 +614,7 @@ export async function createConversation(
   const expiresAt = replay
     ? (await authorizeCredential(conversation.id, token)).expiresAt
     : conversation.credentialExpiresAt;
+  const galleryEnabled = visualizationsEnabled(shop);
   return {
     conversationId: conversation.id,
     token,
@@ -625,12 +626,12 @@ export async function createConversation(
       toolInvocations: [],
       voiceSessions: [],
       voiceTranscripts: [],
-    }, galleryOwnerId ? {
+    }, galleryOwnerId || galleryEnabled ? {
       activeProduct: null,
       pendingQuestion: null,
       hasCustomerReply: false,
-      selectedWindow: null,
-      galleryEnabled: visualizationsEnabled(shop),
+      ...(galleryOwnerId ? { selectedWindow: null } : {}),
+      galleryEnabled,
     } : undefined),
   };
 }
@@ -947,13 +948,9 @@ export async function getCurrentContext(
       galleryOwner: { select: { revokedAt: true } },
     },
   });
-  const galleryEnabled =
-    visualizationsEnabled(conversation.shop) &&
-    !!conversation.galleryOwnerId &&
-    !!conversation.galleryOwner &&
-    !conversation.galleryOwner.revokedAt;
-  const ownerId = conversation.galleryOwner?.revokedAt ? null : conversation.galleryOwnerId;
-  const modelGalleryFacts = !!ownerId && options.modelGalleryFacts !== false;
+  const ownerId = conversation.galleryOwner && !conversation.galleryOwner.revokedAt ? conversation.galleryOwnerId : null;
+  const galleryEnabled = visualizationsEnabled(conversation.shop) && (!conversation.galleryOwnerId || !!ownerId);
+  const modelGalleryFacts = (!!ownerId || galleryEnabled) && options.modelGalleryFacts !== false;
   const { navigation, page, question, customer, caption, speech, mediaIntent } =
     await readCurrentEvidence(transaction, id, !!ownerId);
   const [selectedPhoto, windowCount, jobs] = ownerId
@@ -1057,7 +1054,8 @@ export async function getCurrentContext(
             (part) => part.type === "media" && isCustomerMediaIntent(part),
           )
         ),
-      ...(ownerId ? { selectedWindow, galleryEnabled } : {}),
+      ...(ownerId ? { selectedWindow } : {}),
+      ...(ownerId || galleryEnabled ? { galleryEnabled } : {}),
     } satisfies ConversationCurrentState,
     galleryFacts: modelGalleryFacts
       ? {
@@ -2343,7 +2341,6 @@ export async function finishTurn(
       const { callId, ...selection } = result.photoPresentation;
       if (
         !visualizationsEnabled(conversation.shop) ||
-        !conversation.galleryOwnerId ||
         typeof callId !== "string" ||
         !callId ||
         callId.length > 200 ||
@@ -2367,15 +2364,17 @@ export async function finishTurn(
       if (selectedPhotos?.kind === "upload") {
         // A persisted picker shows the uploads available when it was offered,
         // rather than acquiring later additions each time history is rendered.
-        const photos = await transaction.windowPhoto.findMany({
+        const photos = conversation.galleryOwnerId ? await transaction.windowPhoto.findMany({
           where: { ownerId: conversation.galleryOwnerId, uploadStatus: "ready", deletedAt: null, ...unexpiredMedia() },
           select: { id: true },
           orderBy: [{ createdAt: "desc" }, { id: "desc" }],
           take: MAX_GALLERY_PHOTOS,
-        });
+        }) : [];
         uploadPhotoIds = photos.map((photo) => photo.id);
       }
       if (selectedPhotos?.kind === "windows") {
+        if (!conversation.galleryOwnerId)
+          throw new ConversationError(400, "A linked Gallery is required to display saved photos.");
         const verified = new Set<string>(
           conversation.selectedWindowPhotoId
             ? [conversation.selectedWindowPhotoId]

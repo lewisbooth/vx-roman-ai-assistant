@@ -61,6 +61,7 @@ import {
   visualizationToolDefinitions,
 } from "../visualizations/tool-definitions";
 import type { VisualizationTurn } from "../visualizations/tools.server";
+import { parsePhotoPresentation } from "../../shared/visualizations";
 import { MAX_TURN_TOOL_CALLS } from "./limits.server";
 import {
   FALLBACK_TEXT_MODEL,
@@ -298,7 +299,7 @@ type GenerateReplyOptions = {
   reasoningEffort?: "low" | "medium";
   memory?: ModelMemory;
   recallHistory?: ModelMemory["recall"];
-  visualizations?: VisualizationTurn;
+  visualizations?: VisualizationTurn | "upload-only";
   onDiagnostic?: (event: ModelTurnDiagnostic) => void;
   deadlineAtMonotonicMs?: number;
   onDraft?: (draft: ReplyDraftContent | null) => void;
@@ -329,6 +330,7 @@ export async function generateReply({
   requestedQuoteWasDisclosed,
   chosenProductPath,
 }: GenerateReplyOptions): Promise<ModelReply> {
+  const savedPhotos = visualizations === "upload-only" ? undefined : visualizations;
   const trackTool = async <T>(name: string, action: () => Promise<T>) => {
     onToolActivity?.(name, true);
     try {
@@ -463,11 +465,11 @@ export async function generateReply({
         ]
       : []),
     ...(recallHistory ? [recallHistoryToolDefinition] : []),
-    ...(visualizations ? visualizationToolDefinitions : []),
+    ...(savedPhotos ? visualizationToolDefinitions : []),
     ...[
       askQuestionToolDefinition,
       ...(execute ? [askMeasurementToolDefinition] : []),
-      ...(visualizations ? [presentPhotosToolDefinition] : []),
+      ...(visualizations ? [presentPhotosToolDefinition(!!savedPhotos)] : []),
     ].map((tool) => ({
       ...tool,
       parameters: {
@@ -535,7 +537,7 @@ export async function generateReply({
       if (name === "get_product_configuration" && actions.settledMeasurementQuote)
         return false;
       if (name === "recall_history") return recallCalls < MAX_HISTORY_LOOKUPS;
-      if (isVisualizationTool(name)) return !!visualizations?.allows();
+      if (isVisualizationTool(name)) return !!savedPhotos?.allows();
       return withinToolBudget(name) && actions.allows(name);
     });
     let model = turnModel;
@@ -954,8 +956,12 @@ export async function generateReply({
               /(?![\n\r\t])\p{Cc}/u.test(publicAnswer.message)
             )
               throw new Error("Present photos with message, photoPresentation and clarification; no separate question, answers or measurement. Pickers require clarification:null.");
-            const photoSelection = await visualizations.validatePresentation(publicAnswer.photoPresentation);
+            const photoSelection = savedPhotos
+              ? await savedPhotos.validatePresentation(publicAnswer.photoPresentation)
+              : parsePhotoPresentation(publicAnswer.photoPresentation);
             if (!photoSelection) throw new Error("A photo presentation is required.");
+            if (!savedPhotos && photoSelection.kind !== "upload")
+              throw new Error("There are no saved photos. Offer the upload picker.");
             let questionPresentation: QuestionPresentation | undefined;
             if (publicAnswer.clarification !== null) {
               const clarification = publicAnswer.clarification;
@@ -1185,10 +1191,10 @@ export async function generateReply({
         continue;
       }
       if (isVisualizationTool(call.name)) {
-        if (!visualizations)
+        if (!savedPhotos)
           throw new Error("Photo tools are unavailable for this reply.");
         const result = await trackTool(call.name, () =>
-          visualizations.execute(
+          savedPhotos.execute(
             call.call_id,
             call.name,
             JSON.parse(call.arguments),

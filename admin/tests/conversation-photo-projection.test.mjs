@@ -181,15 +181,27 @@ test("upload pickers persist their complete owner-scoped Gallery snapshot once, 
   try {
     id = (await createTestConversation(repository, shop, origin)).conversationId;
     await database.galleryOwner.createMany({data: [ownerId, otherOwnerId].map((owner) => ({id: owner, shop, origin, tokenHash: randomUUID()}))});
-    await database.conversation.update({where: {id}, data: {galleryOwnerId: ownerId}});
     const finishPicker = async (callId) => {
       const turn = await repository.beginTurn(id, {requestId: randomUUID(), text: "Upload a photo."});
       const result = {status: "complete", text: "Choose an image.", photoPresentation: {callId, kind: "upload", suggestedTitle: null}};
+      if (callId === "first-upload") {
+        assert.equal(turn.snapshot.current.galleryEnabled, true);
+        assert.equal(turn.snapshot.current.selectedWindow, undefined);
+        const state = turn.history.findLast((entry) => entry.source === "application_state");
+        assert.equal(JSON.parse(state.text.slice("Application state: ".length)).gallery.windowCount, 0);
+        await assert.rejects(repository.finishTurn(id, turn.assistantId, {
+          ...result, photoPresentation: {callId, kind: "windows", windowIds: [randomUUID()]},
+        }), /linked Gallery/);
+      }
       assert.equal(await repository.finishTurn(id, turn.assistantId, result), true);
       return {turn, result};
     };
-    const empty = await finishPicker("empty-gallery");
     const readPart = async (assistantId) => JSON.parse((await database.conversationMessage.findUniqueOrThrow({where: {id: assistantId}})).partsJson).find((part) => part.type === "media");
+    const first = await finishPicker("first-upload");
+    assert.deepEqual((await readPart(first.turn.assistantId)).windowIds, []);
+    assert.equal((await database.conversation.findUniqueOrThrow({where: {id}})).galleryOwnerId, null);
+    await database.conversation.update({where: {id}, data: {galleryOwnerId: ownerId}});
+    const empty = await finishPicker("empty-gallery");
     assert.deepEqual((await readPart(empty.turn.assistantId)).windowIds, []);
     const photoStartTime = Date.now() - 60_000;
     const photos = Array.from({length: repository.MAX_GALLERY_PHOTOS}, (_, index) => ({
@@ -212,6 +224,7 @@ test("upload pickers persist their complete owner-scoped Gallery snapshot once, 
     const snapshot = await repository.getSnapshot(id);
     const page = await repository.getHistoryPage(id, snapshot.history.end);
     for (const messages of [snapshot.messages, page.history.entries.map(({message}) => message)]) {
+      assert.deepEqual(messages.find((message) => message.id === first.turn.assistantId).parts.find((part) => part.type === "media").windowIds, []);
       assert.deepEqual(messages.find((message) => message.id === empty.turn.assistantId).parts.find((part) => part.type === "media").windowIds, []);
       assert.deepEqual(messages.find((message) => message.id === populated.turn.assistantId).parts.find((part) => part.type === "media").windowIds, saved.windowIds);
     }

@@ -172,6 +172,7 @@ export function createConversationClient(
     open: false,
     availability: "available",
     availabilityChecked: !isConversationStorefront(window.location.origin),
+    galleryEnabled: false,
     conversation: null,
     optimisticMessage: null,
     pending: false,
@@ -344,22 +345,22 @@ export function createConversationClient(
     return true;
   }
 
-  function setAvailability(availability: ConversationClientState["availability"]) {
-    if (state.availability === availability && state.availabilityChecked) return;
+  function setAvailability(availability: ConversationClientState["availability"], galleryEnabled = state.galleryEnabled) {
+    if (state.availability === availability && state.availabilityChecked && state.galleryEnabled === galleryEnabled) return;
+    const status = { availability, availabilityChecked: true, galleryEnabled };
     const wasSuspended = state.availability === "suspended";
     if (availability === "suspended" && !wasSuspended) {
       recoveryRefreshPending = false;
       if (!activeToolClaimed) toolController?.abort();
       update({
-        availability,
-        availabilityChecked: true,
+        ...status,
         error: null,
       });
       scheduleAvailability();
       schedulePoll();
       return;
     }
-    update({ availability, availabilityChecked: true });
+    update(status);
     if (wasSuspended && availability !== "suspended") {
       if (state.restoring) return;
       if (access) {
@@ -414,7 +415,7 @@ export function createConversationClient(
             result.status === "degraded" ||
             result.status === "suspended")
         )
-          setAvailability(result.status);
+          setAvailability(result.status, typeof result.galleryEnabled === "boolean" ? result.galleryEnabled : undefined);
       } catch {
         // Keep the last confirmed status. A browser or proxy error cannot prove
         // that the text provider is suspended or recovered.

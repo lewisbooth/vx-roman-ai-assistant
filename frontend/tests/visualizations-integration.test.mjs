@@ -70,7 +70,9 @@ async function setup(t, options = {}) {
   const nativeMarkup = nativeProduct ? `<app-provider><main id="main"><main-product update-url="true" product-url="${nativeProduct.path}"><h1>${nativeProduct.title}</h1><dynamic-pricing><form data-dynamic-pricing-form></form></dynamic-pricing></main-product></main></app-provider>` : "";
   const dom = new JSDOM(`<!doctype html>${nativeMarkup}<roman-ai-assistant></roman-ai-assistant>`, {url: "https://shop.example" + (nativeProduct?.path ?? "/products/background"), runScripts: "outside-only", pretendToBeVisual: true});
   const {window} = dom;
-  if (options.galleryRestoreStatus) window.localStorage.setItem("roman-gallery-v1", JSON.stringify(previousGallery));
+  if (options.galleryRestoreStatus || options.saved || options.windows || options.jobs || options.productJobs) {
+    window.localStorage.setItem("roman-gallery-v1", JSON.stringify(previousGallery));
+  }
   Object.assign(window, {Request, Response, Headers});
   if (nativeProduct) window.document.body.classList.add("template-product");
   window.document.documentElement.setAttribute("data-roman-open", "");
@@ -96,7 +98,7 @@ async function setup(t, options = {}) {
   };
   const errors = [], calls = [], sent = [], sentRequestIds = [], voiceAnswers = [], activity = [], listeners = new Set();
   window.console.error = (...args) => errors.push(args);
-  let state = {conversation: options.conversation ?? (options.active ? conversation({active: true}) : null), pending: !!options.pending, restoring: false, error: null, voice: {status: options.voice ? "active" : "idle", muted: false, error: null}};
+  let state = {conversation: options.conversation ?? (options.active ? conversation({active: true}) : null), galleryEnabled: options.enabled ?? true, pending: !!options.pending, restoring: false, error: null, voice: {status: options.voice ? "active" : "idle", muted: false, error: null}};
   let windows = options.windows ?? (options.saved ? [photo()] : []), visualizations = options.jobs ?? [], historicalJobs = options.productJobs ?? [], pendingParts = [];
   let loseStart = !!options.loseStart, loseStatus = !!options.loseStart, loseUploadStatus = !!options.loseUpload;
   let retryRequestId;
@@ -108,6 +110,7 @@ async function setup(t, options = {}) {
     calls.push({path, query: parsed.searchParams, body});
     if (path === "/cart.js") return respond({currency: "GBP", item_count: 0, total_price: 0, items: []});
     if (path === "/apps/roman/gallery") {
+      if (!body.ownerId) await options.onCreateGallery?.();
       if (body.ownerId && options.galleryRestoreStatus) {
         if (options.galleryRestoreStatus === "network") throw new Error("Gallery is unreachable");
         return new Response(JSON.stringify({error: {message: "Gallery could not be restored"}}), {
@@ -203,10 +206,10 @@ async function setup(t, options = {}) {
   const dispose = window.MediaIntegration.mount(container, {logoUrl: "/logo.svg", session,
     navigation: {getSnapshot: () => page, subscribe: () => () => {}, navigate: async () => {}}, onReady() {}, onError: (error) => errors.push(error)});
   t.after(async () => { dispose(); await delay(0); window.close(); assert.deepEqual(errors, []); });
-  if (options.galleryRestoreStatus && options.galleryRestoreStatus !== 410)
+  if (options.galleryRestoreStatus)
     await until(() => calls.some((call) => call.path === "/apps/roman/gallery"), "Saved Gallery was not requested");
-  else if (options.enabled === false) await until(() => calls.some((call) => call.path.endsWith("/product-visualizations")), "Read-only Gallery did not load product metadata");
-  else await until(() => container.querySelector("[data-roman-upload]"), "Independent Gallery bootstrap did not enable the camera");
+  else if (options.enabled === false) await until(() => container.querySelector(".roman-view-nav"), "Roman did not mount");
+  else await until(() => container.querySelector("[data-roman-upload]"), "Media-enabled shop did not offer the camera");
   const camera = () => container.querySelector("[data-roman-upload]");
   const dialog = () => container.querySelector(".roman-visualization-dialog");
   const setText = async (input, text) => { Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(input, text); input.dispatchEvent(new window.Event("input", {bubbles: true})); await delay(0); };
@@ -234,12 +237,21 @@ async function setup(t, options = {}) {
   };
 }
 
-test("a verified erased Gallery can be replaced once on restore", async (t) => {
+test("a verified erased Gallery is replaced only when the shopper submits another upload", async (t) => {
   const ctx = await setup(t, {galleryRestoreStatus: 410});
+  await until(() => !ctx.window.localStorage.getItem("roman-gallery-v1"), "Erased Gallery credential was not discarded");
+  await ctx.selectTab("Gallery");
+  assert.deepEqual(ctx.calls.filter((call) => call.path === "/apps/roman/gallery").map((call) => call.body), [
+    {ownerId: previousGallery.ownerId, token: previousGallery.token},
+  ]);
+  await ctx.selectTab("Chat");
+  await uploadRoom(ctx);
   assert.deepEqual(ctx.calls.filter((call) => call.path === "/apps/roman/gallery").map((call) => call.body), [
     {ownerId: previousGallery.ownerId, token: previousGallery.token}, {},
   ]);
   assert.equal(JSON.parse(ctx.window.localStorage.getItem("roman-gallery-v1")).ownerId, ownerId);
+  ctx.completeUpload();
+  await until(() => ctx.sent.length === 1, "Replacement Gallery did not save the photo");
 });
 
 test("authorization and transport failures leave a saved Gallery credential intact", async (t) => {
@@ -609,7 +621,7 @@ test("missing Chat media is not marked deleted when its reference lookup is unve
   const fail = () => { throw new Error("Media lookup temporarily unavailable"); };
   const fixtures = [
     ["live upload outside the first page", {windows: [photo()], firstPageWindowIds: []}],
-    ["unavailable inventory", {onListRead: fail}],
+    ["unavailable inventory", {windows: [], onListRead: fail}],
     ["inventory is at its cap", {windows: Array.from({length: 100}, (_, index) => ({...photo(), id: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`})), firstPageWindowIds: []}],
   ];
   for (const [label, options] of fixtures) await t.test(label, async (t) => {
@@ -728,7 +740,7 @@ async function uploadRoom(ctx) {
   await submitRoomFile(ctx);
 }
 
-async function submitRoomFile(ctx) {
+async function submitRoomFile(ctx, waitForUpload = true) {
   const picker = ctx.dialog().querySelector('[type="file"]');
   Object.defineProperty(picker, "files", {value: [new ctx.window.File(["photo"], "room.jpg", {type: "image/jpeg"})]});
   picker.dispatchEvent(new ctx.window.Event("change", {bubbles: true})); await ctx.loaded();
@@ -736,8 +748,22 @@ async function submitRoomFile(ctx) {
   assert.equal(ctx.dialog().querySelectorAll('[type="checkbox"]').length, 1, "Only consent remains editable");
   ctx.dialog().querySelector('[type="checkbox"]').click(); await delay(0);
   ctx.dialog().querySelector("form").dispatchEvent(new ctx.window.Event("submit", {bubbles: true, cancelable: true}));
-  await until(() => ctx.xhrs.length === 1, "Upload did not start");
+  if (waitForUpload) await until(() => ctx.xhrs.length === 1, "Upload did not start");
 }
+
+test("a first upload can retry a failed Gallery admission with the same consented file", async (t) => {
+  let starts = 0;
+  const ctx = await setup(t, {onCreateGallery: () => { if (++starts === 1) throw new Error("Gallery temporarily unavailable"); }});
+  ctx.camera().click(); await until(ctx.dialog, "Upload dialog missing");
+  await submitRoomFile(ctx, false);
+  await until(() => buttonWithText(ctx.container, "Retry upload"), "Admission failure did not offer a retry");
+  assert.equal(ctx.xhrs.length, 0);
+  buttonWithText(ctx.container, "Retry upload").click();
+  await until(() => ctx.xhrs.length === 1, "Retry did not send the approved upload", 500);
+  ctx.completeUpload();
+  await until(() => ctx.sent.length === 1, "Successful retry did not continue the chat");
+  assert.equal(starts, 2);
+});
 
 test("new photo analysis follows upload progress, ends as soon as ready and never creates a second advisor turn", async (t) => {
   const ctx = await setup(t, {voice: true});
@@ -876,14 +902,20 @@ test("opening a Gallery upload shows a single fullscreen image with download and
   assert.equal(ctx.xhrs.length, 0);
 });
 
-test("Gallery has no upload button while Chat retains its upload action", async (t) => {
-  const ctx = await setup(t, {active: true});
+test("a text-only product chat can visit the empty Gallery and dismiss the camera without allocating a Gallery", async (t) => {
+  const history = historySnapshot({...conversation({active: true}), messages: [row("shopper", "user", [{type: "text", text: "How wide can this blind be?"}])]});
+  const ctx = await setup(t, {active: true, conversation: history});
+  await until(() => ctx.container.querySelector(".roman-message-user"), "Text-only history did not restore");
   await ctx.selectTab("Gallery");
   assert.equal(ctx.container.querySelector(".roman-gallery-section-heading button"), null);
   await ctx.selectTab("Chat");
   ctx.container.querySelector("[data-roman-upload]").click();
   await until(ctx.dialog, "Chat upload did not open");
   assert.equal(ctx.dialog().querySelector('[type="text"]'), null, "Roman still names ordinary uploads from context");
+  ctx.dialog().querySelector('[aria-label="Close"]').click();
+  await until(() => !ctx.dialog(), "Camera did not dismiss");
+  assert.ok(!ctx.calls.some((call) => call.path.includes("/gallery")), "Passive browsing should not request Gallery storage or metadata");
+  assert.equal(ctx.window.localStorage.getItem("roman-gallery-v1"), null);
 });
 
 test("Gallery hides failed previews and Chat starts an idempotent fresh preview from its original photo and blind", async (t) => {

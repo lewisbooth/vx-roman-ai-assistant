@@ -2,37 +2,40 @@ import { photoPresentationSchema } from "../../shared/visualizations";
 import { askQuestionToolDefinition } from "../../shared/questions";
 
 const nullableText = { type: ["string", "null"] } as const;
-export const presentPhotosToolDefinition = {
-  type: "function",
-  name: "present_photos",
-  strict: true,
-  description:
-    "Finish with image cards when the customer must choose/upload an image, requests to review one, or needs an image-based clarification such as a suspected measurement swap. Windows/purpose reference shows read-only images and may include clarification with the sole question and its quick answers; keep context in message without repeating the question. These cards do not select images or start previews. A clearly inferred photo needs no reference carousel before generation. For upload/selection, show one upload-first picker and set clarification to null: no question or quick answers. Use only saved IDs verified this turn or the current selected upload. No numeric field, product cards or duplicate question. Uploading or selecting an image does not supply workflow intent.",
-  parameters: {
-    type: "object",
-    additionalProperties: false,
-    properties: {
-      photoPresentation: { anyOf: photoPresentationSchema.anyOf.slice(1) },
-      clarification: {
-        description: "A single question with quick answers only beside windows/purpose reference; null for upload, selection or a photo review needing no answer.",
-        anyOf: [
-          { type: "null" },
-          {
-            type: "object",
-            properties: {
-              question: askQuestionToolDefinition.parameters.properties.question,
-              answers: askQuestionToolDefinition.parameters.properties.answers,
+export function presentPhotosToolDefinition(hasGallery: boolean) {
+  const [, windows, upload] = photoPresentationSchema.anyOf;
+  return {
+    type: "function",
+    name: "present_photos",
+    strict: true,
+    description:
+      "Finish with image cards when the customer must choose/upload an image, requests to review one, or needs an image-based clarification such as a suspected measurement swap. Windows/purpose reference shows read-only images and may include clarification with the sole question and its quick answers; keep context in message without repeating the question. These cards do not select images or start previews. A clearly inferred photo needs no reference carousel before generation. For upload/selection, show one upload-first picker and set clarification to null: no question or quick answers. Use only saved IDs verified this turn or the current selected upload. No numeric field, product cards or duplicate question. Uploading or selecting an image does not supply workflow intent.",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        photoPresentation: hasGallery ? { anyOf: [windows, upload] } : upload,
+        clarification: hasGallery ? {
+          description: "A single question with quick answers only beside windows/purpose reference; null for upload, selection or a photo review needing no answer.",
+          anyOf: [
+            { type: "null" },
+            {
+              type: "object",
+              properties: {
+                question: askQuestionToolDefinition.parameters.properties.question,
+                answers: askQuestionToolDefinition.parameters.properties.answers,
+              },
+              required: ["question", "answers"],
+              additionalProperties: false,
             },
-            required: ["question", "answers"],
-            additionalProperties: false,
-          },
-        ],
+          ],
+        } : { type: "null" },
+        message: { type: "string", minLength: 1, maxLength: 1000 },
       },
-      message: { type: "string", minLength: 1, maxLength: 1000 },
+      required: ["photoPresentation", "clarification", "message"],
     },
-    required: ["photoPresentation", "clarification", "message"],
-  },
-} as const;
+  } as const;
+}
 
 export const visualizationToolDefinitions = [
   {

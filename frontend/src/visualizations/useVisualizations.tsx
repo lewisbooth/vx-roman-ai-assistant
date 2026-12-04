@@ -39,9 +39,10 @@ type UploadAttempt = {
 };
 
 /** Gallery resources survive chat clearing; conversation and media keep separate lifetimes. */
-export function useVisualizations({ session, conversation, view, onCustomerIntent, sendMessage, showChat }: {
+export function useVisualizations({ session, conversation, galleryEnabled, view, onCustomerIntent, sendMessage, showChat }: {
   session: ConversationClient;
   conversation: ConversationSnapshot | null;
+  galleryEnabled: boolean;
   view: "chat" | "cart" | "gallery";
   onCustomerIntent: () => void;
   sendMessage: (message: string, requestId?: string) => Promise<void>;
@@ -49,6 +50,7 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
 }) {
   const client = useMemo(() => createGalleryClient(session), [session]);
   const gallery = useSyncExternalStore(client.subscribe, client.getSnapshot);
+  const enabled = gallery.hasAccess ? gallery.enabled : galleryEnabled;
   const analysisNow = usePhotoAnalysisClock(gallery.windows.map((photo) => photo.analysis));
   const [modal, setModal] = useState(false);
   const [modalProduct, setModalProduct] = useState<{path: string; title: string} | undefined>();
@@ -70,7 +72,7 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
   const sourceVersion = JSON.stringify(conversation?.messages.flatMap((message) => message.parts.filter((part) => part.type === "media")) ?? []);
   const referenceRequest = useRef<{ client: typeof client; sourceVersion: string; promise: Promise<void> } | null>(null);
   const [referenceRead, setReferenceRead] = useState<(ChatReferenceRead & { sourceVersion: string }) | null>(null);
-  const currentReferenceRead = referenceRead?.sourceVersion === sourceVersion ? referenceRead : null;
+  const currentReferenceRead = gallery.hasAccess && referenceRead?.sourceVersion === sourceVersion ? referenceRead : null;
   const readReferences = useCallback(() => {
     const existing = referenceRequest.current;
     if (existing?.client === client && existing.sourceVersion === sourceVersion) return existing.promise;
@@ -82,7 +84,7 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
   }, [client, sourceVersion]);
   useEffect(() => {
     mounted.current = true;
-    void client.initialize().catch(() => undefined);
+    void client.restore().catch(() => undefined);
     const ownedUrls = urls.current;
     return () => {
       mounted.current = false;
@@ -100,6 +102,9 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
     };
   }, [client]);
   useEffect(() => {
+    if (view === "gallery") void client.restore().catch(() => undefined);
+  }, [client, view]);
+  useEffect(() => {
     const previous = previousConversation.current;
     previousConversation.current = conversation?.id;
     if (previous && previous !== conversation?.id) {
@@ -110,14 +115,15 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
         return emptyDraft();
       });
     }
-    if (!conversation?.id) { setSelectedWindow(null); return; }
-    void client.initialize().then(() => client.link()).catch(() => undefined);
-  }, [client, conversation?.id]);
+  }, [conversation?.id]);
   useEffect(() => {
-    if (sourceVersion !== "[]") void readReferences();
-  }, [readReferences, sourceVersion]);
+    if (gallery.hasAccess && conversation?.status === "active") void client.link().catch(() => undefined);
+  }, [client, gallery.hasAccess, conversation?.id, conversation?.status]);
   useEffect(() => {
-    if (view !== "gallery") return;
+    if (gallery.hasAccess && sourceVersion !== "[]") void readReferences();
+  }, [gallery.hasAccess, readReferences, sourceVersion]);
+  useEffect(() => {
+    if (!gallery.hasAccess || view !== "gallery") return;
     let disposed = false;
     void readReferences().then(async () => {
       if (!disposed && selectedProductPath && failedProductRead.current === selectedProductPath) {
@@ -126,10 +132,10 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
       }
     }).catch(() => undefined);
     return () => { disposed = true; };
-  }, [client, view, readReferences, selectedProductPath]);
+  }, [client, gallery.hasAccess, view, readReferences, selectedProductPath]);
   useEffect(() => { setSelectedWindow(currentWindowId); }, [currentWindowId]);
   useEffect(() => {
-    if (!selectedProductPath) return;
+    if (!gallery.hasAccess || !selectedProductPath) return;
     let disposed = false;
     // Existing previews stay readable when generation is disabled. This
     // optional lookup is independent of model turns and Gallery pagination.
@@ -137,7 +143,7 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
       if (!disposed) failedProductRead.current = null;
     }).catch(() => { if (!disposed) failedProductRead.current = selectedProductPath; });
     return () => { disposed = true; };
-  }, [client, selectedProductPath]);
+  }, [client, gallery.hasAccess, selectedProductPath]);
   useEffect(() => {
     if (!viewer || gallery.loading) return;
     const exists = viewer.kind === "upload"
@@ -340,7 +346,11 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
     return isDeletedUpload(id) ? [{id, deleted: true}] : [];
   });
   const renderMedia = (part: MediaPart, messageCreatedAt: string): ReactNode => {
-    const missing = (label: string, deleted = currentReferenceRead?.resolved) => deleted ? deletedImageText : currentReferenceRead ? `${label} could not load. Open Gallery to retry.` : `Loading your ${label.toLowerCase()}…`;
+    const missing = (label: string, deleted = currentReferenceRead?.resolved) => {
+      if (deleted) return deletedImageText;
+      if (currentReferenceRead || (!gallery.hasAccess && !gallery.loading)) return `${label} could not load. Open Gallery to retry.`;
+      return `Loading your ${label.toLowerCase()}…`;
+    };
     if (part.kind === "renamed" || part.kind === "outcome") return null;
     if (part.kind === "upload") {
       // Each saved picker owns the uploads offered at that moment. Keep current
@@ -349,12 +359,12 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
         ? referencedWindows(part.windowIds)
         : gallery.windows.filter((photo) => Date.parse(photo.createdAt) <= Date.parse(messageCreatedAt));
       return <WindowCarousel windows={windows} windowSource={client.windowSource}
-        onUpload={() => openUpload(part.suggestedTitle)} uploadDisabled={!gallery.enabled} onSelect={(photo) => { void chooseWindow(photo); }} />;
+        onUpload={() => openUpload(part.suggestedTitle)} uploadDisabled={!enabled} onSelect={(photo) => { void chooseWindow(photo); }} />;
     }
     if (part.kind === "windows") {
       const windows = referencedWindows(part.windowIds);
       return windows.length ? <WindowCarousel windows={windows} windowSource={client.windowSource} referenceOnly={part.purpose === "reference"}
-        onUpload={() => openUpload()} uploadDisabled={!gallery.enabled} onSelect={(photo) => { void chooseWindow(photo); }} /> : <p className="roman-inline-event">{missing("Uploaded images")}</p>;
+        onUpload={() => openUpload()} uploadDisabled={!enabled} onSelect={(photo) => { void chooseWindow(photo); }} /> : <p className="roman-inline-event">{missing("Uploaded images")}</p>;
     }
     if (part.kind === "window") {
       const photo = gallery.windows.find((item) => item.id === part.windowId);
@@ -366,7 +376,7 @@ export function useVisualizations({ session, conversation, view, onCustomerInten
       onRetry={retryConversation ? async (item, requestId) => { activity(); await client.retry(item, retryConversation, requestId); } : undefined} /> : <p className="roman-inline-event">{missing("Visualization")}</p>;
   };
   return {
-    enabled: gallery.enabled, openUpload, renderMedia, productPreviews,
+    enabled, openUpload, renderMedia, productPreviews,
     analyzingRoom: conversation?.status === "active" && gallery.windows.some((photo) => photoAnalysisProgress(photo.analysis, analysisNow) !== null && (attempts.some((attempt) => attempt.conversationId === conversation.id && attempt.photo?.id === photo.id) || conversation.messages.some((message) => message.parts.some((part) => part.type === "media" && part.kind === "window" && part.customerIntent && part.windowId === photo.id)))),
     galleryView: <VisualizationGallery {...gallery} error={mediaError ?? gallery.error} selectedWindowId={selectedWindow} windowSource={client.windowSource} beforeSource={client.beforeSource} resultSource={client.resultSource}
       onForget={gallery.hasAccess ? client.forget : undefined}

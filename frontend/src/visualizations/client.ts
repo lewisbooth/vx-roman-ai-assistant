@@ -62,6 +62,7 @@ export function createGalleryClient(session: ConversationClient) {
   let state: State = { ...emptyGallery, loading: false, error: null, persistent: true, hasAccess: false };
   let access: GalleryCredential | null = null;
   let boot: Promise<void> | undefined;
+  let linkedChat: { owner: GalleryCredential; id: string; request: Promise<unknown> } | undefined;
   let disposed = false;
   const lifetime = new AbortController();
   let credentialLifetime = new AbortController();
@@ -87,6 +88,7 @@ export function createGalleryClient(session: ConversationClient) {
   function clearAccess(previous: GalleryCredential, removeStored: boolean) {
     if (access !== previous) return;
     access = null;
+    linkedChat = undefined;
     credentialLifetime.abort();
     credentialLifetime = new AbortController();
     if (removeStored && sameCredential(saved(), previous)) {
@@ -101,8 +103,10 @@ export function createGalleryClient(session: ConversationClient) {
     update({ ...emptyGallery, loading: false, error: null, hasAccess: false });
   }
   function onStorage(event: StorageEvent) {
-    if (!access || event.key !== STORAGE_KEY || !sameCredential(readSavedCredential(event.oldValue), access)) return;
-    if (!sameCredential(readSavedCredential(event.newValue), access)) clearAccess(access, false);
+    if (event.key !== STORAGE_KEY) return;
+    const next = readSavedCredential(event.newValue);
+    if (access && sameCredential(readSavedCredential(event.oldValue), access) && !sameCredential(next, access)) clearAccess(access, false);
+    if (!access && next) void restore().catch(() => undefined);
   }
   async function readJson(url: string, init: RequestInit = {}) {
     if (disposed) throw new Error("Roman has been removed.");
@@ -120,17 +124,23 @@ export function createGalleryClient(session: ConversationClient) {
     init.signal?.throwIfAborted();
     return value;
   }
-  async function bootstrap() {
-    const restore = saved();
+  async function bootstrap(allowCreate: boolean) {
+    const previous = saved();
+    // Re-read storage under the cross-tab lock. Another tab may have created or forgotten a Gallery.
+    if (!previous && !allowCreate) { update({ loading: false }); return; }
     const url = new URL("/apps/roman/gallery", location.origin);
     url.searchParams.set("storefront_origin", location.origin);
     const requestGallery = (body: { ownerId: string; token: string } | Record<string, never>) =>
       readJson(url.href, { method: "POST", mode: "same-origin", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     let value: unknown;
     try {
-      value = await requestGallery(restore ? { ownerId: restore.ownerId, token: restore.token } : {});
+      value = await requestGallery(previous ? { ownerId: previous.ownerId, token: previous.token } : {});
     } catch (error) {
-      if (!restore || disposed || !(error instanceof SessionRequestError) || error.status !== 410) throw error;
+      if (!previous || disposed || !(error instanceof SessionRequestError) || error.status !== 410) throw error;
+      if (sameCredential(saved(), previous)) {
+        try { localStorage.removeItem(STORAGE_KEY); } catch { update({ persistent: false }); }
+      }
+      if (!allowCreate) { update({ loading: false, error: null }); return; }
       value = await requestGallery({});
     }
     if (disposed) throw new Error("Roman has been removed.");
@@ -139,23 +149,27 @@ export function createGalleryClient(session: ConversationClient) {
     persist(access);
     lastFullRefresh = Date.now();
     update({ ...value.gallery, loading: false, error: null, hasAccess: true });
-    if (session.getSnapshot().conversation) await link();
     schedule();
   }
-  async function initialize() {
+  async function initialize(allowCreate: boolean) {
     if (disposed) throw new Error("Roman has been removed.");
-    if (access) return;
+    if (access || !allowCreate && !saved()) return;
+    if (boot) {
+      await boot;
+      if (access || !allowCreate) return;
+    }
     if (!boot) {
       update({ loading: true });
-      const operation = async () => { await bootstrap(); };
+      const operation = () => bootstrap(allowCreate);
       const locked = async () => { if (navigator.locks) await navigator.locks.request(STORAGE_KEY, operation); else await operation(); };
       boot = locked().catch((error: unknown) => { update({ loading: false, error: error instanceof Error ? error.message : "Your gallery could not be loaded." }); throw error; }).finally(() => { boot = undefined; });
     }
     return boot;
   }
+  const restore = () => initialize(false);
   async function api(operation: string, body?: unknown, signal?: AbortSignal) {
     if (disposed) throw new Error("Roman has been removed.");
-    if (!access) await initialize();
+    if (!access) await restore();
     if (disposed) throw new Error("Roman has been removed.");
     if (!access) throw new Error("Your gallery is unavailable.");
     const owner = access;
@@ -177,7 +191,16 @@ export function createGalleryClient(session: ConversationClient) {
     if (disposed) throw new Error("Roman has been removed.");
     const conversation = await session.ensureMediaConversation();
     if (disposed) throw new Error("Roman has been removed.");
-    await api("link", conversation);
+    if (!access) await restore();
+    if (!access) throw new Error("Your gallery is unavailable.");
+    if (linkedChat?.owner !== access || linkedChat.id !== conversation.conversationId) {
+      const request = api("link", conversation).catch((error: unknown) => {
+        if (linkedChat?.request === request) linkedChat = undefined;
+        throw error;
+      });
+      linkedChat = { owner: access, id: conversation.conversationId, request };
+    }
+    await linkedChat.request;
     return conversation;
   }
   function acceptUpload(value: unknown) {
@@ -278,7 +301,8 @@ export function createGalleryClient(session: ConversationClient) {
   async function refresh(windowsCursor?: string, jobsCursor?: string) {
     if (refreshing && !windowsCursor && !jobsCursor) return refreshing;
     const operation = async () => {
-      await initialize();
+      await restore();
+      if (!access) return null;
       const query = new URLSearchParams();
       if (windowsCursor) query.set("windowsCursor", windowsCursor);
       if (jobsCursor) query.set("jobsCursor", jobsCursor);
@@ -376,7 +400,7 @@ export function createGalleryClient(session: ConversationClient) {
   }
 
   async function asset(type: "window" | "before" | "result", id: string) {
-    await initialize();
+    await restore();
     const owner = access;
     if (!isMediaId(id) || !owner || disposed) return null;
     const key = `${type}/${id}`;
@@ -478,15 +502,15 @@ export function createGalleryClient(session: ConversationClient) {
     },
     getSnapshot: () => state,
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
-    initialize, refresh, link,
+    restore, refresh, link,
     async loadProductVisualizations(input: string) {
       const productPath = parseProductPath(input);
       if (productRead?.path === productPath) return productRead.promise;
       productRead?.controller.abort();
       const controller = new AbortController();
       const operation = async () => {
-        await initialize();
-        if (controller.signal.aborted) return;
+        await restore();
+        if (!access || controller.signal.aborted) return;
         const known = new Map(state.visualizations.filter((item) => item.productPath === productPath && item.status === "completed").map((item) => [item.id, item]));
         await readMedia(`product-visualizations?${new URLSearchParams({ productPath })}`, undefined, (value, excluded) => {
           if (!record(value) || value.productPath !== productPath || !Array.isArray(value.visualizations) || value.visualizations.length > 500 || !value.visualizations.every((item) => job(item) && item.productPath === productPath && item.status === "completed" && item.resultAvailable) || new Set(value.visualizations.map((item) => item.id)).size !== value.visualizations.length) throw new Error("Roman received invalid product previews.");
@@ -563,13 +587,22 @@ export function createGalleryClient(session: ConversationClient) {
       onChecking: () => void;
       onProgress: (percentage: number) => void;
     }): Promise<UploadStatus> {
+      const current = session.getSnapshot().conversation;
+      scope.throwIfAborted();
+      if (current?.id !== input.conversationId || current.status !== "active") throw new Error("This chat has ended.");
+      try {
+        await initialize(true);
+      } catch (error) {
+        // The photo has not left the browser. An explicit retry can safely reopen the Gallery.
+        scope.throwIfAborted();
+        lifetime.signal.throwIfAborted();
+        return { status: "not_found", error: error instanceof Error ? error.message : "Your Gallery could not be opened." };
+      }
+      scope.throwIfAborted();
       if (retry) {
         const status = await recoverUpload(input.requestId, scope);
         if (status.status !== "not_found") return status;
       }
-      const current = session.getSnapshot().conversation;
-      scope.throwIfAborted();
-      if (current?.id !== input.conversationId || current.status !== "active") throw new Error("This chat has ended.");
       const conversation = await link();
       scope.throwIfAborted();
       lifetime.signal.throwIfAborted();

@@ -645,7 +645,7 @@ function Assistant({
   ]);
 
   const visualization = useVisualizations({
-    session, conversation: state.conversation, view,
+    session, conversation: state.conversation, galleryEnabled: state.galleryEnabled, view,
     onCustomerIntent: () => { setCustomerTurnStarted(true); following.current = true; },
     sendMessage, showChat: () => showView("chat"),
   });

@@ -581,7 +581,7 @@ async function completeTurn(
       recallHistory: memory?.recall,
       visualizations: turn.resumeQuestion || !initial?.galleryEnabled
         ? undefined
-        : await createVisualizationTurn(id, assistantId, signal),
+        : initial.selectedWindow === undefined ? "upload-only" : await createVisualizationTurn(id, assistantId, signal),
       onDiagnostic: (event) => metrics.diagnostic(event),
       deadlineAtMonotonicMs,
       onDraft: !turn.voiceId && turn.events ? (draft) => {
