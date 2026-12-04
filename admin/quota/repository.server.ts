@@ -1,10 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import { Prisma, type RomanQuotaSettings } from "@prisma/client";
-import { ConversationError, QuotaError, UnlinkedShopperError } from "../conversations/errors.server";
+import { ConversationError, QuotaError, ServiceUnavailableError, UnlinkedShopperError } from "../conversations/errors.server";
 import prisma from "../db.server";
 import { lockSqlResource } from "../sql-lock.server";
-import { readQuotaSpend } from "./spend.server";
+import { readQuotaSpend, readSessionExposureUsd } from "./spend.server";
 import { hasStorefrontCapacity } from "./storefront-capacity.server";
+import { assertTextSpendAdmission, type TextSpendSnapshot } from "./text-spend.server";
 
 const hourMs = 60 * 60_000;
 const idleMs = 30 * 60_000;
@@ -138,9 +140,16 @@ function checkSpend(settings: QuotaSettings, rollingUsd: number, sessionUsd: num
   if (reachedSpend(sessionUsd, settings.sessionSpendUsd)) throw new QuotaError("session_spend");
 }
 
+export type AdvisorSpendContext = {
+  sessionId: string;
+  sessionUsd: number;
+  sessionSpendReadAt: number;
+};
+
 async function admitProfile(
   tx: Prisma.TransactionClient, profileId: string, at?: Date, activity: "newWork" | "reservedVoice" = "newWork",
-) {
+  text?: TextSpendSnapshot,
+): Promise<AdvisorSpendContext & { admittedAt: Date }> {
   // Serialize rollover and idle-clock changes per browser. Unrelated shoppers
   // share a lock only when they compete for a new global admission.
   const [profile] = await tx.$queryRaw<{ shop: string; now: Date }[]>`
@@ -152,19 +161,25 @@ async function admitProfile(
   if (!profile) throw new Error("Roman session profile does not exist.");
   let now = at ?? profile.now;
   const current = await latestSession(tx, profileId);
+  const sessionSpendReadAt = performance.now();
   if (current && now.getTime() - current.lastActivityAt.getTime() < idleMs) {
-    const [row, spend] = await Promise.all([
-      settingsRow(tx), readQuotaSpend(tx, { now, sessionId: current.id }),
-    ]);
-    // A confirmed customer utterance refreshes the existing voice visit. Its
-    // provider call already holds the maximum charge in the ledger.
-    const newWork = activity === "newWork";
-    checkSpend(settingsDto(row),
-      spend.rollingUsd + (newWork ? spend.rollingReservedUsd : 0),
-      spend.sessionUsd + (newWork ? spend.sessionReservedUsd : 0));
+    let sessionUsd: number;
+    if (text) {
+      sessionUsd = await readSessionExposureUsd(tx, current.id, Prisma.sql`SYSUTCDATETIME()`);
+      assertTextSpendAdmission(text, sessionUsd);
+    } else {
+      const [row, spend] = await Promise.all([
+        settingsRow(tx), readQuotaSpend(tx, { now, sessionId: current.id }),
+      ]);
+      // Live voice already holds the maximum charge up front. Its confirmed
+      // captions refresh the visit without denying spend it has already reserved.
+      const newWork = activity === "newWork";
+      sessionUsd = spend.sessionUsd + (newWork ? spend.sessionReservedUsd : 0);
+      checkSpend(settingsDto(row), spend.rollingUsd + (newWork ? spend.rollingReservedUsd : 0), sessionUsd);
+    }
     if (now > current.lastActivityAt)
       await tx.romanSession.update({ where: { id: current.id }, data: { lastActivityAt: now } });
-    return { sessionId: current.id, admittedAt: now };
+    return { sessionId: current.id, admittedAt: now, sessionUsd, sessionSpendReadAt };
   }
 
   // Hold the singleton row until both this reservation and the caller's new
@@ -180,7 +195,7 @@ async function admitProfile(
   const session = await tx.romanSession.create({
     data: { id: randomUUID(), profileId, startedAt: now, lastActivityAt: now }, select: { id: true },
   });
-  return { sessionId: session.id, admittedAt: now };
+  return { sessionId: session.id, admittedAt: now, sessionUsd: 0, sessionSpendReadAt };
 }
 
 export async function admitRomanSession(
@@ -222,6 +237,15 @@ export async function assertTurnQuota(
   if (!chat.romanProfileId) throw new UnlinkedShopperError();
   const { admittedAt } = await admitProfile(tx, chat.romanProfileId, now, activity);
   return admittedAt;
+}
+
+/** Text reuses the already authenticated, claimed head and binds the initiating visit once. */
+export function admitAdvisorTurn(
+  tx: Prisma.TransactionClient, profileId: string | null, snapshot: TextSpendSnapshot | null,
+) {
+  if (!profileId) throw new UnlinkedShopperError();
+  if (!snapshot) throw new ServiceUnavailableError();
+  return admitProfile(tx, profileId, undefined, "newWork", snapshot);
 }
 
 export function enforceTurnQuota(conversationId: string, now?: Date) {

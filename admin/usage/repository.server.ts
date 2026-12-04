@@ -1,6 +1,6 @@
 import { Prisma } from "@prisma/client";
 import prisma from "../db.server";
-import { settleTextSpend } from "../quota/reservation.server";
+import { recordTextSpend } from "../quota/reservation.server";
 import { lockSqlResource } from "../sql-lock.server";
 import type { ModelUsageReceipt, ModelUsageUpdate, VoiceUsage } from "./contracts";
 
@@ -42,16 +42,18 @@ export async function recordModelUsage(
   else await prisma.$transaction(write, { isolationLevel: "ReadCommitted" });
 }
 
-/** Store the physical receipts and settle the one turn allowance together. */
+/** Store physical receipts and one priced charge atomically. */
 export async function recordReplyModelUsage(
   conversationId: string,
   assistantId: string,
+  sessionId: string,
   receipts: readonly ModelUsageReceipt[],
   quotaUsd: number,
 ) {
+  if (!receipts.length) return;
   await prisma.$transaction(async tx => {
     await writeModelUsage(tx, conversationId, assistantId, receipts, false);
-    await settleTextSpend(assistantId, conversationId, quotaUsd, tx);
+    await recordTextSpend(tx, { id: assistantId, conversationId, sessionId, usd: quotaUsd });
   }, { isolationLevel: "ReadCommitted" });
 }
 

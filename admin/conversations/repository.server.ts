@@ -129,7 +129,8 @@ import {
 } from "../voice/repository.server";
 import prisma from "../db.server";
 import { hasStorefrontAccess, installationEnabled, installationScope, OFFLINE_SESSION_ID_PREFIX } from "../storefront-installation.server";
-import { admitRomanSession, assertTurnQuota } from "../quota/repository.server";
+import { admitAdvisorTurn, admitRomanSession, assertTurnQuota, type AdvisorSpendContext } from "../quota/repository.server";
+import { getTextSpendSnapshot } from "../quota/text-spend.server";
 import { lockSqlResource } from "../sql-lock.server";
 import { withConversationWrite } from "./transaction.server";
 import {
@@ -137,7 +138,7 @@ import {
   scanProductVisit,
 } from "../guides/product-page.server";
 import { GUIDE_SESSION_TTL_MS } from "../guides/session.server";
-import { ConversationError, StaleMeasurementGuideError } from "./errors.server";
+import { ConversationError, ServiceUnavailableError, StaleMeasurementGuideError } from "./errors.server";
 import { readCurrentEvidence, readPageObservationRows } from "./current-evidence.server";
 import { PRIMARY_TEXT_MODEL } from "./availability.server";
 import { MAX_TURN_TOOL_CALLS } from "./limits.server";
@@ -1597,17 +1598,17 @@ export type TurnWriter = <T>(
 
 type StartedTurn = {
   snapshot: ConversationSnapshot;
-  assistantId: string | null;
   history: ModelMessage[];
   memory?: ModelMemory;
   origin: string;
   guidePage?: ReturnType<typeof latestProductPage>;
   chosenProductPath?: string;
-};
+} & ({ assistantId: null; spend?: never } | { assistantId: string; spend: AdvisorSpendContext });
 
 type ReplyPreparation = Omit<StartedTurn, "snapshot" | "assistantId"> & {
   assistantId: string;
   current: ConversationCurrentState;
+  spend: AdvisorSpendContext;
 };
 
 type AcceptedTurn = {
@@ -1621,6 +1622,7 @@ type TurnClaim = {
   assistantId: string;
   recallSequence: number;
   now: Date;
+  spend: AdvisorSpendContext;
   chosenProductPath?: string;
 };
 
@@ -1661,6 +1663,7 @@ async function prepareAdmittedTurn(
     current: context.current,
     guidePage: visit.page,
     assistantId,
+    spend: claim.spend,
     history,
     ...(chosenProductPath ? { chosenProductPath } : {}),
     memory: {
@@ -1804,6 +1807,12 @@ export async function beginTurn(
   const canAcknowledgeCompactly = ({ conversation, userId }: TurnClaim) =>
     fromRevision !== undefined && conversation.revision === fromRevision + 1 &&
     userId !== null && !selectedProduct && !conversation.selectedWindowPhotoId;
+  // The first sample can load outside the write transaction. If unavailable,
+  // only new work is refused below, after existing request IDs are checked.
+  const spendSnapshot = await getTextSpendSnapshot().catch((error: unknown) => {
+    if (error instanceof ServiceUnavailableError) return null;
+    throw error;
+  });
   // Bound the wait for a pooled SQL connection separately from transaction work.
   const admitted = await write(() => withConversationWrite(id, async (transaction): Promise<StartedTurn | TurnClaim> => {
     const slots = voiceId ? 1 : 2;
@@ -1910,7 +1919,7 @@ export async function beginTurn(
     const userId = voiceId ? null : randomUUID();
     const assistantId = randomUUID();
     // A replay returns above. A refusal rolls back this new turn claim.
-    const now = await assertTurnQuota(transaction, id);
+    const { admittedAt: now, ...spend } = await admitAdvisorTurn(transaction, updated.romanProfileId, spendSnapshot);
     await transaction.conversationMessage.createMany({
       data: [
         ...(userId
@@ -1948,6 +1957,7 @@ export async function beginTurn(
       assistantId,
       recallSequence: voiceTurn?.throughSequence ?? firstSequence,
       now,
+      spend,
       chosenProductPath,
     };
     // Gallery and voice evidence also changes independently of the text revision.

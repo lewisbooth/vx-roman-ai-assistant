@@ -16,7 +16,7 @@ import type {
   ConversationTurnFinished,
   SendMessageInput,
 } from "../../shared/conversation";
-import { ConversationError, prismaRequestErrorCode, prismaWriteConflictCode, QuotaError, StaleMeasurementGuideError } from "./errors.server";
+import { ConversationError, prismaRequestErrorCode, prismaWriteConflictCode, QuotaError, ServiceUnavailableError, StaleMeasurementGuideError } from "./errors.server";
 import { TurnMetrics, type TurnDatabaseOperation } from "./turn-metrics.server";
 import {
   assertServiceAvailable,
@@ -34,6 +34,7 @@ import {
   type ModelReply,
 } from "./model.server";
 import { createTextSpendAllowance } from "../usage/text-allowance.server";
+import type { AdvisorSpendContext } from "../quota/repository.server";
 import { executeMeasurementTool } from "../measurements/service.server";
 import { latestQuestion, type QuestionPart } from "../../shared/questions";
 import type { ProductGuideKind } from "../../shared/product-guides";
@@ -351,7 +352,7 @@ export async function startTurn(
         }
         await completeTurn(
           id, accepted.assistantId, prepared.history, prepared.origin, turn,
-          prepared.current, prepared.guidePage, prepared.memory, prepared.chosenProductPath,
+          prepared.current, prepared.guidePage, prepared.spend, prepared.memory, prepared.chosenProductPath,
         );
       };
       setImmediate(() => { void runAccepted(); });
@@ -373,6 +374,7 @@ export async function startTurn(
       turn,
       started.snapshot.current,
       started.guidePage,
+      started.spend,
       started.memory,
       started.chosenProductPath,
     );
@@ -393,6 +395,7 @@ async function completeTurn(
   turn: ActiveTurn,
   initial: ConversationCurrentState,
   initialPage: Awaited<ReturnType<typeof getGuideProductPage>>,
+  spendContext: AdvisorSpendContext,
   memory?: ModelMemory,
   chosenProductPath?: string,
 ): Promise<ModelReply | undefined> {
@@ -465,7 +468,7 @@ async function completeTurn(
     | (Parameters<GuideReuse["read"]>[0] & { pageId: string; sourceAssistantId: string })
     | undefined;
   const allowance = createTextSpendAllowance({
-    id: assistantId, conversationId: id, maxDurationMs: turnBudgetMs, signal,
+    id: assistantId, conversationId: id, ...spendContext, signal,
   }, persist);
   let closingAllowance: ReturnType<typeof allowance.close> | undefined;
   const closeAllowance = () => closingAllowance ??= allowance.close().catch((error: unknown) => {
@@ -687,7 +690,7 @@ async function completeTurn(
         requestId: turn.requestId,
         text: "",
         status: "failed" as const,
-        error: error instanceof QuotaError ? error.message : isServiceSuspended()
+        error: error instanceof QuotaError || error instanceof ServiceUnavailableError ? error.message : isServiceSuspended()
           ? UNAVAILABLE_MESSAGE
           : "Roman could not finish this reply. Please send another message to continue.",
         model: TEXT_MODEL,
@@ -804,6 +807,7 @@ export async function runVoiceDelegation(
       turn,
       started.snapshot.current,
       started.guidePage,
+      started.spend,
       started.memory,
       started.chosenProductPath,
     );

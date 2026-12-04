@@ -99,14 +99,14 @@ export default function QuotaPage() {
             <strong>{estimatedUsd(reservedLast24HoursUsd, "cents")}</strong>
           </s-paragraph>
           <s-paragraph color="subdued">
-            Admission uses a trailing 24-hour window plus outstanding provider
-            reservations. An unconfirmed charge keeps its reservation until
-            settlement or the end of its exposure window.
+            Admission uses a trailing 24-hour window. Text estimates help enforce
+            the limits before they appear here as recorded spend. Other provider
+            work can hold a reservation until settlement or expiry.
           </s-paragraph>
           {unpricedLast24Hours > 0 && (
             <s-paragraph>
               Usage records without a price estimate: {unpricedLast24Hours}.
-              Provider reservations cover unconfirmed requests sent by this release.
+              Unconfirmed work can count against the backstop as an estimate or reservation.
             </s-paragraph>
           )}
         </s-stack>
@@ -116,7 +116,8 @@ export default function QuotaPage() {
           <input type="hidden" name="revision" value={settings.revision} />
           <s-stack gap="base">
             <s-paragraph>
-              Set a limit to zero to pause the activity it controls immediately.
+              Set a limit to zero to pause the activity it controls. Text spend
+              changes can take a few seconds to reach every replica.
             </s-paragraph>
             <s-number-field
               label="New sessions per 60 minutes"

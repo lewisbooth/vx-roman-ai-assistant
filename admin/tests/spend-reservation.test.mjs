@@ -18,8 +18,9 @@ const bundle = await build({
   bundle: true, write: false, format: "cjs", platform: "node", external: ["@prisma/client"],
 });
 const previousGlobal = global.prismaGlobal;
-let fixture, first, second, api;
-let reserveProviderSpend, settleProbeSpend, releaseUnsentProviderSpend, settleProviderSpend, readQuotaSpend, rollingSpendMs;
+let fixture, first, second;
+let reserveProviderSpend, settleProbeSpend, releaseUnsentProviderSpend, settleProviderSpend;
+let recordTextSpend, readQuotaSpend, rollingSpendMs;
 
 before(async () => {
   fixture = await createTestDatabase();
@@ -30,8 +31,8 @@ before(async () => {
   new Function("require", "module", "exports", bundle.outputFiles[0].text)(
     createRequire(import.meta.url), module, module.exports,
   );
-  api = module.exports;
-  ({ reserveProviderSpend, settleProbeSpend, releaseUnsentProviderSpend, settleProviderSpend, readQuotaSpend, rollingSpendMs } = api);
+  ({ reserveProviderSpend, settleProbeSpend, releaseUnsentProviderSpend, settleProviderSpend,
+    recordTextSpend, readQuotaSpend, rollingSpendMs } = module.exports);
 });
 after(async () => {
   global.prismaGlobal = previousGlobal;
@@ -135,19 +136,24 @@ test("missing usage retains the original visit's hold and priced usage is charge
   assert.equal(estimated.sessionUsd, 0.10);
 });
 
-test("one allowance grows by the delta, follows the originating visit and closes only once", async () => {
+test("text charges belong to the originating visit and replay without creating a hold", async () => {
   await first.romanQuotaSettings.update({ where: { id: 1 }, data: { hardSpendUsd: 100, sessionSpendUsd: 2 } });
   const profileId = randomUUID();
+  const otherProfileId = randomUUID();
   const conversationId = randomUUID();
   const id = randomUUID();
   const shop = "test.myshopify.com";
   const origin = `https://${shop}`;
   const now = Date.now();
-  await first.romanProfile.create({ data: { id: profileId, shop, origin, tokenHash: randomUUID() } });
-  const visit = (ms) => first.romanSession.create({ data: {
-    id: randomUUID(), profileId, startedAt: new Date(now + ms), lastActivityAt: new Date(now + ms),
+  await first.romanProfile.createMany({ data: [profileId, otherProfileId].map(id => ({
+    id, shop, origin, tokenHash: randomUUID(),
+  })) });
+  const visit = (id, ms) => first.romanSession.create({ data: {
+    id: randomUUID(), profileId: id, startedAt: new Date(now + ms), lastActivityAt: new Date(now + ms),
   } });
-  const originating = await visit(-3_000);
+  const originating = await visit(profileId, -3_000);
+  const later = await visit(profileId, -1_000);
+  const other = await visit(otherProfileId, -3_000);
   await first.conversation.create({ data: {
     id: conversationId, romanProfileId: profileId, shop, origin, credentialHash: randomUUID(),
     credentialExpiresAt: new Date(now + 60_000),
@@ -156,27 +162,59 @@ test("one allowance grows by the delta, follows the originating visit and closes
     id, conversationId, requestId: randomUUID(), sequence: 0, role: "assistant",
     status: "pending", createdAt: new Date(now - 2_000),
   } });
-  const request = { id, conversationId, usd: 0.4, preferredUsd: 0.75, maxDurationMs: 90_000 };
-  await assert.rejects(api.reserveTextSpend({ ...request, id: randomUUID() }), {
-    status: 410, message: "Please start a new chat to continue with Roman.",
-  });
-  assert.deepEqual(await Promise.all([api.reserveTextSpend(request), api.reserveTextSpend(request)]), [0.75, 0.75]);
-  await assert.rejects(reserveProviderSpend({ id, kind: "probe", usd: 0.75, maxDurationMs: 90_000 }),
-    /already bound or closed/);
-  await visit(-1_000);
-  assert.equal(await api.reserveTextSpend({ ...request, usd: 1.8, preferredUsd: 2.25 }), 1.8);
-  await assert.rejects(api.reserveTextSpend({ ...request, usd: 2.05, preferredUsd: 2.25 }), { reason: "session_spend" });
-  const reserved = await first.providerSpendReservation.findUniqueOrThrow({ where: { id } });
-  assert.equal(reserved.sessionId, originating.id);
-  assert.equal(reserved.kind, "text");
-  assert.equal(Number(reserved.reservedUsd), 1.8);
+  const request = { id, conversationId, sessionId: originating.id, usd: 0.25 };
+  const write = (db, patch = {}) => db.$transaction(tx => recordTextSpend(tx, { ...request, ...patch }));
+  await assert.rejects(write(first, { id: randomUUID() }));
+  await assert.rejects(write(first, { sessionId: later.id }));
+  await assert.rejects(write(first, { sessionId: other.id }));
+  await assert.rejects(write(first, { conversationId: randomUUID() }));
+  assert.equal(await first.providerSpendReservation.findUnique({ where: { id } }), null);
 
-  await api.settleTextSpend(id, randomUUID(), 0.25);
-  assert.equal((await first.providerSpendReservation.findUniqueOrThrow({ where: { id } })).chargedUsd, null);
-  await api.settleTextSpend(id, conversationId, 0.25);
-  await api.settleTextSpend(id, conversationId, 0.5, second);
+  await write(first);
+  await write(second, { usd: 0.5 });
+  await assert.rejects(write(second, { sessionId: later.id }));
+  await assert.rejects(reserveProviderSpend({ id, kind: "probe", usd: 0.25, maxDurationMs: 90_000 }),
+    /already bound or closed/);
+
+  const charged = await first.providerSpendReservation.findUniqueOrThrow({ where: { id } });
+  assert.equal(charged.sessionId, originating.id);
+  assert.equal(charged.conversationId, conversationId);
+  assert.equal(charged.kind, "text");
+  assert.equal(Number(charged.chargedUsd), 0.25);
+  assert.equal(Number(charged.reservedUsd), 0);
+  assert.equal(charged.windowEndsAt.getTime() - charged.createdAt.getTime(), rollingSpendMs);
+
   const spent = await readQuotaSpend(second, { now: new Date(), sessionId: originating.id });
   assert.equal(spent.sessionUsd, 0.25);
   assert.equal(spent.sessionReservedUsd, 0);
-  await assert.rejects(api.reserveTextSpend(request), /already bound or closed/);
+  assert.equal((await readQuotaSpend(second, { now: new Date(), sessionId: later.id })).sessionUsd, 0);
+
+  const image = { id: randomUUID(), kind: "image", conversationId, initiatedAt: new Date(now - 2_000),
+    usd: 1.75, maxDurationMs: 90_000 };
+  await assert.rejects(reserveProviderSpend({ ...image, usd: 1.750000001 }), { reason: "session_spend" });
+  await reserveProviderSpend(image);
+  assert.equal((await readQuotaSpend(first, { now: new Date(), sessionId: originating.id })).sessionReservedUsd, 1.75);
+  await releaseUnsentProviderSpend(image.id, first);
+
+  // An advisor attempt delegated by voice can finish after its reply is marked failed.
+  const lateContext = await first.conversationMessage.create({ data: {
+    id: randomUUID(), conversationId, requestId: randomUUID(), sequence: 1, role: "context",
+    status: "failed", createdAt: new Date(now - 2_000),
+  } });
+  await write(first, { id: lateContext.id, usd: 0.15 });
+  assert.equal((await readQuotaSpend(first, { now: new Date(), sessionId: originating.id })).sessionUsd, 0.4);
+
+  // A rolling upgrade leaves previous workers' live holds intact.
+  const legacyTurn = await first.conversationMessage.create({ data: {
+    id: randomUUID(), conversationId, requestId: randomUUID(), sequence: 2, role: "assistant",
+    status: "pending", createdAt: new Date(now - 2_000),
+  } });
+  await first.providerSpendReservation.create({ data: {
+    id: legacyTurn.id, conversationId, sessionId: originating.id, kind: "text", reservedUsd: 0.5,
+    createdAt: new Date(now), windowEndsAt: new Date(now + rollingSpendMs),
+  } });
+  await assert.rejects(write(second, { id: legacyTurn.id }));
+  const legacyHold = await first.providerSpendReservation.findUniqueOrThrow({ where: { id: legacyTurn.id } });
+  assert.equal(legacyHold.chargedUsd, null);
+  assert.equal(Number(legacyHold.reservedUsd), 0.5);
 });

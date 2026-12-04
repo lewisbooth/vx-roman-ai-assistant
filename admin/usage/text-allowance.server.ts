@@ -1,69 +1,46 @@
-import { QuotaError } from "../conversations/errors.server";
 import { estimateModelUsage } from "../pricing/estimate.server";
-import { reserveTextSpend } from "../quota/reservation.server";
 import { estimateTokenReservationUsd, tokenChargeCeilingUsd } from "../quota/reservation-prices.server";
+import { createTextSpendGuard } from "../quota/text-spend.server";
 import { recordModelUsage, recordReplyModelUsage } from "./repository.server";
 import type { ModelRequestBudget, ModelUsageReceipt, ModelUsageUpdate } from "./contracts";
 
-// Leave room for ordinary tool follow-ups without blocking small requests
-// near a cap. SQL grants the cushion only when it fits.
-const allowanceCushionUsd = 0.25;
-
 type SpendWrite = <T>(
-  operation: "textSpendAdmission" | "textSpendSettlement" | "modelUsageLate",
+  operation: "textSpendSettlement" | "modelUsageLate",
   write: () => Promise<T>,
 ) => Promise<T>;
 
-/** One quota allowance per advisor reply. Physical receipts remain independent. */
+/** Track physical attempts in memory and post the reply's total once. */
 export function createTextSpendAllowance(
-  { id, conversationId, maxDurationMs, signal }: {
+  { id, conversationId, sessionId, sessionUsd, sessionSpendReadAt, signal }: {
     id: string;
     conversationId: string;
-    maxDurationMs: number;
+    sessionId: string;
+    sessionUsd: number;
+    sessionSpendReadAt: number;
     signal: AbortSignal;
   },
   write: SpendWrite,
 ) {
-  const attempts = new Map<string, { usd: number; estimated: boolean; receipt: ModelUsageReceipt }>();
-  const projectedUsd = () => [...attempts.values()].reduce((total, attempt) => total + attempt.usd, 0);
-  let reservedUsd = 0;
-  let needsSettlement = false;
+  const attempts = new Map<string, { usd: number; projectedUsd: number; estimated: boolean; receipt: ModelUsageReceipt }>();
+  const totalUsd = (field: "usd" | "projectedUsd") => [...attempts.values()].reduce((total, attempt) => total + attempt[field], 0);
+  const guard = createTextSpendGuard({ id, sessionId, sessionUsd, sessionSpendReadAt });
   let closed = false;
-  let preparations = Promise.resolve();
-  let settlement: Promise<void> | undefined;
+  let settlement: Promise<{ quotaUsd: number; estimatedAttempts: number }> | undefined;
 
   return {
     prepare(usage: ModelUsageUpdate, budget: ModelRequestBudget) {
-      // Guide reads can prepare multiple calls concurrently. Only serialize
-      // their allowance checks, never provider requests.
-      const prepared = preparations.then(async () => {
-        signal.throwIfAborted();
-        if (closed) throw new Error("The reply allowance has closed.");
-        const startedAt = new Date();
-        const usd = estimateTokenReservationUsd(usage.model, budget.maxInputTokens, budget.maxOutputTokens, startedAt);
-        const requiredUsd = Number((projectedUsd() + usd).toFixed(9));
-        if (requiredUsd > reservedUsd) {
-          const hadReservation = needsSettlement;
-          // If SQL commits but fails to acknowledge, this callback still
-          // won't dispatch, and close can settle the same durable ID.
-          needsSettlement = true;
-          try {
-            reservedUsd = await write("textSpendAdmission", () => reserveTextSpend({
-              id, conversationId, maxDurationMs, usd: requiredUsd,
-              preferredUsd: requiredUsd + allowanceCushionUsd,
-            }));
-          } catch (error) {
-            if (error instanceof QuotaError) needsSettlement = hadReservation;
-            throw error;
-          }
-        }
-        signal.throwIfAborted();
-        attempts.set(usage.id, {
-          usd, estimated: true, receipt: { usage, createdAt: startedAt, completedAt: null },
-        });
+      signal.throwIfAborted();
+      if (closed) throw new Error("The reply allowance has closed.");
+      const startedAt = new Date();
+      const usd = estimateTokenReservationUsd(usage.model, budget.maxInputTokens, budget.maxOutputTokens, startedAt);
+      const projectedUsd = budget.estimatedInputTokens === undefined ? usd
+        : estimateTokenReservationUsd(usage.model, budget.estimatedInputTokens, budget.maxOutputTokens, startedAt);
+      // There is no await between checking and registering this attempt, so
+      // concurrent guide calls also account for one another's projected costs.
+      guard.check(Number((totalUsd("projectedUsd") + projectedUsd).toFixed(9)));
+      attempts.set(usage.id, {
+        usd, projectedUsd, estimated: true, receipt: { usage, createdAt: startedAt, completedAt: null },
       });
-      preparations = prepared.then(() => {}, () => {});
-      return prepared;
     },
 
     observe(usage: ModelUsageUpdate, noCharge: boolean) {
@@ -86,23 +63,32 @@ export function createTextSpendAllowance(
         attempt.usd = priced;
         attempt.estimated = false;
       }
+      attempt.projectedUsd = attempt.usd;
     },
 
     async close() {
+      if (settlement) return settlement;
       closed = true;
-      await preparations;
-      if (!needsSettlement) return;
+      if (!attempts.size) return;
       // Unresolved calls may have dispatched. Include their bounded estimates
       // in quota only. Late physical receipts remain independently recordable.
-      const quotaUsd = Number(projectedUsd().toFixed(9));
+      const quotaUsd = Number(totalUsd("usd").toFixed(9));
       const estimates = [...attempts.values()];
       const completedAt = new Date();
       const receipts = estimates.map(({ receipt }) => receipt.completedAt ? receipt : {
         ...receipt, usage: { ...receipt.usage, status: "unavailable" as const }, completedAt,
       });
-      settlement = write("textSpendSettlement", () => recordReplyModelUsage(conversationId, id, receipts, quotaUsd));
-      await settlement;
-      return { quotaUsd, estimatedAttempts: estimates.filter(attempt => attempt.estimated).length };
+      settlement = (async () => {
+        try {
+          await write("textSpendSettlement", () => recordReplyModelUsage(conversationId, id, sessionId, receipts, quotaUsd));
+        } catch (error) {
+          guard.unconfirmed(quotaUsd);
+          throw error;
+        }
+        guard.committed(quotaUsd);
+        return { quotaUsd, estimatedAttempts: estimates.filter(attempt => attempt.estimated).length };
+      })();
+      return settlement;
     },
   };
 }

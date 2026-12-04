@@ -26,7 +26,7 @@ const bundle = await build({
         build.onResolve(
           {
             filter:
-              /availability\.server$|repository\.server$|model\.server$|browser-tools\.server$|measurements\/service\.server$|guides\/(?:library|summary-reader)\.server$|quota\/reservation\.server$/,
+              /availability\.server$|repository\.server$|model\.server$|browser-tools\.server$|measurements\/service\.server$|guides\/(?:library|summary-reader)\.server$|quota\/text-spend\.server$/,
           },
           (args) => ({
             path: args.importer.endsWith("text-allowance.server.ts") && args.path === "./repository.server"
@@ -36,8 +36,8 @@ const bundle = await build({
           }),
         );
         build.onLoad({ filter: /.*/, namespace: "stub" }, ({ path }) => ({
-          contents: path.endsWith("reservation.server")
-            ? "export const reserveTextSpend=async({usd,preferredUsd})=>preferredUsd??usd;"
+          contents: path.endsWith("text-spend.server")
+            ? "export const createTextSpendGuard=()=>({check(){},committed(){},unconfirmed(){}});"
             : path.endsWith("model.server")
             ? "export const TEXT_MODEL='synthetic'; export const generateReply=(options)=>mock.generate(options); export class ModelResponseError extends Error {}; export const providerFailureDiagnostics=()=>({})"
             : path.endsWith("availability.server")
@@ -135,6 +135,7 @@ function setup() {
       rows.set(id, row);
       return {
         assistantId,
+        spend: { sessionId: "fixture-visit", sessionUsd: 0, sessionSpendReadAt: 0 },
         snapshot: await mock.snapshot(id),
         history: [],
         origin: "https://store.example",

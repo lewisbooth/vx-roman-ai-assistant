@@ -23,8 +23,8 @@ export interface ModelUsageReceipt {
 
 export interface ModelRequestBudget {
   maxInputTokens: number;
+  estimatedInputTokens?: number;
   maxOutputTokens: number;
-  maxDurationMs: number;
 }
 
 /** A pending call needs enough spend allowance. "no_charge" means it was not billed. */

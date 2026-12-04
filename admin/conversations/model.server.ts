@@ -83,7 +83,7 @@ import {
 import { guideLibraryToolDefinition } from "../../shared/guide-library";
 import { storeSupportToolDefinition } from "../../shared/store-support";
 import { readLibraryGuidesToolDefinition } from "../guides/library.server";
-import { isUnbilledResponseRejection, responseInputTokenCeiling, responseUsage } from "../usage/response.server";
+import { isUnbilledResponseRejection, responseInputTokenBudget, responseUsage } from "../usage/response.server";
 import {
   createGuideTurn,
   isGuideTool,
@@ -673,11 +673,10 @@ export async function generateReply({
           store: false,
           stream: true,
         };
-        // Authorize against the reply's shared allowance before dispatch.
+        // Add this request to the reply's projected spend before dispatch.
         await onUsage?.(attempt, {
-          maxInputTokens: responseInputTokenCeiling(request),
+          ...responseInputTokenBudget(request),
           maxOutputTokens: attemptOutputBudget,
-          maxDurationMs: REQUEST_TIMEOUT_MS,
         });
         reserved = true;
         requestOrdinal = ordinal;

@@ -13,11 +13,13 @@ import { startVoiceMaintenance } from "./voice/maintenance.server";
 import { startCustomerRetention } from "./retention/retention.server";
 import prisma from "./db.server";
 import { seedLegacyQuotaLedger } from "./quota/seed.server";
+import { startTextSpendSnapshots } from "./quota/text-spend.server";
 
 let startup: Promise<void> | undefined;
 
 export function initializeRomanRuntime() {
-  return startup ??= seedLegacyQuotaLedger(prisma).then(() => {
+  return startup ??= seedLegacyQuotaLedger(prisma).then(async () => {
+    await startTextSpendSnapshots();
     startAvailabilityProbes();
     startRoomAnalysisWorker();
     startGalleryMaintenance();

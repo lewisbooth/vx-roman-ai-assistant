@@ -15,11 +15,6 @@ type ProviderSpendRequest = {
   maxDurationMs: number;
 };
 
-type TextSpendRequest = Omit<ProviderSpendRequest, "kind" | "conversationId"> & {
-  conversationId: string;
-  preferredUsd?: number;
-};
-
 // Decimal(19,9) keeps comparison arithmetic independent of SQL float sums.
 function decimalUsd(usd: number) {
   if (!Number.isFinite(usd) || usd < 0 || usd >= 1_000_000_000)
@@ -43,37 +38,20 @@ export async function reserveProviderSpend(request: ProviderSpendRequest, tx?: P
   else await prisma.$transaction(db => reserve(db, request, required));
 }
 
-/** One durable text allowance can serve several physical calls from a turn. */
-export function reserveTextSpend(request: TextSpendRequest): Promise<number> {
-  const required = validateReservation(request.usd, request.maxDurationMs);
-  const preferred = request.preferredUsd === undefined ? required : decimalUsd(request.preferredUsd);
-  if (Number(preferred) < Number(required)) throw new RangeError("Invalid preferred text allowance.");
-  return prisma.$transaction(db => reserve(db, { ...request, kind: "text" }, required, preferred));
-}
-
 async function reserve(
   db: Prisma.TransactionClient,
-  request: Omit<ProviderSpendRequest, "kind"> & { kind: ProviderSpendRequest["kind"] | "text" },
+  request: ProviderSpendRequest,
   required: string,
-  preferred = required,
 ) {
-  // Resolve immutable ownership before joining the global quota queue. For text
-  // the action ID also anchors the originating reply if no timestamp was supplied.
+  // Resolve immutable ownership before joining the global quota queue.
   const { id, kind, conversationId, initiatedAt, maxDurationMs } = request;
-  const usesMessageTime = kind === "text" && initiatedAt === undefined;
   const owner = conversationId
     ? Prisma.sql`
       SELECT TOP (1) @sessionId = s.[id]
       FROM [dbo].[Conversation] c
       JOIN [dbo].[RomanSession] s ON s.[profileId] = c.[romanProfileId]
-      ${usesMessageTime
-        ? Prisma.sql`JOIN [dbo].[ConversationMessage] m ON m.[id] = ${id}
-            AND m.[conversationId] = c.[id] AND m.[role] IN (N'assistant', N'context')`
-        : Prisma.empty}
       WHERE c.[id] = ${conversationId}
-        AND s.[startedAt] <= ${usesMessageTime
-          ? Prisma.sql`m.[createdAt]`
-          : initiatedAt ?? Prisma.sql`SYSUTCDATETIME()`}
+        AND s.[startedAt] <= ${initiatedAt ?? Prisma.sql`SYSUTCDATETIME()`}
       ORDER BY s.[startedAt] DESC, s.[id] DESC;
       IF @sessionId IS NULL
       BEGIN
@@ -87,10 +65,9 @@ async function reserve(
 
   // The caller owns the transaction. Keep lock acquisition and the ledger
   // read as separate SQL statements so RCSI sees any previous grant after waiting.
-  const [decision] = await db.$queryRaw<(
-    { status: "granted"; usd: Prisma.Decimal } |
-    { status: "unlinked" | "settings_missing" | "bound_or_closed" | "hard_spend" | "session_spend" }
-  )[]>`
+  const [decision] = await db.$queryRaw<{
+    status: "granted" | "unlinked" | "settings_missing" | "bound_or_closed" | "hard_spend" | "session_spend";
+  }[]>`
     DECLARE @sessionId NVARCHAR(36);
     ${owner}
     ${quotaSettingsLockSql}
@@ -105,7 +82,6 @@ async function reserve(
     SELECT @hardLimit = [hardSpendUsd], @sessionLimit = [sessionSpendUsd]
     FROM [dbo].[RomanQuotaSettings] WHERE [id] = @lockedSettings;
     DECLARE @required DECIMAL(19,9) = CONVERT(decimal(19,9), ${required});
-    DECLARE @preferred DECIMAL(19,9) = CONVERT(decimal(19,9), ${preferred});
     DECLARE @existingKind NVARCHAR(16), @existingConversation NVARCHAR(36), @existingSession NVARCHAR(36),
       @reserved DECIMAL(19,9) = 0, @charged DECIMAL(19,9), @expires DATETIME2;
     SELECT @existingKind = [kind], @existingConversation = [conversationId], @existingSession = [sessionId],
@@ -114,7 +90,7 @@ async function reserve(
     IF @existingKind IS NOT NULL
     BEGIN
       IF @existingKind <> ${kind} OR @charged IS NOT NULL OR @expires <= @quotaNow
-        OR (${kind} <> N'text' AND @reserved <> @required)
+        OR @reserved <> @required
         OR EXISTS (
           SELECT @existingConversation, @existingSession
           EXCEPT SELECT CONVERT(nvarchar(max), ${conversationId ?? null}), @sessionId
@@ -123,11 +99,8 @@ async function reserve(
         SELECT N'bound_or_closed' AS status;
         RETURN;
       END;
-      IF @reserved >= @required
-      BEGIN
-        SELECT N'granted' AS status, @reserved AS usd;
-        RETURN;
-      END;
+      SELECT N'granted' AS status;
+      RETURN;
     END;
 
     -- SUM widens to decimal(38,9). Narrow the sums before adding so the
@@ -142,29 +115,22 @@ async function reserve(
       FROM (${spend}) totals
     ) exposure;
 
-    IF @rollingUsed + (@required - @reserved) > @hardLimit
+    IF @rollingUsed + @required > @hardLimit
     BEGIN
       SELECT N'hard_spend' AS status;
       RETURN;
     END;
-    IF @sessionId IS NOT NULL AND @sessionUsed + (@required - @reserved) > @sessionLimit
+    IF @sessionId IS NOT NULL AND @sessionUsed + @required > @sessionLimit
     BEGIN
       SELECT N'session_spend' AS status;
       RETURN;
     END;
-    DECLARE @grant DECIMAL(19,9) = CASE
-      WHEN @rollingUsed + (@preferred - @reserved) <= @hardLimit
-        AND (@sessionId IS NULL OR @sessionUsed + (@preferred - @reserved) <= @sessionLimit)
-      THEN @preferred ELSE @required END;
-
-    IF @existingKind IS NULL
-      INSERT INTO [dbo].[ProviderSpendReservation] ([id], [kind], [conversationId], [sessionId], [reservedUsd], [createdAt], [windowEndsAt])
-      VALUES (${id}, ${kind}, ${conversationId ?? null}, @sessionId, @grant, @quotaNow, DATEADD(millisecond, ${maxDurationMs + rollingSpendMs}, @quotaNow));
-    ELSE
-      UPDATE [dbo].[ProviderSpendReservation] SET [reservedUsd] = @grant WHERE [id] = ${id};
-    SELECT N'granted' AS status, @grant AS usd;`;
+    INSERT INTO [dbo].[ProviderSpendReservation] ([id], [kind], [conversationId], [sessionId], [reservedUsd], [createdAt], [windowEndsAt])
+    VALUES (${id}, ${kind}, ${conversationId ?? null}, @sessionId, @required, @quotaNow,
+      DATEADD(millisecond, ${maxDurationMs + rollingSpendMs}, @quotaNow));
+    SELECT N'granted' AS status;`;
   switch (decision?.status) {
-    case "granted": return Number(decision.usd);
+    case "granted": return;
     case "unlinked": throw new UnlinkedShopperError();
     case "settings_missing": throw new Error("Roman quota settings are missing.");
     case "bound_or_closed": throw new Error("Provider spend reservation is already bound or closed.");
@@ -174,9 +140,40 @@ async function reserve(
   }
 }
 
-/** Settle budget exposure independently from the physical model receipts. */
-export function settleTextSpend(id: string, conversationId: string, usd: number, tx: Prisma.TransactionClient = prisma) {
-  return closeReservation(tx, id, usd, { conversationId });
+/** Record one already-priced advisor charge under the caller's receipt lock. */
+export async function recordTextSpend(
+  tx: Prisma.TransactionClient,
+  { id, conversationId, sessionId, usd }: { id: string; conversationId: string; sessionId: string; usd: number },
+) {
+  const amount = decimalUsd(usd);
+  const [result] = await tx.$queryRaw<{ recorded: boolean }[]>`
+    DECLARE @owner NVARCHAR(36);
+    SELECT TOP (1) @owner = s.[id]
+    FROM [dbo].[ConversationMessage] m
+    JOIN [dbo].[Conversation] c ON c.[id] = m.[conversationId]
+    JOIN [dbo].[RomanSession] s ON s.[profileId] = c.[romanProfileId] AND s.[startedAt] <= m.[createdAt]
+    WHERE m.[id] = ${id} AND m.[conversationId] = ${conversationId} AND m.[role] IN (N'assistant', N'context')
+    ORDER BY s.[startedAt] DESC, s.[id] DESC;
+    IF @owner IS NULL OR @owner <> ${sessionId}
+    BEGIN
+      SELECT CAST(0 AS bit) AS recorded;
+      RETURN;
+    END;
+
+    IF EXISTS (SELECT 1 FROM [dbo].[ProviderSpendReservation] WHERE [id] = ${id})
+    BEGIN
+      SELECT CAST(CASE WHEN EXISTS (
+        SELECT 1 FROM [dbo].[ProviderSpendReservation] WHERE [id] = ${id} AND [kind] = N'text'
+        AND [conversationId] = ${conversationId} AND [sessionId] = @owner AND [chargedUsd] IS NOT NULL
+      ) THEN 1 ELSE 0 END AS bit) AS recorded;
+      RETURN;
+    END;
+    DECLARE @now DATETIME2 = SYSUTCDATETIME();
+    INSERT INTO [dbo].[ProviderSpendReservation] ([id], [kind], [conversationId], [sessionId], [reservedUsd],
+      [chargedUsd], [createdAt], [windowEndsAt])
+    VALUES (${id}, N'text', ${conversationId}, @owner, 0, CONVERT(decimal(19,9), ${amount}), @now, DATEADD(hour, 24, @now));
+    SELECT CAST(1 AS bit) AS recorded;`;
+  if (!result?.recorded) throw new Error("Text spend owner could not be found or does not match.");
 }
 
 async function recordedCharge(
@@ -227,11 +224,10 @@ async function closeReservation(
   db: Prisma.TransactionClient,
   id: string,
   usd: number,
-  scope: "physical" | "probe" | { conversationId: string } = "physical",
+  scope: "physical" | "probe" = "physical",
 ) {
   const match = scope === "physical" ? Prisma.sql`[kind] <> N'text'`
-    : scope === "probe" ? Prisma.sql`[kind] = N'probe'`
-    : Prisma.sql`[kind] = N'text' AND [conversationId] = ${scope.conversationId}`;
+    : Prisma.sql`[kind] = N'probe'`;
   await db.$executeRaw(Prisma.sql`
     UPDATE [dbo].[ProviderSpendReservation]
     SET [chargedUsd] = CONVERT(decimal(19,9), ${decimalUsd(usd)}),

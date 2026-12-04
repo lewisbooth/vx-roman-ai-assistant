@@ -10,10 +10,7 @@ import { createTestDatabase, createTestShopperProfile } from "./helpers/database
 const require = createRequire(import.meta.url);
 const bundle = await build({
   stdin: {
-    contents: [
-      'export * from "./admin/usage/repository.server.ts";',
-      'export { reserveTextSpend } from "./admin/quota/reservation.server.ts";',
-    ].join("\n"),
+    contents: 'export * from "./admin/usage/repository.server.ts";',
     resolveDir: process.cwd(),
   },
   bundle: true,
@@ -151,8 +148,15 @@ test("concurrent pending and terminal callbacks keep one immutable receipt", asy
 
 test("independent replies insert batches concurrently into an empty receipt table", async () => {
   const lanes = Array.from({ length: 24 }, () => ({ id: randomUUID(), assistantId: randomUUID() }));
+  const shop = "hd-dev-single.myshopify.com";
+  const origin = "https://hd-dev-single.myshopify.com";
+  const profileId = await createTestShopperProfile(database, shop, origin);
+  const startedAt = new Date(Date.now() - 1_000);
+  const session = await database.romanSession.create({
+    data: { id: randomUUID(), profileId, startedAt, lastActivityAt: startedAt },
+  });
   await database.conversation.createMany({ data: lanes.map(({ id }) => ({
-    id, shop: "hd-dev-single.myshopify.com", origin: "https://hd-dev-single.myshopify.com",
+    id, shop, origin, romanProfileId: profileId,
     credentialHash: randomUUID(), credentialExpiresAt: new Date(Date.now() + 86_400_000),
   })) });
   await database.conversationMessage.createMany({ data: lanes.map(({ id, assistantId }) => ({
@@ -162,7 +166,7 @@ test("independent replies insert batches concurrently into an empty receipt tabl
 
   const createdAt = new Date();
   const completedAt = new Date(createdAt.getTime() + 10);
-  await Promise.all(lanes.map(lane => repository.recordReplyModelUsage(lane.id, lane.assistantId,
+  await Promise.all(lanes.map(lane => repository.recordReplyModelUsage(lane.id, lane.assistantId, session.id,
     Array.from({ length: 3 }, () => ({ usage: complete(attempt()), createdAt, completedAt })), 0.25)));
   const counts = await database.modelUsage.groupBy({ by: ["conversationId", "assistantId", "status"], _count: true });
   assert.equal(counts.length, lanes.length);
@@ -171,6 +175,14 @@ test("independent replies insert batches concurrently into an empty receipt tabl
     assert.equal(row.assistantId, owners.get(row.conversationId));
     assert.equal(row.status, "completed");
     assert.equal(row._count, 3);
+  }
+  const ledger = await database.providerSpendReservation.findMany({ where: { sessionId: session.id } });
+  assert.equal(ledger.length, lanes.length);
+  for (const row of ledger) {
+    assert.equal(row.id, owners.get(row.conversationId));
+    assert.equal(row.kind, "text");
+    assert.equal(Number(row.reservedUsd), 0);
+    assert.equal(Number(row.chargedUsd), 0.25);
   }
 });
 
@@ -268,7 +280,7 @@ test("only a counted late report can refine an unavailable receipt", async () =>
   assert.deepEqual(await get(), settled);
 });
 
-test("a reply settles its allowance atomically with immutable physical receipts", async () => {
+test("a reply posts one charge to its original session atomically with immutable physical receipts", async () => {
   const turn = await database.conversationMessage.findUniqueOrThrow({
     where: { id: assistantId }, select: { createdAt: true },
   });
@@ -281,12 +293,13 @@ test("a reply settles its allowance atomically with immutable physical receipts"
     data: { id: randomUUID(), profileId, startedAt, lastActivityAt: startedAt },
   });
   await database.conversation.update({ where: { id: conversationId }, data: { romanProfileId: profileId } });
-  assert.equal(await repository.reserveTextSpend({
-    id: assistantId, conversationId, usd: 1, maxDurationMs: 90_000,
-  }), 1);
-  const hold = () => database.providerSpendReservation.findUniqueOrThrow({ where: { id: assistantId } });
-  await repository.recordReplyModelUsage(randomUUID(), assistantId, [], 0);
-  assert.equal((await hold()).chargedUsd, null);
+  const laterStart = new Date(turn.createdAt.getTime() + 10_000);
+  const laterSession = await database.romanSession.create({
+    data: { id: randomUUID(), profileId, startedAt: laterStart, lastActivityAt: laterStart },
+  });
+  const charge = () => database.providerSpendReservation.findUnique({ where: { id: assistantId } });
+  await repository.recordReplyModelUsage(randomUUID(), assistantId, session.id, [], 0);
+  assert.equal(await charge(), null);
 
   const first = attempt();
   await record(first);
@@ -305,44 +318,47 @@ test("a reply settles its allowance atomically with immutable physical receipts"
   });
   const foreign = complete(attempt());
   await repository.recordModelUsage(conversationId, otherAssistant, foreign);
-  await assert.rejects(repository.recordReplyModelUsage(conversationId, assistantId, [
+  await assert.rejects(repository.recordReplyModelUsage(conversationId, assistantId, session.id, [
     ...receipts, { usage: foreign, createdAt, completedAt },
   ], 0.25), /owner/);
   assert.deepEqual(await database.modelUsage.findUniqueOrThrow({ where: { id: first.id } }), existing);
   assert.equal(await database.modelUsage.findUnique({ where: { id: second.id } }), null);
-  assert.equal((await hold()).chargedUsd, null);
+  assert.equal(await charge(), null);
 
-  await assert.rejects(repository.recordReplyModelUsage(conversationId, assistantId, receipts, -1), /Invalid provider spend/);
+  await assert.rejects(repository.recordReplyModelUsage(conversationId, assistantId, session.id, receipts, -1), /Invalid provider spend/);
   assert.deepEqual(await database.modelUsage.findUniqueOrThrow({ where: { id: first.id } }), existing);
   assert.equal(await database.modelUsage.findUnique({ where: { id: second.id } }), null);
-  assert.equal((await hold()).chargedUsd, null);
+  assert.equal(await charge(), null);
+  await assert.rejects(repository.recordReplyModelUsage(conversationId, assistantId, laterSession.id, receipts, 0.25));
+  assert.deepEqual(await database.modelUsage.findUniqueOrThrow({ where: { id: first.id } }), existing);
+  assert.equal(await database.modelUsage.findUnique({ where: { id: second.id } }), null);
+  assert.equal(await charge(), null);
 
-  await repository.recordReplyModelUsage(conversationId, assistantId, receipts, 0.25);
+  await repository.recordReplyModelUsage(conversationId, assistantId, session.id, receipts, 0.25);
   const read = () => database.modelUsage.findMany({ where: { assistantId }, orderBy: { createdAt: "asc" } });
   const settled = await read();
   assert.deepEqual(settled.map((row) => [row.id, row.status, row.createdAt, row.completedAt, row.totalTokens]), [
     [first.id, "completed", existing.createdAt, completedAt, 25],
     [second.id, "unavailable", createdAt, completedAt, null],
   ]);
-  const completedHold = await hold();
-  assert.equal(completedHold.kind, "text");
-  assert.equal(completedHold.sessionId, session.id);
-  assert.equal(Number(completedHold.chargedUsd), 0.25);
-  await repository.recordReplyModelUsage(conversationId, assistantId, [
+  const completedCharge = await charge();
+  assert.equal(completedCharge.kind, "text");
+  assert.equal(completedCharge.sessionId, session.id);
+  assert.equal(Number(completedCharge.reservedUsd), 0);
+  assert.equal(Number(completedCharge.chargedUsd), 0.25);
+  await repository.recordReplyModelUsage(conversationId, assistantId, session.id, [
     { ...receipts[0], usage: complete(first, { totalTokens: 90 }) }, receipts[1],
   ], 0.75);
   assert.deepEqual(await read(), settled);
-  assert.deepEqual(await hold(), completedHold);
+  assert.deepEqual(await charge(), completedCharge);
 
   const neverSent = randomUUID();
   await database.conversationMessage.create({
     data: { id: neverSent, conversationId, requestId: randomUUID(), role: "assistant", status: "pending", sequence: 2 },
   });
-  await repository.reserveTextSpend({ id: neverSent, conversationId, usd: 1, maxDurationMs: 90_000 });
   await database.conversationMessage.update({ where: { id: neverSent }, data: { status: "failed" } });
-  await repository.recordReplyModelUsage(conversationId, neverSent, [], 0);
-  const released = await database.providerSpendReservation.findUniqueOrThrow({ where: { id: neverSent } });
-  assert.equal(Number(released.chargedUsd), 0);
+  await repository.recordReplyModelUsage(conversationId, neverSent, session.id, [], 0);
+  assert.equal(await database.providerSpendReservation.findUnique({ where: { id: neverSent } }), null);
   assert.equal(await database.modelUsage.count({ where: { assistantId: neverSent } }), 0);
 });
 

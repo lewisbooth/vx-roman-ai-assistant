@@ -31,7 +31,6 @@ export async function summarizeGuidePdf(
   await onUsage?.(responseUsage(id, "pending", undefined, PRIMARY_TEXT_MODEL), {
     maxInputTokens: TEXT_MODEL_CONTEXT_TOKENS,
     maxOutputTokens,
-    maxDurationMs: timeoutMs,
   });
   let response;
   let dispatchStarted = false;

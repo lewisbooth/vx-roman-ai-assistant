@@ -3,7 +3,6 @@ import { performance } from "node:perf_hooks";
 import type { ModelTurnDiagnostic } from "./model.server";
 
 export type TurnDatabaseOperation =
-  | "textSpendAdmission"
   | "textSpendSettlement"
   | "modelUsageLate"
   | "replyPublication"

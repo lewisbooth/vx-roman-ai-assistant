@@ -12,7 +12,7 @@ import { ServiceUnavailableError } from "./errors.server";
 import { estimateModelUsage } from "../pricing/estimate.server";
 import { estimateTokenReservationUsd } from "../quota/reservation-prices.server";
 import { releaseUnsentProviderSpend, reserveProviderSpend, settleProbeSpend } from "../quota/reservation.server";
-import { isUnbilledResponseRejection, responseInputTokenCeiling, responseUsage } from "../usage/response.server";
+import { isUnbilledResponseRejection, responseInputTokenBudget, responseUsage } from "../usage/response.server";
 
 export const PRIMARY_TEXT_MODEL = "gpt-6.1-terra";
 export const TEXT_SERVICE_TIER = "fast";
@@ -85,7 +85,7 @@ async function checkModel(model: string): Promise<boolean> {
     await reserveProviderSpend({
       id: usageId,
       kind: "probe",
-      usd: estimateTokenReservationUsd(model, responseInputTokenCeiling(request), maxOutputTokens, createdAt),
+      usd: estimateTokenReservationUsd(model, responseInputTokenBudget(request).maxInputTokens, maxOutputTokens, createdAt),
       maxDurationMs: timeoutMs,
     });
     reserved = true;

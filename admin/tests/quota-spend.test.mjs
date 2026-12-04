@@ -14,7 +14,7 @@ const module = { exports: {} };
 new Function("require", "module", "exports", bundle.outputFiles[0].text)(
   createRequire(import.meta.url), module, module.exports,
 );
-const { readQuotaSpend, rollingSpendMs } = module.exports;
+const { readQuotaSpend, readSessionExposureUsd, rollingSpendMs } = module.exports;
 let fixture, db;
 before(async () => {
   fixture = await createTestDatabase();
@@ -36,7 +36,7 @@ test("quota totals count each priced entry once and age out expired global spend
   });
   await db.providerSpendReservation.createMany({ data: [
     row("image", sessionId, offset(-rollingSpendMs), 2, 3, now),
-    row("text", sessionId, offset(-rollingSpendMs + 1), 3, 3, offset(1)),
+    row("text", sessionId, offset(-rollingSpendMs + 1), 3, 0, offset(1)),
     row("voice", randomUUID(), offset(-500), 4, 5, offset(1)),
     row("model", sessionId, offset(-400), null, 1, offset(1)),
     row("model", sessionId, offset(-300), null, 0, offset(1)), // unknown historical usage
@@ -50,4 +50,7 @@ test("quota totals count each priced entry once and age out expired global spend
   });
   assert.deepEqual(await readQuotaSpend(db, { now, conversationId }), spend);
   assert.equal((await readQuotaSpend(db, { now: offset(1), sessionId })).sessionReservedUsd, 0);
+  assert.equal(await readSessionExposureUsd(db, sessionId, now), spend.sessionUsd + spend.sessionReservedUsd);
+  assert.equal(await readSessionExposureUsd(db, sessionId, offset(1)), spend.sessionUsd);
+  assert.equal(await readSessionExposureUsd(db, randomUUID(), now), 0);
 });
