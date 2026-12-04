@@ -13,6 +13,7 @@ import { isSampleAvailable } from "./product-sample";
 import { productAccordionRegion } from "./product-guides";
 import {
   measurementGuaranteeSelected,
+  readBasketMeasurementGuarantee,
   readMeasurementGuarantee,
   selectMeasurementGuarantee,
   type MeasurementGuarantee,
@@ -26,7 +27,9 @@ import {
 import {
   controlVisible,
   currentProductForm,
+  findCurrentProductForm,
   isCurrentProduct,
+  isProductFormUpdating,
   notifyProductControl,
 } from "./product-controls";
 
@@ -113,7 +116,8 @@ function readProductAccordionText(region: Element | null | undefined) {
 
 function readProductPageEvidence(
   productPath: string,
-): Pick<ProductConfiguration, "dispatchEstimate" | "productDescription" | "productSpecifications"> {
+  form: HTMLFormElement | null,
+): Pick<ProductConfiguration, "dispatchEstimate" | "productDescription" | "productSpecifications" | "basketMeasurementGuarantee"> {
   if (!isCurrentProduct(productPath)) return {};
   const roots = document.querySelectorAll(
     'app-provider > main#main main-product[update-url="true"]:not([data-product-card]):not([section-id="product-card"])',
@@ -145,10 +149,15 @@ function readProductPageEvidence(
       specifications = productAccordionRegion(standalone[0], specificationsHeading);
   }
   const productSpecifications = readProductAccordionText(specifications);
+  const basketMeasurementGuarantee =
+    form?.closest("main-product") === root && !isProductFormUpdating(form)
+      ? readBasketMeasurementGuarantee(form)
+      : undefined;
   return {
     ...(estimates.size === 1 ? { dispatchEstimate } : {}),
     ...(productDescription ? { productDescription } : {}),
     ...(productSpecifications ? { productSpecifications } : {}),
+    ...(basketMeasurementGuarantee ? { basketMeasurementGuarantee } : {}),
   };
 }
 
@@ -192,7 +201,7 @@ function inspect(productPath: string): Inspection {
       ) ||
       element.form !== form ||
       element.closest(
-        "dynamic-pricing-measurements,product-level-insurance,dynamic-pricing-sample-option",
+        "dynamic-pricing-measurements,product-level-insurance,cart-level-insurance,dynamic-pricing-sample-option",
       )
     )
       continue;
@@ -495,7 +504,7 @@ export function createProductConfigurationTools() {
       status: "available", productPath, configurationId: id,
       controls: current.controls, measurements: current.measurements,
       configuredPrice: current.configuredPrice,
-      ...readProductPageEvidence(productPath),
+      ...readProductPageEvidence(productPath, current.form),
       actions: { sampleAvailable: isSampleAvailable(productPath) },
       message: "Current native configuration.",
     });
@@ -536,7 +545,7 @@ export function createProductConfigurationTools() {
           controls: [],
           measurements: null,
           configuredPrice: null,
-          ...readProductPageEvidence(productPath),
+          ...readProductPageEvidence(productPath, pending ? null : findCurrentProductForm(productPath)),
           actions,
           message: unavailable,
         };

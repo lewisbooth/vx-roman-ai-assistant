@@ -203,6 +203,93 @@ function guaranteeControls(ctx) {
   return { component, hidden, pricing, inputs, toggles, clicks };
 }
 
+function basketGuaranteeControls({ window, form }, priceLabel) {
+  const pricing = form.parentElement;
+  const product = window.document.createElement("main-product");
+  product.setAttribute("update-url", "true");
+  product.setAttribute("product-url", productPath);
+  pricing.before(product);
+  product.append(pricing);
+  form.insertAdjacentHTML("beforeend", `
+    <input type="hidden" name="properties[CartLevelInsurance]" value="false" data-cart-level-insurance>
+    <cart-level-insurance variantid="123456">
+      <div slot="heading"><p>SureSize Measuring Guarantee</p></div>
+      <div slot="options" data-cart-level-insurance-slot-options>
+        <button type="button" data-cart-level-insurance-toggle data-value="false" active>Don't insure</button>
+        <button type="button" data-cart-level-insurance-toggle data-value="true">
+          Insure measurements <span class="body-sm whitespace-nowrap"></span>
+        </button>
+      </div>
+      <div slot="insured" data-cart-level-insurance-slot-options>SureSize is already applied.</div>
+    </cart-level-insurance>
+  `);
+  const component = form.querySelector("cart-level-insurance");
+  const hidden = form.querySelector("[data-cart-level-insurance]");
+  const price = component.querySelector(".body-sm.whitespace-nowrap");
+  price.textContent = priceLabel;
+  window.customElements.define("cart-level-insurance", class extends window.HTMLElement {
+    constructor() {
+      super();
+      this.attachShadow({ mode: "open" }).innerHTML =
+        '<slot name="heading"></slot><slot name="options"></slot>';
+    }
+  });
+  Object.assign(component, {
+    _insuranceOption: hidden,
+    variantId: "123456",
+    cartHasInsurance: "false",
+  });
+  Object.assign(pricing, { _insuranceOption: hidden, insuranceVariantId: "123456" });
+  return { component, hidden, price, pricing, product };
+}
+
+test("the live basket-level SureSize price is read-only before pricing and can change without adding cover", (t) => {
+  const ctx = setup(t);
+  const { component, hidden, price } = basketGuaranteeControls(ctx, "+€0.00");
+  const toggle = component.querySelector('[data-value="true"]');
+  toggle.addEventListener("click", () => assert.fail("No cover option may be clicked"));
+
+  for (const priceLabel of ["+€0.00", "+£0.00", "+€9.95", "+£9.95"]) {
+    price.textContent = priceLabel;
+    const configured = ctx.read();
+    assert.equal(configured.configuredPrice, null);
+    assert.equal(configured.basketMeasurementGuarantee?.status, "offered");
+    assert.equal(configured.basketMeasurementGuarantee?.priceLabel, priceLabel);
+    assert.ok(configured.controls.every((control) => control.purpose !== "measurement_guarantee"));
+    assert.equal(hidden.value, "false");
+  }
+
+  assert.deepEqual(ctx.events, []);
+});
+
+test("an insured basket is reported only from the active native state, without guessing the price", (t) => {
+  const ctx = setup(t);
+  const { component } = basketGuaranteeControls(ctx, "+€0.00");
+  component.cartHasInsurance = "true";
+  assert.equal(ctx.read().basketMeasurementGuarantee, undefined);
+  component.shadowRoot.querySelector('[name="options"]').name = "insured";
+  assert.equal(JSON.stringify(ctx.read().basketMeasurementGuarantee), '{"status":"applied"}');
+  assert.deepEqual(ctx.events, []);
+});
+
+test("hidden, ambiguous, foreign and price-unknown basket cover is omitted", async (t) => {
+  for (const scenario of ["hidden", "duplicate price", "foreign variant", "other product", "loading", "no price", "negative price"]) {
+    await t.test(scenario, (t) => {
+      const ctx = setup(t);
+      const { price, pricing, product } = basketGuaranteeControls(ctx, "+€0.00");
+      if (scenario === "hidden") price.closest('[slot="options"]').hidden = true;
+      if (scenario === "duplicate price") price.after(price.cloneNode(true));
+      if (scenario === "foreign variant") pricing.insuranceVariantId = "654321";
+      if (scenario === "other product") product.setAttribute("product-url", "/products/other");
+      if (scenario === "loading") ctx.form.classList.add("loading");
+      if (scenario === "no price") price.textContent = "Price on application";
+      if (scenario === "negative price") price.textContent = "-€9.95";
+      assert.equal(ctx.read().basketMeasurementGuarantee, undefined);
+      assert.deepEqual(ctx.events, []);
+    });
+  }
+});
+
 function addGuaranteePolicy(component) {
   const heading = component.querySelector('[slot="heading"]');
   heading.insertAdjacentHTML(

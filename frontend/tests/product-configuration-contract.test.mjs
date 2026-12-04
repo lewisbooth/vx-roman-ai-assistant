@@ -70,6 +70,28 @@ test("native hierarchy and distinct option/total prices survive shared validatio
   );
 });
 
+test("basket guarantee evidence preserves the native fee and grants no option IDs", () => {
+  for (const evidence of [
+    { status: "offered", priceLabel: "+€0.00" },
+    { status: "offered", priceLabel: "£9.95" },
+    { status: "applied" },
+  ]) {
+    const value = snapshot();
+    assert.deepEqual(
+      parse("get_product_configuration", { ...value, basketMeasurementGuarantee: evidence }),
+      { ...value, basketMeasurementGuarantee: evidence },
+    );
+  }
+  for (const evidence of [
+    { status: "offered", priceLabel: "Free" },
+    { status: "offered", priceLabel: "-€9.95" },
+    { status: "applied", priceLabel: "€0.00" },
+    { status: "selected" },
+  ])
+    assert.throws(() =>
+      parse("get_product_configuration", { ...snapshot(), basketMeasurementGuarantee: evidence }));
+});
+
 test("historical snapshots preserve absent hierarchy and unknown quote fields", () => {
   const input = snapshot();
   delete input.configuredPrice;

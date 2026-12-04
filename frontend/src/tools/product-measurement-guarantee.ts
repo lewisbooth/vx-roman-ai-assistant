@@ -1,3 +1,4 @@
+import type { ProductConfiguration } from "../../../shared/product-configuration";
 import { controlVisible } from "./product-controls";
 import { displayedPrice } from "./product-pricing";
 
@@ -8,6 +9,8 @@ type GuaranteeElement = HTMLElement & {
   cartHasInsurance?: unknown;
 };
 type PricingElement = HTMLElement & {
+  _insuranceOption?: unknown;
+  insuranceVariantId?: unknown;
   _productLevelInsuranceOption?: unknown;
   _insuranceInputChangedByUser?: unknown;
   _isInsuranceAutoApplied?: unknown;
@@ -57,6 +60,55 @@ function guaranteePolicy(heading: HTMLElement, variant: string) {
   )
     return;
   return text(one(modal, ":scope > .body-md:not([slot])"), MAX_DESCRIPTION_LENGTH);
+}
+
+/** Basket cover supplies price and status only. It never creates a native choice. */
+export function readBasketMeasurementGuarantee(
+  form: HTMLFormElement,
+): ProductConfiguration["basketMeasurementGuarantee"] {
+  const component = one<GuaranteeElement>(form, "cart-level-insurance"),
+    hidden = one<HTMLInputElement>(form, "input[data-cart-level-insurance]"),
+    pricing = form.parentElement as PricingElement | null,
+    definition = customElements.get("cart-level-insurance"),
+    pricingDefinition = customElements.get("dynamic-pricing");
+  if (
+    !component || !hidden || !pricing || !definition || !pricingDefinition ||
+    !(component instanceof definition) || !(pricing instanceof pricingDefinition) ||
+    component.closest("dynamic-pricing") !== pricing ||
+    !controlVisible(component) || hidden.form !== form ||
+    hidden.type !== "hidden" || hidden.name !== "properties[CartLevelInsurance]" ||
+    !["true", "false"].includes(hidden.value) ||
+    component._insuranceOption !== hidden || pricing._insuranceOption !== hidden
+  ) return;
+
+  const variant = component.getAttribute("variantid");
+  if (
+    !variant || !/^\d{1,20}$/.test(variant) ||
+    String(component.variantId) !== variant || String(pricing.insuranceVariantId) !== variant ||
+    (component.cartHasInsurance !== "true" && component.cartHasInsurance !== "false")
+  ) return;
+
+  const slot = component.cartHasInsurance === "true" ? "insured" : "options";
+  const group = one<HTMLElement>(component, `:scope > [slot="${slot}"]`);
+  if (
+    group?.assignedSlot?.name !== slot ||
+    !controlVisible(group) || !controlVisible(group.assignedSlot)
+  ) return;
+
+  if (slot === "insured") return { status: "applied" };
+
+  const option = one<HTMLButtonElement>(
+    group,
+    'button[type="button"][data-cart-level-insurance-toggle][data-value="true"]',
+  );
+  const price = option && one(option, ".body-sm.whitespace-nowrap");
+  if (
+    !option || option.matches(':disabled,[data-screen-disabled]') ||
+    option.closest('[aria-disabled="true"]') || !price || !controlVisible(price)
+  ) return;
+
+  const priceLabel = displayedPrice(price);
+  if (priceLabel && !/^[-−]/u.test(priceLabel)) return { status: "offered", priceLabel };
 }
 
 /** Only the shipped, initialized product guarantee; cart insurance stays separate. */

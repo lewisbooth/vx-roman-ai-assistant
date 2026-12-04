@@ -5082,13 +5082,42 @@ test("text and spoken replies receive the same market-bound SureSize terms", asy
 
     const ireland = await policy("https://www.blinds-2go.ie");
     const uk = await policy("https://www.blinds-2go.co.uk");
-    assert.match(ireland, /€9\.95 per order at checkout and covers up to four/);
+    assert.match(ireland, /€9\.95 covers up to four/);
+    assert.match(ireland, /fifth covered item starts another paid group/);
     assert.match(ireland, /Replacement delivery costs €9\.95/);
     assert.match(ireland, /within 14 days of receiving/);
     assert.equal(ireland.replaceAll("€", "£"), uk);
     assert.doesNotMatch(await policy("https://shopify-single-dev.hdecom.com"), /9\.95/);
     assert.doesNotMatch(await policy("https://www.blinds-2go.ie.example.com"), /9\.95/);
   }
+});
+
+test("current SureSize promotion evidence reaches the advisor without a priced form or a write", async () => {
+  const env = setup();
+  env.streams.push(
+    events(completed("", { output: [configRead(1)] })),
+    events(completed("", { output: [questionCall()] })),
+  );
+  const observation = { status: "offered", priceLabel: "+€0.00" };
+  await env.api.generateReply({
+    history: [{ role: "user", text: "Is SureSize free on this blind right now?" }],
+    storefrontOrigin: "https://www.blinds-2go.ie",
+    onText: () => {},
+    signal: new AbortController().signal,
+    execute: async (_id, name) => {
+      assert.equal(name, "get_product_configuration");
+      return {
+        status: "unavailable", configurationId: null, productPath: "/products/shade",
+        controls: [], measurements: null, configuredPrice: null,
+        basketMeasurementGuarantee: observation, message: "No current quote.",
+      };
+    },
+  });
+  assert.equal(env.calls.requests.length, 2);
+  const result = env.calls.requests[1].input.input.find(
+    (item) => item.type === "function_call_output" && item.call_id === "read-1",
+  );
+  assert.deepEqual(JSON.parse(result.output).basketMeasurementGuarantee, observation);
 });
 
 test("a terminal question mixed with pending work rejects before any tool can run", async () => {

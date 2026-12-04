@@ -67,6 +67,10 @@ export interface ProductConfiguration {
   actions?: { sampleAvailable: boolean };
   // Missing only in historical/older frontend results; null means no current quote.
   configuredPrice?: string | null;
+  /** Observed basket-level cover. It is not a configurable product choice. */
+  basketMeasurementGuarantee?:
+    | { status: "offered"; priceLabel: string }
+    | { status: "applied" };
   /** The matching PDP's displayed dispatch window, independent of the cart. */
   dispatchEstimate?: string;
   /** The matching PDP's own product-description accordion text. */
@@ -116,7 +120,7 @@ export const productConfigurationToolDefinitions = [
     type: "function",
     name: "get_product_configuration",
     description:
-      "Read native options, dependencies, dimensions, limits, settled configuredPrice, dispatchEstimate, productDescription and productSpecifications from the verified loaded productPath. IDs are single-use. available means selectable now. visible records current display state when supplied. parent IDs identify prerequisites. priceLabel is the displayed option surcharge. A missing label leaves its cost unknown. configuredPrice excludes separate measurement guarantees. Null means the total is unknown.",
+      "Read native options, dependencies, dimensions, limits, settled configuredPrice, dispatchEstimate, productDescription and productSpecifications from the verified loaded productPath. IDs are single-use. available means selectable now. visible records current display state when supplied. parent IDs identify prerequisites. priceLabel is the displayed option surcharge. A missing label leaves its cost unknown. configuredPrice excludes separate measurement guarantees. Null means the total is unknown. basketMeasurementGuarantee is read-only evidence of the current basket-level SureSize offer price or already-applied state.",
     strict: true,
     parameters: {
       type: "object",
@@ -355,6 +359,7 @@ export function parseProductConfigurationResult(
     "message",
     ...(value.actions !== undefined ? ["actions"] : []),
     ...(value.configuredPrice !== undefined ? ["configuredPrice"] : []),
+    ...(value.basketMeasurementGuarantee !== undefined ? ["basketMeasurementGuarantee"] : []),
     ...(value.dispatchEstimate !== undefined ? ["dispatchEstimate"] : []),
     ...(value.productDescription !== undefined ? ["productDescription"] : []),
     ...(value.productSpecifications !== undefined ? ["productSpecifications"] : []),
@@ -376,6 +381,22 @@ export function parseProductConfigurationResult(
       : text(value.configuredPrice, 120);
   if (typeof configuredPrice === "string" && !/\d/.test(configuredPrice))
     throw new Error("Invalid configured product price.");
+  let basketMeasurementGuarantee: ProductConfiguration["basketMeasurementGuarantee"];
+  if (value.basketMeasurementGuarantee !== undefined) {
+    const cover = object(value.basketMeasurementGuarantee);
+    if (cover.status === "applied") {
+      exact(cover, ["status"]);
+      basketMeasurementGuarantee = { status: cover.status };
+    } else if (cover.status === "offered") {
+      exact(cover, ["status", "priceLabel"]);
+      const priceLabel = text(cover.priceLabel, 120);
+      if (!displayedAmountPattern.test(priceLabel) || /^[-−]/u.test(priceLabel))
+        throw new Error("Invalid basket measurement guarantee price.");
+      basketMeasurementGuarantee = { status: cover.status, priceLabel };
+    } else {
+      throw new Error("Invalid basket measurement guarantee status.");
+    }
+  }
   let actions: ProductConfiguration["actions"];
   if (value.actions !== undefined) {
     const input = object(value.actions);
@@ -580,6 +601,7 @@ export function parseProductConfigurationResult(
     measurements,
     ...(actions ? { actions } : {}),
     ...(configuredPrice !== undefined ? { configuredPrice } : {}),
+    ...(basketMeasurementGuarantee ? { basketMeasurementGuarantee } : {}),
     ...(dispatchEstimate ? { dispatchEstimate } : {}),
     ...(productDescription ? { productDescription } : {}),
     ...(productSpecifications ? { productSpecifications } : {}),
