@@ -33,7 +33,7 @@ Build and start the backend, then start the customer preview:
 npm run dev:frontend
 ```
 
-The customer preview is at http://127.0.0.1:5173 and Compose defaults to host port 3000. The installed development stores use host port 3100 and the public HTTPS origin documented in the [local Docker workflow](admin/README.md#local-docker-backend). Roman's Compose project runs SQL Server and Azurite for local development. SQL stores records and image metadata. Blob Storage holds private JPEGs. Preserve `roman-ai-sql-data` and `roman-ai-blob-data` together. Use `docker compose logs -f admin` for logs and `docker compose down` to stop without removing volumes.
+The customer preview is at http://127.0.0.1:5173 and Compose defaults to host port 3000. To test an installed development store, [connect your local backend through a public HTTPS tunnel](admin/README.md#tunnel-for-installed-development-stores). Roman's Compose project runs SQL Server and Azurite for local development. SQL stores records and image metadata. Blob Storage holds private JPEGs. Preserve `roman-ai-sql-data` and `roman-ai-blob-data` together. Use `docker compose logs -f admin` for logs and `docker compose down` to stop without removing volumes.
 
 For stores eligible for Shopify CLI previews, follow the [host database setup](admin/README.md#native-hot-reload) before running `npm run dev`. The CLI manages the tunnel and builds the extension once. Run `npm run watch:frontend` alongside it for later changes. For the existing `hd-dev-multi` and `hd-dev-single` installations, use the local preview and publish an app version when you need to test on those stores. Each store has its own [navigation profile](frontend/README.md#theme-integrations).
 
@@ -72,7 +72,7 @@ npm run deploy -- --config local --version vx-roman-ai-assistant-your-release
 
 The publisher checks the selected registration and callback origin before releasing the Shopify configuration and rebuilt extension. A release reaches every store with that app installed. Keep `web_directories = ["."]`, the extension UID and the `roman-assistant` block handle stable. Open the app in each authorized shop's admin to approve any changed scope, then enable **Assistant icon** under **App embeds** in its theme.
 
-Deploy the backend and matching schema before publishing the storefront assets. The local registration uses the named tunnel at `https://roman-ai-dev.fastlanekarting.co.uk`. Hosted environments use separate registrations, secrets and data. For promotion, retain the image digest, migration revision, extension hashes and Shopify version together. See the [Azure deployment guide](admin/README.md#azure-deployment), [phased handover](docs/engineering-handover.md) and [shopper journey checks](docs/testing/README.md).
+Deploy the backend and matching schema before publishing the storefront assets. For the local registration, set up and verify [your development tunnel](admin/README.md#tunnel-for-installed-development-stores) before publishing. Hosted environments use separate registrations, secrets and data. For promotion, retain the image digest, migration revision, extension hashes and Shopify version together. See the [Azure deployment guide](admin/README.md#azure-deployment), [phased handover](docs/engineering-handover.md) and [shopper journey checks](docs/testing/README.md).
 
 ## Conventions and references
 

@@ -13,9 +13,13 @@ docker compose logs -f admin
 
 Open http://127.0.0.1:3000/health/ready. Compose creates a local SQL Server database, applies Prisma migrations and checks the private Azurite container. The script creates an ignored `.env.sql` for the SQL credentials. Keep it with the two named volumes, `roman-ai-sql-data` and `roman-ai-blob-data`. Use `docker compose down` to stop without removing data. For configuration-only changes use `./dev/start.ps1 -SkipBuild`. If a candidate fails readiness, the script can restore the previous verified image. Use `./dev/start.ps1 -Rollback` to select it deliberately.
 
-The development registration on the original workstation uses port 3100 and https://roman-ai-dev.fastlanekarting.co.uk. A colleague needs an approved public HTTPS origin and a matching Shopify configuration to test installed stores. Verify both local and public `/health/ready` before testing. The [storefront preview](../frontend/README.md#local-preview) works independently of this setup.
-
 The pre-launch cleanup migration removes the retired room-cleanup column. When updating the existing development installation, retain a paired backup before applying it. Any rollback after applying it needs an image that uses the new schema.
+
+### Tunnel for installed development stores
+
+Use an approved tunnel with a public HTTPS hostname that stays stable while testing. Forward it to the Roman backend's loopback host port, set by `ROMAN_ADMIN_PORT` and defaulting to 3000. The [standalone storefront preview](../frontend/README.md#local-preview) does not need a tunnel.
+
+Set `SHOPIFY_APP_URL` in `.env` to the tunnel's HTTPS origin. In the ignored `shopify.app.local.toml`, use the matching development registration, set `application_url` to that origin, and use the same origin plus `/auth/callback` for the OAuth callback. Preserve the relative app proxy and webhook paths and follow the [Shopify configuration guidance](#shopify-configuration). Verify `/health/ready` both on the loopback port and on the public hostname before publishing or testing. Coordinate URL changes if you share a registration, since publishing updates the app for all stores using it.
 
 ### Shopify installation lifecycle
 
@@ -117,7 +121,7 @@ The [promotion workflow](../.github/workflows/promote.yml) prepares artifacts. F
 
 ## Shopify configuration
 
-Use the base `shopify.app.toml` as a starting point for a named environment configuration. Set the matching client ID, public application origin and `/auth/callback`. Preserve the relative app proxy and webhook paths. The original workstation keeps `shopify.app.local.toml` ignored.
+Use the base `shopify.app.toml` as a starting point for a named environment configuration. Set the matching client ID, public application origin and `/auth/callback`. Preserve the relative app proxy and webhook paths. Keep workstation-specific values in the ignored `shopify.app.local.toml` and `.env`.
 
 Declare the public Roman backend origin under `[network_access].allowed_sources` in the named file. Shopify requires the declaration for theme app extensions and app proxies from 8 December 2026. Check the storefront's external requests during release qualification. [Shopify network access configuration](https://shopify.dev/docs/apps/build/cli-for-apps/app-configuration#network_access)
 
