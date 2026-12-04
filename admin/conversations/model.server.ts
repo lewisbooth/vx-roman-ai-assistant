@@ -39,6 +39,7 @@ import {
   type ProductGuideKind,
 } from "../../shared/product-guides";
 import { ROMAN_TEXT_PROMPT } from "../prompts/text.server";
+import { storefrontSureSizeTerms } from "../prompts/knowledge-base/handoff";
 import { showViewToolDefinition } from "../../shared/assistant-view";
 import {
   askQuestionToolDefinition,
@@ -502,13 +503,16 @@ export async function generateReply({
         (tool) => isGuideTool(tool.name) || tool.name === resumePresentation,
       )
     : allTools;
+  const sureSizeTerms = storefrontSureSizeTerms(storefrontOrigin);
   const prefix: ResponseInput = [
     {
       role: "developer",
       content: [
         {
           type: "input_text",
-          text: "Roman runtime references follow.",
+          text: sureSizeTerms
+            ? `Roman runtime references follow.\n\n${sureSizeTerms}`
+            : "Roman runtime references follow.",
           prompt_cache_breakpoint: { mode: "explicit" },
         },
       ],

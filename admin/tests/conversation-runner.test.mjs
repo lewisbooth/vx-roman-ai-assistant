@@ -5065,6 +5065,32 @@ test("a valid terminal question returns once without requesting a second model r
   assert.equal(reply.questionPresentation.question, questionSelection.question);
 });
 
+test("text and spoken replies receive the same market-bound SureSize terms", async () => {
+  for (const mode of ["text", "voice"]) {
+    const policy = async (storefrontOrigin) => {
+      const env = setup();
+      env.streams.push(events(completed("", { output: [questionCall()] })));
+      await env.api.generateReply({
+        history: [{ role: "user", text: "How does SureSize work?" }],
+        mode,
+        storefrontOrigin,
+        onText: () => {},
+        signal: new AbortController().signal,
+      });
+      return env.calls.requests[0].input.input[0].content[0].text;
+    };
+
+    const ireland = await policy("https://www.blinds-2go.ie");
+    const uk = await policy("https://www.blinds-2go.co.uk");
+    assert.match(ireland, /€9\.95 per order at checkout and covers up to four/);
+    assert.match(ireland, /Replacement delivery costs €9\.95/);
+    assert.match(ireland, /within 14 days of receiving/);
+    assert.equal(ireland.replaceAll("€", "£"), uk);
+    assert.doesNotMatch(await policy("https://shopify-single-dev.hdecom.com"), /9\.95/);
+    assert.doesNotMatch(await policy("https://www.blinds-2go.ie.example.com"), /9\.95/);
+  }
+});
+
 test("a terminal question mixed with pending work rejects before any tool can run", async () => {
   for (const calls of [
     [questionCall(), catalogCall("write", "clear_cart", {})],
