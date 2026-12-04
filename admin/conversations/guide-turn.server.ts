@@ -160,7 +160,7 @@ export function createGuideTurn({
     guides: ProductGuide[];
   } | undefined;
   let completedProductRead: { key: string; expiresAt: number } | undefined;
-  const unavailableProducts = new Set<string>();
+  const unavailableProducts = new Map<string, "source_denied" | "no_links">();
   const unavailableLibraries = new Set<GuideLibrary>();
   let latestProductLookup: string | undefined;
   let libraryLookedUp = false;
@@ -376,9 +376,14 @@ export function createGuideTurn({
     guideResponsePending = false;
     onGuideReading?.(undefined);
   };
-  const beforeOperation = () => {
+  const beforeOperation = (name?: string) => {
     productDiscovery = undefined;
     clearReading();
+    if (name === "configure_product" || name === "apply_measurements") {
+      // A form change can expose different links; a denied source cannot.
+      for (const [path, reason] of unavailableProducts)
+        if (reason === "no_links") unavailableProducts.delete(path);
+    }
   };
   const questionSource = async (
     productPath?: string,
@@ -679,8 +684,14 @@ export function createGuideTurn({
           const parsed = parseProductGuidesResult(delivery, storefrontOrigin);
           if (parsed.productPath === requestedGuides.productPath) {
             guides = parsed;
-            if (guideSourceUnavailable === true && parsed.status === "unavailable")
-              unavailableProducts.add(requestedGuides.productPath);
+            // A verified live form also establishes that the exact PDP was
+            // checked. Don't keep asking it for the same missing guide links.
+            if (parsed.status === "unavailable") {
+              if (guideSourceUnavailable === true)
+                unavailableProducts.set(requestedGuides.productPath, "source_denied");
+              else if (parsed.configuration?.status === "available")
+                unavailableProducts.set(requestedGuides.productPath, "no_links");
+            }
           }
         }
       } catch {

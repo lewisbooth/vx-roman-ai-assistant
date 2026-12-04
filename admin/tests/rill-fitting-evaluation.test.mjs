@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { build } from "esbuild";
 import { createConfigurationFixture, gradeConfigurationReply, createRequestBudget, parseEvaluationOptions } from "../evals/configuration.mjs";
-import { mallowClearanceCase, rillCase, rillTileExtentCases } from "../evals/rill-fitting.mjs";
+import { mallowClearanceCase, rillCase, rillGuideUnavailableCase, rillTileExtentCases } from "../evals/rill-fitting.mjs";
 import { installSyntheticGuideTransport } from "../evals/synthetic-guide-transport.mjs";
 
 const [sample] = parseEvaluationOptions([`--case=${rillCase.name}`]).samples;
@@ -89,6 +89,26 @@ for (const applyFirst of [false, true]) {
     assert.notDeepEqual(gradeConfigurationReply(sample, fixture, { text: configuredQuote }), []);
   });
 }
+
+test("an unavailable Rill guide still carries the settled quote and does not justify another form read", async () => {
+  const fixture = createConfigurationFixture(rillGuideUnavailableCase);
+  const run = (name, args = {}) => fixture.execute(name, name, { productPath, ...args });
+  let { configurationId } = await run("get_product_configuration");
+  for (const [controlId, optionId] of [["c0", "o0"], ["c1", "o1"]]) {
+    const result = await run("configure_product", { configurationId, controlId, optionId });
+    configurationId = result.configuration.configurationId;
+  }
+  await run("set_measurements", { width: 1736, height: 1739, unit: "mm", kind: "order", mount: "recess" });
+  const { configuration } = await run("apply_measurements");
+  const guides = await run("get_product_guides");
+  assert.equal(guides.status, "unavailable");
+  assert.deepEqual(guides.configuration.measurements, configuration.measurements);
+  assert.equal(guides.configuration.configuredPrice, configuration.configuredPrice);
+  const reply = { text: "Rill is 1736 × 1739 mm, with manual chain and Twist2Go at £90.49 including the £12.95 option. Ceramic tile grip is still unverified." };
+  assert.deepEqual(gradeConfigurationReply(rillGuideUnavailableCase, fixture, reply), []);
+  await run("get_product_configuration");
+  assert.match(gradeConfigurationReply(rillGuideUnavailableCase, fixture, reply).join(" "), /repeated a usable same-turn native snapshot/);
+});
 
 test("both Rill guide originals pass the production PDF read path offline", async () => {
   const bundle = await build({

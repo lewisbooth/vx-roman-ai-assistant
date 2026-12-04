@@ -2892,11 +2892,12 @@ test("an invalid configuration request cannot fall through to a cart write", asy
   }
 });
 
-test("a complete apply receipt removes the redundant native read while leaving guide tools available", async () => {
+test("a complete apply receipt removes the redundant native read, even after draft inspection", async () => {
   const env = setup();
   const productPath = "/products/shade";
   env.streams.push(
     events(completed("", { output: [catalogCall("apply-priced", "apply_measurements", { productPath })] })),
+    events(completed("", { output: [catalogCall("inspect-draft", "get_measurements", { productPath })] })),
     events(completed("The settled quote is £216.91. Top-fix hardware is unverified.")),
   );
   const calls = [];
@@ -2906,6 +2907,9 @@ test("a complete apply receipt removes the redundant native read while leaving g
     signal: new AbortController().signal,
     execute: async (_id, name) => {
       calls.push(name);
+      if (name === "get_measurements") return {
+        status: "found", draft: { productPath, width: 2143, height: 1819, unit: "mm", kind: "order", mount: "recess", updatedAt: "2026-11-27T12:00:00.000Z" },
+      };
       return {
         status: "applied",
         productPath,
@@ -2932,7 +2936,8 @@ test("a complete apply receipt removes the redundant native read while leaving g
   assert.equal(followup.input.at(-1).type, "function_call_output");
   assert.equal(followup.input.at(-1).call_id, "apply-priced");
   assert.match(followup.input.at(-1).output, /£216\.91/);
-  assert.deepEqual(calls, ["apply_measurements"]);
+  assert.ok(!allowedToolNames(env.calls.requests[2].input).includes("get_product_configuration"));
+  assert.deepEqual(calls, ["apply_measurements", "get_measurements"]);
   assert.match(reply.text, /£216\.91.*unverified/);
 });
 
@@ -5793,6 +5798,30 @@ test("PDP discovery failure still permits a separate verified guide library and 
   assert.equal(library.reads.length, 1);
   assert.equal(reply.questionPresentation.measurement.label, "Width");
   assert.equal(reply.questionPresentation.sourceCallId, "library");
+});
+
+test("a live form with no PDP guide links keeps its quote but does not repeat the guide lookup", async () => {
+  const env = setup(), executed = [];
+  const snapshot = configuration(1, guidePath);
+  snapshot.configuredPrice = "£90.49";
+  env.streams.push(
+    events(completed("", { output: [catalogCall("missing-pdf", "get_product_guides", {
+      productPath: guidePath, kinds: ["fitting"], documentMode: "available",
+    })] })),
+    events(completed("The configured quote is £90.49. The fitting guide remains unavailable.")),
+  );
+  const reply = await env.api.generateReply({
+    history: [], signal: new AbortController().signal, onText: () => {}, storefrontOrigin: guideOrigin,
+    execute: async (_id, name) => {
+      executed.push(name);
+      return { ...guideResult([]), configuration: snapshot };
+    },
+  });
+  assert.deepEqual(executed, ["get_product_guides"]);
+  const next = env.calls.requests[1].input;
+  assert.ok(!allowedToolNames(next).includes("get_product_guides"));
+  assert.equal(JSON.parse(next.input.at(-1).output).configuration.configuredPrice, "£90.49");
+  assert.match(reply.text, /£90\.49/);
 });
 
 test("navigating to a different blind after unavailable guidance allows its own guide lookup", async () => {

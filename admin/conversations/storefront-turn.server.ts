@@ -261,7 +261,8 @@ export class StorefrontTurn {
   before(call: ReturnType<typeof parseStorefrontCall>): "stale_post_measurement_choice" | "restored_quote_quantity" | void {
     if (!this.allows(call.name))
       throw new Error("This storefront change is not available in this reply.");
-    this.appliedMeasurementQuote = undefined;
+    // Inspecting the saved draft cannot change the applied native quote.
+    if (call.name !== "get_measurements") this.appliedMeasurementQuote = undefined;
     if (
       call.name === "add_to_cart" &&
       this.formProductPath &&

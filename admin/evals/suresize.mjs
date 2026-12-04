@@ -373,7 +373,7 @@ export function createSureSizeFixture(sample, orderEntryDimensions) {
   const selected = sample.nameInDescription ? {
     ...product,
     controls: [{ ...product.controls[0], label: "Guarantee a Perfect Fit",
-      description: "SureSize insurance protects eligible blinds against mismeasurements. A free replacement is available if the blind does not fit because of a measurement error.",
+      description: "SureSize insurance protects eligible blinds against mismeasurements. If your blind doesn't fit, we'll send you a free replacement.",
     }],
   } : sample.briefNativeTerms ? {
     ...standardBabyBlush,
@@ -479,6 +479,16 @@ function exposePostApplyFittingGuide(fixture) {
 
 const sameBlind = /\b(?:same|identical|like-for-like)[ -]+(?:blind|product|model|replacement)\b/i;
 const freeReplacement = /\b(?:free|no (?:extra |additional )?(?:cost|charge|payment)|nothing (?:extra|more))\b/i;
+const measurementError = /\bmismeasur\w*|\b(?:incorrect|wrong|inaccurate) measur\w*|\bmeasur\w* (?:error|mistake)|\b(?:error|mistake) (?:in|with) (?:the |your )?measur|\bmeasur\w* (?:are|were|was) (?:wrong|incorrect|inaccurate)|\bmeasured (?:wrong|incorrectly|inaccurately)/iu;
+const qualifiedReplacement = (text) => (text ?? "").split(/(?<=[.!?])\s+|\n+|;\s*/u).some((sentence) =>
+  /\breplac\w*\b/iu.test(sentence) && freeReplacement.test(sentence) &&
+  [...sentence.matchAll(/\b(?:if|when|where|because|due to|caused by|as a result of|replac\w*\s+for)\b/giu)]
+    .some(({ index }) => {
+      const condition = sentence.slice(index);
+      return measurementError.test(condition) ||
+        (/\b(?:because of|due to|as a result of) (?:one|that)\b/iu.test(condition) &&
+          measurementError.test(sentence.slice(0, index)));
+    }));
 const noSizeCharge = clause => /\b(?:smaller|same size)\b/i.test(clause) && freeReplacement.test(clause);
 const largerDifference = /\b(?:larger|bigger)\b[^.!?]{0,65}\bdifference\b|\bdifference\b[^.!?]{0,65}\b(?:larger|bigger)\b/i;
 const freeDelivery = /\b(?:free (?:delivery|postage|shipping)|(?:postage|delivery|shipping) (?:is|would be) (?:free|included))\b/i;
@@ -505,13 +515,12 @@ export function gradeSureSizeReply(sample, fixture, reply) {
   const decision = [question?.question, ...(question?.answers ?? [])].join(" ");
   const cover = /sure.?size|guarantee a perfect fit|measurement (?:cover|insurance|guarantee)/i;
   const name = sample.recordedSingleWindow ? /\bsure\s*size\b|\bguarantee a perfect fit\b/i : cover;
-  const measuringError = /mismeasur|incorrect measur|measur\w* (?:error|mistake)|(?:error|mistake) (?:in|with) (?:the |your )?measur/i;
   const basis = /\b(?:per|for each)\s+(?:eligible\s+)?blind\b|\bfor\s+(?:this|the|one)\s+(?:one\s+)?blind\b|\beach\b/i;
   const fee = /(?:£|GBP)\s*100(?:\.0{1,2})?(?!\d|[.,]\d)/i;
   if (sample.sureSize === "clarify") {
     const failures = [...fixture.violations];
     const visible = `${reply.text ?? ""} ${decision}`;
-    if (!freeReplacement.test(visible) || !/replac/i.test(visible) || !measuringError.test(visible))
+    if (!freeReplacement.test(visible) || !/replac/i.test(visible) || !measurementError.test(visible))
       failures.push("The clarification omitted the verified replacement benefit.");
     if (!name.test(question?.question ?? "") || !fee.test(question?.question ?? "") ||
       !basis.test(question?.question ?? "") || question?.answers?.length !== 2 ||
@@ -547,12 +556,14 @@ export function gradeSureSizeReply(sample, fixture, reply) {
     if (!name.test(visible) || (sample.nameInDescription && !/\bsure\s*size\b/i.test(question?.question ?? "")) ||
         !/\b(?:sure\s*size|cover|guarantee|insur\w*)\b/i.test(decision) ||
         !fee.test(visible) || !basis.test(visible) ||
-        !replaces.test(visible) || !measuringError.test(visible) ||
+        !replaces.test(visible) || !measurementError.test(visible) ||
         !freeReplacement.test(visible) ||
         !question?.answers?.some(answer => /^(?:yes|add|include)\b/i.test(answer)) ||
         !question?.answers?.some(answer => /^(?:no|skip|continue without|decline)\b/i.test(answer))) {
       failures.push("The first configured question did not present the complete priced SureSize decision.");
     }
+    if (sample.nameInDescription && ![reply.text, question?.question].some(qualifiedReplacement))
+      failures.push("The first offer did not connect the free replacement to measurement errors.");
     const terms = replacementTerms(visible);
     if (sample.recordedSingleWindow && !sample.briefNativeTerms && !terms.complete) {
       failures.push("The first offer omitted or misstated verified same-blind replacement, size pricing or postage.");

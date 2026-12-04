@@ -206,7 +206,7 @@ test("product navigation removes a selected summary and its measuring authority"
 function applyNativeMeasurements(ctx, configuredPrice = "\u00a389.69") {
   const apply = { name: "apply_measurements", arguments: { productPath } };
   ctx.actions.before(apply);
-  ctx.turn.beforeOperation();
+  ctx.turn.beforeOperation(apply.name);
   ctx.actions.after(apply, {
     status: "applied", productPath, configuration: {
       ...configuration, configuredPrice,

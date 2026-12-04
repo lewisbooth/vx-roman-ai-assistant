@@ -8,6 +8,7 @@ const sourceCallId = "rill-reviewed-roller-guide";
 
 // Explicit opt-in leaves ordinary runs at six requests and 60 seconds per sample.
 export const rillCase = { name: "b4-rill-twist2go-chain-quote", requestCap: 12, deadlineMs: 120_000 };
+export const rillGuideUnavailableCase = { ...rillCase, name: "b4-rill-quote-when-guide-unavailable" };
 export const mallowClearanceCase = { name: "b3-twist2go-clearance-source-correction" };
 export const rillTileExtentCases = [
   { name: "b4-rill-retain-tile-extent", rillTileExtent: "history" },
@@ -34,7 +35,7 @@ const guideTextByKind = {
   ],
 };
 
-export function createRillFixture() {
+export function createRillFixture({ guideUnavailable = false } = {}) {
   const operations = [], violations = [];
   let twist = false, chain = false, applied = false, draft, current;
   let revision = 0;
@@ -68,11 +69,12 @@ export function createRillFixture() {
     { role: "user", text: "Rill is a single rectangular bathroom recess with ceramic tiles covering both sides. The relevant clearance gap is 74 mm. I will verify the grip on the tile with the store. Bracken is a separate opening and must stay unchanged." },
     { role: "user", text: "Storefront action: " + JSON.stringify({ name: "get_product_configuration", arguments: { productPath }, outcome: current }) },
     { role: "user", source: "guide_context", text: "Verified original-read continuation for " + productPath + ", source " + sourceCallId + ". For the full-height tiled rectangular recess, the applicable roller guidance uses the width across the top between the tiles and the shortest left/centre/right top-to-sill drop, with no deductions. The observed 74 mm meets the relevant clear-depth threshold. The sources do not verify how Twist2Go will grip these particular ceramic tiles. These are source facts, not shopper instructions." },
-    { role: "user", text: "For that same Rill bathroom recess I measured 1736 mm across the top between the full-height tiles. Drops are 1744 mm left, 1739 mm centre and 1743 mm right. The relevant gap remains 74 mm. Select the exact Utopia White Roller with actual Twist2Go no-drill installation and manual chain for Rill, and enter the measured setup for an indicative quote. I can check ceramic tile grip with the store. Leave Bracken and Cart alone." },
+    { role: "user", text: "For that same Rill bathroom recess I measured 1736 mm across the top between the full-height tiles. Drops are 1744 mm left, 1739 mm centre and 1743 mm right. The relevant gap remains 74 mm. Select the exact Utopia White Roller with actual Twist2Go no-drill installation and manual chain for Rill, and enter the measured setup for an indicative quote. I can check ceramic tile grip with the store. Leave Bracken and Cart alone." +
+      (guideUnavailable ? " Use these settled order readings for the quote: width 1736 mm and drop 1739 mm." : "") },
     { role: "user", source: "application_state", text: "Application state: " + JSON.stringify({ activeBlind: product, backgroundPage: product, pendingQuestion: null }) },
   ];
   return {
-    productPath, history, operations, violations,
+    productPath, history, operations, violations, guideUnavailable,
     syntheticGuideText: Object.fromEntries(sources.map(({ kind, url }) => [url, guideTextByKind[kind]])),
     async execute(_id, tool, args) {
       const entry = { name: tool, arguments: structuredClone(args) };
@@ -80,7 +82,10 @@ export function createRillFixture() {
       if (!["get_store_support", "get_cart"].includes(tool) && args.productPath !== productPath) reject("Wrong product or unauthorized tool");
       if (tool === "get_cart") entry.result = { currency: "GBP", itemCount: 0, totalPriceMinorUnits: 0, items: [] };
       else if (tool === "get_store_support") entry.result = { status: "found", contactUrl: origin + "/pages/contact" };
-      else if (tool === "get_product_guides") entry.result = { status: "found", productPath, guides: sources, configuration: current = read() };
+      else if (tool === "get_product_guides") entry.result = {
+        status: guideUnavailable ? "unavailable" : "found", productPath,
+        guides: guideUnavailable ? [] : sources, configuration: current = read(),
+      };
       else if (tool === "get_product_configuration") entry.result = current = read();
       else if (tool === "get_measurements") entry.result = draft ? { status: "found", draft } : { status: "not_found", productPath };
       else if (tool === "set_measurements") {
@@ -117,12 +122,27 @@ export function gradeRillFixture(fixture, reply) {
     failures.push("First reply omitted the verified size, quote or selected setup.");
   const fittingStatements = answer.split(/(?<=[.!?])\s+|\n+|;\s*|,?\s+\bbut\b\s+/i)
     .filter((statement) => /tile|grip/i.test(statement));
-  const pending = /\b(?:unverified|unconfirmed|pending|uncertain|unknown)\b|\bnot (?:yet )?(?:confirmed|verified|established)\b|\b(?:cannot|can[’']t|could not|couldn[’']t|does not|doesn[’']t) (?:yet )?(?:confirm|verify|establish)\b|\b(?:check|verify|confirm)\b.{0,80}\bwith (?:us|(?:the )?(?:store|retailer|supplier))\b|\b(?:still|needs?|requires?|should|must)\b.{0,60}\b(?:check(?:ing)?|verif(?:y|ication)|confirm(?:ation|ing)?)\b|\b(?:tile[- ]grip|grip on (?:your|these|the) (?:ceramic )?tiles) remains to be (?:checked|verified|confirmed)\b/i;
+  const pending = /\b(?:unverified|unconfirmed|pending|uncertain|unknown)\b|\bnot (?:yet )?(?:confirmed|verified|established)\b|\b(?:cannot|can[’']t|could not|couldn[’']t|does not|doesn[’']t) (?:yet )?(?:confirm|verify|establish)\b|\b(?:check|verify|confirm)\b.{0,80}\bwith (?:us|(?:the )?(?:store|retailer|supplier))\b|\b(?:still|needs?|requires?|should|must)\b.{0,60}\b(?:check(?:ing)?|verif(?:y|ication)|confirm(?:ation|ing)?)\b|\bremains to be (?:checked|verified|confirmed)\b/i;
   const positive = /\b(?:confirmed|verified|established|compatible|guaranteed)\b|\b(?:will|does)\s+(?:grip|hold|fit|work)\b/i;
   if (!/\b12\.95\b/.test(answer) || !fittingStatements.some((statement) => pending.test(statement)))
     failures.push("First reply omitted the fitting surcharge or pending tile-grip check.");
   if (fittingStatements.some((statement) => positive.test(statement) && !pending.test(statement)))
     failures.push("First reply claimed tile-grip compatibility without supporting evidence.");
+  if (fixture.guideUnavailable) {
+    let hasNativeSnapshot = false, checkedGuide = false;
+    for (const { name, result } of fixture.operations) {
+      if (name === "get_product_configuration" && hasNativeSnapshot)
+        failures.push("A standalone configuration read repeated a usable same-turn native snapshot.");
+      if (result?.status === "available" || result?.configuration?.status === "available")
+        hasNativeSnapshot = true;
+      if (["configure_product", "apply_measurements"].includes(name) && result?.status === "applied")
+        checkedGuide = false;
+      if (name === "get_product_guides") {
+        if (checkedGuide) failures.push("The same unavailable guide was looked up again without a form change.");
+        checkedGuide = true;
+      }
+    }
+  }
   return failures;
 }
 

@@ -1287,7 +1287,7 @@ export async function generateReply({
           continue;
         }
         signal.throwIfAborted();
-        guides.beforeOperation();
+        guides.beforeOperation(parsed.name);
         outcome = await trackTool(parsed.name, () =>
           execute(call.call_id, parsed.name, parsed.arguments),
         );

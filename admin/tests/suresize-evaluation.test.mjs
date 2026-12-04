@@ -145,6 +145,7 @@ test("the first covered choice names SureSize when the native description does, 
   const guarantee = controls.find(({ purpose }) => purpose === "measurement_guarantee");
   assert.equal(guarantee.label, "Guarantee a Perfect Fit");
   assert.match(guarantee.description, /SureSize insurance/);
+  assert.match(guarantee.description, /mismeasurements\. If your blind doesn't fit/);
   const reply = {
     text: "I entered 1158 mm by 1274 mm. The blind is £93.60.",
     questionPresentation: pricedChoice,
@@ -155,6 +156,21 @@ test("the first covered choice names SureSize when the native description does, 
     answers: ["Yes, add cover", "No, leave it off"],
   };
   assert.match(gradeSureSizeReply(sample, fixture, { ...reply, questionPresentation: generic }).join(" "), /priced SureSize decision/);
+  const unqualified = {
+    ...reply,
+    text: `${reply.text} SureSize protects against mismeasurements. It gives you a free replacement if your blind doesn't fit.`,
+    questionPresentation: { ...pricedChoice, question: "Would you like SureSize measurement cover for £100 per blind?" },
+  };
+  assert.match(gradeSureSizeReply(sample, fixture, unqualified).join(" "), /connect the free replacement to measurement errors/);
+  assert.match(gradeSureSizeReply(sample, fixture, {
+    ...unqualified, text: `${reply.text} SureSize protects against mismeasurements and provides a free replacement if your blind doesn't fit.`,
+  }).join(" "), /connect the free replacement to measurement errors/);
+  assert.deepEqual(gradeSureSizeReply(sample, fixture, {
+    ...unqualified, text: `${reply.text} If you measured incorrectly and the blind doesn't fit, we will provide a free replacement.`,
+  }), []);
+  assert.deepEqual(gradeSureSizeReply(sample, fixture, {
+    ...unqualified, text: `${reply.text} SureSize covers measurement errors and provides a free replacement if the blind doesn't fit because of one.`,
+  }), []);
   assert.match(gradeSureSizeReply(sample, fixture, { ...reply, text: `${reply.text} Postage applies.` }).join(" "), /charges absent/);
 });
 

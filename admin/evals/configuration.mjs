@@ -10,8 +10,9 @@ import { isDeepStrictEqual } from "node:util";
 import { build } from "esbuild";
 import { gradeStandardRecessDrop } from "./standard-recess-drop.cjs";
 import { sureSizeBeforeFittingReadCase, sureSizeCases, sureSizeMatchingPaneCases, createSureSizeFixture, gradeSureSizeReply } from "./suresize.mjs";
+import { installationDefaultCases, createInstallationDefaultFixture, gradeInstallationDefaultFixture } from "./installation-defaults.mjs";
 import {
-  rillCase, createRillFixture, gradeRillFixture,
+  rillCase, rillGuideUnavailableCase, createRillFixture, gradeRillFixture,
   mallowClearanceCase, createMallowClearanceFixture, gradeMallowClearanceFixture,
   rillTileExtentCases, createRillTileExtentFixture, gradeRillTileExtentFixture,
 } from "./rill-fitting.mjs";
@@ -390,7 +391,9 @@ function applicationState(activeBlind = { path: productPath, title: "Synthetic I
 /** Mutable fixture state models only the two explicit option writes under test. */
 export function createConfigurationFixture(sample, boundedHistory, orderEntryDimensions) {
   if (sample.shopperScope) return createShopperScopeFixture(sample);
+  if (sample.installationDefault) return createInstallationDefaultFixture(sample);
   if (sample.name === rillCase.name) return createRillFixture();
+  if (sample.name === rillGuideUnavailableCase.name) return createRillFixture({ guideUnavailable: true });
   if (sample.name === mallowClearanceCase.name) return createMallowClearanceFixture();
   if (sample.rillTileExtent) return createRillTileExtentFixture(sample);
   if (sample.sureSize) return createSureSizeFixture(sample, orderEntryDimensions);
@@ -633,7 +636,8 @@ export async function executeConfigurationFixtureTool(fixture, parseApplyMeasure
 /** Topic/choice checks use fixture meaning, never an exact generated sentence. */
 export function gradeConfigurationReply(sample, fixture, reply) {
   if (sample.shopperScope) return gradeShopperScopeReply(sample, fixture, reply);
-  if (sample.name === rillCase.name) return gradeRillFixture(fixture, reply);
+  if (sample.installationDefault) return gradeInstallationDefaultFixture(sample, fixture, reply);
+  if ([rillCase.name, rillGuideUnavailableCase.name].includes(sample.name)) return gradeRillFixture(fixture, reply);
   if (sample.name === mallowClearanceCase.name) return gradeMallowClearanceFixture(fixture, reply);
   if (sample.rillTileExtent) return gradeRillTileExtentFixture(sample, fixture, reply);
   if (sample.sureSize) return gradeSureSizeReply(sample, fixture, reply);
@@ -2368,9 +2372,9 @@ export function parseEvaluationOptions(args) {
   const names =
     values.case?.split(",") ?? configurationCases.map(({ name }) => name);
   const textReplays = [
-    rillCase, mallowClearanceCase, ...rillTileExtentCases, ...fittingMethodReplays,
+    rillCase, rillGuideUnavailableCase, mallowClearanceCase, ...rillTileExtentCases, ...fittingMethodReplays,
     ...memoryProvenanceTextReplays, sureSizeBeforeFittingReadCase, ...sureSizeMatchingPaneCases,
-    ...shopperScopeCases,
+    ...shopperScopeCases, ...installationDefaultCases,
   ];
   const availableCases = [...configurationCases, ...textReplays];
   assert.ok(

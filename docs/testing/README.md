@@ -74,6 +74,8 @@ The first command prints the usage offline. Populate release fields from the dep
 | G29 | Close/reopen, reload and End Chat. In a fresh chat choose the saved source and result. | Media survives without duplicate work. Fresh chat has no old selection. Existing thumbnails appear for the matching product. |
 | G30 | Delete one result with its source retained; for a second pair delete the source before its completed result. Revisit history and clean up the remaining test items. | Only requested items disappear. Retained comparisons still open. Old cards reflect deletion without recreating data. Baseline matches. |
 
+For G28 and G30, wait for both comparison images and the A/B slider in the open viewer. Download can enable before the images finish decoding. A settled image error is a viewer failure, while a timeout without settled evidence is a runner coverage gap.
+
 ## Journey D · Durable intentions, awkward input and layout
 
 | Goal | Shopper action | Evidence for a pass |
