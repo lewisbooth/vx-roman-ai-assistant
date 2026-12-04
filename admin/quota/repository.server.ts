@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { Prisma, RomanQuotaSettings } from "@prisma/client";
+import { Prisma, type RomanQuotaSettings } from "@prisma/client";
 import { ConversationError, QuotaError, UnlinkedShopperError } from "../conversations/errors.server";
 import prisma from "../db.server";
 import { lockSqlResource } from "../sql-lock.server";
@@ -33,11 +33,16 @@ function settingsRow(tx: Prisma.TransactionClient) {
   return tx.romanQuotaSettings.findUniqueOrThrow({ where: { id: singletonId } });
 }
 
-export async function lockQuotaSettings(tx: Prisma.TransactionClient) {
-  const [row] = await tx.$queryRaw<(RomanQuotaSettings & { now: Date })[]>`
+/** Bind @lockedSettings before reading settings or taking a new spend snapshot. */
+export const quotaSettingsLockSql = Prisma.sql`
     DECLARE @lockedSettings INT;
     SELECT @lockedSettings = [id] FROM [dbo].[RomanQuotaSettings] WITH (UPDLOCK, ROWLOCK)
     WHERE [id] = ${singletonId};
+`;
+
+async function lockQuotaSettings(tx: Prisma.TransactionClient) {
+  const [row] = await tx.$queryRaw<(RomanQuotaSettings & { now: Date })[]>`
+    ${quotaSettingsLockSql}
     SELECT *, SYSUTCDATETIME() AS [now] FROM [dbo].[RomanQuotaSettings] WHERE [id] = @lockedSettings;
   `;
   if (!row) throw new Error("Roman quota settings are missing.");

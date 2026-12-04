@@ -432,6 +432,7 @@ test("model read tools record explicit missing data and support delegated contex
   });
   assert.equal(await database.measurementDraft.count(), 0);
   assert.equal(await database.toolInvocation.count(), 1);
+  assert.equal((await database.conversation.findUnique({ where: { id } })).revision, 0);
   await manual(id);
   assert.deepEqual(
     await api.executeMeasurementTool(
@@ -443,6 +444,9 @@ test("model read tools record explicit missing data and support delegated contex
     ),
     result,
   );
+  assert.equal(await database.toolInvocation.count(), 1);
+  await api.executeMeasurementTool(id, assistantId, "call-write", "set_measurements", { ...input, width: input.width + 1 });
+  assert.equal((await database.conversation.findUnique({ where: { id } })).revision, 2);
 });
 
 test("completed, foreign, cancelled and expired replies cannot write new measurements", async () => {

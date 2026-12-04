@@ -784,8 +784,8 @@ export async function getFinishedTurn(
   if (!Number.isInteger(revision) || revision < 2 || revision > 2_147_483_647) return;
   return prisma.$transaction(async (transaction) => {
     // Any other durable transition, extra row, voice, or externally changing
-    // selected photo needs a snapshot. Only a completed terminal question tool
-    // can accompany this delta, since its entire public state is in the reply.
+    // selected photo needs a snapshot. A completed measurement lookup is private,
+    // and the completed question's entire public state is in the reply.
     const [row] = await transaction.$queryRaw<Array<StoredMessage & Pick<
       Conversation, "origin" | "shop" | "galleryOwnerId"
     >>>`
@@ -811,7 +811,9 @@ export async function getFinishedTurn(
           SELECT 1 FROM [dbo].[ToolInvocation] AS tool
           WHERE tool.[conversationId] = c.[id] AND (
             tool.[status] IN (N'pending', N'running')
-            OR (tool.[assistantId] = a.[id] AND (tool.[name] <> N'ask_question' OR tool.[status] <> N'complete'))
+            OR (tool.[assistantId] = a.[id] AND (
+              tool.[name] NOT IN (N'ask_question', N'get_measurements') OR tool.[status] <> N'complete'
+            ))
           )
         )
     `;

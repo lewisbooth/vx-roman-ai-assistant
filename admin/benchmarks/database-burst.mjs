@@ -24,6 +24,8 @@ const replyText = "The isolated database benchmark reply is ready.";
 const replyQuestion = "What would you like to do next?";
 const replyAnswers = ["Explore products", "Help me measure"];
 const measurementCallPrefix = "bench_measure_";
+const turnMetricsPrefix = "[Roman] Advisor turn metrics. ";
+const timedWrites = ["textSpendAdmission", "textSpendSettlement", "replyPublication"];
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 const runtimeProbe = new URL("./runtime-probe.mjs", import.meta.url).href;
 
@@ -194,6 +196,7 @@ async function startRoman(databaseUrl, providerUrl, mediaEnv, concurrency) {
   let processError;
   const prismaLogMentions = {};
   const prismaDiagnostics = {};
+  const turnTimings = new Map();
   const ingest = (stream) => {
     let partial = "";
     stream.setEncoding("utf8").on("data", (chunk) => {
@@ -202,6 +205,11 @@ async function startRoman(databaseUrl, providerUrl, mediaEnv, concurrency) {
       const lines = (partial + chunk).split("\n");
       partial = lines.pop();
       for (const line of lines) {
+        if (line.startsWith(turnMetricsPrefix)) {
+          const { assistantId, database } = JSON.parse(line.slice(turnMetricsPrefix.length));
+          if (database) turnTimings.set(assistantId, database);
+          continue;
+        }
         const diagnostic = /^ROMAN_BENCH_DB (P\d{4}) (\w+) (\w+) (\w+)\r?$/.exec(line);
         if (diagnostic) {
           const key = diagnostic.slice(1).join(":");
@@ -239,7 +247,7 @@ async function startRoman(databaseUrl, providerUrl, mediaEnv, concurrency) {
     const [usage] = await reply;
     return usage;
   };
-  return { url: `http://${loopback}:${port}`, stop, prismaLogMentions, prismaDiagnostics, sample };
+  return { url: `http://${loopback}:${port}`, stop, prismaLogMentions, prismaDiagnostics, sample, turnTimings };
 }
 
 async function seed(database, count, historyTurns) {
@@ -457,9 +465,11 @@ async function turn(baseUrl, readUrl, lane, signal, result, started) {
   }
   result.admissionTransport = compact ? "compact" : "full";
   result.assistantId = assistant.id;
+  const streamStarted = performance.now();
   const events = await fetch(`${readPath}/events`, {
     signal, headers: { ...headers, Accept: "text/event-stream", "Accept-Encoding": "identity" },
   });
+  result.sseOpenMs = performance.now() - streamStarted;
   await readEvents(events, result, started);
   // The SSE refresh tells the client to reconcile with the durable snapshot.
   // A missed stream (for example a 429) must not be scored as a finished turn.
@@ -616,6 +626,12 @@ async function runWave(servers, provider, database, lanes, wave) {
     sqlServerSeconds: Math.round((after[0] - before[0]) * 1000) / 1000,
   };
   const complete = results.filter(({ outcome }) => outcome === "complete");
+  const completedIds = new Set(complete.map(({ assistantId }) => assistantId));
+  const timings = servers.flatMap(({ turnTimings }) => {
+    const completed = [...turnTimings].filter(([id]) => completedIds.has(id)).map(([, timing]) => timing);
+    turnTimings.clear();
+    return completed;
+  });
   const integrity = await checkDurability(database, lanes, results);
   const providerRequests = provider.calls() - previousCalls;
   const modelQuotaRows = await quotaRows() - beforeQuotaRows;
@@ -639,7 +655,10 @@ async function runWave(servers, provider, database, lanes, wave) {
     ...(options.mode === "turn" ? {
       admissionTransport: histogram(results.map(({ admissionTransport }) => admissionTransport ?? "notReceived")),
       finalTransport: histogram(results.map(({ finalTransport }) => finalTransport ?? "notReceived")),
+      sseOpenMs: percentiles(results.map(({ sseOpenMs }) => sseOpenMs)),
       finalReadMs: percentiles(results.map(({ finalReadMs }) => finalReadMs)),
+      turnWriteMs: Object.fromEntries(timedWrites.map((operation) => [operation,
+        percentiles(timings.map((timing) => timing[operation]?.durationMs))])),
     } : {}),
     completionMs: percentiles(complete.map(({ elapsedMs }) => elapsedMs)),
     admissionMs: percentiles(results.map(({ admissionMs }) => admissionMs)),

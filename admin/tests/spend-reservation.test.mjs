@@ -63,6 +63,12 @@ test("two replicas cannot allocate the same budget and provider probes settle on
 
   const denied = requests[admissions.findIndex(result => result.status === "rejected")].request;
   await second.$transaction(tx => reserveProviderSpend(denied, tx));
+  const atLimit = { ...denied, id: randomUUID(), usd: 0.25 };
+  // Existing $0.25 of charged usage and $1.00 of holds count together.
+  await assert.rejects(reserveProviderSpend({ ...atLimit, usd: 0.250000001 }), { reason: "hard_spend" });
+  await reserveProviderSpend(atLimit);
+  assert.equal((await readQuotaSpend(first, { now: new Date() })).rollingReservedUsd, 1.25);
+  await releaseUnsentProviderSpend(atLimit.id, second);
   await releaseUnsentProviderSpend(denied.id, second);
   assert.equal((await readQuotaSpend(first, { now: new Date() })).rollingReservedUsd, 0);
 });
@@ -151,7 +157,12 @@ test("one allowance grows by the delta, follows the originating visit and closes
     status: "pending", createdAt: new Date(now - 2_000),
   } });
   const request = { id, conversationId, usd: 0.4, preferredUsd: 0.75, maxDurationMs: 90_000 };
+  await assert.rejects(api.reserveTextSpend({ ...request, id: randomUUID() }), {
+    status: 410, message: "Please start a new chat to continue with Roman.",
+  });
   assert.deepEqual(await Promise.all([api.reserveTextSpend(request), api.reserveTextSpend(request)]), [0.75, 0.75]);
+  await assert.rejects(reserveProviderSpend({ id, kind: "probe", usd: 0.75, maxDurationMs: 90_000 }),
+    /already bound or closed/);
   await visit(-1_000);
   assert.equal(await api.reserveTextSpend({ ...request, usd: 1.8, preferredUsd: 2.25 }), 1.8);
   await assert.rejects(api.reserveTextSpend({ ...request, usd: 2.05, preferredUsd: 2.25 }), { reason: "session_spend" });

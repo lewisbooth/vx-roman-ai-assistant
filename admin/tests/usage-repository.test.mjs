@@ -149,6 +149,49 @@ test("concurrent pending and terminal callbacks keep one immutable receipt", asy
   assert.deepEqual(await database.modelUsage.findMany(), [receipt]);
 });
 
+test("independent replies insert batches concurrently into an empty receipt table", async () => {
+  const lanes = Array.from({ length: 24 }, () => ({ id: randomUUID(), assistantId: randomUUID() }));
+  await database.conversation.createMany({ data: lanes.map(({ id }) => ({
+    id, shop: "hd-dev-single.myshopify.com", origin: "https://hd-dev-single.myshopify.com",
+    credentialHash: randomUUID(), credentialExpiresAt: new Date(Date.now() + 86_400_000),
+  })) });
+  await database.conversationMessage.createMany({ data: lanes.map(({ id, assistantId }) => ({
+    id: assistantId, conversationId: id, requestId: randomUUID(), role: "assistant", status: "pending", sequence: 0,
+  })) });
+  assert.equal(await database.modelUsage.count(), 0);
+
+  const createdAt = new Date();
+  const completedAt = new Date(createdAt.getTime() + 10);
+  await Promise.all(lanes.map(lane => repository.recordReplyModelUsage(lane.id, lane.assistantId,
+    Array.from({ length: 3 }, () => ({ usage: complete(attempt()), createdAt, completedAt })), 0.25)));
+  const counts = await database.modelUsage.groupBy({ by: ["conversationId", "assistantId", "status"], _count: true });
+  assert.equal(counts.length, lanes.length);
+  const owners = new Map(lanes.map(lane => [lane.id, lane.assistantId]));
+  for (const row of counts) {
+    assert.equal(row.assistantId, owners.get(row.conversationId));
+    assert.equal(row.status, "completed");
+    assert.equal(row._count, 3);
+  }
+});
+
+test("a concurrent cross-owner UUID conflict cannot reassign a receipt", async () => {
+  const otherAssistant = randomUUID();
+  await database.conversationMessage.create({ data: {
+    id: otherAssistant, conversationId, requestId: randomUUID(), role: "assistant", status: "pending", sequence: 1,
+  } });
+  const usage = complete(attempt());
+  const owners = [assistantId, otherAssistant];
+  const results = await Promise.allSettled(owners.map(owner =>
+    repository.recordModelUsage(conversationId, owner, usage)));
+  const accepted = results.findIndex(result => result.status === "fulfilled");
+  assert.notEqual(accepted, -1);
+  const refused = results[1 - accepted];
+  assert.equal(refused.status, "rejected");
+  assert.match(refused.reason.message, /owner/);
+  const receipt = await database.modelUsage.findUniqueOrThrow({ where: { id: usage.id } });
+  assert.equal(receipt.assistantId, owners[accepted]);
+});
+
 test("cancelled replies and ended conversations still accept their already incurred usage", async () => {
   const usage = attempt();
   await record(usage);
@@ -204,6 +247,25 @@ test("known zero, unavailable attempts and different tool rounds remain distinct
       .reduce((sum, r) => sum + r.totalTokens, 0),
     25,
   );
+});
+
+test("only a counted late report can refine an unavailable receipt", async () => {
+  const usage = attempt({ status: "unavailable" });
+  const get = () => database.modelUsage.findUniqueOrThrow({ where: { id: usage.id } });
+  const late = (update) => repository.recordModelUsage(conversationId, assistantId, update, { settleUnavailable: true });
+  await record(usage);
+  const unavailable = await get();
+  await record(complete(usage));
+  await late({ ...usage, status: "failed" });
+  assert.deepEqual(await get(), unavailable);
+
+  await late(complete(usage));
+  const settled = await get();
+  assert.equal(settled.status, "completed");
+  assert.equal(settled.totalTokens, 25);
+  assert.deepEqual(settled.createdAt, unavailable.createdAt);
+  await late(complete(usage, { totalTokens: 50 }));
+  assert.deepEqual(await get(), settled);
 });
 
 test("a reply settles its allowance atomically with immutable physical receipts", async () => {

@@ -2,6 +2,20 @@ import { Prisma } from "@prisma/client";
 
 export const rollingSpendMs = 24 * 60 * 60_000;
 
+export function quotaSpendSql(now: Date | Prisma.Sql, sessionWhere: Prisma.Sql) {
+  return Prisma.sql`
+    SELECT N'rolling' AS quotaScope, SUM([chargedUsd]) AS chargedUsd,
+      SUM(CASE WHEN [chargedUsd] IS NULL THEN [reservedUsd] END) AS reservedUsd,
+      COUNT_BIG(CASE WHEN [chargedUsd] IS NULL THEN 1 END) AS unpriced
+    FROM [dbo].[ProviderSpendReservation] WHERE [windowEndsAt] > ${now} AND [createdAt] <= ${now}
+    UNION ALL
+    SELECT N'session', SUM([chargedUsd]),
+      SUM(CASE WHEN [chargedUsd] IS NULL THEN [reservedUsd] END),
+      COUNT_BIG(CASE WHEN [chargedUsd] IS NULL THEN 1 END)
+    FROM [dbo].[ProviderSpendReservation] WHERE ${sessionWhere} AND [createdAt] <= ${now}
+      AND ([chargedUsd] IS NOT NULL OR [windowEndsAt] > ${now})`;
+}
+
 /** Only the priced quota ledger is read on admission. Physical receipts are
  * priced once at settlement (or imported once at the cutover). */
 export async function readQuotaSpend(
@@ -16,17 +30,7 @@ export async function readQuotaSpend(
     chargedUsd: Prisma.Decimal | null;
     reservedUsd: Prisma.Decimal | null;
     unpriced: bigint;
-  }[]>(Prisma.sql`
-    SELECT N'rolling' AS quotaScope, SUM([chargedUsd]) AS chargedUsd,
-      SUM(CASE WHEN [chargedUsd] IS NULL THEN [reservedUsd] END) AS reservedUsd,
-      COUNT_BIG(CASE WHEN [chargedUsd] IS NULL THEN 1 END) AS unpriced
-    FROM [dbo].[ProviderSpendReservation] WHERE [windowEndsAt] > ${now} AND [createdAt] <= ${now}
-    UNION ALL
-    SELECT N'session', SUM([chargedUsd]),
-      SUM(CASE WHEN [chargedUsd] IS NULL THEN [reservedUsd] END),
-      COUNT_BIG(CASE WHEN [chargedUsd] IS NULL THEN 1 END)
-    FROM [dbo].[ProviderSpendReservation] WHERE ${sessionWhere} AND [createdAt] <= ${now}
-      AND ([chargedUsd] IS NOT NULL OR [windowEndsAt] > ${now})`);
+  }[]>(quotaSpendSql(now, sessionWhere));
   const [rollingExposure, sessionExposure] = [
     exposure.find(row => row.quotaScope === "rolling"),
     exposure.find(row => row.quotaScope === "session"),

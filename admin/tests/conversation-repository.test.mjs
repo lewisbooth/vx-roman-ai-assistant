@@ -2030,6 +2030,49 @@ test("a finished reply delta projects the exact terminal row and retains authori
   assert.equal(await repository.getFinishedTurn(id, expected), undefined, "new durable rows require a snapshot");
 });
 
+test("a compact reply includes its question but not its private measurement lookups", async () => {
+  const { conversationId: id } = await createTestConversation(repository, shop, origin);
+  const productPath = "/products/window-blind";
+  await repository.executeManualMeasurementTool(id, randomUUID(), "set_measurements", {
+    productPath, width: 465, height: 847, unit: "mm", kind: "window", mount: "unknown",
+  });
+  const before = await repository.getSnapshot(id);
+  const requestId = randomUUID();
+  const { accepted, prepare } = await repository.beginTurn(
+    id, { requestId, text: "Do you have my measurements?" }, undefined, undefined, undefined, undefined, before.revision,
+  );
+  assert.equal(accepted.kind, "turnAccepted");
+  const { assistantId, revision } = accepted;
+  await prepare();
+  const found = await repository.executeMeasurementTool(id, assistantId, "read-saved", "get_measurements", { productPath });
+  const missing = await repository.executeMeasurementTool(
+    id, assistantId, "read-missing", "get_measurements", { productPath: "/products/other-blind" },
+  );
+  assert.equal(found.status, "found");
+  assert.equal(missing.status, "not_found");
+  const pending = await repository.getSnapshot(id);
+  assert.equal(pending.revision, revision);
+  assert.deepEqual(pending.tools, []);
+
+  await repository.finishTurn(id, assistantId, {
+    status: "complete", text: "I have the first window's size.",
+    questionPresentation: { callId: "sizes-question", question: "Which window next?", answers: ["Front", "Back"] },
+  });
+  const delta = await repository.getFinishedTurn(id, { revision, assistantId, requestId });
+  const full = await repository.getSnapshot(id);
+  assert.equal(delta.kind, "turnFinished");
+  assert.equal(delta.revision, revision + 1);
+  assert.deepEqual(delta.history.entries, full.history.entries.slice(-1));
+  assert.deepEqual(delta.current, full.current);
+  assert.equal(delta.current.pendingQuestion.question, "Which window next?");
+  assert.deepEqual(full.tools, []);
+  const receipts = await database.toolInvocation.findMany({
+    where: { assistantId, name: "get_measurements", status: "complete" },
+    orderBy: { providerCallId: "asc" },
+  });
+  assert.deepEqual(receipts.map(({ resultJson }) => JSON.parse(resultJson)), [missing, found]);
+});
+
 test("a finished reply delta follows linked Gallery state without a selected photo", async () => {
   const owner = await database.galleryOwner.create({
     data: { id: randomUUID(), shop, origin, tokenHash: randomUUID() },
@@ -2053,7 +2096,7 @@ test("a finished reply delta follows linked Gallery state without a selected pho
 });
 
 test("a finished reply delta declines selected photos, voice, tools and failed replies", async () => {
-  for (const scenario of ["selected photo", "voice", "tool", "navigation", "failed"]) {
+  for (const scenario of ["selected photo", "voice", "tool", "measurement write", "failed measurement lookup", "navigation", "failed"]) {
     const { conversationId: id } = await createTestConversation(repository, shop, origin);
     const requestId = randomUUID();
     const { snapshot: admitted, assistantId } = await repository.beginTurn(id, { requestId, text: "A plain question." });
@@ -2082,10 +2125,12 @@ test("a finished reply delta declines selected photos, voice, tools and failed r
         status: "closed", leaseExpiresAt: new Date(), closedAt: new Date(),
       },
     });
-    if (scenario === "tool") await database.toolInvocation.create({
+    if (scenario === "tool" || scenario === "measurement write" || scenario === "failed measurement lookup") await database.toolInvocation.create({
       data: {
         id: randomUUID(), conversationId: id, assistantId,
-        providerCallId: "another-tool", argumentsJson: "{}", name: "get_store_support", status: "complete",
+        providerCallId: "another-tool", argumentsJson: "{}",
+        name: scenario === "tool" ? "get_store_support" : scenario === "measurement write" ? "set_measurements" : "get_measurements",
+        status: scenario === "failed measurement lookup" ? "failed" : "complete",
       },
     });
     assert.equal(await repository.getFinishedTurn(id, { revision: admitted.revision, assistantId, requestId }), undefined, scenario);

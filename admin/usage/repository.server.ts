@@ -1,6 +1,7 @@
 import { Prisma } from "@prisma/client";
 import prisma from "../db.server";
 import { settleTextSpend } from "../quota/reservation.server";
+import { lockSqlResource } from "../sql-lock.server";
 import type { ModelUsageReceipt, ModelUsageUpdate, VoiceUsage } from "./contracts";
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -28,15 +29,17 @@ export async function recordModelUsage(
   conversationId: string,
   assistantId: string,
   usage: ModelUsageUpdate,
-  { db = prisma, settleUnavailable = false, createdAt = new Date() }: {
+  { db, settleUnavailable = false, createdAt = new Date() }: {
     db?: Prisma.TransactionClient;
     settleUnavailable?: boolean;
     createdAt?: Date;
   } = {},
 ): Promise<void> {
-  await writeModelUsage(db, conversationId, assistantId, [{
+  const write = (tx: Prisma.TransactionClient) => writeModelUsage(tx, conversationId, assistantId, [{
     usage, createdAt, completedAt: usage.status === "pending" ? null : new Date(),
   }], settleUnavailable);
+  if (db) await write(db);
+  else await prisma.$transaction(write, { isolationLevel: "ReadCommitted" });
 }
 
 /** Store the physical receipts and settle the one turn allowance together. */
@@ -83,7 +86,7 @@ function modelUsageRow({ usage, createdAt, completedAt }: ModelUsageReceipt) {
   ) {
     throw new Error("Invalid model usage.");
   }
-  // SQL Server gives an untyped null parameter integer precedence in a VALUES list.
+  // Mixed VALUES rows must not infer SQL Server's default integer type for nulls.
   const serviceTier = usage.serviceTier === null ? Prisma.sql`CAST(NULL AS nvarchar(32))` : Prisma.sql`${usage.serviceTier}`;
   const completion = completedAt === null ? Prisma.sql`CAST(NULL AS datetime2)` : Prisma.sql`${completedAt}`;
   return Prisma.sql`(${usage.id}, ${usage.model}, ${serviceTier}, ${usage.status},
@@ -100,54 +103,82 @@ async function writeModelUsage(
   settleUnavailable: boolean,
 ) {
   if (!receipts.length) return;
-  // Lock the receipt key until the owner-checked insert or terminal advance
-  // finishes. Analysis may receive measured usage after its expired claim was
-  // marked unavailable. All other terminal receipts remain immutable.
-  const changed = await db.$executeRaw`
-    MERGE INTO [ModelUsage] WITH (HOLDLOCK) AS existing
-    USING (
-      SELECT usage.*, message.[conversationId], message.[id] AS [assistantId]
-      FROM [ConversationMessage] AS message
-      CROSS JOIN (VALUES ${Prisma.join(receipts.map(modelUsageRow))}) AS usage
-        ([id], [model], [serviceTier], [status], [inputTokens], [cachedInputTokens], [cacheWriteInputTokens],
-         [outputTokens], [reasoningTokens], [totalTokens], [createdAt], [completedAt], [hasReportedCounts])
-      WHERE message.[id] = ${assistantId} AND message.[conversationId] = ${conversationId}
-        AND message.[role] IN (N'assistant', N'context')
-    ) AS receipt
-    ON existing.[id] = receipt.[id]
-    WHEN MATCHED AND existing.[conversationId] = receipt.[conversationId]
-      AND existing.[assistantId] = receipt.[assistantId]
-      AND (existing.[status] = N'pending' OR (
-        existing.[status] = N'unavailable' AND ${settleUnavailable} = 1 AND receipt.[hasReportedCounts] = 1
-      )) AND receipt.[status] <> N'pending'
-      THEN UPDATE SET [model] = receipt.[model], [serviceTier] = receipt.[serviceTier], [status] = receipt.[status],
+  const values = receipts.map(modelUsageRow);
+  if (new Set(receipts.map(({ usage }) => usage.id)).size !== values.length)
+    throw new Error("Invalid model usage.");
+  if (conversationId.length > 36 || assistantId.length > 128)
+    throw new Error("Usage owner could not be found or does not match.");
+
+  // Only concurrent reports to the same reply serialize. Locking missing usage
+  // keys would instead make independent replies contend on an empty index range.
+  await lockSqlResource(db, `RomanModelUsage:${assistantId}`);
+  const [result] = await db.$queryRaw<{ owned: boolean }[]>`
+    DECLARE @conversationId nvarchar(36) = ${conversationId}, @assistantId nvarchar(128) = ${assistantId};
+    IF NOT EXISTS (
+      SELECT 1 FROM dbo.ConversationMessage
+      WHERE [id] = @assistantId AND [conversationId] = @conversationId
+        AND [role] IN (N'assistant', N'context')
+    )
+    BEGIN
+      SELECT CAST(0 AS bit) AS [owned];
+      RETURN;
+    END;
+
+    DECLARE @receipts TABLE (
+      [id] nvarchar(36) PRIMARY KEY, [model] nvarchar(128), [serviceTier] nvarchar(32), [status] nvarchar(32),
+      [inputTokens] int, [cachedInputTokens] int, [cacheWriteInputTokens] int, [outputTokens] int,
+      [reasoningTokens] int, [totalTokens] int, [createdAt] datetime2, [completedAt] datetime2,
+      [hasReportedCounts] bit, [matchedOwner] bit
+    );
+    INSERT INTO @receipts (
+      [id], [model], [serviceTier], [status], [inputTokens], [cachedInputTokens], [cacheWriteInputTokens],
+      [outputTokens], [reasoningTokens], [totalTokens], [createdAt], [completedAt], [hasReportedCounts]
+    ) VALUES ${Prisma.join(values)};
+
+    -- Check ownership in a normal versioned read. NULL denotes an unrecorded ID.
+    UPDATE receipt
+    SET [matchedOwner] = CASE WHEN existing.[assistantId] = @assistantId AND existing.[conversationId] = @conversationId
+      THEN 1 ELSE 0 END
+    FROM @receipts AS receipt JOIN dbo.ModelUsage AS existing ON existing.[id] = receipt.[id];
+
+    IF EXISTS (SELECT 1 FROM @receipts WHERE [matchedOwner] = 0)
+    BEGIN
+      SELECT CAST(0 AS bit) AS [owned];
+      RETURN;
+    END;
+
+    IF EXISTS (SELECT 1 FROM @receipts WHERE [matchedOwner] = 1 AND [status] <> N'pending')
+      UPDATE existing
+      SET [model] = receipt.[model], [serviceTier] = receipt.[serviceTier], [status] = receipt.[status],
         [inputTokens] = receipt.[inputTokens], [cachedInputTokens] = receipt.[cachedInputTokens],
         [cacheWriteInputTokens] = receipt.[cacheWriteInputTokens], [outputTokens] = receipt.[outputTokens],
         [reasoningTokens] = receipt.[reasoningTokens], [totalTokens] = receipt.[totalTokens],
         [completedAt] = receipt.[completedAt]
-    WHEN NOT MATCHED THEN INSERT (
-      [id], [conversationId], [assistantId], [model], [serviceTier], [status],
-      [inputTokens], [cachedInputTokens], [cacheWriteInputTokens], [outputTokens],
-      [reasoningTokens], [totalTokens], [createdAt], [completedAt]
-    ) VALUES (
-      receipt.[id], receipt.[conversationId], receipt.[assistantId], receipt.[model], receipt.[serviceTier], receipt.[status],
-      receipt.[inputTokens], receipt.[cachedInputTokens], receipt.[cacheWriteInputTokens], receipt.[outputTokens],
-      receipt.[reasoningTokens], receipt.[totalTokens], receipt.[createdAt], receipt.[completedAt]
-    );
-  `;
-  if (changed === receipts.length) return;
+      FROM dbo.ModelUsage AS existing JOIN @receipts AS receipt ON existing.[id] = receipt.[id]
+      WHERE existing.[conversationId] = @conversationId AND existing.[assistantId] = @assistantId
+        AND receipt.[matchedOwner] = 1 AND receipt.[status] <> N'pending'
+        AND (existing.[status] = N'pending' OR (
+          existing.[status] = N'unavailable' AND ${settleUnavailable} = 1 AND receipt.[hasReportedCounts] = 1
+        ));
 
-  // Only a no-op needs a read to distinguish an authorized replay from an
-  // unknown reply owner or a receipt UUID already bound to another reply.
-  const matching = await db.modelUsage.count({
-    where: {
-      id: { in: receipts.map(({ usage }) => usage.id) },
-      conversationId,
-      assistantId,
-      assistant: { conversationId, role: { in: ["assistant", "context"] } },
-    },
-  });
-  if (matching !== receipts.length) throw new Error("Usage owner could not be found or does not match.");
+    BEGIN TRY
+      INSERT INTO dbo.ModelUsage (
+        [id], [conversationId], [assistantId], [model], [serviceTier], [status], [inputTokens], [cachedInputTokens],
+        [cacheWriteInputTokens], [outputTokens], [reasoningTokens], [totalTokens], [createdAt], [completedAt]
+      )
+      SELECT [id], @conversationId, @assistantId, [model], [serviceTier], [status], [inputTokens], [cachedInputTokens],
+        [cacheWriteInputTokens], [outputTokens], [reasoningTokens], [totalTokens], [createdAt], [completedAt]
+      FROM @receipts WHERE [matchedOwner] IS NULL;
+    END TRY
+    BEGIN CATCH
+      -- Distinct owners accidentally racing the same UUID still cannot rebind it.
+      IF ERROR_NUMBER() NOT IN (2601, 2627) THROW;
+      SELECT CAST(0 AS bit) AS [owned];
+      RETURN;
+    END CATCH;
+    SELECT CAST(1 AS bit) AS [owned];
+  `;
+  if (!result?.owned) throw new Error("Usage owner could not be found or does not match.");
 }
 
 function voiceDuration(value: unknown): value is number {

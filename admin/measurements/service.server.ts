@@ -274,10 +274,12 @@ export async function executeMeasurementTool(
         completedAt: new Date(),
       },
     });
-    await transaction.conversation.update({
-      where: { id: conversationId },
-      data: { revision: { increment: 1 } },
-    });
+    // Reads leave a private receipt, but only a save changes shopper state.
+    if (call.name === "set_measurements")
+      await transaction.conversation.update({
+        where: { id: conversationId },
+        data: { revision: { increment: 1 } },
+      });
     return result;
   });
 }
